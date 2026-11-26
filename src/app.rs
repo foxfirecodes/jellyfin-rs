@@ -13,7 +13,6 @@ use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    io::Write,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -76,26 +75,7 @@ impl Settings {
     }
 
     fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let bytes = serde_json::to_vec(self)?;
-        let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        let written = file.write_all(&bytes);
-        drop(file);
-        if let Err(error) = written.and_then(|()| std::fs::rename(&temp, path)) {
-            let _ = std::fs::remove_file(temp);
-            return Err(error.into());
-        }
-        Ok(())
+        crate::storage::write_json(path, self)
     }
 }
 
@@ -231,6 +211,8 @@ impl App {
                 .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
         });
         let settings = Settings::load(settings_path.as_deref());
+        #[cfg(target_os = "android")]
+        let sign_in = Self::restore(&cc.egui_ctx, &settings, host.journal().cloned());
         Self {
             host,
             settings_path,
@@ -239,7 +221,7 @@ impl App {
             #[cfg(not(target_os = "android"))]
             sign_in: None,
             #[cfg(target_os = "android")]
-            sign_in: Self::restore(&cc.egui_ctx, &settings),
+            sign_in,
             settings,
             session: None,
             message: None,
@@ -257,23 +239,36 @@ impl App {
         }
         let id = self.settings.device_id;
         self.message = None;
+        #[cfg(target_os = "android")]
+        let journal = self.host.journal().cloned();
         self.sign_in = Some(Job::start(ctx, move || {
             let client = Client::sign_in(&server, &username, &password, id)?;
+            #[cfg(target_os = "android")]
+            if let Some(journal) = journal {
+                journal.recover(&client);
+            }
             Ok(SignIn::Connected(client, username))
         }));
     }
 
     #[cfg(target_os = "android")]
-    fn restore(ctx: &egui::Context, settings: &Settings) -> Option<Job<SignIn>> {
+    fn restore(
+        ctx: &egui::Context,
+        settings: &Settings,
+        journal: Option<crate::playback::Journal>,
+    ) -> Option<Job<SignIn>> {
         let token = settings.access_token.clone()?;
         let server = settings.server.clone();
         let username = settings.username.clone();
         let id = settings.device_id;
         Some(Job::start(ctx, move || {
-            Ok(match Client::restore(&server, token, id)? {
-                Some(client) => SignIn::Connected(client, username),
-                None => SignIn::Expired,
-            })
+            let Some(client) = Client::restore(&server, token, id)? else {
+                return Ok(SignIn::Expired);
+            };
+            if let Some(journal) = journal {
+                journal.recover(&client);
+            }
+            Ok(SignIn::Connected(client, username))
         }))
     }
 
@@ -380,7 +375,11 @@ impl App {
                                 && flow_qa::button(ui, "Retry saved session").clicked()
                             {
                                 self.message = None;
-                                self.sign_in = Self::restore(ctx, &self.settings);
+                                self.sign_in = Self::restore(
+                                    ctx,
+                                    &self.settings,
+                                    self.host.journal().cloned(),
+                                );
                             }
                             if primary_button(ui, "Connect").clicked()
                                 && let Err(error) = self

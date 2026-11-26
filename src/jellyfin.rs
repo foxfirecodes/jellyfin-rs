@@ -123,6 +123,8 @@ impl ItemKind {
 #[serde(rename_all = "PascalCase")]
 pub struct UserData {
     pub playback_position_ticks: Option<i64>,
+    #[cfg(any(target_os = "android", test))]
+    pub last_played_date: Option<String>,
     pub is_favorite: Option<bool>,
     pub played: Option<bool>,
     pub unplayed_item_count: Option<u32>,
@@ -398,7 +400,7 @@ struct MediaSource {
     live_stream_id: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum PlayMethod {
     DirectPlay,
     DirectStream,
@@ -407,10 +409,17 @@ pub enum PlayMethod {
 
 pub struct Stream {
     pub url: Url,
+    pub source: PlaybackSource,
+    pub audio_only: bool,
+    #[cfg(target_os = "android")]
+    pub clock: Option<(i64, std::time::Instant)>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct PlaybackSource {
     pub media_source_id: String,
     pub play_session_id: String,
     pub method: PlayMethod,
-    pub audio_only: bool,
     pub live_stream_id: Option<String>,
 }
 
@@ -592,7 +601,7 @@ impl Client {
             &item.id
         };
         let audio_only = item.kind.audio();
-        let info: PlaybackInfo = read(self.post(
+        let response = send(self.post(
             &["Items", item_id, "PlaybackInfo"],
             &json!({
                 "UserId": self.user_id,
@@ -607,6 +616,17 @@ impl Client {
                 "DeviceProfile": device_profile(),
             }),
         ))?;
+        #[cfg(target_os = "android")]
+        let clock = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|date| {
+                jiff::fmt::rfc2822::DateTimeParser::new()
+                    .parse_timestamp(date.as_bytes())
+                    .ok()
+            })
+            .map(|date| (date.as_millisecond(), std::time::Instant::now()));
+        let info: PlaybackInfo = read_json(response)?;
         if let Some(code) = info.error_code {
             bail!("Jellyfin could not play this item ({code})");
         }
@@ -660,18 +680,22 @@ impl Client {
         };
         Ok(Stream {
             url,
-            media_source_id: source.id.clone(),
-            play_session_id,
-            method,
+            source: PlaybackSource {
+                media_source_id: source.id.clone(),
+                play_session_id,
+                method,
+                live_stream_id: source.live_stream_id.clone(),
+            },
             audio_only,
-            live_stream_id: source.live_stream_id.clone(),
+            #[cfg(target_os = "android")]
+            clock,
         })
     }
 
     pub fn report(
         &self,
-        item: &Item,
-        stream: &Stream,
+        item_id: &str,
+        source: &PlaybackSource,
         kind: ReportKind,
         position: PlaybackPosition,
     ) -> Result<()> {
@@ -684,19 +708,31 @@ impl Client {
             self.post(
                 route,
                 &json!({
-                    "ItemId": item.id,
-                    "MediaSourceId": stream.media_source_id,
-                    "PlaySessionId": stream.play_session_id,
-                    "LiveStreamId": stream.live_stream_id,
+                    "ItemId": item_id,
+                    "MediaSourceId": source.media_source_id,
+                    "PlaySessionId": source.play_session_id,
+                    "LiveStreamId": source.live_stream_id,
                     "PositionTicks": position.millis.saturating_mul(TICKS_PER_MS),
                     "IsPaused": position.paused,
                     "CanSeek": true,
-                    "PlayMethod": stream.method,
+                    "PlayMethod": source.method,
                 }),
             )
             .timeout(Duration::from_secs(3)),
         )?;
         Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn recovery_items(&self, ids: &[&str]) -> Result<Vec<Item>> {
+        Ok(self
+            .items(
+                self.get(&["Items"])
+                    .query(&[("ids", ids.join(","))])
+                    .timeout(Duration::from_secs(3)),
+                0,
+            )?
+            .items)
     }
 
     pub fn sign_out(&self) {
@@ -807,7 +843,11 @@ fn send(request: http::RequestBuilder) -> Result<http::Response> {
 }
 
 fn read<T: DeserializeOwned>(request: http::RequestBuilder) -> Result<T> {
-    send(request)?
+    read_json(send(request)?)
+}
+
+fn read_json<T: DeserializeOwned>(response: http::Response) -> Result<T> {
+    response
         .json()
         .map_err(reqwest::Error::without_url)
         .context("Could not read the Jellyfin response")

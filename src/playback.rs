@@ -6,12 +6,16 @@ use crate::{
 use anyhow::Result;
 use eframe::egui;
 use std::{
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
 #[cfg(target_os = "android")]
-use std::sync::{Mutex, Weak};
+use std::sync::Weak;
+#[cfg(any(target_os = "android", test))]
+mod journal;
+#[cfg(target_os = "android")]
+pub use journal::Journal;
 
 pub enum Playback {
     Idle,
@@ -189,7 +193,7 @@ impl Playback {
                     #[cfg(not(target_os = "android"))]
                     let player = Player::open(ctx, &stream, opening.start_ms)?;
                     let can_retry =
-                        !opening.force_transcode && stream.method != PlayMethod::Transcode;
+                        !opening.force_transcode && stream.source.method != PlayMethod::Transcode;
                     Ok((player, stream, can_retry))
                 }) {
                     Ok((player, stream, can_retry)) => {
@@ -201,6 +205,8 @@ impl Playback {
                             stream,
                             #[cfg(target_os = "android")]
                             player.checkpoint_key(),
+                            #[cfg(target_os = "android")]
+                            host.journal(),
                         );
                         *self = Self::Active(Active {
                             item,
@@ -301,7 +307,7 @@ impl Playback {
                         let error = ended.error.take().or_else(|| {
                             result
                                 .err()
-                                .map(|_| "Could not save your playback position".into())
+                                .map(|_| "Could not sync playback position to Jellyfin".into())
                         });
                         let result = Ended {
                             item_id: std::mem::take(&mut ended.item_id),
@@ -352,16 +358,24 @@ impl Playback {
     }
 }
 
-struct Reporter(Arc<mpsc::Sender<Report>>);
+struct Reporter(Arc<ReportSender>);
+
+struct ReportSender {
+    channel: Mutex<Option<mpsc::Sender<Report>>>,
+    #[cfg(target_os = "android")]
+    capture: Option<journal::Capture>,
+}
 
 struct Report {
     kind: ReportKind,
     position: PlaybackPosition,
     completion: Option<mpsc::Sender<Result<()>>>,
+    #[cfg(target_os = "android")]
+    saved: Option<uuid::Uuid>,
 }
 
 #[cfg(target_os = "android")]
-static ANDROID_CHECKPOINT: Mutex<Option<(i64, Weak<mpsc::Sender<Report>>)>> = Mutex::new(None);
+static ANDROID_CHECKPOINT: Mutex<Option<(i64, Weak<ReportSender>)>> = Mutex::new(None);
 
 #[cfg(target_os = "android")]
 pub fn checkpoint(key: i64, millis: i64) {
@@ -370,14 +384,45 @@ pub fn checkpoint(key: i64, millis: i64) {
         (*active == key).then(|| sender.upgrade()).flatten()
     });
     if let Some(sender) = sender {
-        let _ = sender.send(Report {
-            kind: ReportKind::Progress,
-            position: PlaybackPosition {
+        sender.send(
+            ReportKind::Progress,
+            PlaybackPosition {
                 millis,
                 paused: true,
             },
-            completion: None,
+            None,
+        );
+    }
+}
+
+impl ReportSender {
+    fn send(
+        &self,
+        kind: ReportKind,
+        position: PlaybackPosition,
+        completion: Option<mpsc::Sender<Result<()>>>,
+    ) {
+        let Ok(mut channel) = self.channel.lock() else {
+            return;
+        };
+        let Some(sender) = channel.as_ref() else {
+            return;
+        };
+        let stopped = completion.is_some();
+        let _ = sender.send(Report {
+            kind,
+            position,
+            completion,
+            #[cfg(target_os = "android")]
+            saved: self
+                .capture
+                .as_ref()
+                .and_then(|capture| capture.record(position)),
         });
+        if stopped {
+            // An Activity pause can arrive on the Android thread while Rust is stopping.
+            *channel = None;
+        }
     }
 }
 
@@ -388,9 +433,17 @@ impl Reporter {
         item: Item,
         stream: Stream,
         #[cfg(target_os = "android")] key: i64,
+        #[cfg(target_os = "android")] journal: Option<&Journal>,
     ) -> Self {
-        let (send, recv) = mpsc::channel::<Report>();
-        let send = Arc::new(send);
+        let (channel, recv) = mpsc::channel::<Report>();
+        #[cfg(target_os = "android")]
+        let capture =
+            journal.and_then(|journal| journal::Capture::new(journal, &client, &item, &stream));
+        let send = Arc::new(ReportSender {
+            channel: Mutex::new(Some(channel)),
+            #[cfg(target_os = "android")]
+            capture: capture.clone(),
+        });
         #[cfg(target_os = "android")]
         if let Ok(mut current) = ANDROID_CHECKPOINT.lock() {
             *current = Some((key, Arc::downgrade(&send)));
@@ -398,13 +451,21 @@ impl Reporter {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             while let Ok(report) = recv.recv() {
-                let attempt = || client.report(&item, &stream, report.kind, report.position);
+                let attempt =
+                    || client.report(&item.id, &stream.source, report.kind, report.position);
                 let mut result = attempt();
                 if cfg!(target_os = "android")
                     && result.is_err()
                     && (report.completion.is_some() || report.position.paused)
                 {
                     result = attempt();
+                }
+                #[cfg(target_os = "android")]
+                if result.is_ok()
+                    && !matches!(report.kind, ReportKind::Started)
+                    && let (Some(capture), Some(id)) = (&capture, report.saved)
+                {
+                    capture.acknowledge(id);
                 }
                 if let Some(done) = report.completion {
                     let _ = done.send(result);
@@ -417,20 +478,12 @@ impl Reporter {
     }
 
     fn progress(&self, kind: ReportKind, position: PlaybackPosition) {
-        let _ = self.0.send(Report {
-            kind,
-            position,
-            completion: None,
-        });
+        self.0.send(kind, position, None);
     }
 
     fn finish(&self, position: PlaybackPosition) -> Job<()> {
         let (send, recv) = mpsc::channel();
-        let _ = self.0.send(Report {
-            kind: ReportKind::Stopped,
-            position,
-            completion: Some(send),
-        });
+        self.0.send(ReportKind::Stopped, position, Some(send));
         Job(recv)
     }
 }

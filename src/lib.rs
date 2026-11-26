@@ -3,6 +3,7 @@ mod jellyfin;
 mod job;
 mod platform;
 mod playback;
+mod storage;
 
 const APP_NAME: &str = "Jellyfin Rust";
 

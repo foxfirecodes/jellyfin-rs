@@ -9,11 +9,14 @@ use jni::{
 use winit::platform::android::activity::AndroidApp;
 
 #[derive(Clone)]
-pub struct Host(AndroidApp);
+pub struct Host(AndroidApp, Option<crate::playback::Journal>);
 
 impl Host {
     pub fn new(app: AndroidApp) -> Result<Self> {
-        let host = Self(app);
+        let journal = app
+            .internal_data_path()
+            .map(|path| crate::playback::Journal::open(path.join("playback-checkpoints.json")));
+        let host = Self(app, journal);
         host.with(|env, activity| {
             let class = env.get_object_class(activity)?;
             // SAFETY: The static HostActivity method takes a class and two Java longs.
@@ -29,6 +32,10 @@ impl Host {
             }
         })?;
         Ok(host)
+    }
+
+    pub fn journal(&self) -> Option<&crate::playback::Journal> {
+        self.1.as_ref()
     }
 
     pub fn safe_area(&self, ctx: &eframe::egui::Context) -> eframe::egui::Margin {
