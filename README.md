@@ -32,6 +32,8 @@ Setup uses the SDK at `~/Android/sdk` or `ANDROID_SDK_ROOT` / `ANDROID_HOME` if 
 
 Pass `arm64-v8a` or `x86_64` to `mise run android:build` for a single-ABI APK. The build uses a local debug signing key. Set `ANDROID_SERIAL` to select a device if you have more than one connected.
 
+For in-app Android updates, screenshots, and private tickets, see the [control server runbook](control/README.md).
+
 ## Shared code
 
 - `src/jellyfin.rs` owns authentication, browsing, stream negotiation, and Jellyfin’s reporting API.

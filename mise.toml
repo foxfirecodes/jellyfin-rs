@@ -36,6 +36,16 @@ run = "./scripts/build-android.sh"
 description = "Install the built APK on a connected device or emulator"
 run = "./scripts/build-android.sh --install"
 
+[tasks."android:release-init"]
+description = "Create the long-lived Android signing keys"
+tools.java = "17"
+run = "python3 control/release.py init"
+
+[tasks."android:release"]
+description = "Build, sign, and publish a numbered Android release"
+tools.java = "17"
+run = "python3 control/release.py publish"
+
 [tasks."control:serve"]
 description = "Serve the private tracker and Android release feed"
 run = "python3 control/server.py"

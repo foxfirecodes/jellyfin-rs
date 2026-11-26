@@ -16,7 +16,7 @@ ndk=${ANDROID_NDK_HOME:-$sdk/ndk/$ndk_version}
 build_tools=${ANDROID_BUILD_TOOLS:-$sdk/build-tools/$build_tools_version}
 platform=${ANDROID_PLATFORM:-$sdk/platforms/$platform_version}
 adb="$sdk/platform-tools/adb"
-apk="$PWD/dist/jellyfin-rs-debug.apk"
+apk="${JELLYFIN_APK_OUTPUT:-$PWD/dist/jellyfin-rs-debug.apk}"
 llvm="$ndk/toolchains/llvm/prebuilt/$host/bin"
 if [[ -n ${JAVA_HOME:-} ]]; then export PATH="$JAVA_HOME/bin:$PATH"; fi
 
@@ -88,19 +88,42 @@ for abi in "$@"; do
     cp "$cargo_target/$triple/release/libjellyfin_rs.so" "$stage/lib/$abi/"
 done
 
+public_key=${JELLYFIN_RELEASE_PUBLIC_KEY:-}
+revision=${JELLYFIN_APK_COMMIT:-$(git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)}
+if [[ ! $public_key =~ ^[A-Za-z0-9+/=]*$ || ! $revision =~ ^[A-Za-z0-9-]+$ ]]; then
+    echo "Invalid release build metadata." >&2
+    exit 1
+fi
+cat > "$stage/BuildInfo.java" <<EOF
+package org.jellyfin.rust;
+final class BuildInfo {
+    static final String REVISION = "$revision";
+    static final String RELEASE_PUBLIC_KEY = "$public_key";
+}
+EOF
 javac --release 8 -classpath "$platform/android.jar" -d "$stage/classes" \
-    android/src/main/java/org/jellyfin/rust/*.java
+    android/src/main/java/org/jellyfin/rust/*.java "$stage/BuildInfo.java"
 find "$stage/classes" -name '*.class' -print0 | xargs -0 "$build_tools/d8" \
     --min-api 26 --lib "$platform/android.jar" --output "$stage"
-"$build_tools/aapt2" link -I "$platform/android.jar" --manifest android/src/main/AndroidManifest.xml -o "$stage/unsigned.apk"
+"$build_tools/aapt2" link -I "$platform/android.jar" --manifest android/src/main/AndroidManifest.xml \
+    --version-code "${JELLYFIN_APK_VERSION_CODE:-1}" --version-name "${JELLYFIN_APK_VERSION_NAME:-0.1.0-dev}" \
+    -o "$stage/unsigned.apk"
 (cd "$stage" && zip -q -0 -r unsigned.apk classes.dex lib)
 "$build_tools/zipalign" -P 16 -f 4 "$stage/unsigned.apk" "$stage/aligned.apk"
-key="$build/debug.keystore"
-if [[ ! -f $key ]]; then
-    keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey \
-        -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA -keysize 2048 -validity 10000
+if [[ -n ${JELLYFIN_APK_KEYSTORE:-} ]]; then
+    key="$JELLYFIN_APK_KEYSTORE"
+    pass="file:${JELLYFIN_APK_PASSWORD_FILE:?Set the release key password file}"
+    alias=jellyfin-release
+else
+    key="$build/debug.keystore"
+    pass=pass:android
+    alias=androiddebugkey
+    if [[ ! -f $key ]]; then
+        keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias "$alias" \
+            -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA -keysize 2048 -validity 10000
+    fi
 fi
-"$build_tools/apksigner" sign --ks "$key" --ks-pass pass:android --key-pass pass:android \
+"$build_tools/apksigner" sign --ks "$key" --ks-key-alias "$alias" --ks-pass "$pass" \
     --v4-signing-enabled false --out "$apk" "$stage/aligned.apk"
 "$build_tools/apksigner" verify "$apk"
 printf '%s\n' "$apk"

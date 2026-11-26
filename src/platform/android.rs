@@ -105,6 +105,19 @@ impl Host {
         })
     }
 
+    pub fn show_control(&self, screen: &str) -> Result<()> {
+        self.with(|env, activity| {
+            let screen = env.new_string(screen)?;
+            env.call_method(
+                activity,
+                jni_str!("showControl"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&screen)],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn take_search(&self) -> Result<Option<String>> {
         self.with(|env, activity| {
             let result = env

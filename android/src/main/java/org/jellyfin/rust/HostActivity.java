@@ -3,6 +3,7 @@ package org.jellyfin.rust;
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.app.NativeActivity;
+import android.content.Intent;
 import android.graphics.Color;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
@@ -34,6 +35,7 @@ public final class HostActivity extends NativeActivity {
     private final AtomicBoolean back = new AtomicBoolean();
     private final AtomicBoolean next = new AtomicBoolean();
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private ControlPanel control;
     private volatile long[] playback = {STOPPED, 0, 0, 0};
     private volatile int[] safeInsets = new int[4];
     private Dialog playerDialog;
@@ -51,6 +53,8 @@ public final class HostActivity extends NativeActivity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        control = new ControlPanel(this);
+        control.checkOnStartup();
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         View decor = getWindow().getDecorView();
         decor.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -64,6 +68,10 @@ public final class HostActivity extends NativeActivity {
     }
 
     public int[] safeInsets() { return safeInsets; }
+
+    public void showControl(String screen) {
+        runOnUiThread(() -> control.show(screen));
+    }
 
     public void showLogin(String lastServer, String lastName) {
         runOnUiThread(() -> {
@@ -165,6 +173,15 @@ public final class HostActivity extends NativeActivity {
             @Override public void audio() { chooseTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO, "Audio tracks"); }
             @Override public void subtitles() { chooseTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE, "Subtitles"); }
             @Override public void info() { showPlaybackInfo(); }
+            @Override public void report() {
+                if (playerDialog != null) {
+                    if (prepared) {
+                        video.pause();
+                        updatePlayer();
+                    }
+                    control.report("playback", playerDialog.getWindow());
+                }
+            }
         }, audioOnly);
         overlay.addView(controls, new FrameLayout.LayoutParams(-1, -1));
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -422,6 +439,16 @@ public final class HostActivity extends NativeActivity {
     @Override protected void onStop() {
         finishPlayer(STOPPED, 0);
         super.onStop();
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        control.activityResult(request, result, data);
+    }
+
+    @Override protected void onDestroy() {
+        control.close();
+        super.onDestroy();
     }
 
     private int dp(int value) { return Math.round(getResources().getDisplayMetrics().density * value); }

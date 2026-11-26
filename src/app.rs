@@ -301,6 +301,12 @@ impl App {
                     if let Some(message) = &self.message {
                         error_label(ui, message);
                     }
+                    #[cfg(target_os = "android")]
+                    if flow_qa::button(ui, "Updates & feedback").clicked()
+                        && let Err(error) = self.host.show_control("login")
+                    {
+                        self.message = Some(error.to_string());
+                    }
                 });
             });
     }
@@ -818,6 +824,22 @@ impl Session {
                                     .clicked()
                                 {
                                     self.home.edit(ctx, &self.client);
+                                    ui.close();
+                                }
+                                #[cfg(target_os = "android")]
+                                if flow_qa::button(ui, "Updates & feedback").clicked() {
+                                    let screen = match self.destination() {
+                                        Destination::Home if self.home.is_favorites() => {
+                                            "favorites"
+                                        }
+                                        Destination::Home => "home",
+                                        Destination::Details(_) => "details",
+                                        Destination::Search(_) => "search",
+                                        _ => "browse",
+                                    };
+                                    if let Err(error) = _host.show_control(screen) {
+                                        *message = Some(error.to_string());
+                                    }
                                     ui.close();
                                 }
                                 if ui.button("Sign out").clicked() {

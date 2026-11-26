@@ -49,6 +49,7 @@ final class VideoControls extends FrameLayout {
         void subtitles();
         void speed();
         void info();
+        void report();
     }
 
     VideoControls(Context context, String title, Actions actions, boolean audioOnly) {
@@ -67,6 +68,8 @@ final class VideoControls extends FrameLayout {
         heading.setSingleLine();
         heading.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(button("Report playback issue", Icon.FLAG, 24, actions::report),
+            new LinearLayout.LayoutParams(dp(48), dp(56)));
         visibleControls.addView(header, new LayoutParams(-1, dp(56), Gravity.TOP));
 
         toggle = button("Pause", Icon.PAUSE, 42, actions::toggle);
@@ -238,7 +241,7 @@ final class VideoControls extends FrameLayout {
         return String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
     }
 
-    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, INFO }
+    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, INFO, FLAG }
 
     private static final class Glyph extends Drawable {
         private final Icon icon;
@@ -303,6 +306,17 @@ final class VideoControls extends FrameLayout {
                     canvas.drawCircle(8, 17, 4, paint);
                     canvas.drawRect(10, 4, 12, 17, paint);
                     canvas.drawRect(12, 4, 18, 8, paint);
+                    break;
+                case FLAG:
+                    canvas.drawRect(5, 3, 7, 21, paint);
+                    Path flag = new Path();
+                    flag.moveTo(7, 4);
+                    flag.lineTo(19, 5);
+                    flag.lineTo(16, 9);
+                    flag.lineTo(19, 13);
+                    flag.lineTo(7, 12);
+                    flag.close();
+                    canvas.drawPath(flag, paint);
                     break;
                 case SUBTITLES:
                     paint.setStyle(Paint.Style.STROKE);

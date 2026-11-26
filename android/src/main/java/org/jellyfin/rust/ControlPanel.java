@@ -1,0 +1,411 @@
+package org.jellyfin.rust;
+
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.util.Base64;
+import android.view.PixelCopy;
+import android.view.View;
+import android.view.Window;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+import org.json.JSONObject;
+
+final class ControlPanel {
+    private static final int PICK_SCREENSHOT = 8931;
+    private static final int ALLOW_INSTALL = 8932;
+    private static final int MAX_SCREENSHOT = 5 * 1024 * 1024;
+    private static final String[] KINDS = {"bug", "parity", "request"};
+    private final HostActivity activity;
+    private final SharedPreferences settings;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private ReportForm pendingPick;
+    private Runnable pendingInstall;
+    private boolean checking;
+    private boolean installing;
+
+    ControlPanel(HostActivity activity) {
+        this.activity = activity;
+        settings = activity.getSharedPreferences("control", 0);
+    }
+
+    void close() {
+        main.removeCallbacksAndMessages(null);
+        worker.shutdownNow();
+    }
+
+    void checkOnStartup() {
+        if (!server().isEmpty() && !BuildInfo.RELEASE_PUBLIC_KEY.isEmpty()) {
+            main.postDelayed(() -> check(false), 1800);
+        }
+    }
+
+    void show(String screen) {
+        String[] actions = {"Check for updates", "Report a problem", "Open tickets", "Control server"};
+        new AlertDialog.Builder(activity).setTitle("Updates & feedback")
+            .setItems(actions, (dialog, choice) -> {
+                if (choice == 0) withServer(() -> check(true));
+                if (choice == 1) report(screen, activity.getWindow());
+                if (choice == 2) withServer(() -> browse("/"));
+                if (choice == 3) configure(() -> show(screen));
+            }).setNegativeButton("Close", null).show();
+    }
+
+    void report(String screen, Window source) {
+        View decor = source.getDecorView();
+        int width = decor.getWidth();
+        int height = decor.getHeight();
+        if (width <= 0 || height <= 0) {
+            report(screen, (Bitmap) null);
+            return;
+        }
+        float scale = Math.min(1f, 1440f / Math.max(width, height));
+        Bitmap frame = Bitmap.createBitmap(Math.max(1, Math.round(width * scale)),
+            Math.max(1, Math.round(height * scale)), Bitmap.Config.ARGB_8888);
+        try {
+            PixelCopy.request(source, frame, result -> {
+                if (alive()) report(screen, result == PixelCopy.SUCCESS ? frame : null);
+            }, main);
+        } catch (IllegalArgumentException error) {
+            report(screen, (Bitmap) null);
+        }
+    }
+
+    private void report(String screen, Bitmap screenshot) {
+        withServer(() -> new ReportForm(screen, screenshot).open());
+    }
+
+    private String server() {
+        return settings.getString("origin", "");
+    }
+
+    private void withServer(Runnable action) {
+        if (server().isEmpty()) configure(action);
+        else action.run();
+    }
+
+    private void configure(Runnable after) {
+        LinearLayout fields = column();
+        EditText address = field("Server address", server(), 250, true);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        fields.addView(address);
+        AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("Control server")
+            .setView(fields).setNegativeButton("Cancel", null).setPositiveButton("Save", null)
+            .setNeutralButton("Forget", (view, which) -> settings.edit().remove("origin").apply()).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                settings.edit().putString("origin", ControlApi.parseOrigin(text(address))).apply();
+                dialog.dismiss();
+                after.run();
+            } catch (IllegalArgumentException error) {
+                address.setError(error.getMessage());
+            }
+        });
+    }
+
+    private void browse(String path) {
+        try {
+            activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(server() + path)));
+        } catch (ActivityNotFoundException error) {
+            toast("Open " + server() + path + " in a browser");
+        }
+    }
+
+    private void check(boolean manual) {
+        if (checking || installing || !alive()) return;
+        String source = server();
+        checking = true;
+        if (manual) toast("Checking for updates…");
+        background(() -> ReleaseUpdate.available(activity, new ControlApi(source)), update -> {
+            checking = false;
+            if (!source.equals(server())) return;
+            if (update != null) {
+                new AlertDialog.Builder(activity).setTitle("Update to " + update.version)
+                    .setMessage(update.notes.isEmpty() ? "Android build " + update.code : update.notes)
+                    .setNegativeButton("Later", null)
+                    .setPositiveButton("Update", (dialog, which) -> authorizeInstall(source, update)).show();
+            } else if (manual) {
+                toast("You're up to date");
+            }
+        }, error -> {
+            checking = false;
+            if (manual && source.equals(server())) toast(message(error));
+        });
+    }
+
+    private void authorizeInstall(String source, ReleaseUpdate update) {
+        if (activity.getPackageManager().canRequestPackageInstalls()) {
+            install(source, update);
+            return;
+        }
+        Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:" + activity.getPackageName()));
+        try {
+            pendingInstall = () -> install(source, update);
+            activity.startActivityForResult(settings, ALLOW_INSTALL);
+        } catch (ActivityNotFoundException error) {
+            pendingInstall = null;
+            toast("Android couldn't open the install permission screen");
+        }
+    }
+
+    private void install(String source, ReleaseUpdate update) {
+        if (installing || !source.equals(server())) return;
+        installing = true;
+        LinearLayout progress = column();
+        progress.addView(new ProgressBar(activity));
+        AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("Downloading update")
+            .setView(progress).setCancelable(false).show();
+        background(() -> {
+            update.install(activity, new ControlApi(source));
+            return null;
+        }, result -> {
+            installing = false;
+            if (dialog.isShowing()) dialog.dismiss();
+        }, error -> {
+            installing = false;
+            dialog.dismiss();
+            new AlertDialog.Builder(activity).setTitle("Update failed").setMessage(message(error))
+                .setPositiveButton("Close", null).show();
+        });
+    }
+
+    boolean activityResult(int request, int result, Intent data) {
+        if (request == ALLOW_INSTALL) {
+            Runnable install = pendingInstall;
+            pendingInstall = null;
+            if (install != null) {
+                if (activity.getPackageManager().canRequestPackageInstalls()) install.run();
+                else toast("Allow installs from Jellyfin Rust to update");
+            }
+            return true;
+        }
+        if (request != PICK_SCREENSHOT) return false;
+        ReportForm report = pendingPick;
+        pendingPick = null;
+        if (report != null && result == android.app.Activity.RESULT_OK && data != null && data.getData() != null) {
+            Uri source = data.getData();
+            background(() -> decodeImage(source), image -> {
+                if (report.dialog.isShowing()) report.setScreenshot(image, true);
+            }, error -> toast(message(error)));
+        }
+        return true;
+    }
+
+    private Bitmap decodeImage(Uri source) throws IOException {
+        byte[] data;
+        try (InputStream input = activity.getContentResolver().openInputStream(source)) {
+            if (input == null) throw new IOException("Could not open the screenshot");
+            data = ControlApi.readBounded(input, 16 * 1024 * 1024);
+        }
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        if (options.outWidth <= 0 || options.outHeight <= 0) throw new IOException("Could not read the screenshot");
+        options.inSampleSize = 1;
+        while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 1600) {
+            options.inSampleSize *= 2;
+        }
+        options.inJustDecodeBounds = false;
+        Bitmap image = BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        if (image == null) throw new IOException("Could not read the screenshot");
+        return image;
+    }
+
+    private final class ReportForm {
+        final String screen;
+        final String submission = UUID.randomUUID().toString();
+        final CheckBox attach = new CheckBox(activity);
+        final ImageView preview = new ImageView(activity);
+        final TextView status = new TextView(activity);
+        AlertDialog dialog;
+        Bitmap screenshot;
+
+        ReportForm(String screen, Bitmap screenshot) {
+            this.screen = screen;
+            this.screenshot = screenshot;
+        }
+
+        void open() {
+            LinearLayout fields = column();
+            Spinner kind = new Spinner(activity);
+            ArrayAdapter<String> kinds = new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
+                new String[] {"Bug", "Parity gap", "Feature request"});
+            kind.setContentDescription("Report type");
+            kind.setAdapter(kinds);
+            fields.addView(kind);
+            EditText title = field("Title", "", 140, true);
+            EditText description = field("What happened or what's missing?", "", 8000, false);
+            fields.addView(title);
+            fields.addView(description);
+            attach.setText("Attach screenshot");
+            fields.addView(attach);
+            preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            preview.setContentDescription("Screenshot preview");
+            fields.addView(preview, new LinearLayout.LayoutParams(-1, dp(122)));
+            setScreenshot(screenshot, false);
+            Button choose = new Button(activity);
+            choose.setText("Choose screenshot");
+            choose.setOnClickListener(v -> {
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                pick.setType("image/*");
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                try {
+                    activity.startActivityForResult(pick, PICK_SCREENSHOT);
+                    pendingPick = this;
+                } catch (ActivityNotFoundException error) {
+                    toast("Android couldn't open the image picker");
+                }
+            });
+            fields.addView(choose);
+            fields.addView(status);
+            ScrollView scroller = new ScrollView(activity);
+            scroller.addView(fields);
+            dialog = new AlertDialog.Builder(activity).setTitle("Report a problem")
+                .setView(scroller).setNegativeButton("Cancel", null).setPositiveButton("Send report", null).show();
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                String subject = text(title);
+                if (subject.isEmpty()) {
+                    title.setError("Enter a title");
+                    return;
+                }
+                send(KINDS[kind.getSelectedItemPosition()], subject, text(description),
+                    attach.isChecked() ? screenshot : null);
+            });
+        }
+
+        void setScreenshot(Bitmap image, boolean checked) {
+            screenshot = image;
+            attach.setVisibility(image == null ? View.GONE : View.VISIBLE);
+            preview.setVisibility(image == null ? View.GONE : View.VISIBLE);
+            attach.setChecked(checked);
+            preview.setImageBitmap(image);
+        }
+
+        void send(String kind, String title, String description, Bitmap evidence) {
+            Button button = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            Button cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+            button.setEnabled(false);
+            cancel.setEnabled(false);
+            dialog.setCancelable(false);
+            status.setText("Sending…");
+            ControlApi api = new ControlApi(server());
+            background(() -> {
+                JSONObject report = new JSONObject();
+                android.content.pm.PackageInfo installed = ReleaseUpdate.installed(activity, 0);
+                report.put("submission", submission);
+                report.put("kind", kind);
+                report.put("title", title);
+                report.put("description", description);
+                report.put("client_build", installed.versionName + " (" + ReleaseUpdate.versionCode(installed)
+                    + ") · " + BuildInfo.REVISION);
+                report.put("device", Build.MODEL + " · Android " + Build.VERSION.RELEASE);
+                report.put("screen", screen);
+                if (evidence != null) report.put("screenshot", encode(evidence));
+                int id = api.json("/api/reports", report).getInt("id");
+                if (id < 1) throw new IOException("The server didn't return a ticket ID");
+                return id;
+            }, id -> {
+                dialog.dismiss();
+                new AlertDialog.Builder(activity).setTitle("Report #" + id + " sent")
+                    .setNegativeButton("Done", null)
+                    .setPositiveButton("Open ticket", (d, which) -> browse("/tickets/" + id)).show();
+            }, error -> {
+                status.setText(message(error));
+                button.setEnabled(true);
+                cancel.setEnabled(true);
+                dialog.setCancelable(true);
+            });
+        }
+    }
+
+    private static String encode(Bitmap frame) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        if (!frame.compress(Bitmap.CompressFormat.PNG, 100, bytes)) throw new IOException("Could not encode the screenshot");
+        if (bytes.size() > MAX_SCREENSHOT) {
+            bytes.reset();
+            if (!frame.compress(Bitmap.CompressFormat.JPEG, 90, bytes) || bytes.size() > MAX_SCREENSHOT) {
+                throw new IOException("The screenshot exceeds 5 MB");
+            }
+        }
+        return Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP);
+    }
+
+    private LinearLayout column() {
+        LinearLayout column = new LinearLayout(activity);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(dp(24), dp(10), dp(24), dp(8));
+        return column;
+    }
+
+    private EditText field(String label, String value, int limit, boolean singleLine) {
+        EditText field = new EditText(activity);
+        field.setHint(label);
+        field.setText(value);
+        field.setSingleLine(singleLine);
+        field.setFilters(new InputFilter[] {new InputFilter.LengthFilter(limit)});
+        if (!singleLine) field.setMinLines(3);
+        return field;
+    }
+
+    private static String text(EditText field) {
+        return field.getText().toString().trim();
+    }
+
+    private int dp(int value) {
+        return Math.round(value * activity.getResources().getDisplayMetrics().density);
+    }
+
+    private boolean alive() {
+        return !activity.isFinishing() && !activity.isDestroyed();
+    }
+
+    private void toast(String text) {
+        Toast.makeText(activity, text, Toast.LENGTH_LONG).show();
+    }
+
+    private static String message(Exception error) {
+        if (error instanceof IOException && error.getMessage() != null) return error.getMessage();
+        return "Could not complete the request to the control server";
+    }
+
+    private interface Work<T> { T run() throws Exception; }
+
+    private <T> void background(Work<T> work, Consumer<T> success, Consumer<Exception> failure) {
+        worker.execute(() -> {
+            try {
+                T result = work.run();
+                main.post(() -> { if (alive()) success.accept(result); });
+            } catch (Exception error) {
+                main.post(() -> { if (alive()) failure.accept(error); });
+            }
+        });
+    }
+}
