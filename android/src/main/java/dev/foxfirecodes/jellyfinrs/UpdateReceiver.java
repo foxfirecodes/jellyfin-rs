@@ -1,4 +1,4 @@
-package org.jellyfin.rust;
+package dev.foxfirecodes.jellyfinrs;
 
 import android.content.BroadcastReceiver;
 import android.content.Context;

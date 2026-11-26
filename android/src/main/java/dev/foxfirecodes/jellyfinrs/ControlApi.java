@@ -1,4 +1,4 @@
-package org.jellyfin.rust;
+package dev.foxfirecodes.jellyfinrs;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;

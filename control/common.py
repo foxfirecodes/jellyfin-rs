@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-PACKAGE = "org.jellyfin.rust"
+PACKAGE = "dev.foxfirecodes.jellyfinrs"
 MAX_APK = 160 * 1024 * 1024
 MAX_SCREENSHOT = 5 * 1024 * 1024
 KINDS = {"bug": "Bug", "parity": "Parity gap", "request": "Feature request"}

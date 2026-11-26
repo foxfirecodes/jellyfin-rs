@@ -95,14 +95,14 @@ if [[ ! $public_key =~ ^[A-Za-z0-9+/=]*$ || ! $revision =~ ^[A-Za-z0-9-]+$ ]]; t
     exit 1
 fi
 cat > "$stage/BuildInfo.java" <<EOF
-package org.jellyfin.rust;
+package dev.foxfirecodes.jellyfinrs;
 final class BuildInfo {
     static final String REVISION = "$revision";
     static final String RELEASE_PUBLIC_KEY = "$public_key";
 }
 EOF
 javac --release 8 -classpath "$platform/android.jar" -d "$stage/classes" \
-    android/src/main/java/org/jellyfin/rust/*.java "$stage/BuildInfo.java"
+    android/src/main/java/dev/foxfirecodes/jellyfinrs/*.java "$stage/BuildInfo.java"
 find "$stage/classes" -name '*.class' -print0 | xargs -0 "$build_tools/d8" \
     --min-api 26 --lib "$platform/android.jar" --output "$stage"
 "$build_tools/aapt2" link -I "$platform/android.jar" --manifest android/src/main/AndroidManifest.xml \
