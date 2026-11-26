@@ -26,6 +26,7 @@ mise run tickets -- list --status new
 mise run tickets -- show 42
 mise run tickets -- screenshot 42 /tmp/jellyfin-ticket-42.png
 mise run tickets -- update 42 --status triaged --note-file /tmp/jellyfin-triage.txt
+mise run tickets -- update 42 --status blocked --note "Waiting for a reproduction on the affected device"
 mise run tickets -- update 42 --status closed --shipped-in 0.2.1
 ```
 

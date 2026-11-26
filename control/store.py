@@ -43,13 +43,25 @@ class Store:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "tickets.sqlite3"
         with self.connect() as db:
-            db.executescript("""
-                PRAGMA journal_mode=WAL;
-                CREATE TABLE IF NOT EXISTS tickets (
+            db.execute("PRAGMA journal_mode=WAL")
+            # Replacing the parent table preserves ticket IDs and their note references.
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 1:
+                return
+            if version != 0:
+                raise RuntimeError(f"Unsupported ticket database version {version}")
+
+            existing = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tickets'").fetchone()
+            table = "tickets_migrating" if existing else "tickets"
+            statuses = ", ".join(f"'{status}'" for status in STATUSES)
+            db.execute(f"""
+                CREATE TABLE {table} (
                     id INTEGER PRIMARY KEY,
                     submission TEXT NOT NULL UNIQUE,
                     kind TEXT NOT NULL CHECK (kind IN ('bug', 'parity', 'request')),
-                    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'triaged', 'closed')),
+                    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ({statuses})),
                     title TEXT NOT NULL,
                     description TEXT NOT NULL,
                     client_build TEXT NOT NULL,
@@ -59,14 +71,28 @@ class Store:
                     screenshot BLOB,
                     screenshot_type TEXT,
                     created TEXT NOT NULL DEFAULT (datetime('now'))
-                );
+                )
+            """)
+            if existing:
+                db.execute("""
+                    INSERT INTO tickets_migrating (id, submission, kind, status, title, description,
+                        client_build, device, screen, shipped_in, screenshot, screenshot_type, created)
+                    SELECT id, submission, kind, status, title, description, client_build, device,
+                        screen, shipped_in, screenshot, screenshot_type, created FROM tickets
+                """)
+                db.execute("DROP TABLE tickets")
+                db.execute("ALTER TABLE tickets_migrating RENAME TO tickets")
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS notes (
                     id INTEGER PRIMARY KEY,
                     ticket_id INTEGER NOT NULL REFERENCES tickets(id),
                     body TEXT NOT NULL,
                     created TEXT NOT NULL DEFAULT (datetime('now'))
-                );
+                )
             """)
+            if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise RuntimeError("Ticket database contains invalid note references")
+            db.execute("PRAGMA user_version=1")
 
     @contextmanager
     def connect(self):

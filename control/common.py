@@ -7,7 +7,7 @@ PACKAGE = "dev.foxfirecodes.jellyfinrs"
 MAX_APK = 160 * 1024 * 1024
 MAX_SCREENSHOT = 5 * 1024 * 1024
 KINDS = {"bug": "Bug", "parity": "Parity gap", "request": "Feature request"}
-STATUSES = ("new", "triaged", "closed")
+STATUSES = ("new", "triaged", "blocked", "closed")
 
 
 def data_dir():
