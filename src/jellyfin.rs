@@ -6,6 +6,7 @@ use std::{collections::HashMap, io::Read, time::Duration};
 use uuid::Uuid;
 
 pub mod home;
+pub mod syncplay;
 
 pub const PAGE_SIZE: usize = 48;
 const TICKS_PER_MS: i64 = 10_000;

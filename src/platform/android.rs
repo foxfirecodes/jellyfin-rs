@@ -1,4 +1,4 @@
-use super::PlayerStatus;
+use super::{PlaybackIntent, PlayerStatus};
 use crate::jellyfin::{PlaybackPosition, Stream};
 use anyhow::{Context, Result};
 use jni::{
@@ -203,6 +203,36 @@ impl Host {
         })
     }
 
+    pub fn prompt_sync_group(&self) -> Result<()> {
+        self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("promptSyncGroup"),
+                jni_sig!(() -> ()),
+                &[],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn take_sync_group_name(&self) -> Result<Option<String>> {
+        self.with(|env, activity| {
+            let result = env
+                .call_method(
+                    activity,
+                    jni_str!("takeSyncGroupName"),
+                    jni_sig!(() -> JString),
+                    &[],
+                )?
+                .l()?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let result = env.cast_local::<JString>(result)?;
+            Ok(Some(result.mutf8_chars(env)?.to_str().into_owned()))
+        })
+    }
+
     pub fn take_back(&self) -> Result<bool> {
         self.with(|env, activity| {
             env.call_method(activity, jni_str!("takeBack"), jni_sig!(() -> bool), &[])?
@@ -214,6 +244,30 @@ impl Host {
         self.with(|env, activity| {
             env.call_method(activity, jni_str!("takeNext"), jni_sig!(() -> bool), &[])?
                 .z()
+        })
+    }
+
+    pub fn take_playback_intent(&self) -> Result<Option<PlaybackIntent>> {
+        self.with(|env, activity| {
+            let value = env
+                .call_method(
+                    activity,
+                    jni_str!("takePlaybackIntent"),
+                    jni_sig!(() -> [i64]),
+                    &[],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let value = env.cast_local::<JLongArray>(value)?;
+            let mut intent = [0; 2];
+            value.get_region(env, 0, &mut intent)?;
+            Ok(match intent {
+                [1, pause] => Some(PlaybackIntent::Pause(pause != 0)),
+                [2, position] => Some(PlaybackIntent::Seek(position)),
+                _ => None,
+            })
         })
     }
 
@@ -256,7 +310,13 @@ extern "system" fn checkpoint_playback(_: EnvUnowned<'_>, _: JClass<'_>, key: i6
 pub struct Player(Host, i64);
 
 impl Player {
-    pub fn open(host: &Host, stream: &Stream, title: &str, start_ms: i64) -> Result<Self> {
+    pub fn open(
+        host: &Host,
+        stream: &Stream,
+        title: &str,
+        start_ms: i64,
+        sync: bool,
+    ) -> Result<Self> {
         use std::sync::atomic::{AtomicI64, Ordering};
         static NEXT_KEY: AtomicI64 = AtomicI64::new(1);
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
@@ -266,13 +326,14 @@ impl Player {
             env.call_method(
                 activity,
                 jni_str!("openPlayer"),
-                jni_sig!((JString, JString, i64, bool, i64) -> ()),
+                jni_sig!((JString, JString, i64, bool, i64, bool) -> ()),
                 &[
                     JValue::Object(&url),
                     JValue::Object(&title),
                     JValue::Long(start_ms),
                     JValue::Bool(stream.audio_only),
                     JValue::Long(key),
+                    JValue::Bool(sync),
                 ],
             )?;
             Ok(())
@@ -301,10 +362,13 @@ impl Player {
         });
         match result {
             Ok([1, ..]) => PlayerStatus::Loading,
-            Ok([2, millis, paused, _]) => PlayerStatus::Playing(PlaybackPosition {
-                millis,
-                paused: paused != 0,
-            }),
+            Ok([2, millis, paused, buffering]) => PlayerStatus::Playing {
+                position: PlaybackPosition {
+                    millis,
+                    paused: paused != 0,
+                },
+                buffering: buffering != 0,
+            },
             Ok([status, millis, paused, code]) => PlayerStatus::Finished {
                 position: PlaybackPosition {
                     millis,
@@ -323,6 +387,22 @@ impl Player {
                 error: Some(error.to_string()),
             },
         }
+    }
+
+    pub fn sync_control(&self, paused: Option<bool>, position: Option<i64>) {
+        let _ = self.0.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("syncControl"),
+                jni_sig!((i64, i32, i64) -> ()),
+                &[
+                    JValue::Long(self.1),
+                    JValue::Int(paused.map_or(-1, i32::from)),
+                    JValue::Long(position.unwrap_or(-1)),
+                ],
+            )?;
+            Ok(())
+        });
     }
 
     pub fn stop(&self, transitioning: bool) {

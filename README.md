@@ -50,7 +50,11 @@ Open Home Settings from the account menu. The account’s section order, library
 
 To check the Home flow, start a movie, save a nonzero position, mark a show’s first episode watched, and favorite the movie and an episode. Check Continue Watching, Next Up, and Favorites using the same account in the native app and Web. Change a section in the native app and reload Web to check that the preference persisted. Test first-run and empty rows with a fresh profile.
 
-Full parity remains open for the native book reader, the Live TV guide grid, detailed library destination pages, and media administration commands. SyncPlay and casting are app-level features still to come.
+Full parity remains open for the native book reader, the Live TV guide grid, detailed library destination pages, media administration commands, and casting.
+
+## Watch together
+
+Open **SyncPlay** in the header to create or join a group on the same Jellyfin server. Start a movie or episode normally once everyone has joined. The group shares playback, pause, seek, and the play queue. Use **Leave group** in the SyncPlay menu when you’re done. The server administrator can manage group permissions per account.
 
 ## Visual QA
 

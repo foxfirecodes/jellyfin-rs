@@ -88,7 +88,7 @@ pub enum Command {
 }
 
 impl Player {
-    pub fn open(ctx: &egui::Context, stream: &Stream, start_ms: i64) -> Result<Self> {
+    pub fn open(ctx: &egui::Context, stream: &Stream, start_ms: i64, paused: bool) -> Result<Self> {
         let state = Arc::new(Mutex::new(State {
             status: PlayerStatus::Loading,
             controls: Controls::default(),
@@ -105,7 +105,7 @@ impl Player {
             .spawn(move || {
                 let mut position = PlaybackPosition {
                     millis: start_ms,
-                    paused: false,
+                    paused,
                 };
                 let result = play(
                     &url,
@@ -146,6 +146,15 @@ impl Player {
 
     pub fn command(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    pub fn sync_control(&self, paused: Option<bool>, position: Option<i64>) {
+        if let Some(position) = position {
+            self.command(Command::Seek(position));
+        }
+        if let Some(paused) = paused {
+            self.command(Command::Pause(paused));
+        }
     }
 
     pub fn stop(&self) {
@@ -210,6 +219,9 @@ fn play(
     }
     if audio_only {
         mpv.option(c"vid", c"no")?;
+    }
+    if position.paused {
+        mpv.option(c"pause", c"yes")?;
     }
     if position.millis > 0 {
         let start = CString::new(format!("{:.3}", position.millis as f64 / 1000.0))?;
@@ -292,7 +304,10 @@ fn play(
             controls.audio_id = mpv.property(c"aid", MPV_FORMAT_INT64);
             controls.subtitle_id = mpv.property(c"sid", MPV_FORMAT_INT64);
             *state.lock().unwrap() = State {
-                status: PlayerStatus::Playing(*position),
+                status: PlayerStatus::Playing {
+                    position: *position,
+                    buffering: mpv.flag(c"paused-for-cache") || mpv.flag(c"seeking"),
+                },
                 controls: controls.clone(),
             };
             last_sample = Instant::now();

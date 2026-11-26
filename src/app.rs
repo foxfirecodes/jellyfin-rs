@@ -5,7 +5,7 @@ use crate::{
         home::{LiveView, NextUpOptions},
     },
     job::Job,
-    platform::Host,
+    platform::{Host, PlaybackIntent},
     playback::{Playback, Update},
 };
 use anyhow::Result;
@@ -25,6 +25,7 @@ mod play_queue;
 #[cfg(not(target_os = "android"))]
 mod player;
 mod scroll;
+mod syncplay;
 use artwork::Artwork;
 use home::{Action as HomeAction, Catalog, Change, Home, Tab};
 use play_queue::{Play, Queue};
@@ -92,6 +93,7 @@ struct Session {
     search: String,
     selected: Option<Item>,
     playback: Playback,
+    syncplay: syncplay::SyncPlay,
     #[cfg(not(target_os = "android"))]
     player_overlay: player::Overlay,
     #[cfg(target_os = "android")]
@@ -411,8 +413,16 @@ impl App {
     fn android_input(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         if let Some(session) = &mut self.session {
+            if let Ok(Some(name)) = self.host.take_sync_group_name() {
+                session.syncplay.create(name);
+            }
             if self.host.take_next().unwrap_or(false) {
-                session.queue.next(&mut session.playback);
+                session.next_playback();
+            }
+            while let Ok(Some(intent)) = self.host.take_playback_intent() {
+                if session.playback.in_sync() {
+                    session.syncplay.intent(intent, &mut session.playback);
+                }
             }
             if let Ok(Some(term)) = self.host.take_search() {
                 session.open_search(ctx, &term);
@@ -421,10 +431,12 @@ impl App {
                 if egui::Popup::is_any_open(ctx) {
                     egui::Popup::close_all(ctx);
                     return;
-                } else if session.preparing.take().is_some() {
+                } else if std::mem::take(&mut session.syncplay.menu_open)
+                    || session.preparing.take().is_some()
+                {
                     return;
                 } else if session.playback.busy() {
-                    session.queue.stop(&mut session.playback);
+                    session.stop_playback();
                     if !session.playback.busy() {
                         self.host.release_playback_orientation();
                     }
@@ -469,23 +481,30 @@ impl eframe::App for App {
         self.poll_sign_in(ctx);
         if let Some(session) = &mut self.session {
             if let Update::Ended(ended) = session.playback.poll(ctx, &session.client, &self.host) {
-                self.message = ended.error;
+                self.message.clone_from(&ended.error);
                 session.home.invalidate(None);
                 if matches!(session.destination(), Destination::Details(item) if item.id == ended.item_id)
                 {
                     session.fetch(ctx, 0);
                 }
-                session.queue.finished(
-                    &mut session.playback,
-                    ctx,
-                    &session.client,
-                    ended.completed,
-                );
+                if ended.sync {
+                    session.syncplay.ended(&mut session.playback, &ended);
+                } else if !session.syncplay.joined() {
+                    session.queue.finished(
+                        &mut session.playback,
+                        ctx,
+                        &session.client,
+                        ended.completed,
+                    );
+                }
                 #[cfg(target_os = "android")]
                 if !session.playback.busy() {
                     self.host.release_playback_orientation();
                 }
             }
+            session
+                .syncplay
+                .tick(ctx, &session.client, &mut session.playback);
             let sign_out = session.draw(ctx, &self.host, safe, &mut self.message);
             let account = session.client.account_key();
             if self
@@ -577,6 +596,7 @@ impl Session {
             search: String::new(),
             selected: None,
             playback: Playback::Idle,
+            syncplay: syncplay::SyncPlay::default(),
             #[cfg(not(target_os = "android"))]
             player_overlay: player::Overlay::default(),
             #[cfg(target_os = "android")]
@@ -715,10 +735,7 @@ impl Session {
         if let Some(result) = self.preparing.as_ref().and_then(Job::take) {
             self.preparing = None;
             match result {
-                Ok((items, play)) => {
-                    self.queue
-                        .submit(&mut self.playback, ctx, &self.client, items, play)
-                }
+                Ok((items, play)) => self.submit_playback(ctx, items, play),
                 Err(error) => *message = Some(format!("{error:#}")),
             }
         }
@@ -752,10 +769,45 @@ impl Session {
                 Ok((play.items(&client, item)?, play))
             }));
         } else if item.playable() {
-            self.queue
-                .submit(&mut self.playback, ctx, &self.client, vec![item], play);
+            self.submit_playback(ctx, vec![item], play);
         } else {
             self.navigate(ctx, Destination::Details(item));
+        }
+    }
+
+    fn submit_playback(&mut self, ctx: &egui::Context, items: Vec<Item>, play: Play) {
+        if self.syncplay.joined() {
+            self.queue = Queue::default();
+            self.syncplay.submit(&items, play);
+        } else {
+            self.queue
+                .submit(&mut self.playback, ctx, &self.client, items, play);
+        }
+    }
+
+    fn has_next(&self) -> bool {
+        if self.playback.in_sync() {
+            self.syncplay.has_next()
+        } else {
+            self.queue.has_next()
+        }
+    }
+
+    fn next_playback(&mut self) {
+        if self.playback.in_sync() {
+            self.syncplay
+                .intent(PlaybackIntent::Next, &mut self.playback);
+        } else {
+            self.queue.next(&mut self.playback);
+        }
+    }
+
+    fn stop_playback(&mut self) {
+        if self.playback.in_sync() {
+            self.syncplay
+                .intent(PlaybackIntent::Stop, &mut self.playback);
+        } else {
+            self.queue.stop(&mut self.playback);
         }
     }
 
@@ -805,21 +857,24 @@ impl Session {
         self.poll_page();
         self.advance_home_action(ctx, message);
         #[cfg(target_os = "android")]
-        if self.player_has_next != self.queue.has_next() {
-            self.player_has_next = self.queue.has_next();
+        if self.player_has_next != self.has_next() {
+            self.player_has_next = self.has_next();
             _host.set_next_available(self.player_has_next);
         }
         #[cfg(not(target_os = "android"))]
         {
+            let has_next = self.has_next();
             if let Some(view) = self.playback.view() {
+                let intent = std::cell::Cell::new(None);
                 let action = self.player_overlay.draw(
                     ctx,
                     view,
                     self.changing.is_none(),
-                    self.queue.has_next(),
+                    has_next,
+                    &|command| intent.set(Some(command)),
                 );
                 match action {
-                    Some(player::Action::Stop) => self.queue.stop(&mut self.playback),
+                    Some(player::Action::Stop) => self.stop_playback(),
                     Some(player::Action::Favorite) => {
                         if let Some(view) = self.playback.view() {
                             let item = view.item.clone();
@@ -827,9 +882,15 @@ impl Session {
                             self.home_action(ctx, HomeAction::Change(item, change), message);
                         }
                     }
-                    Some(player::Action::Next) => self.queue.next(&mut self.playback),
+                    Some(player::Action::Next) => self.next_playback(),
+                    Some(player::Action::SyncPlay) => self.syncplay.open_menu(ctx, &self.client),
                     None => {}
                 }
+                if let Some(intent) = intent.get() {
+                    self.syncplay.intent(intent, &mut self.playback);
+                }
+                self.syncplay
+                    .draw(ctx, &self.client, &mut self.playback, _host);
                 return false;
             }
             self.player_overlay.close(ctx);
@@ -983,6 +1044,14 @@ impl Session {
                                     ui.close();
                                 }
                             });
+                            if header_icon(
+                                ui,
+                                HeaderIcon::SyncPlay(self.syncplay.group_name().is_some()),
+                            )
+                            .clicked()
+                            {
+                                self.syncplay.open_menu(ctx, &self.client);
+                            }
                             let search_button = header_icon(ui, HeaderIcon::Search);
                             #[cfg(not(target_os = "android"))]
                             egui::Popup::menu(&search_button).show(|ui| {
@@ -1129,7 +1198,7 @@ impl Session {
                 })
                 .inner;
             if stop {
-                self.queue.stop(&mut self.playback);
+                self.stop_playback();
             }
         }
 
@@ -1246,6 +1315,8 @@ impl Session {
             self.navigate(ctx, Destination::Details(item));
         }
         self.resume_dialog(ctx);
+        self.syncplay
+            .draw(ctx, &self.client, &mut self.playback, _host);
         if let Some((item, record)) = &self.recording {
             let title = if *record {
                 "Record program?"
@@ -1336,6 +1407,7 @@ enum HeaderIcon {
     Menu,
     Search,
     Account,
+    SyncPlay(bool),
 }
 
 fn header_icon(ui: &mut egui::Ui, icon: HeaderIcon) -> egui::Response {
@@ -1383,6 +1455,26 @@ fn header_icon(ui: &mut egui::Ui, icon: HeaderIcon) -> egui::Response {
                 white,
             );
             "Account"
+        }
+        HeaderIcon::SyncPlay(active) => {
+            let color = if active {
+                Color32::from_rgb(0, 164, 220)
+            } else {
+                white
+            };
+            for x in [-5.0, 5.0] {
+                painter.circle_filled(center + egui::vec2(x, -4.5), 3.5, color);
+                painter.rect_filled(
+                    egui::Rect::from_center_size(center + egui::vec2(x, 4.2), egui::vec2(8.0, 7.0)),
+                    egui::CornerRadius {
+                        nw: 4,
+                        ne: 4,
+                        ..Default::default()
+                    },
+                    color,
+                );
+            }
+            "SyncPlay"
         }
     };
     response.widget_info(|| {

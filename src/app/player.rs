@@ -1,6 +1,6 @@
 use super::{flow_qa, timestamp};
 use crate::{
-    platform::{Player, PlayerCommand as Command, PlayerControls, Track},
+    platform::{PlaybackIntent, Player, PlayerCommand as Command, PlayerControls, Track},
     playback::PlayerView,
 };
 use eframe::egui::{
@@ -20,6 +20,7 @@ pub enum Action {
     Stop,
     Favorite,
     Next,
+    SyncPlay,
 }
 
 #[derive(Default)]
@@ -46,6 +47,7 @@ impl Overlay {
         view: PlayerView<'_>,
         favorite_enabled: bool,
         next: bool,
+        group_intent: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let now = ctx.input(|input| input.time);
         if self.item.as_deref() != Some(&view.item.id) {
@@ -57,7 +59,7 @@ impl Overlay {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK))
             .show(ctx, |ui| {
-                self.draw_video(ui, view, favorite_enabled, next, now)
+                self.draw_video(ui, view, favorite_enabled, next, now, group_intent)
             })
             .inner
     }
@@ -69,6 +71,7 @@ impl Overlay {
         favorite_enabled: bool,
         next: bool,
         now: f64,
+        group_intent: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
@@ -165,6 +168,13 @@ impl Overlay {
         }
         let player = view.player.as_deref();
         let command = |command| {
+            if view.sync {
+                match command {
+                    Command::Pause(pause) => return group_intent(PlaybackIntent::Pause(pause)),
+                    Command::Seek(position) => return group_intent(PlaybackIntent::Seek(position)),
+                    _ => {}
+                }
+            }
             if let Some(player) = player {
                 player.command(command);
             }
@@ -361,7 +371,17 @@ impl Overlay {
         let settings = egui::Popup::menu(&settings);
         let mut menu_open = settings.is_open();
         if let Some(player) = player {
-            settings.show(|ui| settings_menu(ui, player, &controls, view.audio_only));
+            let sync = settings.show(|ui| {
+                settings_menu(ui, player, &controls, view.audio_only, view.sync);
+                let open = view.sync && flow_qa::button(ui, "SyncPlay").clicked();
+                if open {
+                    ui.close();
+                }
+                open
+            });
+            if sync.is_some_and(|response| response.inner) {
+                return Some(Action::SyncPlay);
+            }
         }
 
         let mut right = settings_x - 50.0;
@@ -569,7 +589,13 @@ fn slider(
     None
 }
 
-fn settings_menu(ui: &mut Ui, player: &Player, controls: &PlayerControls, audio_only: bool) {
+fn settings_menu(
+    ui: &mut Ui,
+    player: &Player,
+    controls: &PlayerControls,
+    audio_only: bool,
+    sync: bool,
+) {
     if !audio_only {
         ui.menu_button("Aspect Ratio", |ui| {
             for (fill, name) in [(false, "Auto"), (true, "Zoom")] {
@@ -580,17 +606,19 @@ fn settings_menu(ui: &mut Ui, player: &Player, controls: &PlayerControls, audio_
             }
         });
     }
-    ui.menu_button("Playback Speed", |ui| {
-        for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0] {
-            if ui
-                .selectable_label(controls.speed == speed, format!("{speed}×"))
-                .clicked()
-            {
-                player.command(Command::Speed(speed));
-                ui.close();
+    if !sync {
+        ui.menu_button("Playback Speed", |ui| {
+            for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0] {
+                if ui
+                    .selectable_label(controls.speed == speed, format!("{speed}×"))
+                    .clicked()
+                {
+                    player.command(Command::Speed(speed));
+                    ui.close();
+                }
             }
-        }
-    });
+        });
+    }
 }
 
 fn track_menu(

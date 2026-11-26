@@ -23,7 +23,7 @@ pub enum Playback {
     Active(Active),
     Saving {
         done: Job<()>,
-        retry: Option<(Item, i64)>,
+        retry: Option<(Item, i64, bool)>,
         ended: Ended,
     },
 }
@@ -32,6 +32,7 @@ pub struct Opening {
     item: Item,
     start_ms: i64,
     force_transcode: bool,
+    sync: bool,
     stream: Job<Stream>,
 }
 
@@ -43,6 +44,8 @@ pub struct Active {
     last_progress: Instant,
     started: bool,
     can_retry: bool,
+    sync: bool,
+    buffering: bool,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -52,6 +55,7 @@ pub struct PlayerView<'a> {
     pub position: PlaybackPosition,
     pub started: bool,
     pub audio_only: bool,
+    pub sync: bool,
 }
 
 pub enum Update {
@@ -63,11 +67,54 @@ pub struct Ended {
     pub item_id: String,
     pub completed: bool,
     pub error: Option<String>,
+    pub sync: bool,
 }
 
 impl Playback {
     pub fn start(&mut self, ctx: &egui::Context, client: &Client, item: Item, start_ms: i64) {
-        *self = Self::open(ctx, client, item, start_ms, false);
+        *self = Self::open(ctx, client, item, start_ms, false, false);
+    }
+
+    pub fn start_sync(&mut self, ctx: &egui::Context, client: &Client, item: Item, start_ms: i64) {
+        *self = Self::open(ctx, client, item, start_ms, false, true);
+    }
+
+    pub fn sync_sample(&self) -> Option<(PlaybackPosition, bool)> {
+        match self {
+            Self::Active(active) if active.sync && active.started => {
+                Some((active.position, active.buffering))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn sync_control(&self, pause: Option<bool>, position: Option<i64>) {
+        if let Self::Active(active) = self
+            && active.sync
+        {
+            let position = position.map(|millis| {
+                active
+                    .item
+                    .duration_ms()
+                    .map_or(millis, |duration| millis.min((duration - 150).max(0)))
+            });
+            active.player.sync_control(pause, position);
+        }
+    }
+
+    pub fn stop_sync(&mut self) {
+        if self.in_sync() {
+            self.stop();
+        }
+    }
+
+    pub fn in_sync(&self) -> bool {
+        match self {
+            Self::Opening(opening) => opening.sync,
+            Self::Active(active) => active.sync,
+            Self::Saving { ended, .. } => ended.sync,
+            Self::Idle => false,
+        }
     }
 
     fn open(
@@ -76,6 +123,7 @@ impl Playback {
         item: Item,
         start_ms: i64,
         force_transcode: bool,
+        sync: bool,
     ) -> Self {
         let client = client.clone();
         let target = item.clone();
@@ -86,6 +134,7 @@ impl Playback {
             item,
             start_ms,
             force_transcode,
+            sync,
             stream,
         })
     }
@@ -144,10 +193,11 @@ impl Playback {
                 player: None,
                 position: PlaybackPosition {
                     millis: opening.start_ms,
-                    paused: false,
+                    paused: opening.sync,
                 },
                 started: false,
                 audio_only: opening.item.kind.audio(),
+                sync: opening.sync,
             }),
             Self::Active(active) => Some(PlayerView {
                 item: &active.item,
@@ -155,6 +205,7 @@ impl Playback {
                 position: active.position,
                 started: active.started,
                 audio_only: active.item.kind.audio(),
+                sync: active.sync,
             }),
             _ => None,
         }
@@ -189,9 +240,10 @@ impl Playback {
                         &stream,
                         &opening.item.playback_title(),
                         opening.start_ms,
+                        opening.sync,
                     )?;
                     #[cfg(not(target_os = "android"))]
-                    let player = Player::open(ctx, &stream, opening.start_ms)?;
+                    let player = Player::open(ctx, &stream, opening.start_ms, opening.sync)?;
                     let can_retry =
                         !opening.force_transcode && stream.source.method != PlayMethod::Transcode;
                     Ok((player, stream, can_retry))
@@ -215,10 +267,12 @@ impl Playback {
                             can_retry,
                             position: PlaybackPosition {
                                 millis: opening.start_ms,
-                                paused: false,
+                                paused: opening.sync,
                             },
                             last_progress: Instant::now(),
                             started: false,
+                            sync: opening.sync,
+                            buffering: true,
                         });
                     }
                     Err(error) => {
@@ -226,6 +280,7 @@ impl Playback {
                             item_id: opening.item.id.clone(),
                             completed: false,
                             error: Some(format!("{error:#}")),
+                            sync: opening.sync,
                         };
                         *self = Self::Idle;
                         return Update::Ended(ended);
@@ -235,8 +290,12 @@ impl Playback {
             Self::Active(active) => {
                 ctx.request_repaint_after(Duration::from_millis(200));
                 match active.player.status() {
-                    PlayerStatus::Loading => {}
-                    PlayerStatus::Playing(position) => {
+                    PlayerStatus::Loading => active.buffering = true,
+                    PlayerStatus::Playing {
+                        position,
+                        buffering,
+                    } => {
+                        active.buffering = buffering;
                         if !active.started {
                             active.started = true;
                             active.reporter.progress(ReportKind::Started, position);
@@ -271,15 +330,16 @@ impl Playback {
                                 .max(position.millis);
                         }
                         let retry = (error.is_some() && active.can_retry)
-                            .then(|| (active.item.clone(), position.millis));
+                            .then(|| (active.item.clone(), position.millis, active.sync));
                         if !active.started && !completed {
-                            if let Some((item, start_ms)) = retry {
-                                *self = Self::open(ctx, client, item, start_ms, true);
+                            if let Some((item, start_ms, sync)) = retry {
+                                *self = Self::open(ctx, client, item, start_ms, true, sync);
                             } else {
                                 let ended = Ended {
                                     item_id: active.item.id.clone(),
                                     completed,
                                     error,
+                                    sync: active.sync,
                                 };
                                 *self = Self::Idle;
                                 return Update::Ended(ended);
@@ -293,6 +353,7 @@ impl Playback {
                                 item_id: active.item.id.clone(),
                                 completed,
                                 error,
+                                sync: active.sync,
                             };
                             *self = Self::Saving { done, retry, ended };
                         }
@@ -301,8 +362,8 @@ impl Playback {
             }
             Self::Saving { done, retry, ended } => {
                 if let Some(result) = done.take() {
-                    if let Some((item, start_ms)) = retry.take() {
-                        *self = Self::open(ctx, client, item, start_ms, true);
+                    if let Some((item, start_ms, sync)) = retry.take() {
+                        *self = Self::open(ctx, client, item, start_ms, true, sync);
                     } else {
                         let error = ended.error.take().or_else(|| {
                             result
@@ -313,6 +374,7 @@ impl Playback {
                             item_id: std::mem::take(&mut ended.item_id),
                             completed: ended.completed,
                             error,
+                            sync: ended.sync,
                         };
                         *self = Self::Idle;
                         return Update::Ended(result);
@@ -330,7 +392,8 @@ impl Playback {
         let done = match self {
             Self::Active(active) if active.started => {
                 let position = match active.player.status() {
-                    PlayerStatus::Playing(position) | PlayerStatus::Finished { position, .. }
+                    PlayerStatus::Playing { position, .. }
+                    | PlayerStatus::Finished { position, .. }
                         if position.millis >= 0 =>
                     {
                         position

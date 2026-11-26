@@ -154,9 +154,9 @@ final class VideoControls extends FrameLayout {
         });
     }
 
-    void ready(int total, boolean hasSubtitles) {
+    void ready(int total, boolean hasSubtitles, boolean sync) {
         toggle.setEnabled(true);
-        speed.setEnabled(true);
+        speed.setEnabled(!sync);
         timeline.setMax(Math.max(0, total));
         timeline.setEnabled(total > 0);
         duration.setText(clock(total));

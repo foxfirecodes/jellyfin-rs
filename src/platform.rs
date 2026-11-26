@@ -16,10 +16,21 @@ use crate::jellyfin::PlaybackPosition;
 pub enum PlayerStatus {
     #[default]
     Loading,
-    Playing(PlaybackPosition),
+    Playing {
+        position: PlaybackPosition,
+        buffering: bool,
+    },
     Finished {
         position: PlaybackPosition,
         completed: bool,
         error: Option<String>,
     },
+}
+
+#[derive(Clone, Copy)]
+pub enum PlaybackIntent {
+    Pause(bool),
+    Seek(i64),
+    Stop,
+    Next,
 }
