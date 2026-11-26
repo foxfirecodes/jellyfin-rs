@@ -592,9 +592,6 @@ impl App {
                     return;
                 } else if session.playback.busy() {
                     session.stop_playback();
-                    if !session.playback.busy() {
-                        self.host.release_playback_orientation();
-                    }
                 } else if std::mem::take(&mut session.drawer_open)
                     || session.recording.take().is_some()
                     || session.episode_dialog.take().is_some()
@@ -656,10 +653,6 @@ impl eframe::App for App {
                         &session.client,
                         ended.completed,
                     );
-                }
-                #[cfg(target_os = "android")]
-                if !session.playback.busy() {
-                    self.host.release_playback_orientation();
                 }
             }
             session

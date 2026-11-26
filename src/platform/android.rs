@@ -20,14 +20,14 @@ impl Host {
         let host = Self(app, journal);
         host.with(|env, activity| {
             let class = env.get_object_class(activity)?;
-            // SAFETY: The static HostActivity method takes a class and two Java longs.
+            // SAFETY: The static HostActivity methods match the registered JNI signatures.
             unsafe {
                 env.register_native_methods(
                     &class,
                     &[
                         NativeMethod::from_raw_parts(
                             jni_str!("checkpointPlayback"),
-                            jni_str!("(JJ)V"),
+                            jni_str!("(JJZ)V"),
                             checkpoint_playback as *mut std::ffi::c_void,
                         ),
                         NativeMethod::from_raw_parts(
@@ -358,22 +358,16 @@ impl Host {
             Ok(())
         });
     }
-
-    pub fn release_playback_orientation(&self) {
-        let _ = self.with(|env, activity| {
-            env.call_method(
-                activity,
-                jni_str!("releasePlaybackOrientation"),
-                jni_sig!(() -> ()),
-                &[],
-            )?;
-            Ok(())
-        });
-    }
 }
 
-extern "system" fn checkpoint_playback(_: EnvUnowned<'_>, _: JClass<'_>, key: i64, position: i64) {
-    crate::playback::checkpoint(key, position);
+extern "system" fn checkpoint_playback(
+    _: EnvUnowned<'_>,
+    _: JClass<'_>,
+    key: i64,
+    position: i64,
+    paused: jni::sys::jboolean,
+) {
+    crate::playback::checkpoint(key, position, paused);
 }
 
 extern "system" fn control_origin<'local>(
@@ -537,14 +531,9 @@ impl Player {
         });
     }
 
-    pub fn stop(&self, transitioning: bool) {
+    pub fn stop(&self) {
         let _ = self.0.with(|env, activity| {
-            env.call_method(
-                activity,
-                jni_str!("closePlayer"),
-                jni_sig!((bool) -> ()),
-                &[JValue::Bool(transitioning)],
-            )?;
+            env.call_method(activity, jni_str!("closePlayer"), jni_sig!(() -> ()), &[])?;
             Ok(())
         });
     }

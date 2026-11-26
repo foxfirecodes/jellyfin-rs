@@ -1012,7 +1012,7 @@ impl SyncPlay {
         }
         if matches!(media.load, Load::Fetched(_)) {
             if playback.busy() {
-                playback.replace();
+                playback.stop();
             } else if let Load::Fetched(mut item) = std::mem::replace(&mut media.load, Load::Opened)
             {
                 if let Some((id, options)) = &self.playback_options

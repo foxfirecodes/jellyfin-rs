@@ -120,7 +120,7 @@ impl Queue {
                 self.previous = previous;
                 self.current = None;
                 self.upcoming = entries.collect();
-                playback.replace();
+                playback.stop();
                 if playback.busy() {
                     self.replacement = Some(head);
                 } else {
@@ -163,7 +163,7 @@ impl Queue {
         {
             self.remember_current();
             self.replacement = Some(entry);
-            playback.replace();
+            playback.stop();
         }
     }
 
@@ -178,7 +178,7 @@ impl Queue {
                 });
             }
             self.replacement = Some(Entry { item, start_ms: 0 });
-            playback.replace();
+            playback.stop();
         }
     }
 

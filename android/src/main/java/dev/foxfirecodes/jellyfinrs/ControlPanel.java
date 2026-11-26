@@ -126,7 +126,7 @@ final class ControlPanel {
                     ready.accept(window);
                     return;
                 }
-                // VideoView's surface sits behind the window. Composite it below
+                // The video surface sits behind the window. Composite it below
                 // the window pixels so the transport and its dimmer keep their alpha.
                 Bitmap screenshot = Bitmap.createBitmap(window.getWidth(), window.getHeight(), Bitmap.Config.ARGB_8888);
                 Canvas canvas = new Canvas(screenshot);

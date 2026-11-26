@@ -4,23 +4,31 @@ import android.app.AlertDialog;
 import android.app.Dialog;
 import android.app.NativeActivity;
 import android.content.Intent;
-import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.net.Uri;
-import android.os.Bundle;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
+import android.util.TypedValue;
+import android.view.DisplayCutout;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -28,8 +36,9 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.widget.Toast;
-import android.widget.VideoView;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -52,18 +61,30 @@ public final class HostActivity extends NativeActivity {
     private AlertDialog playerMenu;
     private PlayerSyncMenu playerSyncMenu;
     private VideoControls controls;
-    private VideoView video;
+    private PlaybackSurface video;
+    private Surface mainSurface;
+    private Surface displayedSurface;
     private MediaPlayer mediaPlayer;
     private ProgressBar loading;
+    private TextView subtitles;
     private boolean prepared;
     private boolean foreground;
-    private boolean opened;
+    private boolean background;
     private boolean playWhenReady;
     private boolean syncPlaying;
     private boolean buffering;
     private boolean fullscreen;
-    private boolean ownsPlaybackOrientation;
-    private int browsingOrientation;
+    private boolean audioOnly;
+    private boolean needsFrame;
+    private boolean primingFrame;
+    private boolean renderedFrame;
+    private AudioFocusRequest audioFocus;
+    private boolean focusHeld;
+    private boolean focusAllowed;
+    private String playbackTitle;
+    private int buffered;
+    private long lastCheckpoint;
+    private int orientation;
     private Runnable unregisterBack;
     private boolean nextAvailable;
     private boolean previousAvailable;
@@ -72,7 +93,7 @@ public final class HostActivity extends NativeActivity {
     private int pendingSeek = -1;
     private int inFlightSeek = -1;
     private long playbackKey;
-    private static native void checkpointPlayback(long key, long position);
+    private static native void checkpointPlayback(long key, long position, boolean paused);
     static native String controlOrigin(String address);
     static native long sendFeedback(String address, String report) throws java.io.IOException;
     private ScrollMotion scrollMotion;
@@ -91,6 +112,7 @@ public final class HostActivity extends NativeActivity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        orientation = getResources().getConfiguration().orientation;
         if (Build.VERSION.SDK_INT >= 33) {
             OnBackInvokedDispatcher backDispatcher = getOnBackInvokedDispatcher();
             OnBackInvokedCallback callback = this::onBackPressed;
@@ -182,6 +204,7 @@ public final class HostActivity extends NativeActivity {
                 playerSyncMenu = new PlayerSyncMenu(this, syncMenuAction::set);
             }
             playerSyncMenu.update(data);
+            applyPlayerInsets(playerSyncMenu.window());
         });
     }
 
@@ -245,12 +268,12 @@ public final class HostActivity extends NativeActivity {
             if (key != playbackKey || !prepared || !syncPlaying) return;
             if (pause == 1) {
                 playWhenReady = false;
-                if (video.isPlaying()) video.pause();
+                applyPlayIntent();
             }
             if (target >= 0) seek((int) Math.min(target, Integer.MAX_VALUE));
             if (pause == 0) {
                 playWhenReady = true;
-                if (foreground && !video.isPlaying()) video.start();
+                applyPlayIntent();
             }
             updatePlayer();
             if (pause == 1) keepControlsVisible();
@@ -261,49 +284,52 @@ public final class HostActivity extends NativeActivity {
         if (syncPlaying) transport.offer(new long[] {2, target});
         else seek(target);
     }
-    public void closePlayer(boolean transitioning) {
-        runOnUiThread(() -> finishPlayer(STOPPED, 0, transitioning));
-    }
-
-    public void releasePlaybackOrientation() {
-        runOnUiThread(() -> {
-            if (video == null) restoreBrowsingOrientation();
-        });
+    public void closePlayer() {
+        runOnUiThread(() -> finishPlayer(STOPPED, 0));
     }
 
     private void showPlayer(String url, String title, int start, boolean audioOnly, long key, boolean sync) {
         position = start;
         playbackKey = key;
+        playbackTitle = title;
         prepared = false;
-        opened = false;
+        buffered = 0;
+        lastCheckpoint = 0;
         syncPlaying = sync;
         buffering = false;
         playWhenReady = !sync;
-        boolean continuing = ownsPlaybackOrientation;
-        if (!continuing) {
-            browsingOrientation = getRequestedOrientation();
-            ownsPlaybackOrientation = true;
-        }
-        fullscreen = !audioOnly && (!continuing || fullscreen);
+        this.audioOnly = audioOnly;
+        fullscreen = !audioOnly && orientation == Configuration.ORIENTATION_LANDSCAPE;
+        needsFrame = false;
+        primingFrame = false;
+        renderedFrame = false;
         speed = 1f;
         pendingSeek = -1;
         inFlightSeek = -1;
         FrameLayout overlay = new FrameLayout(this);
         overlay.setBackgroundColor(Color.BLACK);
         overlay.setKeepScreenOn(true);
-        video = new VideoView(this);
-        VideoView opening = video;
+        video = new PlaybackSurface(this);
+        PlaybackSurface opening = video;
         opening.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) {}
+            @Override public void surfaceCreated(SurfaceHolder holder) { setSurface(holder.getSurface()); }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
-            @Override public void surfaceDestroyed(SurfaceHolder holder) {
-                if (opening != video) return;
-                prepared = false;
-                mediaPlayer = null;
-                playback = new long[] {LOADING, position, 0, 0};
+            @Override public void surfaceDestroyed(SurfaceHolder holder) { setSurface(null); }
+            private void setSurface(Surface surface) {
+                if (video != opening) return;
+                mainSurface = surface;
+                updateSurface();
             }
         });
         overlay.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        subtitles = new TextView(this);
+        subtitles.setTextColor(Color.WHITE);
+        subtitles.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        subtitles.setGravity(Gravity.CENTER);
+        subtitles.setShadowLayer(dp(3), 0, dp(1), Color.BLACK);
+        FrameLayout.LayoutParams caption = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        caption.setMargins(dp(24), 0, dp(24), dp(70));
+        overlay.addView(subtitles, caption);
         loading = new ProgressBar(this);
         loading.setContentDescription("Loading");
         overlay.addView(loading, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER));
@@ -314,17 +340,17 @@ public final class HostActivity extends NativeActivity {
             @Override public void toggle() {
                 if (!prepared) return;
                 if (syncPlaying) {
-                    transport.offer(new long[] {1, video.isPlaying() ? 1 : 0});
+                    transport.offer(new long[] {1, playWhenReady ? 1 : 0});
                     keepControlsVisible();
                     return;
                 }
-                playWhenReady = !video.isPlaying();
-                if (playWhenReady) video.start(); else video.pause();
+                playWhenReady = !playWhenReady;
+                applyPlayIntent();
                 updatePlayer();
                 keepControlsVisible();
             }
             @Override public void seek(int target) {
-                if (prepared && video.getDuration() > 0) userSeek(target);
+                if (prepared && mediaPlayer.getDuration() > 0) userSeek(target);
                 keepControlsVisible();
             }
             @Override public void fullscreen() { setPlayerFullscreen(!fullscreen); }
@@ -337,7 +363,7 @@ public final class HostActivity extends NativeActivity {
                 if (playerDialog != null) {
                     if (prepared && !syncPlaying) {
                         playWhenReady = false;
-                        video.pause();
+                        applyPlayIntent();
                         updatePlayer();
                     }
                     control.report("playback", playerDialog.getWindow(), video);
@@ -358,7 +384,7 @@ public final class HostActivity extends NativeActivity {
 
             private boolean skip(MotionEvent event, int side) {
                 if (side == 0 || opening != video || !prepared || controls.locked()) return false;
-                int duration = video.getDuration();
+                int duration = mediaPlayer.getDuration();
                 if (duration <= 0) return false;
                 samplePosition();
                 int offset = side < 0 ? -10_000 : 30_000;
@@ -403,7 +429,12 @@ public final class HostActivity extends NativeActivity {
         overlay.setOnTouchListener((view, event) -> gestures.onTouchEvent(event));
         // NativeActivity's EGL surface owns its window. Playback uses a dialog so
         // Android can composite the video surface and media controls above it.
-        playerDialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar);
+        playerDialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar) {
+            @Override public void onWindowFocusChanged(boolean focused) {
+                super.onWindowFocusChanged(focused);
+                if (focused && playerDialog == this) applyPlayerInsets();
+            }
+        };
         playerDialog.setContentView(overlay);
         playerDialog.setOnDismissListener(dialog -> {
             if (playerDialog == dialog) finishPlayer(STOPPED, 0);
@@ -415,44 +446,67 @@ public final class HostActivity extends NativeActivity {
         window.setNavigationBarColor(Color.BLACK);
         overlay.setOnApplyWindowInsetsListener((view, insets) -> {
             if (opening != video) return view.onApplyWindowInsets(insets);
-            if (fullscreen) {
-                controls.setPadding(insets.getStableInsetLeft(), insets.getStableInsetTop(),
-                    insets.getStableInsetRight(), insets.getStableInsetBottom());
-            } else {
-                controls.setPadding(0, 0, 0, 0);
-            }
+            DisplayCutout cutout = Build.VERSION.SDK_INT >= 28 ? insets.getDisplayCutout() : null;
+            int left = cutout == null ? 0 : cutout.getSafeInsetLeft();
+            int top = cutout == null ? 0 : cutout.getSafeInsetTop();
+            int right = cutout == null ? 0 : cutout.getSafeInsetRight();
+            int bottom = cutout == null ? 0 : cutout.getSafeInsetBottom();
+            controls.setPadding(left, top, right, Math.max(bottom, fullscreen ? dp(8) : 0));
             return view.onApplyWindowInsets(insets);
         });
-        video.setOnPreparedListener(player -> {
-            if (opening != video) return;
-            mediaPlayer = player;
+        setPlayerFullscreen(fullscreen);
+        MediaPlayer media = new MediaPlayer();
+        mediaPlayer = media;
+        AudioAttributes attributes = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(audioOnly ? AudioAttributes.CONTENT_TYPE_MUSIC : AudioAttributes.CONTENT_TYPE_MOVIE).build();
+        media.setAudioAttributes(attributes);
+        audioFocus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(attributes)
+            .setWillPauseWhenDucked(true).setOnAudioFocusChangeListener(change -> {
+                if (mediaPlayer != media) return;
+                focusHeld = change != AudioManager.AUDIOFOCUS_LOSS;
+                focusAllowed = change == AudioManager.AUDIOFOCUS_GAIN;
+                if (!focusHeld && !syncPlaying) playWhenReady = false;
+                applyPlayIntent();
+                updatePlayer();
+            }, handler).build();
+        media.setOnVideoSizeChangedListener((player, width, height) -> {
+            if (player == mediaPlayer) opening.aspectRatio(width, height);
+        });
+        media.setOnTimedTextListener((player, text) -> {
+            if (player == mediaPlayer) subtitles.setText(text == null ? "" : text.getText());
+        });
+        media.setOnPreparedListener(player -> {
+            if (player != mediaPlayer) return;
             prepared = true;
-            opened = true;
-            pendingSeek = -1;
-            inFlightSeek = -1;
             player.setOnSeekCompleteListener(p -> {
-                if (opening != video || p != mediaPlayer) return;
+                if (p != mediaPlayer) return;
                 if (pendingSeek != inFlightSeek) {
                     sendSeek();
                 } else {
                     pendingSeek = -1;
                     inFlightSeek = -1;
+                    if (renderedFrame) finishFrame.run();
                     updatePlayer();
                 }
             });
             loading.setVisibility(View.GONE);
-            controls.ready(video.getDuration(), hasTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE), syncPlaying);
+            controls.ready(player.getDuration(), hasTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE), syncPlaying);
             controls.trackAvailability(previousAvailable, nextAvailable);
             if (position > 0) seek(position);
-            if (foreground && playWhenReady) video.start(); else video.pause();
-            if (!audioOnly) setPlayerFullscreen(fullscreen);
+            applyPlayIntent();
             keepControlsVisible();
             handler.removeCallbacks(tick);
-            if (foreground) tick.run();
+            tick.run();
         });
-        video.setOnInfoListener((player, info, extra) -> {
-            if (opening != video) return false;
-            if (info == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+        media.setOnBufferingUpdateListener((player, percent) -> {
+            if (player == mediaPlayer) buffered = percent;
+        });
+        media.setOnInfoListener((player, info, extra) -> {
+            if (player != mediaPlayer) return false;
+            if (info == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                renderedFrame = true;
+                if (pendingSeek < 0) finishFrame.run();
+            } else if (info == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
                 buffering = true;
                 loading.setVisibility(View.VISIBLE);
             } else if (info == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
@@ -462,24 +516,56 @@ public final class HostActivity extends NativeActivity {
             updatePlayer();
             return false;
         });
-        video.setOnCompletionListener(player -> {
-            if (opening == video) finishPlayer(COMPLETE, 0, nextAvailable);
+        media.setOnCompletionListener(player -> {
+            if (player == mediaPlayer) finishPlayer(COMPLETE, 0);
         });
-        video.setOnErrorListener((player, what, extra) -> {
-            if (opening == video) finishPlayer(ERROR, extra == 0 ? what : extra);
+        media.setOnErrorListener((player, what, extra) -> {
+            if (player == mediaPlayer) finishPlayer(ERROR, extra == 0 ? what : extra);
             return true;
         });
-        video.setVideoURI(Uri.parse(url));
-        if (audioOnly && getRequestedOrientation() != browsingOrientation) {
-            setRequestedOrientation(browsingOrientation);
-        } else if (continuing && fullscreen) {
-            setPlayerFullscreen(true);
+        try {
+            media.setDataSource(this, Uri.parse(url));
+            updateSurface();
+            media.prepareAsync();
+        } catch (IOException | IllegalArgumentException | IllegalStateException error) {
+            finishPlayer(ERROR, MediaPlayer.MEDIA_ERROR_UNKNOWN);
         }
     }
+
+    private void applyPlayIntent() {
+        if (!prepared) return;
+        boolean playing = playWhenReady && (foreground || background);
+        if (playing && !focusHeld) {
+            focusAllowed = getSystemService(AudioManager.class).requestAudioFocus(audioFocus)
+                == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            focusHeld = focusAllowed;
+        }
+        if (playing && focusAllowed) {
+            if (primingFrame) finishFrame.run();
+            if (!mediaPlayer.isPlaying()) mediaPlayer.start();
+        } else if (foreground && needsFrame && !renderedFrame && !primingFrame) {
+            // Starting the decoder briefly paints the replacement surface even when paused.
+            primingFrame = true;
+            mediaPlayer.setVolume(0, 0);
+            handler.postDelayed(finishFrame, 250);
+            mediaPlayer.start();
+        } else if (!primingFrame) {
+            if (mediaPlayer.isPlaying()) mediaPlayer.pause();
+        }
+    }
+
+    private final Runnable finishFrame = () -> {
+        if (!primingFrame || mediaPlayer == null) return;
+        primingFrame = false;
+        needsFrame = false;
+        if ((!foreground && !background) || !playWhenReady || !focusAllowed) mediaPlayer.pause();
+        mediaPlayer.setVolume(1, 1);
+    };
 
     private void seek(int target) {
         position = target;
         pendingSeek = target;
+        subtitles.setText("");
         if (inFlightSeek < 0) sendSeek();
         updatePlayer();
     }
@@ -491,26 +577,27 @@ public final class HostActivity extends NativeActivity {
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            if (!foreground || video == null || !prepared) return;
+            if (video == null || !prepared || (!foreground && !background)) return;
             updatePlayer();
+            if (!foreground && SystemClock.elapsedRealtime() - lastCheckpoint >= 4000) checkpoint();
             handler.postDelayed(this, 250);
         }
     };
 
     private void samplePosition() {
-        if (!prepared || pendingSeek >= 0) return;
-        // VideoView returns zero after losing its player, including on a decoder error.
-        int sample = video.getCurrentPosition();
+        if (!prepared || pendingSeek >= 0 || primingFrame) return;
+        int sample = mediaPlayer.getCurrentPosition();
         if (sample > 0) position = sample;
     }
 
     private void updatePlayer() {
         if (!prepared || video == null) return;
         samplePosition();
-        boolean playing = video.isPlaying();
+        boolean playing = backgroundPlaying();
         playback = new long[] {PLAYING, position, playing ? 0 : 1, buffering || pendingSeek >= 0 ? 1 : 0};
         controls.update(position, playing);
-        controls.buffered(video.getBufferPercentage());
+        controls.buffered(buffered);
+        if (background) PlaybackService.update(this, playing, position, speed);
     }
 
     private void keepControlsVisible() {
@@ -521,37 +608,97 @@ public final class HostActivity extends NativeActivity {
     }
 
     private final Runnable hideControls = () -> {
-        if (video != null && video.isPlaying() && !controls.dragging()) {
+        if (backgroundPlaying() && !controls.dragging()) {
             controls.setVisibility(View.INVISIBLE);
         }
     };
 
     private void setPlayerFullscreen(boolean enabled) {
         if (playerDialog == null) return;
-        fullscreen = enabled;
-        if (mediaPlayer != null && mediaPlayer.getVideoWidth() > 0) {
-            int orientation = browsingOrientation;
-            if (mediaPlayer.getVideoWidth() >= mediaPlayer.getVideoHeight()) {
-                orientation = enabled ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
-            }
-            if (getRequestedOrientation() != orientation) setRequestedOrientation(orientation);
-        }
-        View decor = playerDialog.getWindow().getDecorView();
-        int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
-            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
-        decor.setSystemUiVisibility(fullscreen ? flags : 0);
-        decor.requestApplyInsets();
+        fullscreen = enabled && !audioOnly;
+        applyPlayerInsets();
         controls.fullscreen(fullscreen);
         keepControlsVisible();
     }
 
+    private void applyPlayerInsets() {
+        applyPlayerInsets(playerDialog.getWindow());
+        if (playerMenu != null) applyPlayerInsets(playerMenu.getWindow());
+        if (playerSyncMenu != null) applyPlayerInsets(playerSyncMenu.window());
+    }
+
+    private void applyPlayerInsets(Window window) {
+        if (!audioOnly) window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController insets = window.getInsetsController();
+            if (insets != null && !audioOnly) {
+                insets.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                insets.hide(WindowInsets.Type.statusBars());
+                if (fullscreen) insets.hide(WindowInsets.Type.navigationBars());
+                else insets.show(WindowInsets.Type.navigationBars());
+            }
+        } else {
+            int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN;
+            if (fullscreen) flags |= View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+            window.getDecorView().setSystemUiVisibility(audioOnly ? 0 : flags);
+        }
+        window.getDecorView().requestApplyInsets();
+    }
+
+    private void updateSurface() {
+        if (mediaPlayer == null || audioOnly) return;
+        Surface surface = foreground ? mainSurface : null;
+        if (displayedSurface == surface) return;
+        displayedSurface = surface;
+        mediaPlayer.setSurface(surface);
+        if (surface != null && prepared && !backgroundPlaying()) {
+            needsFrame = true;
+            renderedFrame = false;
+            seek(position);
+            applyPlayIntent();
+        }
+    }
+
+    boolean hasBackgroundPlayback() { return video != null && background; }
+    String backgroundTitle() { return playbackTitle; }
+    int backgroundDuration() { return prepared ? mediaPlayer.getDuration() : 0; }
+    int backgroundPosition() { return position; }
+    float backgroundSpeed() { return speed; }
+    boolean backgroundPlaying() { return prepared && !primingFrame && mediaPlayer.isPlaying(); }
+
+    void backgroundPlay(boolean play) {
+        if (!hasBackgroundPlayback() || !prepared) return;
+        playWhenReady = play;
+        applyPlayIntent();
+        updatePlayer();
+        checkpoint();
+    }
+
+    private void checkpoint() {
+        lastCheckpoint = SystemClock.elapsedRealtime();
+        checkpointPlayback(playbackKey, position, !backgroundPlaying());
+    }
+
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        if (config.orientation != orientation) {
+            orientation = config.orientation;
+            setPlayerFullscreen(orientation == Configuration.ORIENTATION_LANDSCAPE);
+        }
+    }
+
     private boolean hasTrack(int type) {
         for (MediaPlayer.TrackInfo track : mediaPlayer.getTrackInfo()) {
-            if (track.getTrackType() == type) return true;
+            if (matchesTrack(track, type)) return true;
         }
         return false;
+    }
+
+    private boolean matchesTrack(MediaPlayer.TrackInfo track, int type) {
+        if (type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) {
+            return track.getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT;
+        }
+        return track.getTrackType() == type;
     }
 
     private void chooseTrack(int type, String title) {
@@ -565,13 +712,14 @@ public final class HostActivity extends NativeActivity {
         }
         MediaPlayer.TrackInfo[] tracks = player.getTrackInfo();
         for (int i = 0; i < tracks.length; i++) {
-            if (tracks[i].getTrackType() == type) {
+            if (matchesTrack(tracks[i], type)) {
                 indices.add(i);
                 String language = tracks[i].getLanguage();
                 labels.add(language == null || "und".equals(language) ? "Track " + indices.size() : language);
             }
         }
-        int selected = player.getSelectedTrack(type);
+        int selected = player.getSelectedTrack(type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE
+            ? MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT : type);
         if (labels.isEmpty()) {
             playerMenu(new AlertDialog.Builder(this).setTitle(title).setMessage("No audio tracks")
                 .setPositiveButton("Close", null));
@@ -584,6 +732,7 @@ public final class HostActivity extends NativeActivity {
                     try {
                         if (index >= 0) player.selectTrack(index);
                         else if (selected >= 0) player.deselectTrack(selected);
+                        if (type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) subtitles.setText("");
                     } catch (IllegalArgumentException | IllegalStateException error) {
                         Toast.makeText(this, "Could not change the track", Toast.LENGTH_SHORT).show();
                     }
@@ -605,11 +754,11 @@ public final class HostActivity extends NativeActivity {
         playerMenu(new AlertDialog.Builder(this).setTitle("Playback speed")
             .setSingleChoiceItems(labels, selected, (dialog, which) -> {
                 if (mediaPlayer == player) {
-                    boolean playing = video.isPlaying();
+                    boolean playing = player.isPlaying();
                     try {
                         player.setPlaybackParams(player.getPlaybackParams().setSpeed(options[which]));
                         speed = options[which];
-                        if (!playing) video.pause();
+                        if (!playing) player.pause();
                         updatePlayer();
                     } catch (IllegalArgumentException | IllegalStateException error) {
                         Toast.makeText(this, "Could not change playback speed", Toast.LENGTH_SHORT).show();
@@ -629,45 +778,45 @@ public final class HostActivity extends NativeActivity {
     private void playerMenu(AlertDialog.Builder builder) {
         handler.removeCallbacks(hideControls);
         AlertDialog menu = builder.create();
-        VideoView opening = video;
+        PlaybackSurface opening = video;
         playerMenu = menu;
         menu.setOnDismissListener(dialog -> {
             if (playerMenu == menu) playerMenu = null;
             if (opening == video) keepControlsVisible();
         });
         menu.show();
+        applyPlayerInsets(menu.getWindow());
     }
 
     private void finishPlayer(int reason, int error) {
-        finishPlayer(reason, error, false);
-    }
-
-    private void finishPlayer(int reason, int error, boolean transitioning) {
         if (video == null) return;
         transport.clear();
         handler.removeCallbacks(tick);
         handler.removeCallbacks(hideControls);
-        if (reason == COMPLETE && video.getDuration() > 0) position = video.getDuration();
+        handler.removeCallbacks(finishFrame);
+        if (reason == COMPLETE && mediaPlayer.getDuration() > 0) position = mediaPlayer.getDuration();
         else if (reason != ERROR) samplePosition();
         playback = new long[] {reason, position, 0, error};
-        VideoView closing = video;
+        if (background) {
+            checkpointPlayback(playbackKey, position, true);
+            PlaybackService.stop(this);
+            background = false;
+        }
+        if (focusHeld) getSystemService(AudioManager.class).abandonAudioFocusRequest(audioFocus);
+        focusHeld = false;
+        focusAllowed = false;
+        mainSurface = null;
+        displayedSurface = null;
         video = null;
         closePlayerSyncMenu();
         if (playerMenu != null) playerMenu.dismiss();
+        mediaPlayer.release();
         mediaPlayer = null;
         prepared = false;
-        closing.stopPlayback();
         Dialog dialog = playerDialog;
         playerDialog = null;
         controls = null;
         dialog.dismiss();
-        if (!transitioning) restoreBrowsingOrientation();
-    }
-
-    private void restoreBrowsingOrientation() {
-        if (!ownsPlaybackOrientation) return;
-        ownsPlaybackOrientation = false;
-        if (getRequestedOrientation() != browsingOrientation) setRequestedOrientation(browsingOrientation);
     }
 
     @Override public void onBackPressed() {
@@ -675,17 +824,26 @@ public final class HostActivity extends NativeActivity {
         else back.set(true);
     }
 
+    @Override protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (prepared && foreground && playWhenReady && !syncPlaying && !background) {
+            background = PlaybackService.start(this);
+        }
+    }
+
     @Override protected void onPause() {
         foreground = false;
         if (video != null) {
-            playWhenReady = false;
+            if (!background) playWhenReady = false;
+            if (primingFrame) finishFrame.run();
+            updateSurface();
             if (prepared) {
-                video.pause();
+                applyPlayIntent();
                 updatePlayer();
+                checkpoint();
             }
-            if (opened) checkpointPlayback(playbackKey, position);
         }
-        handler.removeCallbacks(tick);
+        if (!background) handler.removeCallbacks(tick);
         handler.removeCallbacks(hideControls);
         super.onPause();
     }
@@ -694,7 +852,11 @@ public final class HostActivity extends NativeActivity {
         super.onResume();
         foreground = true;
         if (video != null) {
+            applyPlayerInsets();
+            updateSurface();
+            applyPlayIntent();
             keepControlsVisible();
+            handler.removeCallbacks(tick);
             if (prepared) tick.run();
         }
     }
@@ -707,7 +869,6 @@ public final class HostActivity extends NativeActivity {
 
     @Override protected void onDestroy() {
         finishPlayer(STOPPED, 0);
-        restoreBrowsingOrientation();
         if (unregisterBack != null) unregisterBack.run();
         control.close();
         super.onDestroy();

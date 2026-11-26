@@ -163,23 +163,10 @@ impl Playback {
     }
 
     pub fn stop(&mut self) {
-        self.end(false);
-    }
-
-    pub fn replace(&mut self) {
-        self.end(true);
-    }
-
-    fn end(&mut self, transitioning: bool) {
-        #[cfg(not(target_os = "android"))]
-        let _ = transitioning;
         match self {
             Self::Opening(_) => *self = Self::Idle,
             Self::Active(active) => {
                 active.can_retry = false;
-                #[cfg(target_os = "android")]
-                active.player.stop(transitioning);
-                #[cfg(not(target_os = "android"))]
                 active.player.stop();
             }
             Self::Saving { retry, .. } => *retry = None,
@@ -425,9 +412,6 @@ impl Playback {
                     }
                     _ => active.position,
                 };
-                #[cfg(target_os = "android")]
-                active.player.stop(false);
-                #[cfg(not(target_os = "android"))]
                 active.player.stop();
                 Some(active.reporter.finish(position))
             }
@@ -466,7 +450,7 @@ struct Report {
 static ANDROID_CHECKPOINT: Mutex<Option<(i64, Weak<ReportSender>)>> = Mutex::new(None);
 
 #[cfg(target_os = "android")]
-pub fn checkpoint(key: i64, millis: i64) {
+pub fn checkpoint(key: i64, millis: i64, paused: bool) {
     let sender = ANDROID_CHECKPOINT.lock().ok().and_then(|current| {
         let (active, sender) = current.as_ref()?;
         (*active == key).then(|| sender.upgrade()).flatten()
@@ -474,10 +458,7 @@ pub fn checkpoint(key: i64, millis: i64) {
     if let Some(sender) = sender {
         sender.send(
             ReportKind::Progress,
-            PlaybackPosition {
-                millis,
-                paused: true,
-            },
+            PlaybackPosition { millis, paused },
             None,
         );
     }

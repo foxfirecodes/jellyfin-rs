@@ -3,6 +3,7 @@ package dev.foxfirecodes.jellyfinrs;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.view.View;
+import android.view.Window;
 import android.widget.ArrayAdapter;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -60,4 +61,5 @@ final class PlayerSyncMenu {
     }
 
     void dismiss() { dialog.dismiss(); }
+    Window window() { return dialog.getWindow(); }
 }
