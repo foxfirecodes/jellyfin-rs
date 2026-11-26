@@ -38,6 +38,63 @@ impl Host {
         self.1.as_ref()
     }
 
+    pub fn scroll_touch_slop(&self) -> f32 {
+        self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("scrollTouchSlop"),
+                jni_sig!(() -> i32),
+                &[],
+            )?
+            .i()
+        })
+        .unwrap_or(8) as f32
+    }
+
+    pub fn track_scroll_touch(&self, action: i32, x: f32, y: f32) {
+        let _ = self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("trackScrollTouch"),
+                jni_sig!((i32, f32, f32) -> ()),
+                &[JValue::Int(action), JValue::Float(x), JValue::Float(y)],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn fling_scroll(&self, horizontal: bool, position: i32, limit: i32) -> bool {
+        self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("flingScroll"),
+                jni_sig!((bool, i32, i32) -> bool),
+                &[
+                    JValue::Bool(horizontal),
+                    JValue::Int(position),
+                    JValue::Int(limit),
+                ],
+            )?
+            .z()
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn scroll_fling_position(&self) -> Option<f32> {
+        let pixels = self
+            .with(|env, activity| {
+                env.call_method(
+                    activity,
+                    jni_str!("scrollFlingPosition"),
+                    jni_sig!(() -> i32),
+                    &[],
+                )?
+                .i()
+            })
+            .ok()?;
+        (pixels >= 0).then_some(pixels as f32)
+    }
+
     pub fn safe_area(&self, ctx: &eframe::egui::Context) -> eframe::egui::Margin {
         let insets = self
             .with(|env, activity| {

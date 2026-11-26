@@ -69,9 +69,11 @@ impl Editor {
             ui.set_width(width);
             ui.heading("Home Settings");
             ui.add_enabled_ui(self.saving.is_none(), |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(height)
-                    .show(ui, |ui| {
+                super::super::scroll::list(
+                    ui,
+                    egui::ScrollArea::vertical().max_height(height),
+                    "home-settings",
+                    |ui| {
                         ui.heading("Home Screen Sections");
                         egui::Grid::new("home-slots").show(ui, |ui| {
                             for (i, section) in self.draft.sections.iter_mut().enumerate() {
@@ -228,7 +230,8 @@ impl Editor {
                                 }
                             });
                         }
-                    });
+                    },
+                );
             });
             if let Some(error) = &self.error {
                 error_label(ui, error);

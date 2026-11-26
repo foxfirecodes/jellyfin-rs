@@ -65,6 +65,20 @@ public final class HostActivity extends NativeActivity {
     private int inFlightSeek = -1;
     private long playbackKey;
     private static native void checkpointPlayback(long key, long position);
+    private ScrollMotion scrollMotion;
+
+    // The Rust UI thread owns these calls, including the touch velocity tracker.
+    private ScrollMotion scrollMotion() {
+        if (scrollMotion == null) scrollMotion = new ScrollMotion(this);
+        return scrollMotion;
+    }
+
+    public int scrollTouchSlop() { return scrollMotion().touchSlop(); }
+    public void trackScrollTouch(int action, float x, float y) { scrollMotion().track(action, x, y); }
+    public boolean flingScroll(boolean horizontal, int position, int limit) {
+        return scrollMotion().fling(horizontal, position, limit);
+    }
+    public int scrollFlingPosition() { return scrollMotion().position(); }
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);

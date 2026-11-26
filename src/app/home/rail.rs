@@ -184,7 +184,7 @@ pub fn draw(
         });
     };
     #[cfg(target_os = "android")]
-    super::super::scroll::horizontal(ui, scroller, scroll_id, contents);
+    super::super::scroll::horizontal(ui, scroller, "items", contents);
     #[cfg(not(target_os = "android"))]
     scroller.show(ui, contents);
     action
@@ -231,6 +231,7 @@ fn card(
         },
         group,
     );
+    let mobile = cfg!(target_os = "android");
     ui.painter()
         .rect_filled(rect, 3, Color32::from_rgb(41, 45, 52));
     let image = if style.parent_poster && item.kind == ItemKind::Episode {
@@ -337,10 +338,28 @@ fn card(
             egui::Stroke::new(if selected { 3.0_f32 } else { 1.0_f32 }, outline),
             egui::StrokeKind::Inside,
         );
-        if selected {
+        if mobile {
+            let checkbox =
+                Rect::from_min_size(rect.left_top() + Vec2::splat(2.0), Vec2::splat(25.0));
+            if selected {
+                ui.painter().rect_filled(checkbox, 0, outline);
+                check_mark(ui, checkbox.center(), Color32::WHITE);
+            } else {
+                ui.painter().rect_stroke(
+                    checkbox,
+                    0,
+                    egui::Stroke::new(2.0_f32, outline),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        } else if selected {
             badge(ui, rect, None);
         }
-        return response.clicked().then(|| Action::Select(item.clone()));
+        return (response.clicked() || mobile && response.long_touched())
+            .then(|| Action::Select(item.clone()));
+    }
+    if mobile && !style.library && response.long_touched() {
+        return Some(Action::Select(item.clone()));
     }
     let mut action = title_action.or_else(|| {
         response.clicked().then(|| {
@@ -354,14 +373,16 @@ fn card(
         })
     });
     if !style.library {
-        if let Some(picked) = action_menu::show(egui::Popup::context_menu(&response), ui, |ui| {
-            menu(ui, item, style)
-        }) {
+        if !mobile
+            && let Some(picked) =
+                action_menu::show(egui::Popup::context_menu(&response), ui, |ui| {
+                    menu(ui, item, style, true)
+                })
+        {
             action = Some(picked);
         }
         let hovered = response.has_focus() || ui.rect_contains_pointer(full);
         let playable = style.play && (item.playable() || item.folder());
-        let mobile = cfg!(target_os = "android");
         if hovered && ui.is_enabled() && !mobile {
             ui.painter()
                 .rect_filled(rect, 3, Color32::from_black_alpha(95));
@@ -399,7 +420,9 @@ fn card(
                 Color32::WHITE,
                 egui::Stroke::NONE,
             ));
-            if button.clicked() {
+            if mobile && button.long_touched() {
+                action = Some(Action::Select(item.clone()));
+            } else if button.clicked() {
                 action = Some(Action::Play(item.clone(), Play::Resume));
             }
             button.on_hover_text(label);
@@ -448,12 +471,12 @@ fn card(
                 }
             }
         }
-        let more_index = u8::from(mobile && playable);
-        let more_popup_id = response.id.with(("action", more_index)).with("popup");
-        if (hovered || mobile || egui::Popup::is_id_open(ui.ctx(), more_popup_id))
+        let more_popup_id = response.id.with(("action", 0_u8)).with("popup");
+        if !mobile
+            && (hovered || egui::Popup::is_id_open(ui.ctx(), more_popup_id))
             && ui.is_enabled()
         {
-            let more = card_button(ui, rect, response.id, more_index, "More");
+            let more = card_button(ui, rect, response.id, 0, "More");
             for dy in [-5.0, 0.0, 5.0] {
                 ui.painter().circle_filled(
                     more.rect.center() + egui::vec2(0.0, dy),
@@ -461,9 +484,9 @@ fn card(
                     Color32::WHITE,
                 );
             }
-            if let Some(picked) =
-                action_menu::show(egui::Popup::menu(&more), ui, |ui| menu(ui, item, style))
-            {
+            if let Some(picked) = action_menu::show(egui::Popup::menu(&more), ui, |ui| {
+                menu(ui, item, style, true)
+            }) {
                 action = Some(picked);
             }
         }
@@ -471,7 +494,12 @@ fn card(
     action
 }
 
-fn menu(ui: &mut egui::Ui, item: &Item, style: RailStyle) -> Option<Action> {
+pub(super) fn menu(
+    ui: &mut egui::Ui,
+    item: &Item,
+    style: RailStyle,
+    allow_select: bool,
+) -> Option<Action> {
     if style.play && (item.playable() || item.folder()) {
         if item.resume_ms() > 0 && row(ui, Icon::Play, "Resume") {
             return Some(Action::Play(item.clone(), Play::Resume));
@@ -510,7 +538,7 @@ fn menu(ui: &mut egui::Ui, item: &Item, style: RailStyle) -> Option<Action> {
     {
         return Some(action);
     }
-    if row(ui, Icon::Select, "Select") {
+    if allow_select && row(ui, Icon::Select, "Select") {
         return Some(Action::Select(item.clone()));
     }
     for kind in [ListKind::Collection, ListKind::Playlist] {

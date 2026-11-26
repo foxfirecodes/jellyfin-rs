@@ -68,10 +68,12 @@ pub fn show<R>(
             ui.set_width(width);
             ui.set_max_height(height);
             ui.spacing_mut().item_spacing.y = 0.0;
-            let action = egui::ScrollArea::vertical()
-                .max_height(height)
-                .show(ui, rows)
-                .inner;
+            let action = super::scroll::list(
+                ui,
+                egui::ScrollArea::vertical().max_height(height),
+                "action-menu",
+                rows,
+            );
             if action.is_some() {
                 ui.close();
             }

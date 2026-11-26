@@ -462,7 +462,7 @@ impl eframe::App for App {
         }
         #[cfg(target_os = "android")]
         {
-            scroll::update(ctx);
+            scroll::update(ctx, &self.host);
             self.android_input(ctx);
         }
         let safe = self.host.safe_area(ctx);
@@ -473,7 +473,7 @@ impl eframe::App for App {
                 session.home.invalidate(None);
                 if matches!(session.destination(), Destination::Details(item) if item.id == ended.item_id)
                 {
-                    session.load(ctx);
+                    session.fetch(ctx, 0);
                 }
                 session.queue.finished(
                     &mut session.playback,
@@ -851,6 +851,10 @@ impl Session {
         let left = safe.left + padding;
         let right = safe.right + padding;
         let background = Color32::from_gray(16);
+        #[cfg(target_os = "android")]
+        let selecting = self.is_home() && self.home.has_selection();
+        #[cfg(target_os = "android")]
+        let mut selected_action = None;
         egui::TopBottomPanel::top("navigation")
             .show_separator_line(false)
             .frame(
@@ -864,6 +868,22 @@ impl Session {
                     }),
             )
             .show(ctx, |ui| {
+                #[cfg(target_os = "android")]
+                if selecting {
+                    let painter = ctx.layer_painter(ui.layer_id());
+                    let background = painter.add(egui::Shape::Noop);
+                    selected_action = self.home.selection_toolbar(ui);
+                    let screen = ctx.screen_rect();
+                    let bar = egui::Rect::from_min_max(
+                        screen.left_top() + egui::vec2(0.0, f32::from(safe.top)),
+                        egui::pos2(screen.right(), ui.min_rect().bottom() + 4.0),
+                    );
+                    painter.set(
+                        background,
+                        egui::Shape::rect_filled(bar, 0, Color32::from_rgb(0, 164, 220)),
+                    );
+                    return;
+                }
                 ui.add_enabled_ui(self.preparing.is_none(), |ui| {
                     ui.horizontal(|ui| {
                         if compact {
@@ -993,6 +1013,10 @@ impl Session {
                     });
                 });
             });
+        #[cfg(target_os = "android")]
+        if let Some(action) = selected_action {
+            self.home_action(ctx, action, message);
+        }
         if compact && self.drawer_open {
             let screen = ctx.screen_rect();
             let id = egui::Id::new("library-drawer");
@@ -1010,11 +1034,13 @@ impl Session {
                         ui.heading(self.home.server_name().unwrap_or(APP_NAME));
                     });
                     ui.add_space(12.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(
+                    scroll::list(
+                        ui,
+                        egui::ScrollArea::vertical().max_height(
                             (screen.height() - f32::from(safe.top + safe.bottom) - 65.0).max(100.0),
-                        )
-                        .show(ui, |ui| {
+                        ),
+                        "drawer",
+                        |ui| {
                             go_home = drawer_link(
                                 ui,
                                 "Home",
@@ -1033,7 +1059,8 @@ impl Session {
                                     picked_library = Some(view.clone());
                                 }
                             }
-                        });
+                        },
+                    );
                 });
             if modal.should_close() || go_home || go_favorites || picked_library.is_some() {
                 self.drawer_open = false;
@@ -1170,7 +1197,9 @@ impl Session {
                             clicked = self.artwork.grid(ui, &self.page.contents.items);
                         }
                         if self.page.request.is_some() {
-                            ui.spinner();
+                            if self.page.contents.items.is_empty() {
+                                ui.spinner();
+                            }
                         } else if let Some(error) = self.page.error.as_ref() {
                             error_label(ui, error);
                             if ui.button("Retry").clicked() {

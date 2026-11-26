@@ -109,6 +109,7 @@ pub struct Home {
 struct Row {
     source: Source,
     state: Feed,
+    items: Vec<Item>,
 }
 
 #[derive(Clone)]
@@ -126,7 +127,7 @@ enum Source {
 enum Feed {
     Pending,
     Loading(Job<Vec<Item>>),
-    Ready(Vec<Item>),
+    Ready,
     Failed(String),
 }
 
@@ -135,13 +136,15 @@ impl Row {
         Self {
             source,
             state: Feed::Pending,
+            items: vec![],
         }
     }
 
     fn libraries(source: Source, items: &[Item]) -> Self {
         Self {
             source,
-            state: Feed::Ready(items.to_vec()),
+            state: Feed::Ready,
+            items: items.to_vec(),
         }
     }
 }
@@ -306,12 +309,10 @@ impl Home {
     pub fn item_changed(&mut self, item_id: &str, change: Change) {
         if let Change::Favorite(value) = change {
             for row in &mut self.rows {
-                if let Feed::Ready(items) = &mut row.state {
-                    for item in items.iter_mut().filter(|item| item.id == item_id) {
-                        item.user_data
-                            .get_or_insert_with(Default::default)
-                            .is_favorite = Some(value);
-                    }
+                for item in row.items.iter_mut().filter(|item| item.id == item_id) {
+                    item.user_data
+                        .get_or_insert_with(Default::default)
+                        .is_favorite = Some(value);
                 }
             }
         }
@@ -405,6 +406,76 @@ impl Home {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn has_selection(&self) -> bool {
+        !self.selection.is_empty()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn selection_toolbar(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        use super::{action_menu, flow_qa};
+        let info = self.info.as_ref()?;
+        let can_manage_collections = info.administrator || info.collection_management;
+        let mut close = false;
+        let action = ui
+            .horizontal(|ui| {
+                let cancel = ui.add_sized(
+                    [45.0, 44.0],
+                    egui::Button::new(RichText::new("×").size(29.0).color(egui::Color32::BLACK))
+                        .frame(false),
+                );
+                close =
+                    flow_qa::control(cancel, "Cancel selection", "button", "Selection").clicked();
+                ui.label(
+                    RichText::new(self.selection.len().to_string())
+                        .size(24.0)
+                        .color(egui::Color32::BLACK),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (bounds, more) =
+                        ui.allocate_exact_size(egui::vec2(45.0, 44.0), egui::Sense::click());
+                    for dy in [-5.0, 0.0, 5.0] {
+                        ui.painter().circle_filled(
+                            bounds.center() + egui::vec2(0.0, dy),
+                            1.25,
+                            egui::Color32::BLACK,
+                        );
+                    }
+                    let more = flow_qa::control(more, "More", "button", "Selection");
+                    action_menu::show(egui::Popup::menu(&more), ui, |ui| {
+                        if let [item] = self.selection.as_slice() {
+                            return rail::menu(
+                                ui,
+                                item,
+                                RailStyle {
+                                    clear_resume: item.resume_ms() > 0,
+                                    can_manage_collections,
+                                    can_manage_recordings: info.recording_management,
+                                    ..RailStyle::default()
+                                },
+                                false,
+                            );
+                        }
+                        for kind in [ListKind::Collection, ListKind::Playlist] {
+                            if (kind != ListKind::Collection || can_manage_collections)
+                                && self.selection.iter().all(|item| kind.accepts(item))
+                                && action_menu::row(ui, action_menu::Icon::Queue, kind.label())
+                            {
+                                return Some(Action::EditList(kind, self.selection.clone()));
+                            }
+                        }
+                        None
+                    })
+                })
+                .inner
+            })
+            .inner;
+        if close || action.is_some() {
+            self.selection.clear();
+        }
+        action
+    }
+
     pub fn edit_list(
         &mut self,
         ctx: &egui::Context,
@@ -446,7 +517,7 @@ impl Home {
         self.request.is_none()
             && rows
                 .iter()
-                .all(|row| matches!(row.state, Feed::Ready(_) | Feed::Failed(_)))
+                .all(|row| matches!(row.state, Feed::Ready | Feed::Failed(_)))
     }
 
     pub fn is_favorites(&self) -> bool {
@@ -469,7 +540,10 @@ impl Home {
                 && let Some(result) = job.take()
             {
                 row.state = match result {
-                    Ok(items) => Feed::Ready(items),
+                    Ok(items) => {
+                        row.items = items;
+                        Feed::Ready
+                    }
                     Err(error) => Feed::Failed(format!("{error:#}")),
                 };
             }
@@ -559,7 +633,7 @@ impl Home {
             Tab::Favorites => &mut self.favorites,
         };
         let can_manage_collections = info.administrator || info.collection_management;
-        if !self.selection.is_empty() {
+        if !cfg!(target_os = "android") && !self.selection.is_empty() {
             let mut action = None;
             ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("{} selected", self.selection.len()));
@@ -583,79 +657,79 @@ impl Home {
         let mut action = None;
         let mut loading = false;
         for (i, row) in rows.iter_mut().enumerate() {
-            match &row.state {
-                Feed::Ready(items) if items.is_empty() => {}
-                Feed::Ready(items) => {
-                    ui.push_id(i, |ui| {
-                        if matches!(row.source, Source::LiveTv) {
-                            ui.heading(
-                                RichText::new("Live TV")
-                                    .size(23.0)
-                                    .color(egui::Color32::from_gray(182)),
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                for view in LiveView::SHORTCUTS {
-                                    if ui.button(view.label()).clicked() {
-                                        action = Some(Action::Browse(Catalog::Live(view)));
-                                    }
+            let items = &row.items;
+            if !items.is_empty() {
+                ui.push_id(i, |ui| {
+                    if matches!(row.source, Source::LiveTv) {
+                        ui.heading(
+                            RichText::new("Live TV")
+                                .size(23.0)
+                                .color(egui::Color32::from_gray(182)),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for view in LiveView::SHORTCUTS {
+                                if ui.button(view.label()).clicked() {
+                                    action = Some(Action::Browse(Catalog::Live(view)));
                                 }
-                            });
-                            ui.add_space(16.0);
-                        }
-                        let title = row.source.title();
-                        if matches!(row.source, Source::LibraryButtons) {
-                            ui.heading(RichText::new(title).size(24.0));
-                            ui.horizontal_wrapped(|ui| {
-                                let screen = ui.ctx().screen_rect().width();
-                                let columns = if screen <= 288.0 {
-                                    1.0
-                                } else if screen <= 800.0 {
-                                    2.0
-                                } else {
-                                    5.0
-                                };
-                                let gap = 14.0;
-                                let usable = ui.available_width() - screen * 0.033;
-                                let width = (usable - (columns - 1.0) * gap) / columns;
-                                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                                for item in items {
-                                    let label =
-                                        format!("{}  {}", rail::library_symbol(item), item.name);
-                                    if ui
-                                        .add_sized(
-                                            [width, 46.0],
-                                            egui::Button::new(RichText::new(label).strong())
-                                                .right_text(" ")
-                                                .truncate(),
-                                        )
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Library(item.clone()));
-                                    }
-                                }
-                            });
-                        } else if let Some(picked) = rail::draw(
-                            ui,
-                            artwork,
-                            &title,
-                            row.source.catalog(options),
-                            rail::RailStyle {
-                                can_manage_collections,
-                                can_manage_recordings: info.recording_management,
-                                ..row.source.style(&info.preferences)
-                            },
-                            items,
-                            &self.selection,
-                        ) {
-                            action = Some(picked);
-                        }
-                        ui.add_space(if cfg!(target_os = "android") {
-                            18.0
-                        } else {
-                            30.0
+                            }
                         });
+                        ui.add_space(16.0);
+                    }
+                    let title = row.source.title();
+                    if matches!(row.source, Source::LibraryButtons) {
+                        ui.heading(RichText::new(title).size(24.0));
+                        ui.horizontal_wrapped(|ui| {
+                            let screen = ui.ctx().screen_rect().width();
+                            let columns = if screen <= 288.0 {
+                                1.0
+                            } else if screen <= 800.0 {
+                                2.0
+                            } else {
+                                5.0
+                            };
+                            let gap = 14.0;
+                            let usable = ui.available_width() - screen * 0.033;
+                            let width = (usable - (columns - 1.0) * gap) / columns;
+                            ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                            for item in items {
+                                let label =
+                                    format!("{}  {}", rail::library_symbol(item), item.name);
+                                if ui
+                                    .add_sized(
+                                        [width, 46.0],
+                                        egui::Button::new(RichText::new(label).strong())
+                                            .right_text(" ")
+                                            .truncate(),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::Library(item.clone()));
+                                }
+                            }
+                        });
+                    } else if let Some(picked) = rail::draw(
+                        ui,
+                        artwork,
+                        &title,
+                        row.source.catalog(options),
+                        rail::RailStyle {
+                            can_manage_collections,
+                            can_manage_recordings: info.recording_management,
+                            ..row.source.style(&info.preferences)
+                        },
+                        items,
+                        &self.selection,
+                    ) {
+                        action = Some(picked);
+                    }
+                    ui.add_space(if cfg!(target_os = "android") {
+                        18.0
+                    } else {
+                        30.0
                     });
-                }
+                });
+            }
+            match &row.state {
                 Feed::Failed(error) => {
                     let retry = ui
                         .horizontal_wrapped(|ui| {
@@ -669,7 +743,8 @@ impl Home {
                         ui.ctx().request_repaint();
                     }
                 }
-                Feed::Loading(_) | Feed::Pending => loading = true,
+                Feed::Loading(_) | Feed::Pending => loading |= items.is_empty(),
+                Feed::Ready => {}
             }
         }
         if loading {
@@ -792,11 +867,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Next Up", "Recently Added in Shows", "My Media"]
         );
-        let Feed::Ready(libraries) = &rows[2].state else {
-            panic!("library tiles should be loaded")
-        };
+        assert!(matches!(rows[2].state, Feed::Ready));
         assert_eq!(
-            libraries
+            rows[2]
+                .items
                 .iter()
                 .map(|item| item.name.as_str())
                 .collect::<Vec<_>>(),
