@@ -6,6 +6,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -15,6 +17,7 @@ import android.text.InputFilter;
 import android.text.InputType;
 import android.util.Base64;
 import android.view.PixelCopy;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.Window;
 import android.widget.ArrayAdapter;
@@ -79,6 +82,10 @@ final class ControlPanel {
     }
 
     void report(String screen, Window source) {
+        report(screen, source, null);
+    }
+
+    void report(String screen, Window source, SurfaceView video) {
         View decor = source.getDecorView();
         int width = decor.getWidth();
         int height = decor.getHeight();
@@ -91,10 +98,45 @@ final class ControlPanel {
             Math.max(1, Math.round(height * scale)), Bitmap.Config.ARGB_8888);
         try {
             PixelCopy.request(source, frame, result -> {
-                if (alive()) report(screen, result == PixelCopy.SUCCESS ? frame : null);
+                if (!alive()) return;
+                if (result == PixelCopy.SUCCESS && video != null) {
+                    withVideo(frame, video, scale, shot -> report(screen, shot));
+                } else {
+                    report(screen, result == PixelCopy.SUCCESS ? frame : null);
+                }
             }, main);
         } catch (IllegalArgumentException error) {
             report(screen, (Bitmap) null);
+        }
+    }
+
+    private void withVideo(Bitmap window, SurfaceView video, float scale, Consumer<Bitmap> ready) {
+        if (video.getWidth() <= 0 || video.getHeight() <= 0 || !video.getHolder().getSurface().isValid()) {
+            ready.accept(window);
+            return;
+        }
+        int[] position = new int[2];
+        video.getLocationInWindow(position);
+        Bitmap image = Bitmap.createBitmap(Math.max(1, Math.round(video.getWidth() * scale)),
+            Math.max(1, Math.round(video.getHeight() * scale)), Bitmap.Config.ARGB_8888);
+        try {
+            PixelCopy.request(video, image, result -> {
+                if (!alive()) return;
+                if (result != PixelCopy.SUCCESS) {
+                    ready.accept(window);
+                    return;
+                }
+                // VideoView's surface sits behind the window. Composite it below
+                // the window pixels so the transport and its dimmer keep their alpha.
+                Bitmap screenshot = Bitmap.createBitmap(window.getWidth(), window.getHeight(), Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(screenshot);
+                canvas.drawColor(Color.BLACK);
+                canvas.drawBitmap(image, Math.round(position[0] * scale), Math.round(position[1] * scale), null);
+                canvas.drawBitmap(window, 0, 0, null);
+                ready.accept(screenshot);
+            }, main);
+        } catch (IllegalArgumentException error) {
+            ready.accept(window);
         }
     }
 
@@ -156,7 +198,10 @@ final class ControlPanel {
             }
         }, error -> {
             checking = false;
-            if (manual && source.equals(server())) toast(message(error));
+            if (manual && source.equals(server())) {
+                new AlertDialog.Builder(activity).setTitle("Update check failed").setMessage(message(error))
+                    .setPositiveButton("Close", null).show();
+            }
         });
     }
 

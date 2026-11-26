@@ -16,7 +16,7 @@ The default data directory is `$XDG_DATA_HOME/jellyfin-rs-control`, with `~/.loc
 
 ## File and triage reports
 
-Pick **Report a problem** in the Android menu or use the report button in the player. The form collects the report type, title, and description. It includes the installed build, Android version and model, and a screen name. A preview of the app window is available when Android can copy its pixels. Check **Attach screenshot**, leave it unchecked, or choose a screenshot from the device. Player video may be on a separate Android surface. The browser **New report** form accepts a PNG or JPEG up to 5 MB and works if the app cannot open. The app shows a ticket number after the private server saves the report.
+Pick **Report a problem** in the Android menu or use the report button in the player. The form collects the report type, title, and description. It includes the installed build, Android version and model, and a screen name. The preview shows the app window and adds the video frame when Android can capture the player surface. Check **Attach screenshot**, leave it unchecked, or choose a screenshot from the device. The browser **New report** form accepts a PNG or JPEG up to 5 MB and works if the app cannot open. The app shows a ticket number after the private server saves the report.
 
 Change a ticket's status, append a private note, or record the shipped version from its browser page. The same operations are available in the workspace.
 

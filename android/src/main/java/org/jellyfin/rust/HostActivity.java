@@ -179,7 +179,7 @@ public final class HostActivity extends NativeActivity {
                         video.pause();
                         updatePlayer();
                     }
-                    control.report("playback", playerDialog.getWindow());
+                    control.report("playback", playerDialog.getWindow(), video);
                 }
             }
         }, audioOnly);
