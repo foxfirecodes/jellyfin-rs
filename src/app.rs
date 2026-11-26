@@ -637,7 +637,7 @@ impl Session {
         let padding = (width * 0.033).round().clamp(10.0, 60.0) as i8;
         let left = safe.left + padding;
         let right = safe.right + padding;
-        let background = Color32::from_gray(17);
+        let background = Color32::from_gray(16);
         egui::TopBottomPanel::top("navigation")
             .show_separator_line(false)
             .frame(
