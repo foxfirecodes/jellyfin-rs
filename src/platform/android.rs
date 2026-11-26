@@ -51,26 +51,14 @@ impl Host {
         .unwrap_or(8) as f32
     }
 
-    pub fn track_scroll_touch(&self, action: i32, x: f32, y: f32) {
-        let _ = self.with(|env, activity| {
-            env.call_method(
-                activity,
-                jni_str!("trackScrollTouch"),
-                jni_sig!((i32, f32, f32) -> ()),
-                &[JValue::Int(action), JValue::Float(x), JValue::Float(y)],
-            )?;
-            Ok(())
-        });
-    }
-
-    pub fn fling_scroll(&self, horizontal: bool, position: i32, limit: i32) -> bool {
+    pub fn fling_scroll(&self, speed: i32, position: i32, limit: i32) -> bool {
         self.with(|env, activity| {
             env.call_method(
                 activity,
                 jni_str!("flingScroll"),
-                jni_sig!((bool, i32, i32) -> bool),
+                jni_sig!((i32, i32, i32) -> bool),
                 &[
-                    JValue::Bool(horizontal),
+                    JValue::Int(speed),
                     JValue::Int(position),
                     JValue::Int(limit),
                 ],

@@ -49,8 +49,62 @@ pub fn horizontal<R>(
 #[cfg(target_os = "android")]
 pub use touch::update;
 
+#[cfg(any(target_os = "android", test))]
+mod velocity {
+    use super::egui::{Pos2, Vec2};
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Samples([(f64, Pos2); 6]);
+
+    impl Samples {
+        pub(super) fn new(time: f64, position: Pos2) -> Self {
+            Self([(time, position); 6])
+        }
+
+        pub(super) fn record(&mut self, time: f64, position: Pos2) -> Vec2 {
+            // Egui timestamps each frame, including any touch events it delivered together.
+            // Use one position per frame and keep the recent approach to the point of release.
+            let velocity = self
+                .0
+                .iter()
+                .rev()
+                .find_map(|&(prior, start)| {
+                    let elapsed = time - prior;
+                    (0.008..=0.1)
+                        .contains(&elapsed)
+                        .then(|| (position - start) / elapsed as f32)
+                })
+                .unwrap_or_default();
+            self.0.rotate_right(1);
+            self.0[0] = (time, position);
+            velocity
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn recent_travel_sets_the_fling_speed() {
+            let mut samples = Samples::new(0.0, Pos2::ZERO);
+            samples.record(0.02, Pos2::new(0.0, -40.0));
+            assert_eq!(samples.record(0.05, Pos2::new(0.0, -100.0)).y, -2_000.0);
+        }
+
+        #[test]
+        fn releasing_after_holding_still_discards_old_momentum() {
+            let mut samples = Samples::new(0.0, Pos2::ZERO);
+            let end = Pos2::new(0.0, -100.0);
+            samples.record(0.05, end);
+            assert_eq!(samples.record(0.20, end), Vec2::ZERO);
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 mod touch {
+    use super::velocity::Samples;
     use super::*;
     use crate::platform::Host;
     use egui::scroll_area::ScrollSource;
@@ -79,6 +133,8 @@ mod touch {
         delta: f32,
         began: bool,
         released: bool,
+        samples: Samples,
+        speed: Vec2,
     }
 
     impl Gesture {
@@ -135,13 +191,15 @@ mod touch {
         }
         let scale = ctx.pixels_per_point();
         ctx.input(|input| {
+            let mut moved = false;
             for event in &input.events {
                 let Event::Touch { id, phase, pos, .. } = *event else {
                     continue;
                 };
-                let action = match phase {
+                match phase {
                     TouchPhase::Start => {
                         motion.fling = None;
+                        moved = false;
                         if motion.gesture.is_some() {
                             motion.gesture = None;
                             continue;
@@ -154,8 +212,9 @@ mod touch {
                             delta: 0.0,
                             began: true,
                             released: false,
+                            samples: Samples::new(input.time - f64::from(input.predicted_dt), pos),
+                            speed: Vec2::ZERO,
                         });
-                        0 // Android ACTION_DOWN
                     }
                     TouchPhase::Move | TouchPhase::End => {
                         let Some(gesture) = motion
@@ -167,16 +226,13 @@ mod touch {
                         };
                         gesture.move_to(pos, motion.slop_pixels / scale);
                         gesture.released = phase == TouchPhase::End;
-                        if gesture.released { 1 } else { 2 } // ACTION_UP or ACTION_MOVE
+                        moved = true;
                     }
-                    TouchPhase::Cancel => {
-                        motion.gesture = None;
-                        3 // ACTION_CANCEL
-                    }
-                };
-                motion
-                    .host
-                    .track_scroll_touch(action, pos.x * scale, pos.y * scale);
+                    TouchPhase::Cancel => motion.gesture = None,
+                }
+            }
+            if moved && let Some(gesture) = &mut motion.gesture {
+                gesture.speed = gesture.samples.record(input.time, gesture.last);
             }
         });
         motion.offset = motion.fling.and_then(|id| {
@@ -252,10 +308,12 @@ mod touch {
         let distance = gesture
             .filter(|gesture| region.pull_at_top && gesture.axis == Some(Axis::Vertical))
             .map_or(0.0, |gesture| (gesture.last.y - gesture.start.y).max(0.0));
-        let released = gesture
-            .is_some_and(|gesture| gesture.released && gesture.axis == Some(axis))
-            && ctx.current_pass_index() == 0
-            && region.touched;
+        let release = gesture.filter(|gesture| {
+            gesture.released
+                && gesture.axis == Some(axis)
+                && ctx.current_pass_index() == 0
+                && region.touched
+        });
         if let Some(offset) = next_offset {
             scroll = match axis {
                 Axis::Horizontal => scroll.horizontal_scroll_offset(offset),
@@ -269,15 +327,15 @@ mod touch {
             bounds.max.y = bounds.min.y + output.content_size.y;
         }
         region.bounds = bounds.intersect(ui.clip_rect());
-        let refresh = released && distance >= REFRESH_DISTANCE;
-        if released
+        let refresh = release.is_some() && distance >= REFRESH_DISTANCE;
+        if let Some(gesture) = release
             && distance == 0.0
             && region.limit > 0.0
             && let Some(mut motion) = motion
         {
             let scale = ctx.pixels_per_point();
             if motion.host.fling_scroll(
-                axis == Axis::Horizontal,
+                (-gesture.speed[d] * scale).round() as i32,
                 (output.state.offset[d] * scale).round() as i32,
                 (region.limit * scale).round() as i32,
             ) {

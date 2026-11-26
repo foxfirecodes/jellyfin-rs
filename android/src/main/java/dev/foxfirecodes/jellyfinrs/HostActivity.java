@@ -74,9 +74,8 @@ public final class HostActivity extends NativeActivity {
     }
 
     public int scrollTouchSlop() { return scrollMotion().touchSlop(); }
-    public void trackScrollTouch(int action, float x, float y) { scrollMotion().track(action, x, y); }
-    public boolean flingScroll(boolean horizontal, int position, int limit) {
-        return scrollMotion().fling(horizontal, position, limit);
+    public boolean flingScroll(int speed, int position, int limit) {
+        return scrollMotion().fling(speed, position, limit);
     }
     public int scrollFlingPosition() { return scrollMotion().position(); }
 
