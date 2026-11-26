@@ -5,11 +5,10 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
-import socket
 import subprocess
 import sys
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -96,26 +95,26 @@ class Server:
         body = None if data is None else json.dumps(data).encode()
         request = Request(self.origin + route, body,
                           headers={"Content-Type": "application/json", "Authorization": self.auth})
-        try:
-            with urlopen(request, timeout=12) as response:
-                raw = response.read()
-                return json.loads(raw) if raw else None
-        except HTTPError as error:
-            raise RuntimeError(f"Jellyfin {error.code} at {route.split('?')[0]}") from error
+        with urlopen(request, timeout=12) as response:
+            raw = response.read()
+            return json.loads(raw) if raw else None
 
     def wait_until_ready(self):
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             try:
                 info = self.call("/System/Info/Public")
-                if not info.get("Version"):
-                    time.sleep(0.5)
-                    continue
-                if info["Version"] != "12.4.0":
-                    raise RuntimeError(f"Expected Jellyfin Server 12.4, got {info['Version']}")
-                return info
-            except (URLError, OSError, json.JSONDecodeError):
-                time.sleep(0.5)
+                version = info.get("Version")
+                if version:
+                    if version != "12.4.0":
+                        raise RuntimeError(f"Expected Jellyfin Server 12.4, got {version}")
+                    return info
+            except HTTPError as error:
+                if error.code != 503:
+                    raise
+            except (OSError, json.JSONDecodeError):
+                pass
+            time.sleep(0.5)
         raise RuntimeError("The visual fixture server did not become ready. Check docker logs.")
 
     def seed(self):
@@ -176,11 +175,6 @@ class Server:
 def start(port):
     info = container_info()
     if info is None:
-        with socket.socket() as probe:
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError as error:
-                raise RuntimeError(f"Loopback port {port} is already in use") from error
         make_assets()
         execute("docker", "run", "--detach", "--rm", "--name", CONTAINER,
                 "--label", f"{LABEL}={ROOT}", "--hostname", "visual-qa", "--publish", f"127.0.0.1:{port}:8096",

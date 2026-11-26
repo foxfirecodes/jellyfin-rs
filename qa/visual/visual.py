@@ -128,6 +128,7 @@ def chromium_png(port, tab_id, size):
         sock = websocket.create_connection(endpoint, timeout=10, suppress_origin=True)
     except websocket.WebSocketException as error:
         raise QAError(f"Chromium DevTools connection failed: {error}") from error
+
     def invoke(id_, method, params):
         sock.send(json.dumps({"id": id_, "method": method, "params": params}))
         while True:
