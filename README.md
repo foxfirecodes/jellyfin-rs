@@ -1,0 +1,49 @@
+# Jellyfin Rust
+
+A native Jellyfin client prototype for Android, Linux, and Windows. Connect with your Jellyfin server URL and account, then open a movie or browse a show by season and episode. Search and Continue Watching are available from the library. The client reports playback progress to Jellyfin so you can resume from another client.
+
+## Run it
+
+| Platform | Build and run |
+| --- | --- |
+| Linux | Install the `libmpv.so.2` runtime (usually provided by `mpv` or `libmpv2`) and run `mise run dev`. |
+| Windows x64 | Extract `dist/jellyfin-rs-windows-x64.zip` and run `jellyfin-rs.exe` with the bundled DLLs beside it. To build from source, run `mise run build` with the Visual Studio C++ build tools installed and put an x64 `libmpv-2.dll` beside the executable. [mpv Windows downloads](https://mpv.io/installation/) |
+| Android | Install `dist/jellyfin-rs-debug.apk` or build it below. The APK includes arm64 for phones and x86-64 for emulators and requires Android 8.0 or later. |
+
+Use the server’s full address, including any base path, such as `https://media.example.com/jellyfin`. For a local HTTP server, include its port if applicable. The app remembers the server address and username. It keeps the access token in memory, so a new app launch requires signing in again.
+
+The local Windows bundle uses the x64 mpv development DLL and the LLVM MinGW unwind runtime. [mpv Windows build](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261111) · [LLVM MinGW build](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261117)
+
+## Development
+
+Install mise, then run `mise trust` and `mise install` from the repo root to set up Rust. Run `mise tasks` to list the available commands. `mise run build` builds the desktop release, `mise run fmt` formats Rust, `mise run check` checks formatting and runs Clippy, and `mise run test` runs the tests.
+
+### Android
+
+On Linux, install Android SDK Command-line Tools and `zip`. Mise provides JDK 17 for the Android build and setup tasks. [Android SDK Command-line Tools](https://developer.android.com/tools/sdkmanager)
+
+```sh
+mise run android:setup
+mise run android:build
+mise run android:install
+```
+
+Setup uses the SDK at `~/Android/sdk` or `ANDROID_SDK_ROOT` / `ANDROID_HOME` if set. It installs missing SDK packages and Rust targets. Set `ANDROID_NDK_HOME`, `ANDROID_BUILD_TOOLS`, or `ANDROID_PLATFORM` to use a different installed version of a package.
+
+Pass `arm64-v8a` or `x86_64` to `mise run android:build` for a single-ABI APK. The build uses a local debug signing key. Set `ANDROID_SERIAL` to select a device if you have more than one connected.
+
+## Shared code
+
+- `src/jellyfin.rs` owns authentication, browsing, stream negotiation, and Jellyfin’s reporting API.
+- `src/app.rs` and `src/playback.rs` run the same native Rust UI and playback lifecycle on all targets. The lifecycle handles loading, playback, progress, stop, and retry with server transcoding.
+- `src/platform` contains the player adapters. Desktop uses libmpv. Android uses a small Java host for the system keyboard, video surface, and media controls, with the rest of the app in Rust.
+
+A macOS build can reuse the Rust app and the libmpv adapter. It still needs a Cocoa playback window or an embedded libmpv render surface, plus macOS packaging and runtime testing.
+
+## Playback smoke test
+
+With a test movie and a TV library on a real Jellyfin server, sign in, play the movie, pause and seek, stop, then open Continue Watching and resume. Open a show and season and play an episode. Use H.264/AAC in MP4 to test direct play and VP9/Opus in MKV to test Android’s HLS fallback. Use a server base path to cover stream URL resolution and check the server’s recorded position after stopping. Run `mise run test` for the URL regression tests.
+
+The prototype was exercised against Jellyfin 12.4 with a `/jellyfin` base path. Test environments included Linux X11 and nested Wayland, the Windows build under Wine, and Android on an x86-64 emulator. The checks covered resuming on Windows after stopping on Linux and saving a position after seeking through a server-transcoded episode on Android.
+
+The prototype covers the watch flow. Feature parity, SyncPlay, and QoL work are subsequent milestones.

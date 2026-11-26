@@ -1,0 +1,207 @@
+use super::PlayerStatus;
+use crate::jellyfin::{PlaybackPosition, Stream};
+use anyhow::{Context, Result};
+use jni::{
+    Env, JValue, JavaVM, errors, jni_sig, jni_str,
+    objects::{JIntArray, JLongArray, JObject, JObjectArray, JString},
+    refs::Global,
+};
+use winit::platform::android::activity::AndroidApp;
+
+#[derive(Clone)]
+pub struct Host(AndroidApp);
+
+impl Host {
+    pub fn new(app: AndroidApp) -> Self {
+        Self(app)
+    }
+
+    pub fn safe_area(&self, ctx: &eframe::egui::Context) -> eframe::egui::Margin {
+        let insets = self
+            .with(|env, activity| {
+                let value = env
+                    .call_method(activity, jni_str!("safeInsets"), jni_sig!(() -> [i32]), &[])?
+                    .l()?;
+                let value = env.cast_local::<JIntArray>(value)?;
+                let mut insets = [0; 4];
+                value.get_region(env, 0, &mut insets)?;
+                Ok(insets)
+            })
+            .unwrap_or_default();
+        let [top, right, bottom, left] =
+            insets.map(|value| (value as f32 / ctx.pixels_per_point()).ceil() as i8);
+        eframe::egui::Margin {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+
+    fn with<T>(
+        &self,
+        call: impl FnOnce(&mut Env<'_>, &JObject<'_>) -> errors::Result<T>,
+    ) -> Result<T> {
+        let vm = JavaVM::singleton()?;
+        vm.attach_current_thread_for_scope(|env| {
+            let raw = self.0.activity_as_ptr().cast();
+            // SAFETY: The AndroidApp owns this global reference for the duration of the call.
+            let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw)? };
+            call(env, activity.as_ref())
+        })
+        .context("Android activity call failed")
+    }
+
+    pub fn show_login(&self, server: &str, name: &str) -> Result<()> {
+        self.with(|env, activity| {
+            let server = env.new_string(server)?;
+            let name = env.new_string(name)?;
+            env.call_method(
+                activity,
+                jni_str!("showLogin"),
+                jni_sig!((JString, JString) -> ()),
+                &[JValue::Object(&server), JValue::Object(&name)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn take_credentials(&self) -> Result<Option<[String; 3]>> {
+        self.with(|env, activity| {
+            let result = env
+                .call_method(
+                    activity,
+                    jni_str!("takeCredentials"),
+                    jni_sig!(() -> [JString]),
+                    &[],
+                )?
+                .l()?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let values = env.cast_local::<JObjectArray<JString>>(result)?;
+            let mut credentials = [String::new(), String::new(), String::new()];
+            for (index, value) in credentials.iter_mut().enumerate() {
+                *value = values
+                    .get_element(env, index)?
+                    .mutf8_chars(env)?
+                    .to_str()
+                    .into_owned();
+            }
+            Ok(Some(credentials))
+        })
+    }
+
+    pub fn show_search(&self, term: &str) -> Result<()> {
+        self.with(|env, activity| {
+            let term = env.new_string(term)?;
+            env.call_method(
+                activity,
+                jni_str!("showSearch"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&term)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn take_search(&self) -> Result<Option<String>> {
+        self.with(|env, activity| {
+            let result = env
+                .call_method(
+                    activity,
+                    jni_str!("takeSearch"),
+                    jni_sig!(() -> JString),
+                    &[],
+                )?
+                .l()?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let result = env.cast_local::<JString>(result)?;
+            Ok(Some(result.mutf8_chars(env)?.to_str().into_owned()))
+        })
+    }
+
+    pub fn take_back(&self) -> Result<bool> {
+        self.with(|env, activity| {
+            env.call_method(activity, jni_str!("takeBack"), jni_sig!(() -> bool), &[])?
+                .z()
+        })
+    }
+
+    pub fn finish(&self) {
+        let _ = self.with(|env, activity| {
+            env.call_method(activity, jni_str!("finishHost"), jni_sig!(() -> ()), &[])?;
+            Ok(())
+        });
+    }
+}
+
+pub struct Player(Host);
+
+impl Player {
+    pub fn open(host: &Host, stream: &Stream, title: &str, start_ms: i64) -> Result<Self> {
+        host.with(|env, activity| {
+            let url = env.new_string(stream.url.as_str())?;
+            let title = env.new_string(title)?;
+            env.call_method(
+                activity,
+                jni_str!("openPlayer"),
+                jni_sig!((JString, JString, i64) -> ()),
+                &[
+                    JValue::Object(&url),
+                    JValue::Object(&title),
+                    JValue::Long(start_ms),
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(Self(host.clone()))
+    }
+
+    pub fn status(&self) -> PlayerStatus {
+        let result = self.0.with(|env, activity| {
+            let value = env
+                .call_method(
+                    activity,
+                    jni_str!("playbackStatus"),
+                    jni_sig!(() -> [i64]),
+                    &[],
+                )?
+                .l()?;
+            let value = env.cast_local::<JLongArray>(value)?;
+            let mut status = [0; 4];
+            value.get_region(env, 0, &mut status)?;
+            Ok(status)
+        });
+        match result {
+            Ok([1, ..]) => PlayerStatus::Loading,
+            Ok([2, millis, paused, _]) => PlayerStatus::Playing(PlaybackPosition {
+                millis,
+                paused: paused != 0,
+            }),
+            Ok([status, millis, paused, code]) => PlayerStatus::Finished {
+                position: PlaybackPosition {
+                    millis,
+                    paused: paused != 0,
+                },
+                completed: status == 4,
+                error: (status == 5)
+                    .then(|| format!("Android could not play this video (error {code})")),
+            },
+            Err(error) => PlayerStatus::Finished {
+                position: PlaybackPosition::default(),
+                completed: false,
+                error: Some(error.to_string()),
+            },
+        }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.0.with(|env, activity| {
+            env.call_method(activity, jni_str!("closePlayer"), jni_sig!(() -> ()), &[])?;
+            Ok(())
+        });
+    }
+}

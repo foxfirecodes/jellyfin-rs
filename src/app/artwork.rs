@@ -1,0 +1,209 @@
+use crate::jellyfin::{Client, Item};
+use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind, TextureHandle, Vec2};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, mpsc},
+};
+
+const TEXTURE_LIMIT: usize = 144;
+type Image = (String, Option<image::RgbaImage>);
+
+pub struct Artwork {
+    request: mpsc::SyncSender<(String, String)>,
+    result: mpsc::Receiver<Image>,
+    entries: HashMap<String, Entry>,
+    frame: u64,
+}
+
+struct Entry {
+    texture: Option<TextureHandle>,
+    last_seen: u64,
+}
+
+impl Artwork {
+    pub fn new(ctx: &egui::Context, client: &Client) -> Self {
+        let (request, work) = mpsc::sync_channel::<(String, String)>(40);
+        let (send, result) = mpsc::channel();
+        let work = Arc::new(Mutex::new(work));
+        for _ in 0..3 {
+            let (work, send, ctx, client) =
+                (work.clone(), send.clone(), ctx.clone(), client.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let next = work.lock().unwrap().recv();
+                    let Ok((id, tag)) = next else {
+                        break;
+                    };
+                    if send
+                        .send((id.clone(), client.artwork(&id, &tag).ok()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
+        Self {
+            request,
+            result,
+            entries: HashMap::new(),
+            frame: 0,
+        }
+    }
+
+    pub fn receive(&mut self, ctx: &egui::Context) {
+        self.frame += 1;
+        for (id, image) in self.result.try_iter() {
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.texture = image.map(|image| {
+                    let size = [image.width() as usize, image.height() as usize];
+                    ctx.load_texture(
+                        &id,
+                        egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+            }
+        }
+        if self.entries.len() > TEXTURE_LIMIT {
+            let mut seen: Vec<_> = self
+                .entries
+                .iter()
+                .map(|(id, entry)| (entry.last_seen, id.clone()))
+                .collect();
+            seen.sort_unstable();
+            for (_, id) in seen.into_iter().take(self.entries.len() - TEXTURE_LIMIT) {
+                self.entries.remove(&id);
+            }
+        }
+    }
+
+    pub fn grid(&mut self, ui: &mut egui::Ui, items: &[Item]) -> Option<Item> {
+        let mut clicked = None;
+        let width = ui.available_width();
+        let spacing = ui.spacing().item_spacing.x;
+        let columns = ((width + spacing) / 156.0).floor().max(1.0) as usize;
+        let card_width = ((width - (columns - 1) as f32 * spacing) / columns as f32).min(215.0);
+        let card_height = card_width * 1.38 + 52.0;
+        for row in items.chunks(columns) {
+            ui.horizontal(|ui| {
+                for item in row {
+                    let (rect, response) = ui.allocate_exact_size(
+                        Vec2::new(card_width, card_height),
+                        egui::Sense::click(),
+                    );
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    if self.card(ui, rect, response, item) {
+                        clicked = Some(item.clone());
+                    }
+                }
+            });
+        }
+        clicked
+    }
+
+    fn card(&mut self, ui: &egui::Ui, rect: Rect, response: egui::Response, item: &Item) -> bool {
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), item.title())
+        });
+        let poster = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - 52.0));
+        let painter = ui.painter();
+        painter.rect_filled(poster, 6, Color32::from_rgb(35, 44, 63));
+        if let Some(texture) = self.texture(item) {
+            let size = texture.size_vec2();
+            let scale = (poster.width() / size.x).min(poster.height() / size.y);
+            let artwork = Rect::from_center_size(poster.center(), size * scale);
+            painter.image(
+                texture.id(),
+                artwork,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            let initials: String = item
+                .title()
+                .split_whitespace()
+                .take(2)
+                .filter_map(|word| word.chars().next())
+                .collect();
+            painter.text(
+                poster.center(),
+                egui::Align2::CENTER_CENTER,
+                initials,
+                egui::FontId::proportional(37.0),
+                Color32::from_rgb(136, 156, 189),
+            );
+        }
+        if item.resume_ms() > 0
+            && let Some(duration) = item.duration_ms().filter(|duration| *duration > 0)
+        {
+            let progress = (item.resume_ms() as f32 / duration as f32).clamp(0.0, 1.0);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(poster.left(), poster.bottom() - 4.0),
+                    Pos2::new(poster.left() + progress * poster.width(), poster.bottom()),
+                ),
+                0,
+                Color32::from_rgb(89, 173, 243),
+            );
+        }
+        if response.hovered() || response.has_focus() {
+            painter.rect_stroke(
+                poster,
+                6,
+                Stroke::new(2.0_f32, Color32::from_rgb(100, 176, 240)),
+                StrokeKind::Inside,
+            );
+        }
+        let subtitle = item.subtitle();
+        for (text, size, offset, color) in [
+            (item.title(), 16.0, 7.0, ui.visuals().text_color()),
+            (
+                subtitle.as_str(),
+                13.0,
+                28.0,
+                Color32::from_rgb(174, 187, 211),
+            ),
+        ] {
+            if text.is_empty() {
+                continue;
+            }
+            let mut layout = egui::text::LayoutJob::simple_singleline(
+                text.to_owned(),
+                egui::FontId::proportional(size),
+                color,
+            );
+            layout.wrap.max_width = rect.width();
+            layout.wrap.max_rows = 1;
+            layout.wrap.break_anywhere = true;
+            painter.galley(
+                Pos2::new(rect.left(), poster.bottom() + offset),
+                painter.layout_job(layout),
+                color,
+            );
+        }
+        let clicked = response.clicked();
+        response.on_hover_text(item.title());
+        clicked
+    }
+
+    fn texture(&mut self, item: &Item) -> Option<&TextureHandle> {
+        if !self.entries.contains_key(&item.id) {
+            let tag = item.image_tags.as_ref()?.get("Primary")?;
+            self.request.try_send((item.id.clone(), tag.clone())).ok()?;
+            self.entries.insert(
+                item.id.clone(),
+                Entry {
+                    texture: None,
+                    last_seen: self.frame,
+                },
+            );
+        }
+        let entry = self.entries.get_mut(&item.id)?;
+        entry.last_seen = self.frame;
+        entry.texture.as_ref()
+    }
+}

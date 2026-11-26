@@ -1,0 +1,270 @@
+use crate::{
+    jellyfin::{Client, Item, PlayMethod, PlaybackPosition, ReportKind, Stream},
+    job::Job,
+    platform::{Host, Player, PlayerStatus},
+};
+use anyhow::Result;
+use eframe::egui;
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+pub enum Playback {
+    Idle,
+    Opening(Opening),
+    Active(Active),
+    Saving {
+        done: Job<()>,
+        retry: Option<(Item, i64)>,
+        error: Option<String>,
+    },
+}
+
+pub struct Opening {
+    item: Item,
+    start_ms: i64,
+    force_transcode: bool,
+    stream: Job<Stream>,
+}
+
+pub struct Active {
+    item: Item,
+    player: Player,
+    reporter: Reporter,
+    position: PlaybackPosition,
+    last_progress: Instant,
+    started: bool,
+    can_retry: bool,
+}
+
+pub enum Update {
+    None,
+    Ended(Option<String>),
+}
+
+impl Playback {
+    pub fn start(&mut self, ctx: &egui::Context, client: &Client, item: Item, start_ms: i64) {
+        *self = Self::open(ctx, client, item, start_ms, false);
+    }
+
+    fn open(
+        ctx: &egui::Context,
+        client: &Client,
+        item: Item,
+        start_ms: i64,
+        force_transcode: bool,
+    ) -> Self {
+        let client = client.clone();
+        let target = item.clone();
+        let stream = Job::start(ctx, move || {
+            client.stream(&target, start_ms, force_transcode)
+        });
+        Self::Opening(Opening {
+            item,
+            start_ms,
+            force_transcode,
+            stream,
+        })
+    }
+
+    pub fn busy(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    pub fn stop(&mut self) {
+        match self {
+            Self::Opening(_) => *self = Self::Idle,
+            Self::Active(active) => {
+                active.can_retry = false;
+                active.player.stop();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn label(&self) -> Option<(&str, bool)> {
+        match self {
+            Self::Opening(opening) => Some((opening.item.title(), false)),
+            Self::Active(active) => Some((active.item.title(), active.started)),
+            _ => None,
+        }
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, client: &Client, host: &Host) -> Update {
+        match self {
+            Self::Idle => {}
+            Self::Opening(opening) => {
+                let Some(result) = opening.stream.take() else {
+                    return Update::None;
+                };
+                match result.and_then(|stream| {
+                    let player =
+                        Player::open(host, &stream, opening.item.title(), opening.start_ms)?;
+                    let can_retry =
+                        !opening.force_transcode && stream.method != PlayMethod::Transcode;
+                    Ok((player, stream, can_retry))
+                }) {
+                    Ok((player, stream, can_retry)) => {
+                        let item = opening.item.clone();
+                        let reporter = Reporter::new(ctx, client.clone(), item.clone(), stream);
+                        *self = Self::Active(Active {
+                            item,
+                            player,
+                            reporter,
+                            can_retry,
+                            position: PlaybackPosition {
+                                millis: opening.start_ms,
+                                paused: false,
+                            },
+                            last_progress: Instant::now(),
+                            started: false,
+                        });
+                    }
+                    Err(error) => {
+                        *self = Self::Idle;
+                        return Update::Ended(Some(format!("{error:#}")));
+                    }
+                }
+            }
+            Self::Active(active) => {
+                ctx.request_repaint_after(Duration::from_millis(200));
+                match active.player.status() {
+                    PlayerStatus::Loading => {}
+                    PlayerStatus::Playing(position) => {
+                        if !active.started {
+                            active.started = true;
+                            active.reporter.progress(ReportKind::Started, position);
+                            active.last_progress = Instant::now();
+                        } else if active.position.paused != position.paused
+                            || (active.position.millis - position.millis).abs() > 2_000
+                            || active.last_progress.elapsed() >= Duration::from_secs(8)
+                        {
+                            active.reporter.progress(ReportKind::Progress, position);
+                            active.last_progress = Instant::now();
+                        }
+                        active.position = position;
+                    }
+                    PlayerStatus::Finished {
+                        mut position,
+                        completed,
+                        error,
+                    } => {
+                        if completed {
+                            position.millis = active
+                                .item
+                                .duration_ms()
+                                .unwrap_or(position.millis)
+                                .max(position.millis);
+                        }
+                        let retry = (error.is_some() && active.can_retry)
+                            .then(|| (active.item.clone(), position.millis));
+                        if !active.started && !completed {
+                            if let Some((item, start_ms)) = retry {
+                                *self = Self::open(ctx, client, item, start_ms, true);
+                            } else {
+                                *self = Self::Idle;
+                                return Update::Ended(error);
+                            }
+                        } else {
+                            if !active.started {
+                                active.reporter.progress(ReportKind::Started, position);
+                            }
+                            let done = active.reporter.finish(position);
+                            *self = Self::Saving { done, retry, error };
+                        }
+                    }
+                }
+            }
+            Self::Saving { done, retry, error } => {
+                if let Some(result) = done.take() {
+                    if let Some((item, start_ms)) = retry.take() {
+                        *self = Self::open(ctx, client, item, start_ms, true);
+                    } else {
+                        let error = error.take().or_else(|| {
+                            result
+                                .err()
+                                .map(|_| "Could not save your playback position".into())
+                        });
+                        *self = Self::Idle;
+                        return Update::Ended(error);
+                    }
+                }
+            }
+        }
+        if matches!(self, Self::Active(_)) {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        Update::None
+    }
+
+    pub fn close(&mut self) {
+        let done = match self {
+            Self::Active(active) if active.started => {
+                let position = match active.player.status() {
+                    PlayerStatus::Playing(position) | PlayerStatus::Finished { position, .. } => {
+                        position
+                    }
+                    PlayerStatus::Loading => active.position,
+                };
+                active.player.stop();
+                Some(active.reporter.finish(position))
+            }
+            Self::Saving { .. } => {
+                let Self::Saving { done, .. } = std::mem::replace(self, Self::Idle) else {
+                    unreachable!()
+                };
+                Some(done)
+            }
+            _ => None,
+        };
+        *self = Self::Idle;
+        if let Some(done) = done {
+            let _ = done.0.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+struct Reporter(mpsc::Sender<Report>);
+
+struct Report {
+    kind: ReportKind,
+    position: PlaybackPosition,
+    completion: Option<mpsc::Sender<Result<()>>>,
+}
+
+impl Reporter {
+    fn new(ctx: &egui::Context, client: Client, item: Item, stream: Stream) -> Self {
+        let (send, recv) = mpsc::channel::<Report>();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            while let Ok(report) = recv.recv() {
+                let result = client.report(&item, &stream, report.kind, report.position);
+                if let Some(done) = report.completion {
+                    let _ = done.send(result);
+                    ctx.request_repaint();
+                    break;
+                }
+            }
+        });
+        Self(send)
+    }
+
+    fn progress(&self, kind: ReportKind, position: PlaybackPosition) {
+        let _ = self.0.send(Report {
+            kind,
+            position,
+            completion: None,
+        });
+    }
+
+    fn finish(&self, position: PlaybackPosition) -> Job<()> {
+        let (send, recv) = mpsc::channel();
+        let _ = self.0.send(Report {
+            kind: ReportKind::Stopped,
+            position,
+            completion: Some(send),
+        });
+        Job(recv)
+    }
+}
