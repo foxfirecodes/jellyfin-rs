@@ -13,6 +13,7 @@ use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    io::Write,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -31,12 +32,19 @@ pub struct App {
     host: Host,
     settings_path: Option<PathBuf>,
     settings: Settings,
+    #[cfg(not(target_os = "android"))]
     password: String,
-    sign_in: Option<Job<Client>>,
+    sign_in: Option<Job<SignIn>>,
     session: Option<Session>,
     message: Option<String>,
     #[cfg(feature = "flow-qa")]
     probe: Option<flow_qa::Probe>,
+}
+
+enum SignIn {
+    Connected(Client, String),
+    #[cfg(target_os = "android")]
+    Expired,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -44,6 +52,9 @@ struct Settings {
     device_id: Uuid,
     server: String,
     username: String,
+    #[cfg(target_os = "android")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access_token: Option<String>,
     #[serde(default)]
     next_up: HashMap<String, NextUpOptions>,
 }
@@ -56,6 +67,8 @@ impl Settings {
                 device_id: Uuid::new_v4(),
                 server: String::new(),
                 username: String::new(),
+                #[cfg(target_os = "android")]
+                access_token: None,
                 next_up: HashMap::new(),
             })
     }
@@ -64,9 +77,19 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let bytes = serde_json::to_vec(self)?;
         let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        std::fs::write(&temp, serde_json::to_vec(self)?)?;
-        if let Err(error) = std::fs::rename(&temp, path) {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        let written = file.write_all(&bytes);
+        drop(file);
+        if let Err(error) = written.and_then(|()| std::fs::rename(&temp, path)) {
             let _ = std::fs::remove_file(temp);
             return Err(error.into());
         }
@@ -186,12 +209,17 @@ impl App {
                 .text_styles
                 .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
         });
+        let settings = Settings::load(settings_path.as_deref());
         Self {
             host,
-            settings: Settings::load(settings_path.as_deref()),
             settings_path,
+            #[cfg(not(target_os = "android"))]
             password: String::new(),
+            #[cfg(not(target_os = "android"))]
             sign_in: None,
+            #[cfg(target_os = "android")]
+            sign_in: Self::restore(&cc.egui_ctx, &settings),
+            settings,
             session: None,
             message: None,
             #[cfg(feature = "flow-qa")]
@@ -199,31 +227,60 @@ impl App {
         }
     }
 
-    fn connect(&mut self, ctx: &egui::Context) {
-        let server = self.settings.server.trim().to_owned();
-        let username = self.settings.username.trim().to_owned();
+    fn connect(&mut self, ctx: &egui::Context, server: String, username: String, password: String) {
+        let server = server.trim().to_owned();
+        let username = username.trim().to_owned();
         if server.is_empty() || username.is_empty() {
             self.message = Some("Enter your server address and username".into());
             return;
         }
-        let password = std::mem::take(&mut self.password);
         let id = self.settings.device_id;
         self.message = None;
         self.sign_in = Some(Job::start(ctx, move || {
-            Client::sign_in(&server, &username, &password, id)
+            let client = Client::sign_in(&server, &username, &password, id)?;
+            Ok(SignIn::Connected(client, username))
         }));
+    }
+
+    #[cfg(target_os = "android")]
+    fn restore(ctx: &egui::Context, settings: &Settings) -> Option<Job<SignIn>> {
+        let token = settings.access_token.clone()?;
+        let server = settings.server.clone();
+        let username = settings.username.clone();
+        let id = settings.device_id;
+        Some(Job::start(ctx, move || {
+            Ok(match Client::restore(&server, token, id)? {
+                Some(client) => SignIn::Connected(client, username),
+                None => SignIn::Expired,
+            })
+        }))
+    }
+
+    fn save_settings(&self) -> Result<()> {
+        match &self.settings_path {
+            Some(path) => self.settings.save(path),
+            #[cfg(target_os = "android")]
+            None => anyhow::bail!("Android did not provide app storage"),
+            #[cfg(not(target_os = "android"))]
+            None => Ok(()),
+        }
     }
 
     fn poll_sign_in(&mut self, ctx: &egui::Context) {
         if let Some(result) = self.sign_in.as_ref().and_then(Job::take) {
             self.sign_in = None;
             match result {
-                Ok(client) => {
+                Ok(SignIn::Connected(client, username)) => {
                     self.settings.server = client.server().as_str().to_owned();
-                    self.settings.username = self.settings.username.trim().to_owned();
-                    if let Some(path) = &self.settings_path {
-                        let _ = self.settings.save(path);
+                    self.settings.username = username;
+                    #[cfg(target_os = "android")]
+                    {
+                        self.settings.access_token = Some(client.access_token().to_owned());
                     }
+                    self.message = self
+                        .save_settings()
+                        .err()
+                        .map(|error| format!("Could not save your Jellyfin settings: {error}"));
                     let next_up = self
                         .settings
                         .next_up
@@ -231,6 +288,12 @@ impl App {
                         .copied()
                         .unwrap_or_default();
                     self.session = Some(Session::new(ctx, client, next_up));
+                }
+                #[cfg(target_os = "android")]
+                Ok(SignIn::Expired) => {
+                    self.settings.access_token = None;
+                    let _ = self.save_settings();
+                    self.message = Some("Your Jellyfin session expired. Sign in again.".into());
                 }
                 Err(error) => self.message = Some(format!("{error:#}")),
             }
@@ -281,14 +344,27 @@ impl App {
                                 && ui.input(|input| input.key_pressed(egui::Key::Enter));
                             ui.add_space(12.0);
                             if primary_button(ui, "Connect").clicked() || enter {
-                                self.connect(ctx);
+                                let password = std::mem::take(&mut self.password);
+                                self.connect(
+                                    ctx,
+                                    self.settings.server.clone(),
+                                    self.settings.username.clone(),
+                                    password,
+                                );
                             }
                         }
                         #[cfg(target_os = "android")]
-                        if primary_button(ui, "Connect").clicked() {
-                            if let Err(error) = self
-                                .host
-                                .show_login(&self.settings.server, &self.settings.username)
+                        {
+                            if self.settings.access_token.is_some()
+                                && flow_qa::button(ui, "Retry saved session").clicked()
+                            {
+                                self.message = None;
+                                self.sign_in = Self::restore(ctx, &self.settings);
+                            }
+                            if primary_button(ui, "Connect").clicked()
+                                && let Err(error) = self
+                                    .host
+                                    .show_login(&self.settings.server, &self.settings.username)
                             {
                                 self.message = Some(error.to_string());
                             }
@@ -339,10 +415,11 @@ impl App {
             }
         } else {
             if let Ok(Some([server, name, password])) = self.host.take_credentials() {
-                self.settings.server = server;
-                self.settings.username = name;
-                self.password = password;
-                self.connect(ctx);
+                if self.settings.access_token.is_none() {
+                    self.settings.server.clone_from(&server);
+                    self.settings.username.clone_from(&name);
+                }
+                self.connect(ctx, server, name, password);
             }
             if self.host.take_back().unwrap_or(false) {
                 self.host.finish();
@@ -393,6 +470,17 @@ impl eframe::App for App {
             }
             if sign_out {
                 let client = session.client.clone();
+                #[cfg(target_os = "android")]
+                {
+                    let token = self.settings.access_token.take();
+                    if let Some(path) = &self.settings_path
+                        && let Err(error) = self.settings.save(path)
+                    {
+                        self.settings.access_token = token;
+                        self.message = Some(format!("Could not clear the saved session: {error}"));
+                        return;
+                    }
+                }
                 std::thread::spawn(move || client.sign_out());
                 self.session = None;
                 self.message = None;

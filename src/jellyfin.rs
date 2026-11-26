@@ -428,7 +428,7 @@ pub enum ReportKind {
 }
 
 impl Client {
-    pub fn sign_in(server: &str, username: &str, password: &str, device_id: Uuid) -> Result<Self> {
+    fn new(server: &str, device_id: Uuid) -> Result<Self> {
         let base = server_url(server)?;
         let device = std::env::consts::OS;
         let version = env!("CARGO_PKG_VERSION");
@@ -441,29 +441,56 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("Could not initialize networking")?;
-        let mut client = Self {
+        Ok(Self {
             http,
             base,
             authorization,
             device_id,
             token: String::new(),
             user_id: String::new(),
-        };
+        })
+    }
+
+    pub fn sign_in(server: &str, username: &str, password: &str, device_id: Uuid) -> Result<Self> {
+        let mut client = Self::new(server, device_id)?;
         let response = client.post(
             &["Users", "AuthenticateByName"],
             &json!({"Username": username, "Pw": password}),
         );
         let auth: Authentication = read(response).context("Sign-in failed")?;
-        ensure!(
-            !auth.access_token.is_empty() && !auth.access_token.contains(['"', '\\']),
-            "The server returned an invalid access token"
-        );
-        client
-            .authorization
-            .push_str(&format!(r#", Token="{}""#, auth.access_token));
-        client.token = auth.access_token;
+        client.set_token(auth.access_token)?;
         client.user_id = auth.user.id;
         Ok(client)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn restore(server: &str, token: String, device_id: Uuid) -> Result<Option<Self>> {
+        let mut client = Self::new(server, device_id)?;
+        client.set_token(token)?;
+        match read::<User>(client.get(&["Users", "Me"])) {
+            Ok(user) => {
+                client.user_id = user.id;
+                Ok(Some(client))
+            }
+            Err(error) if error.is::<Unauthorized>() => Ok(None),
+            Err(error) => Err(error).context("Could not restore your Jellyfin session"),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn access_token(&self) -> &str {
+        &self.token
+    }
+
+    fn set_token(&mut self, token: String) -> Result<()> {
+        ensure!(
+            !token.is_empty() && !token.contains(['"', '\\']),
+            "The server returned an invalid access token"
+        );
+        self.authorization
+            .push_str(&format!(r#", Token="{token}""#));
+        self.token = token;
+        Ok(())
     }
 
     pub fn server(&self) -> &Url {
@@ -732,6 +759,17 @@ fn stream_url(base: &Url, path: &str) -> Result<Url> {
     Ok(url)
 }
 
+#[derive(Debug)]
+struct Unauthorized;
+
+impl std::fmt::Display for Unauthorized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Jellyfin rejected the credentials or the session has expired")
+    }
+}
+
+impl std::error::Error for Unauthorized {}
+
 fn send(request: http::RequestBuilder) -> Result<http::Response> {
     let response = request
         .send()
@@ -739,9 +777,7 @@ fn send(request: http::RequestBuilder) -> Result<http::Response> {
         .context("Jellyfin request failed")?;
     let status = response.status();
     match status {
-        StatusCode::UNAUTHORIZED => {
-            bail!("Jellyfin rejected the credentials or the session has expired")
-        }
+        StatusCode::UNAUTHORIZED => Err(Unauthorized.into()),
         StatusCode::FORBIDDEN => bail!("This Jellyfin account does not have permission"),
         status if status.is_redirection() => bail!(
             "The server redirected the request. Use its final address, including HTTPS and any base path"
