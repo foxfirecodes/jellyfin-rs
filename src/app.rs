@@ -19,7 +19,6 @@ use uuid::Uuid;
 
 mod action_menu;
 mod artwork;
-mod cache;
 mod episodes;
 #[cfg(not(target_os = "android"))]
 mod feedback;
@@ -633,7 +632,13 @@ impl eframe::App for App {
         let safe = self.host.safe_area(ctx);
         self.poll_sign_in(ctx);
         if let Some(session) = &mut self.session {
-            if let Update::Ended(ended) = session.playback.poll(ctx, &session.client, &self.host) {
+            if let Update::Ended(ended) = session.playback.poll(
+                ctx,
+                &session.client,
+                &self.host,
+                #[cfg(target_os = "android")]
+                session.home.artwork_cache(),
+            ) {
                 self.message.clone_from(&ended.error);
                 session.home.invalidate(None);
                 if matches!(session.destination(), Destination::Details(item) if item.id == ended.item_id)
@@ -1431,47 +1436,7 @@ impl Session {
             self.home.invalidate(Some(Change::Favorite(false)));
             self.home.reload(ctx, &self.client);
         }
-        #[cfg(not(target_os = "android"))]
         let bottom = safe.bottom;
-        #[cfg(target_os = "android")]
-        let mut bottom = safe.bottom;
-        #[cfg(target_os = "android")]
-        if let Some((title, started)) = self.playback.label() {
-            bottom = 0;
-            let stop = egui::TopBottomPanel::bottom("playback")
-                .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(
-                    egui::Margin {
-                        bottom: safe.bottom,
-                        ..side
-                    } + 8,
-                ))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        let stop = flow_qa::button(ui, "Stop").clicked();
-                        if self.queue.titles().len() > 0 {
-                            ui.menu_button("Play queue", |ui| {
-                                for title in self.queue.titles() {
-                                    ui.label(title);
-                                }
-                            });
-                        }
-                        if !started {
-                            ui.spinner();
-                        }
-                        ui.label(if started {
-                            format!("Playing {title}")
-                        } else {
-                            format!("Opening {title}…")
-                        });
-                        stop
-                    })
-                    .inner
-                })
-                .inner;
-            if stop {
-                self.stop_playback();
-            }
-        }
 
         let mut action = None;
         let mut clicked = None;

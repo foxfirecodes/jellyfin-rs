@@ -1,4 +1,5 @@
 use super::{PlaybackIntent, PlayerStatus};
+use crate::cache::Cache;
 use crate::jellyfin::{Client, Item, ItemKind, PlaybackPosition, Stream};
 use anyhow::{Context, Result};
 use jni::{
@@ -7,6 +8,7 @@ use jni::{
     refs::Global,
     strings::JNIString,
 };
+use std::sync::Arc;
 use winit::platform::android::activity::AndroidApp;
 
 #[derive(Clone)]
@@ -459,10 +461,10 @@ impl Player {
         });
     }
 
-    pub fn open(
+    pub fn show(
         host: &Host,
-        stream: &Stream,
         client: &Client,
+        cache: Option<&Arc<Cache>>,
         item: &Item,
         start_ms: i64,
         sync: bool,
@@ -470,32 +472,47 @@ impl Player {
         use std::sync::atomic::{AtomicI64, Ordering};
         static NEXT_KEY: AtomicI64 = AtomicI64::new(1);
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        let audio_only = item.kind.audio();
         host.with(|env, activity| {
-            let url = env.new_string(stream.url.as_str())?;
             let title = env.new_string(item.playback_title())?;
             let card_title = env.new_string(item.title())?;
             let subtitle = env.new_string(media_subtitle(item))?;
             env.call_method(
                 activity,
                 jni_str!("openPlayer"),
-                jni_sig!((JString, JString, JString, JString, i64, bool, i64, bool) -> ()),
+                jni_sig!((JString, JString, JString, i64, bool, i64, bool) -> ()),
                 &[
-                    JValue::Object(&url),
                     JValue::Object(&title),
                     JValue::Object(&card_title),
                     JValue::Object(&subtitle),
                     JValue::Long(start_ms),
-                    JValue::Bool(stream.audio_only),
+                    JValue::Bool(audio_only),
                     JValue::Long(key),
                     JValue::Bool(sync),
                 ],
             )?;
             Ok(())
         })?;
-        if let Some(image) = item.image(!stream.audio_only, false) {
+        if let Some(image) = item.image(!audio_only, false) {
             let (host, client) = (host.clone(), client.clone());
+            let cache = cache.cloned();
+            let inherited = item.image(!audio_only, true);
+            let poster = item.image(false, false);
             std::thread::spawn(move || {
-                if let Ok(bytes) = client.artwork_at(&image, "384", "384") {
+                let cached = cache.as_ref().and_then(|cache| {
+                    [Some(&image), inherited.as_ref(), poster.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|image| cache.load_artwork(image))
+                });
+                let bytes = cached.or_else(|| {
+                    let bytes = client.artwork(&image).ok()?;
+                    if let Some(cache) = &cache {
+                        cache.save_artwork(&image, &bytes);
+                    }
+                    Some(bytes)
+                });
+                if let Some(bytes) = bytes {
                     let _ = host.with(|env, activity| {
                         let art = env.byte_array_from_slice(&bytes)?;
                         env.call_method(
@@ -512,6 +529,19 @@ impl Player {
         Ok(Self(host.clone(), key))
     }
 
+    pub fn load(&self, stream: &Stream) -> Result<()> {
+        self.0.with(|env, activity| {
+            let url = env.new_string(stream.url.as_str())?;
+            env.call_method(
+                activity,
+                jni_str!("loadPlayer"),
+                jni_sig!((JString, i64) -> ()),
+                &[JValue::Object(&url), JValue::Long(self.1)],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn checkpoint_key(&self) -> i64 {
         self.1
     }
@@ -522,8 +552,8 @@ impl Player {
                 .call_method(
                     activity,
                     jni_str!("playbackStatus"),
-                    jni_sig!(() -> [i64]),
-                    &[],
+                    jni_sig!((i64) -> [i64]),
+                    &[JValue::Long(self.1)],
                 )?
                 .l()?;
             let value = env.cast_local::<JLongArray>(value)?;
@@ -578,7 +608,12 @@ impl Player {
 
     pub fn stop(&self) {
         let _ = self.0.with(|env, activity| {
-            env.call_method(activity, jni_str!("closePlayer"), jni_sig!(() -> ()), &[])?;
+            env.call_method(
+                activity,
+                jni_str!("closePlayer"),
+                jni_sig!((i64) -> ()),
+                &[JValue::Long(self.1)],
+            )?;
             Ok(())
         });
     }

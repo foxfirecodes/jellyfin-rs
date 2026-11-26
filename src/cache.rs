@@ -13,7 +13,7 @@ const HOME_LIMIT: usize = 8 * 1024 * 1024;
 const ARTWORK_LIMIT: u64 = 64 * 1024 * 1024;
 const ARTWORK_FILES: usize = 256;
 
-pub(super) struct Cache {
+pub(crate) struct Cache {
     root: PathBuf,
     image_writes: AtomicUsize,
 }

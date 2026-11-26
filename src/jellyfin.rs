@@ -445,6 +445,7 @@ pub enum PlayMethod {
 pub struct Stream {
     pub url: Url,
     pub source: PlaybackSource,
+    #[cfg(not(target_os = "android"))]
     pub audio_only: bool,
     #[cfg(target_os = "android")]
     pub clock: Option<(i64, std::time::Instant)>,
@@ -616,16 +617,12 @@ impl Client {
     }
 
     pub fn artwork(&self, image: &ImageRef) -> Result<Vec<u8>> {
-        self.artwork_at(image, "480", "540")
-    }
-
-    pub fn artwork_at(&self, image: &ImageRef, width: &str, height: &str) -> Result<Vec<u8>> {
         let response = send(
             self.get(&["Items", &image.item_id, "Images", image.kind])
                 .query(&[
                     ("tag", image.tag.as_str()),
-                    ("maxWidth", width),
-                    ("maxHeight", height),
+                    ("maxWidth", "480"),
+                    ("maxHeight", "540"),
                     ("format", "Jpg"),
                 ]),
         )?;
@@ -741,6 +738,7 @@ impl Client {
                 method,
                 live_stream_id: source.live_stream_id.clone(),
             },
+            #[cfg(not(target_os = "android"))]
             audio_only,
             #[cfg(target_os = "android")]
             clock,

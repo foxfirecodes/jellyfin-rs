@@ -206,9 +206,4 @@ impl Queue {
     pub fn has_next(&self) -> bool {
         !self.upcoming.is_empty()
     }
-
-    #[cfg(target_os = "android")]
-    pub fn titles(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.upcoming.iter().map(|entry| entry.item.title())
-    }
 }

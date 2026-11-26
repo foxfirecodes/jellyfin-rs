@@ -1,5 +1,6 @@
-use super::{Artwork, Play, action_menu, artwork, cache::Cache, error_label, primary_button};
+use super::{Artwork, Play, action_menu, artwork, error_label, primary_button};
 use crate::{
+    cache::Cache,
     jellyfin::{
         Client, Item, ItemKind, ItemPage, PAGE_SIZE,
         home::{
@@ -344,6 +345,11 @@ impl Source {
 }
 
 impl Home {
+    #[cfg(target_os = "android")]
+    pub(super) fn artwork_cache(&self) -> Option<&Arc<Cache>> {
+        self.cache.as_ref()
+    }
+
     pub(super) fn item_menu(
         &self,
         ui: &egui::Ui,

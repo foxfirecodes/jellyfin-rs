@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+use crate::cache::Cache;
 use crate::{
     jellyfin::{Client, Item, PlayMethod, PlaybackPosition, ReportKind, Stream},
     job::Job,
@@ -34,6 +36,23 @@ pub struct Opening {
     force_transcode: bool,
     sync: bool,
     stream: Job<Stream>,
+    #[cfg(target_os = "android")]
+    player: Option<Player>,
+}
+
+impl Opening {
+    fn end(&self, error: Option<String>) -> Update {
+        #[cfg(target_os = "android")]
+        if let Some(player) = &self.player {
+            player.stop();
+        }
+        Update::Ended(Ended {
+            item_id: self.item.id.clone(),
+            completed: false,
+            error,
+            sync: self.sync,
+        })
+    }
 }
 
 pub struct Active {
@@ -149,12 +168,15 @@ impl Playback {
         let stream = Job::start(ctx, move || {
             client.stream(&target, start_ms, force_transcode)
         });
+        ctx.request_repaint();
         Self::Opening(Opening {
             item,
             start_ms,
             force_transcode,
             sync,
             stream,
+            #[cfg(target_os = "android")]
+            player: None,
         })
     }
 
@@ -164,7 +186,13 @@ impl Playback {
 
     pub fn stop(&mut self) {
         match self {
-            Self::Opening(_) => *self = Self::Idle,
+            Self::Opening(_opening) => {
+                #[cfg(target_os = "android")]
+                if let Some(player) = &_opening.player {
+                    player.stop();
+                }
+                *self = Self::Idle;
+            }
             Self::Active(active) => {
                 active.can_retry = false;
                 active.player.stop();
@@ -174,7 +202,7 @@ impl Playback {
         }
     }
 
-    #[cfg(any(feature = "flow-qa", target_os = "android"))]
+    #[cfg(feature = "flow-qa")]
     pub fn label(&self) -> Option<(String, bool)> {
         let (item, started) = match self {
             Self::Opening(opening) => (&opening.item, false),
@@ -236,25 +264,54 @@ impl Playback {
         }
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context, client: &Client, host: &Host) -> Update {
+    pub fn poll(
+        &mut self,
+        ctx: &egui::Context,
+        client: &Client,
+        host: &Host,
+        #[cfg(target_os = "android")] cache: Option<&Arc<Cache>>,
+    ) -> Update {
         #[cfg(not(target_os = "android"))]
         let _ = host;
         match self {
             Self::Idle => {}
             Self::Opening(opening) => {
+                #[cfg(target_os = "android")]
+                {
+                    if opening.player.is_none() {
+                        match Player::show(
+                            host,
+                            client,
+                            cache,
+                            &opening.item,
+                            opening.start_ms,
+                            opening.sync,
+                        ) {
+                            Ok(player) => opening.player = Some(player),
+                            Err(error) => {
+                                let ended = opening.end(Some(format!("{error:#}")));
+                                *self = Self::Idle;
+                                return ended;
+                            }
+                        }
+                    }
+                    if let PlayerStatus::Finished { error, .. } =
+                        opening.player.as_ref().unwrap().status()
+                    {
+                        let ended = opening.end(error);
+                        *self = Self::Idle;
+                        return ended;
+                    }
+                }
                 let Some(result) = opening.stream.take() else {
                     return Update::None;
                 };
                 match result.and_then(|stream| {
                     #[cfg(target_os = "android")]
-                    let player = Player::open(
-                        host,
-                        &stream,
-                        client,
-                        &opening.item,
-                        opening.start_ms,
-                        opening.sync,
-                    )?;
+                    let player = {
+                        opening.player.as_ref().unwrap().load(&stream)?;
+                        opening.player.take().unwrap()
+                    };
                     #[cfg(not(target_os = "android"))]
                     let player = Player::open(ctx, &stream, opening.start_ms, opening.sync)?;
                     let can_retry =
@@ -289,14 +346,9 @@ impl Playback {
                         });
                     }
                     Err(error) => {
-                        let ended = Ended {
-                            item_id: opening.item.id.clone(),
-                            completed: false,
-                            error: Some(format!("{error:#}")),
-                            sync: opening.sync,
-                        };
+                        let ended = opening.end(Some(format!("{error:#}")));
                         *self = Self::Idle;
-                        return Update::Ended(ended);
+                        return ended;
                     }
                 }
             }
@@ -403,6 +455,13 @@ impl Playback {
 
     pub fn close(&mut self) {
         let done = match self {
+            #[cfg(target_os = "android")]
+            Self::Opening(opening) => {
+                if let Some(player) = &opening.player {
+                    player.stop();
+                }
+                None
+            }
             Self::Active(active) if active.started => {
                 let position = match active.player.status() {
                     PlayerStatus::Playing { position, .. }

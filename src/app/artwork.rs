@@ -1,4 +1,4 @@
-use super::cache::Cache;
+use crate::cache::Cache;
 use crate::jellyfin::{Client, ImageRef, Item};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind, TextureHandle, Vec2};
 use std::{
