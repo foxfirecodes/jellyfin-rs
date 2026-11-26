@@ -2,6 +2,8 @@
 
 Open **Updates & feedback** from the Android sign-in screen or account menu. Enter the control server's HTTP or HTTPS origin in **Control server**. This setting is independent of the Jellyfin server and stays on the phone across app updates.
 
+On desktop, open **Feedback** from the sign-in screen or account menu. Enter the same control server origin, then select **Report a problem** to file a report in the app or **View tickets** to open the private portal in your browser. The desktop app remembers the origin. You can set `JELLYFIN_CONTROL_URL` to prefill it on first use. To include a screenshot, file the desktop report from the portal.
+
 ## Run the control server
 
 ```sh

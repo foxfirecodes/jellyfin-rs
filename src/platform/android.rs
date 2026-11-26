@@ -5,6 +5,7 @@ use jni::{
     Env, EnvUnowned, JValue, JavaVM, NativeMethod, errors, jni_sig, jni_str,
     objects::{JClass, JIntArray, JLongArray, JObject, JObjectArray, JString},
     refs::Global,
+    strings::JNIString,
 };
 use winit::platform::android::activity::AndroidApp;
 
@@ -23,11 +24,23 @@ impl Host {
             unsafe {
                 env.register_native_methods(
                     &class,
-                    &[NativeMethod::from_raw_parts(
-                        jni_str!("checkpointPlayback"),
-                        jni_str!("(JJ)V"),
-                        checkpoint_playback as *mut std::ffi::c_void,
-                    )],
+                    &[
+                        NativeMethod::from_raw_parts(
+                            jni_str!("checkpointPlayback"),
+                            jni_str!("(JJ)V"),
+                            checkpoint_playback as *mut std::ffi::c_void,
+                        ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("controlOrigin"),
+                            jni_str!("(Ljava/lang/String;)Ljava/lang/String;"),
+                            control_origin as *mut std::ffi::c_void,
+                        ),
+                        NativeMethod::from_raw_parts(
+                            jni_str!("sendFeedback"),
+                            jni_str!("(Ljava/lang/String;Ljava/lang/String;)J"),
+                            send_feedback as *mut std::ffi::c_void,
+                        ),
+                    ],
                 )
             }
         })?;
@@ -361,6 +374,57 @@ impl Host {
 
 extern "system" fn checkpoint_playback(_: EnvUnowned<'_>, _: JClass<'_>, key: i64, position: i64) {
     crate::playback::checkpoint(key, position);
+}
+
+extern "system" fn control_origin<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    address: JString<'local>,
+) -> JString<'local> {
+    env.with_env(|env| -> errors::Result<_> {
+        let address = address.mutf8_chars(env)?.to_str().into_owned();
+        match crate::control::origin(&address) {
+            Ok(url) => env.new_string(url.origin().ascii_serialization()),
+            Err(error) => {
+                env.throw_new(
+                    jni_str!("java/lang/IllegalArgumentException"),
+                    JNIString::new(error.to_string()),
+                )?;
+                Ok(JString::null())
+            }
+        }
+    })
+    .resolve::<errors::ThrowRuntimeExAndDefault>()
+}
+
+extern "system" fn send_feedback<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    address: JString<'local>,
+    payload: JString<'local>,
+) -> i64 {
+    env.with_env(|env| -> errors::Result<_> {
+        let address = address.mutf8_chars(env)?.to_str().into_owned();
+        let payload = payload.mutf8_chars(env)?.to_str().into_owned();
+        let send = || -> Result<i64> {
+            let origin = crate::control::origin(&address)?;
+            let report = serde_json::from_str(&payload)?;
+            Ok(i64::try_from(crate::control::send_report(
+                &origin, report,
+            )?)?)
+        };
+        match send() {
+            Ok(id) => Ok(id),
+            Err(error) => {
+                env.throw_new(
+                    jni_str!("java/io/IOException"),
+                    JNIString::new(format!("{error:#}")),
+                )?;
+                Ok(0)
+            }
+        }
+    })
+    .resolve::<errors::ThrowRuntimeExAndDefault>()
 }
 
 pub struct Player(Host, i64);

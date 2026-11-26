@@ -73,6 +73,8 @@ public final class HostActivity extends NativeActivity {
     private int inFlightSeek = -1;
     private long playbackKey;
     private static native void checkpointPlayback(long key, long position);
+    static native String controlOrigin(String address);
+    static native long sendFeedback(String address, String report) throws java.io.IOException;
     private ScrollMotion scrollMotion;
 
     // The Rust UI thread owns the fling scroller.

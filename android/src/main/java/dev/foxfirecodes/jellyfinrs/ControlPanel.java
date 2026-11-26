@@ -163,7 +163,7 @@ final class ControlPanel {
             .setNeutralButton("Forget", (view, which) -> settings.edit().remove("origin").apply()).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             try {
-                settings.edit().putString("origin", ControlApi.parseOrigin(text(address))).apply();
+                settings.edit().putString("origin", HostActivity.controlOrigin(text(address))).apply();
                 dialog.dismiss();
                 after.run();
             } catch (IllegalArgumentException error) {
@@ -377,7 +377,7 @@ final class ControlPanel {
             cancel.setEnabled(false);
             dialog.setCancelable(false);
             status.setText("Sending…");
-            ControlApi api = new ControlApi(server());
+            String origin = server();
             background(() -> {
                 JSONObject report = new JSONObject();
                 android.content.pm.PackageInfo installed = ReleaseUpdate.installed(activity, 0);
@@ -390,9 +390,7 @@ final class ControlPanel {
                 report.put("device", Build.MODEL + " · Android " + Build.VERSION.RELEASE);
                 report.put("screen", screen);
                 if (evidence != null) report.put("screenshot", encode(evidence));
-                int id = api.json("/api/reports", report).getInt("id");
-                if (id < 1) throw new IOException("The server didn't return a ticket ID");
-                return id;
+                return HostActivity.sendFeedback(origin, report.toString());
             }, id -> {
                 dialog.dismiss();
                 new AlertDialog.Builder(activity).setTitle("Report #" + id + " sent")

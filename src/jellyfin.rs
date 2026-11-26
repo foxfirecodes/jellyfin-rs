@@ -507,7 +507,6 @@ impl Client {
         Ok(client)
     }
 
-    #[cfg(target_os = "android")]
     pub fn restore(server: &str, token: String, device_id: Uuid) -> Result<Option<Self>> {
         let mut client = Self::new(server, device_id)?;
         client.set_token(token)?;
@@ -521,7 +520,6 @@ impl Client {
         }
     }
 
-    #[cfg(target_os = "android")]
     pub fn access_token(&self) -> &str {
         &self.token
     }

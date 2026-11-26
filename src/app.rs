@@ -20,6 +20,8 @@ use uuid::Uuid;
 mod action_menu;
 mod artwork;
 mod episodes;
+#[cfg(not(target_os = "android"))]
+mod feedback;
 mod flow_qa;
 mod home;
 mod play_queue;
@@ -36,18 +38,32 @@ pub struct App {
     settings_path: Option<PathBuf>,
     settings: Settings,
     #[cfg(not(target_os = "android"))]
-    password: String,
-    sign_in: Option<Job<SignIn>>,
+    login: LoginFields,
+    #[cfg(not(target_os = "android"))]
+    feedback: Option<feedback::Dialog>,
+    sign_in: Option<Job<Option<SignIn>>>,
     session: Option<Session>,
     message: Option<String>,
     #[cfg(feature = "flow-qa")]
     probe: Option<flow_qa::Probe>,
 }
 
-enum SignIn {
-    Connected(Client, String),
-    #[cfg(target_os = "android")]
-    Expired,
+struct SignIn {
+    client: Client,
+    username: String,
+}
+
+enum SessionAction {
+    SignOut,
+    #[cfg(not(target_os = "android"))]
+    Feedback,
+}
+
+#[cfg(not(target_os = "android"))]
+struct LoginFields {
+    server: String,
+    username: String,
+    password: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -55,9 +71,11 @@ struct Settings {
     device_id: Uuid,
     server: String,
     username: String,
-    #[cfg(target_os = "android")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     access_token: Option<String>,
+    #[cfg(not(target_os = "android"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_server: Option<String>,
     #[serde(default)]
     next_up: HashMap<String, NextUpOptions>,
 }
@@ -70,8 +88,9 @@ impl Settings {
                 device_id: Uuid::new_v4(),
                 server: String::new(),
                 username: String::new(),
-                #[cfg(target_os = "android")]
                 access_token: None,
+                #[cfg(not(target_os = "android"))]
+                control_server: None,
                 next_up: HashMap::new(),
             })
     }
@@ -227,23 +246,26 @@ impl App {
                 .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
         });
         let settings = Settings::load(settings_path.as_deref());
-        #[cfg(target_os = "android")]
-        let sign_in = Self::restore(&cc.egui_ctx, &settings, host.journal().cloned());
-        Self {
+        let mut app = Self {
             host,
             settings_path,
             #[cfg(not(target_os = "android"))]
-            password: String::new(),
+            login: LoginFields {
+                server: settings.server.clone(),
+                username: settings.username.clone(),
+                password: String::new(),
+            },
             #[cfg(not(target_os = "android"))]
+            feedback: None,
             sign_in: None,
-            #[cfg(target_os = "android")]
-            sign_in,
             settings,
             session: None,
             message: None,
             #[cfg(feature = "flow-qa")]
             probe: flow_qa::Probe::from_env(),
-        }
+        };
+        app.restore(&cc.egui_ctx);
+        app
     }
 
     fn connect(&mut self, ctx: &egui::Context, server: String, username: String, password: String) {
@@ -263,29 +285,30 @@ impl App {
             if let Some(journal) = journal {
                 journal.recover(&client);
             }
-            Ok(SignIn::Connected(client, username))
+            Ok(Some(SignIn { client, username }))
         }));
     }
 
-    #[cfg(target_os = "android")]
-    fn restore(
-        ctx: &egui::Context,
-        settings: &Settings,
-        journal: Option<crate::playback::Journal>,
-    ) -> Option<Job<SignIn>> {
-        let token = settings.access_token.clone()?;
-        let server = settings.server.clone();
-        let username = settings.username.clone();
-        let id = settings.device_id;
-        Some(Job::start(ctx, move || {
+    fn restore(&mut self, ctx: &egui::Context) {
+        let Some(token) = self.settings.access_token.clone() else {
+            return;
+        };
+        let server = self.settings.server.clone();
+        let username = self.settings.username.clone();
+        let id = self.settings.device_id;
+        #[cfg(target_os = "android")]
+        let journal = self.host.journal().cloned();
+        self.message = None;
+        self.sign_in = Some(Job::start(ctx, move || {
             let Some(client) = Client::restore(&server, token, id)? else {
-                return Ok(SignIn::Expired);
+                return Ok(None);
             };
+            #[cfg(target_os = "android")]
             if let Some(journal) = journal {
                 journal.recover(&client);
             }
-            Ok(SignIn::Connected(client, username))
-        }))
+            Ok(Some(SignIn { client, username }))
+        }));
     }
 
     fn save_settings(&self) -> Result<()> {
@@ -294,7 +317,7 @@ impl App {
             #[cfg(target_os = "android")]
             None => anyhow::bail!("Android did not provide app storage"),
             #[cfg(not(target_os = "android"))]
-            None => Ok(()),
+            None => anyhow::bail!("Could not locate the desktop settings directory"),
         }
     }
 
@@ -302,12 +325,15 @@ impl App {
         if let Some(result) = self.sign_in.as_ref().and_then(Job::take) {
             self.sign_in = None;
             match result {
-                Ok(SignIn::Connected(client, username)) => {
+                Ok(Some(SignIn { client, username })) => {
                     self.settings.server = client.server().as_str().to_owned();
                     self.settings.username = username;
-                    #[cfg(target_os = "android")]
+                    self.settings.access_token = Some(client.access_token().to_owned());
+                    #[cfg(not(target_os = "android"))]
                     {
-                        self.settings.access_token = Some(client.access_token().to_owned());
+                        self.login.server.clone_from(&self.settings.server);
+                        self.login.username.clone_from(&self.settings.username);
+                        self.login.password.clear();
                     }
                     self.message = self
                         .save_settings()
@@ -321,13 +347,60 @@ impl App {
                         .unwrap_or_default();
                     self.session = Some(Session::new(ctx, client, next_up));
                 }
-                #[cfg(target_os = "android")]
-                Ok(SignIn::Expired) => {
+                Ok(None) => {
                     self.settings.access_token = None;
                     let _ = self.save_settings();
                     self.message = Some("Your Jellyfin session expired. Sign in again.".into());
                 }
                 Err(error) => self.message = Some(format!("{error:#}")),
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn open_feedback(&mut self) {
+        let address = self
+            .settings
+            .control_server
+            .clone()
+            .or_else(|| std::env::var("JELLYFIN_CONTROL_URL").ok())
+            .unwrap_or_else(|| "http://127.0.0.1:8787".into());
+        let screen = match self.session.as_ref().map(Session::destination) {
+            None => "login",
+            Some(Destination::Home) => "home",
+            Some(Destination::Details(_)) => "details",
+            Some(Destination::Search(_)) => "search",
+            Some(_) => "browse",
+        };
+        self.feedback = Some(feedback::Dialog::new(address, screen));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn draw_feedback(&mut self, ctx: &egui::Context) {
+        let action = self.feedback.as_mut().and_then(|dialog| dialog.draw(ctx));
+        let origin = match action {
+            Some(feedback::Action::Remember(url)) => url,
+            Some(feedback::Action::Open(url)) => {
+                ctx.open_url(egui::OpenUrl::new_tab(url.as_str()));
+                self.feedback = None;
+                url
+            }
+            Some(feedback::Action::Close) => {
+                self.feedback = None;
+                return;
+            }
+            None => return,
+        };
+        let origin = origin.origin().ascii_serialization();
+        if self.settings.control_server.as_ref() != Some(&origin) {
+            self.settings.control_server = Some(origin);
+            if let Err(error) = self.save_settings() {
+                let message = format!("Could not save the control server. {error}");
+                if let Some(dialog) = &mut self.feedback {
+                    dialog.error = Some(message);
+                } else {
+                    self.message = Some(message);
+                }
             }
         }
     }
@@ -352,18 +425,18 @@ impl App {
                         {
                             ui.label("Server address");
                             let server = ui.add(
-                                egui::TextEdit::singleline(&mut self.settings.server)
+                                egui::TextEdit::singleline(&mut self.login.server)
                                     .hint_text("http://192.168.1.10:8096")
                                     .desired_width(width),
                             );
                             ui.label("Username");
                             let name = ui.add(
-                                egui::TextEdit::singleline(&mut self.settings.username)
+                                egui::TextEdit::singleline(&mut self.login.username)
                                     .desired_width(width),
                             );
                             ui.label("Password");
                             let password = ui.add(
-                                egui::TextEdit::singleline(&mut self.password)
+                                egui::TextEdit::singleline(&mut self.login.password)
                                     .password(true)
                                     .desired_width(width),
                             );
@@ -376,27 +449,17 @@ impl App {
                                 && ui.input(|input| input.key_pressed(egui::Key::Enter));
                             ui.add_space(12.0);
                             if primary_button(ui, "Connect").clicked() || enter {
-                                let password = std::mem::take(&mut self.password);
+                                let password = std::mem::take(&mut self.login.password);
                                 self.connect(
                                     ctx,
-                                    self.settings.server.clone(),
-                                    self.settings.username.clone(),
+                                    self.login.server.clone(),
+                                    self.login.username.clone(),
                                     password,
                                 );
                             }
                         }
                         #[cfg(target_os = "android")]
                         {
-                            if self.settings.access_token.is_some()
-                                && flow_qa::button(ui, "Retry saved session").clicked()
-                            {
-                                self.message = None;
-                                self.sign_in = Self::restore(
-                                    ctx,
-                                    &self.settings,
-                                    self.host.journal().cloned(),
-                                );
-                            }
                             if primary_button(ui, "Connect").clicked()
                                 && let Err(error) = self
                                     .host
@@ -404,6 +467,12 @@ impl App {
                             {
                                 self.message = Some(error.to_string());
                             }
+                        }
+                        if self.sign_in.is_none()
+                            && self.settings.access_token.is_some()
+                            && flow_qa::button(ui, "Retry saved session").clicked()
+                        {
+                            self.restore(ctx);
                         }
                     });
                     if self.sign_in.is_some() {
@@ -418,6 +487,10 @@ impl App {
                         && let Err(error) = self.host.show_control("login")
                     {
                         self.message = Some(error.to_string());
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    if flow_qa::button(ui, "Feedback").clicked() {
+                        self.open_feedback();
                     }
                 });
             });
@@ -532,7 +605,7 @@ impl eframe::App for App {
             session
                 .syncplay
                 .tick(ctx, &session.client, &mut session.playback);
-            let sign_out = session.draw(ctx, &self.host, safe, &mut self.message);
+            let action = session.draw(ctx, &self.host, safe, &mut self.message);
             session.syncplay.draw_notice(ctx, &self.host);
             let account = session.client.account_key();
             if self
@@ -548,26 +621,30 @@ impl eframe::App for App {
                     let _ = self.settings.save(path);
                 }
             }
-            if sign_out {
-                let client = session.client.clone();
-                #[cfg(target_os = "android")]
-                {
+            match action {
+                Some(SessionAction::SignOut) => {
+                    let client = session.client.clone();
                     let token = self.settings.access_token.take();
-                    if let Some(path) = &self.settings_path
-                        && let Err(error) = self.settings.save(path)
+                    if self.settings_path.is_some()
+                        && let Err(error) = self.save_settings()
                     {
                         self.settings.access_token = token;
                         self.message = Some(format!("Could not clear the saved session: {error}"));
                         return;
                     }
+                    std::thread::spawn(move || client.sign_out());
+                    self.session = None;
+                    self.message = None;
                 }
-                std::thread::spawn(move || client.sign_out());
-                self.session = None;
-                self.message = None;
+                #[cfg(not(target_os = "android"))]
+                Some(SessionAction::Feedback) => self.open_feedback(),
+                None => {}
             }
         } else {
             self.login_screen(ctx, safe);
         }
+        #[cfg(not(target_os = "android"))]
+        self.draw_feedback(ctx);
         #[cfg(feature = "flow-qa")]
         if let Some(probe) = &mut self.probe {
             let (screen, title, ready) = match self.session.as_ref() {
@@ -943,7 +1020,7 @@ impl Session {
         _host: &Host,
         safe: egui::Margin,
         message: &mut Option<String>,
-    ) -> bool {
+    ) -> Option<SessionAction> {
         self.poll_page();
         self.advance_home_action(ctx, message);
         let tracks = self.player_tracks();
@@ -981,13 +1058,13 @@ impl Session {
                 }
                 self.syncplay
                     .draw(ctx, &self.client, &mut self.playback, _host);
-                return false;
+                return None;
             }
             self.player_overlay.close(ctx);
         }
         self.home.tick(ctx, &self.client, self.is_home());
         self.artwork.receive(ctx);
-        let mut sign_out = false;
+        let mut session_action = None;
         let mut picked_library = None;
         let mut go_home = false;
         let mut go_favorites = false;
@@ -1129,8 +1206,13 @@ impl Session {
                                     }
                                     ui.close();
                                 }
-                                if ui.button("Sign out").clicked() {
-                                    sign_out = true;
+                                #[cfg(not(target_os = "android"))]
+                                if flow_qa::button(ui, "Feedback").clicked() {
+                                    session_action = Some(SessionAction::Feedback);
+                                    ui.close();
+                                }
+                                if flow_qa::button(ui, "Sign out").clicked() {
+                                    session_action = Some(SessionAction::SignOut);
                                     ui.close();
                                 }
                             });
@@ -1526,7 +1608,7 @@ impl Session {
                 self.recording = None;
             }
         }
-        sign_out
+        session_action
     }
 
     fn resume_dialog(&mut self, ctx: &egui::Context) {

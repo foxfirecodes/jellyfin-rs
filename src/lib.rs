@@ -1,4 +1,5 @@
 mod app;
+mod control;
 mod jellyfin;
 mod job;
 mod platform;

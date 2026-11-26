@@ -55,7 +55,7 @@ final class ReleaseUpdate {
         if (BuildInfo.RELEASE_PUBLIC_KEY.isEmpty()) {
             throw new IOException("Install a signed release to enable in-app updates");
         }
-        JSONObject envelope = api.json("/api/releases/android", null);
+        JSONObject envelope = api.json("/api/releases/android");
         if (envelope == null) return null;
         byte[] body = Base64.decode(envelope.getString("payload"), Base64.DEFAULT);
         byte[] signature = Base64.decode(envelope.getString("signature"), Base64.DEFAULT);
