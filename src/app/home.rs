@@ -552,12 +552,10 @@ impl Home {
             .show(ui, |ui| {
                 let mut action = None;
                 let mut loading = false;
-                let mut visible = false;
                 for (i, row) in rows.iter_mut().enumerate() {
                     match &row.state {
                         Feed::Ready(items) if items.is_empty() => {}
                         Feed::Ready(items) => {
-                            visible = true;
                             ui.push_id(i, |ui| {
                                 if matches!(row.source, Source::LiveTv) {
                                     ui.heading(
@@ -634,7 +632,6 @@ impl Home {
                             });
                         }
                         Feed::Failed(error) => {
-                            visible = true;
                             let retry = ui
                                 .horizontal_wrapped(|ui| {
                                     ui.label(row.source.title());
@@ -652,8 +649,6 @@ impl Home {
                 }
                 if loading {
                     ui.spinner();
-                } else if !visible && tab == Tab::Favorites {
-                    ui.vertical_centered(|ui| ui.label("No favorites are currently available."));
                 }
                 action
             })

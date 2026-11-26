@@ -155,7 +155,11 @@ pub fn draw(
     let mut scroller = egui::ScrollArea::horizontal()
         .id_salt("items")
         .auto_shrink([false, true])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        .scroll_bar_visibility(if cfg!(target_os = "android") {
+            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        } else {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        });
     if let Some(offset) = requested {
         scroller = scroller.horizontal_scroll_offset(offset);
     }
