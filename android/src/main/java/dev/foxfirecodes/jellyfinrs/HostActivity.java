@@ -761,7 +761,9 @@ public final class HostActivity extends NativeActivity {
 
     private PictureInPictureParams pipParams(boolean enabled) {
         PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder();
-        if (Build.VERSION.SDK_INT >= 31) builder.setAutoEnterEnabled(enabled);
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setAutoEnterEnabled(enabled).setSeamlessResizeEnabled(true);
+        }
         if (enabled) {
             if (Build.VERSION.SDK_INT >= 33) builder.setTitle(mediaTitle).setSubtitle(mediaSubtitle);
             int width = mediaPlayer.getVideoWidth();
