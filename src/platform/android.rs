@@ -215,15 +215,44 @@ impl Host {
         })
     }
 
+    pub fn show_sync_notice(&self, message: &str) {
+        let _ = self.with(|env, activity| {
+            let message = env.new_string(message)?;
+            env.call_method(
+                activity,
+                jni_str!("showSyncNotice"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&message)],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn take_sync_group_name(&self) -> Result<Option<String>> {
+        self.take_text(jni_str!("takeSyncGroupName"))
+    }
+
+    pub fn take_player_sync_action(&self) -> Result<Option<String>> {
+        self.take_text(jni_str!("takePlayerSyncAction"))
+    }
+
+    pub fn show_player_sync_menu(&self, data: &str) {
+        let _ = self.with(|env, activity| {
+            let data = env.new_string(data)?;
+            env.call_method(
+                activity,
+                jni_str!("showPlayerSyncMenu"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&data)],
+            )?;
+            Ok(())
+        });
+    }
+
+    fn take_text(&self, method: &jni::strings::JNIStr) -> Result<Option<String>> {
         self.with(|env, activity| {
             let result = env
-                .call_method(
-                    activity,
-                    jni_str!("takeSyncGroupName"),
-                    jni_sig!(() -> JString),
-                    &[],
-                )?
+                .call_method(activity, method, jni_sig!(() -> JString), &[])?
                 .l()?;
             if result.is_null() {
                 return Ok(None);
@@ -310,6 +339,18 @@ extern "system" fn checkpoint_playback(_: EnvUnowned<'_>, _: JClass<'_>, key: i6
 pub struct Player(Host, i64);
 
 impl Player {
+    pub fn detach_sync(&self) {
+        let _ = self.0.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("detachSyncPlayer"),
+                jni_sig!((i64) -> ()),
+                &[JValue::Long(self.1)],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn open(
         host: &Host,
         stream: &Stream,

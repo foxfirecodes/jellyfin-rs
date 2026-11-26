@@ -26,6 +26,7 @@ final class VideoControls extends FrameLayout {
     private static final int ACCENT = 0xff00a4dc;
     private static final int CONTROL_SIZE = 42;
     private final View chrome;
+    private final ImageButton syncPlay;
     private final ImageButton lock;
     private final ImageButton toggle;
     private final ImageButton next;
@@ -49,10 +50,11 @@ final class VideoControls extends FrameLayout {
         void subtitles();
         void speed();
         void info();
+        void syncPlay();
         void report();
     }
 
-    VideoControls(Context context, String title, Actions actions, boolean audioOnly) {
+    VideoControls(Context context, String title, Actions actions, boolean audioOnly, boolean synced) {
         super(context);
         setBackgroundColor(0x60000000);
         FrameLayout visibleControls = new FrameLayout(context);
@@ -68,6 +70,9 @@ final class VideoControls extends FrameLayout {
         heading.setSingleLine();
         heading.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        syncPlay = button("SyncPlay", Icon.GROUP, 24, actions::syncPlay);
+        if (synced) syncPlay.setColorFilter(ACCENT);
+        header.addView(syncPlay, new LinearLayout.LayoutParams(dp(48), dp(56)));
         header.addView(button("Report playback issue", Icon.FLAG, 24, actions::report),
             new LinearLayout.LayoutParams(dp(48), dp(56)));
         visibleControls.addView(header, new LayoutParams(-1, dp(56), Gravity.TOP));
@@ -156,11 +161,17 @@ final class VideoControls extends FrameLayout {
 
     void ready(int total, boolean hasSubtitles, boolean sync) {
         toggle.setEnabled(true);
-        speed.setEnabled(!sync);
+        syncStatus(sync, true);
         timeline.setMax(Math.max(0, total));
         timeline.setEnabled(total > 0);
         duration.setText(clock(total));
         subtitles.setVisibility(hasSubtitles ? VISIBLE : GONE);
+    }
+
+    void syncStatus(boolean synced, boolean prepared) {
+        if (synced) syncPlay.setColorFilter(ACCENT);
+        else syncPlay.clearColorFilter();
+        speed.setEnabled(prepared && !synced);
     }
 
     void update(int position, boolean playing) {
@@ -241,7 +252,7 @@ final class VideoControls extends FrameLayout {
         return String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
     }
 
-    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, INFO, FLAG }
+    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, INFO, FLAG, GROUP }
 
     private static final class Glyph extends Drawable {
         private final Icon icon;
@@ -306,6 +317,12 @@ final class VideoControls extends FrameLayout {
                     canvas.drawCircle(8, 17, 4, paint);
                     canvas.drawRect(10, 4, 12, 17, paint);
                     canvas.drawRect(12, 4, 18, 8, paint);
+                    break;
+                case GROUP:
+                    for (int x : new int[] {7, 17}) {
+                        canvas.drawCircle(x, 7, 3.5f, paint);
+                        canvas.drawRoundRect(x - 4, 12, x + 4, 20, 3, 3, paint);
+                    }
                     break;
                 case FLAG:
                     canvas.drawRect(5, 3, 7, 21, paint);

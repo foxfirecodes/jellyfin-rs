@@ -211,6 +211,11 @@ def run(args):
             checkpoint("Official started both players", False, 2_000, 30_000)
             candidate.window.xdo("key", "space")
             checkpoint("Rust paused both players", True, 2_000, 32_000)
+            click(candidate, "SyncPlay")
+            for label in ("Stop local playback", "Stop group playback", "Leave group"):
+                control(candidate, label)
+            (run_dir / "rust-in-player-syncplay.png").write_bytes(candidate.screenshot())
+            click(candidate, "Close")
             reference.window.xdo("key", "space")
             checkpoint("Official resumed both players", False, 2_000, 42_000)
             click(candidate, "Seek")

@@ -88,6 +88,15 @@ impl Playback {
         }
     }
 
+    pub fn solo_group_seed(&self) -> Option<(String, PlaybackPosition)> {
+        match self {
+            Self::Active(active) if !active.sync && !active.item.kind.live() => {
+                Some((active.item.id.clone(), active.position))
+            }
+            _ => None,
+        }
+    }
+
     pub fn sync_control(&self, pause: Option<bool>, position: Option<i64>) {
         if let Self::Active(active) = self
             && active.sync
@@ -105,6 +114,16 @@ impl Playback {
     pub fn stop_sync(&mut self) {
         if self.in_sync() {
             self.stop();
+        }
+    }
+
+    pub fn detach_sync(&mut self) {
+        if let Self::Active(active) = self
+            && active.sync
+        {
+            active.sync = false;
+            #[cfg(target_os = "android")]
+            active.player.detach_sync();
         }
     }
 

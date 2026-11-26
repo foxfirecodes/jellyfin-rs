@@ -245,6 +245,20 @@ impl Overlay {
         if back.clicked() {
             return Some(Action::Stop);
         }
+        if icon(
+            ui,
+            pos2(rect.right() - 38.0, rect.top() + 24.0),
+            46.0,
+            Icon::Group,
+            "SyncPlay",
+            "header",
+            true,
+            view.sync,
+        )
+        .clicked()
+        {
+            return Some(Action::SyncPlay);
+        }
 
         gradient(
             ui,
@@ -371,17 +385,9 @@ impl Overlay {
         let settings = egui::Popup::menu(&settings);
         let mut menu_open = settings.is_open();
         if let Some(player) = player {
-            let sync = settings.show(|ui| {
+            settings.show(|ui| {
                 settings_menu(ui, player, &controls, view.audio_only, view.sync);
-                let open = view.sync && flow_qa::button(ui, "SyncPlay").clicked();
-                if open {
-                    ui.close();
-                }
-                open
             });
-            if sync.is_some_and(|response| response.inner) {
-                return Some(Action::SyncPlay);
-            }
         }
 
         let mut right = settings_x - 50.0;
@@ -515,7 +521,9 @@ fn icon(
         ui.painter()
             .circle_filled(center, size * 0.5, Color32::from_white_alpha(35));
     }
-    let color = if selected {
+    let color = if selected && matches!(glyph, Icon::Group) {
+        BLUE
+    } else if selected {
         Color32::from_rgb(212, 78, 78)
     } else if enabled {
         Color32::WHITE

@@ -413,6 +413,15 @@ impl App {
     fn android_input(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         if let Some(session) = &mut self.session {
+            if let Ok(Some(action)) = self.host.take_player_sync_action() {
+                session.syncplay.player_menu_action(
+                    ctx,
+                    &session.client,
+                    &mut session.playback,
+                    &self.host,
+                    &action,
+                );
+            }
             if let Ok(Some(name)) = self.host.take_sync_group_name() {
                 session.syncplay.create(name);
             }
@@ -506,6 +515,7 @@ impl eframe::App for App {
                 .syncplay
                 .tick(ctx, &session.client, &mut session.playback);
             let sign_out = session.draw(ctx, &self.host, safe, &mut self.message);
+            session.syncplay.draw_notice(ctx, &self.host);
             let account = session.client.account_key();
             if self
                 .settings

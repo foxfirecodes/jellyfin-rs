@@ -3,6 +3,7 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, vec2};
 #[derive(Clone, Copy)]
 pub enum Icon {
     Back,
+    Group,
     Play,
     Pause,
     Rewind,
@@ -42,6 +43,16 @@ impl Icon {
             Self::Back => {
                 line(&[(6.5, 0.0), (-6.5, 0.0)]);
                 line(&[(-0.5, -6.0), (-6.5, 0.0), (-0.5, 6.0)]);
+            }
+            Self::Group => {
+                for x in [-5.0, 5.0] {
+                    painter.circle_filled(point((x, -4.5)), 3.5, color);
+                    painter.rect_filled(
+                        Rect::from_center_size(point((x, 4.2)), vec2(8.0, 7.0)),
+                        3.0,
+                        color,
+                    );
+                }
             }
             Self::Play => polygon(&[(-5.0, -8.0), (8.0, 0.0), (-5.0, 8.0)]),
             Self::Pause => {

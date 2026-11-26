@@ -26,6 +26,10 @@ const PLAYER_TIMEOUT: Duration = Duration::from_secs(35);
 #[derive(Default)]
 pub(super) struct SyncPlay {
     pub menu_open: bool,
+    #[cfg(target_os = "android")]
+    player_menu: bool,
+    #[cfg(target_os = "android")]
+    rendered_player_menu: String,
     link: Option<Link>,
     online: bool,
     groups: Vec<Group>,
@@ -34,7 +38,8 @@ pub(super) struct SyncPlay {
     name: String,
     error: Option<String>,
     group: Option<Group>,
-    handshake: Option<Instant>,
+    notice: Option<(String, Instant)>,
+    handshake: Option<Handshake>,
     following: bool,
     reconnect: bool,
     clock: Option<Clock>,
@@ -50,6 +55,23 @@ pub(super) struct SyncPlay {
     next_correction: Option<Instant>,
 }
 
+#[derive(Clone, Copy)]
+struct Handshake {
+    deadline: Instant,
+    creating: bool,
+}
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Refresh,
+    Create,
+    Join(Uuid),
+    Leave,
+    Follow,
+    Halt,
+    StopGroup,
+}
+
 struct Request {
     route: &'static str,
     data: Value,
@@ -61,6 +83,16 @@ struct Media {
     load: Load,
     ready: Readiness,
     opening_deadline: Option<Instant>,
+    pause_aligned: bool,
+}
+
+impl Media {
+    fn align_pause(&mut self, position: PlaybackPosition, target: Option<i64>) -> Option<i64> {
+        let target = target?;
+        // Wait acknowledgments can repeat a Pause while another client loads.
+        let align = !std::mem::replace(&mut self.pause_aligned, true);
+        (align && position.millis.abs_diff(target) > 160).then_some(target)
+    }
 }
 
 enum Load {
@@ -146,6 +178,33 @@ impl SyncPlay {
         self.group.as_ref().map(|group| group.group_name.as_str())
     }
 
+    pub fn draw_notice(&mut self, ctx: &egui::Context, _host: &Host) {
+        #[cfg(target_os = "android")]
+        if let Some((message, _)) = self.notice.take() {
+            _host.show_sync_notice(&message);
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some((message, deadline)) = &self.notice {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.notice = None;
+                return;
+            }
+            ctx.request_repaint_after(remaining);
+            egui::Area::new(egui::Id::new("syncplay-notice"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -112.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(message);
+                    });
+                });
+        }
+        #[cfg(target_os = "android")]
+        let _ = ctx;
+    }
+
     pub fn has_next(&self) -> bool {
         self.playlist.as_ref().is_some_and(|queue| {
             let index = usize::try_from(queue.playing_item_index).ok();
@@ -169,6 +228,167 @@ impl SyncPlay {
         }
     }
 
+    fn member_actions(&self, playback: &Playback) -> Vec<(&'static str, MenuAction)> {
+        let mut actions = Vec::new();
+        if self.online && self.handshake.is_none() {
+            if self.following && playback.in_sync() {
+                actions.push(("Stop local playback", MenuAction::Halt));
+            } else if !self.following
+                && self.playlist.as_ref().and_then(Playlist::current).is_some()
+            {
+                actions.push(("Resume local playback", MenuAction::Follow));
+            }
+            if self
+                .group
+                .as_ref()
+                .is_some_and(|group| group.state != GroupState::Idle)
+            {
+                actions.push(("Stop group playback", MenuAction::StopGroup));
+            }
+        }
+        actions.push(("Leave group", MenuAction::Leave));
+        actions
+    }
+
+    fn menu_action(
+        &mut self,
+        ctx: &egui::Context,
+        client: &Client,
+        playback: &mut Playback,
+        _host: &Host,
+        action: MenuAction,
+    ) {
+        match action {
+            MenuAction::Refresh => self.refresh(ctx, client),
+            MenuAction::Create => {
+                #[cfg(not(target_os = "android"))]
+                self.create(self.name.clone());
+                #[cfg(target_os = "android")]
+                if let Err(error) = _host.prompt_sync_group() {
+                    self.error = Some(error.to_string());
+                }
+            }
+            MenuAction::Join(id) => self.join(id),
+            MenuAction::Leave => {
+                playback.detach_sync();
+                self.clear_group(playback);
+                self.send("Leave", json!({}));
+                self.menu_open = false;
+            }
+            MenuAction::Follow => {
+                if let Some(id) = self.group.as_ref().map(|group| group.group_id) {
+                    self.join(id);
+                }
+            }
+            MenuAction::Halt => {
+                self.menu_open = false;
+                self.halt(playback);
+            }
+            MenuAction::StopGroup => {
+                self.menu_open = false;
+                self.send("Stop", json!({}));
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn player_menu_action(
+        &mut self,
+        ctx: &egui::Context,
+        client: &Client,
+        playback: &mut Playback,
+        host: &Host,
+        command: &str,
+    ) {
+        if command == "open" && playback.busy() {
+            self.player_menu = true;
+            self.open_menu(ctx, client);
+            return;
+        }
+        if !self.player_menu || !self.menu_open {
+            return;
+        }
+        let action = match command {
+            "close" => {
+                self.menu_open = false;
+                return;
+            }
+            "refresh" => MenuAction::Refresh,
+            "create" if self.online && !self.joined() => MenuAction::Create,
+            "leave" if self.group.is_some() => MenuAction::Leave,
+            "follow" if self.online && self.group.is_some() => MenuAction::Follow,
+            "halt" if self.group.is_some() => MenuAction::Halt,
+            "stop" if self.online && self.group.is_some() => MenuAction::StopGroup,
+            id if self.online && !self.joined() => {
+                let Ok(id) = Uuid::parse_str(id) else { return };
+                if !self.groups.iter().any(|group| group.group_id == id) {
+                    return;
+                }
+                MenuAction::Join(id)
+            }
+            _ => return,
+        };
+        self.menu_action(ctx, client, playback, host, action);
+    }
+
+    #[cfg(target_os = "android")]
+    fn draw_player_menu(&mut self, playback: &Playback, host: &Host) {
+        let mut rows = Vec::new();
+        let mut details = Vec::new();
+        if let Some(error) = &self.error {
+            details.push(error.clone());
+        }
+        if !self.online {
+            details.push("Connecting to SyncPlay…".into());
+        }
+        if let Some(group) = &self.group {
+            details.push(group.group_name.clone());
+            if !group.participants.is_empty() {
+                details.push(group.participants.join(", "));
+            }
+            if group.state == GroupState::Waiting {
+                details.push("Waiting for players…".into());
+            }
+            rows.extend(
+                self.member_actions(playback)
+                    .into_iter()
+                    .map(|(label, action)| {
+                        let command = match action {
+                            MenuAction::Leave => "leave",
+                            MenuAction::Follow => "follow",
+                            MenuAction::Halt => "halt",
+                            MenuAction::StopGroup => "stop",
+                            _ => unreachable!(),
+                        };
+                        (label.to_owned(), command.to_owned())
+                    }),
+            );
+        } else if self.handshake.is_some() {
+            details.push("Joining the group…".into());
+        } else {
+            if self.group_list.is_some() {
+                details.push("Loading groups…".into());
+            } else if self.groups.is_empty() {
+                details.push("No active groups".into());
+            }
+            if self.online {
+                rows.extend(self.groups.iter().map(|group| {
+                    (
+                        format!("Join {}", group.group_name),
+                        group.group_id.to_string(),
+                    )
+                }));
+                rows.push(("Create group".into(), "create".into()));
+            }
+            rows.push(("Refresh groups".into(), "refresh".into()));
+        }
+        let payload = json!({"details": details.join("\n"), "rows": rows}).to_string();
+        if payload != self.rendered_player_menu {
+            host.show_player_sync_menu(&payload);
+            self.rendered_player_menu = payload;
+        }
+    }
+
     pub fn draw(
         &mut self,
         ctx: &egui::Context,
@@ -176,16 +396,18 @@ impl SyncPlay {
         playback: &mut Playback,
         _host: &Host,
     ) {
+        #[cfg(target_os = "android")]
+        if self.player_menu {
+            if self.menu_open && playback.busy() {
+                self.draw_player_menu(playback, _host);
+                return;
+            }
+            _host.show_player_sync_menu("");
+            self.rendered_player_menu.clear();
+            self.player_menu = false;
+        }
         if !self.menu_open {
             return;
-        }
-        enum Action {
-            Refresh,
-            Create,
-            Join(Uuid),
-            Leave,
-            Follow,
-            StopGroup,
         }
         let modal = egui::Modal::new(egui::Id::new("syncplay")).show(ctx, |ui| {
             ui.set_width(300.0);
@@ -207,18 +429,10 @@ impl SyncPlay {
                 if group.state == GroupState::Waiting {
                     ui.label("Waiting for players…");
                 }
-                if self.online {
-                    if !self.following && flow_qa::button(ui, "Resume group playback").clicked() {
-                        return Some(Action::Follow);
+                for (label, action) in self.member_actions(playback) {
+                    if flow_qa::button(ui, label).clicked() {
+                        return Some(action);
                     }
-                    if group.state != GroupState::Idle
-                        && flow_qa::button(ui, "Stop group playback").clicked()
-                    {
-                        return Some(Action::StopGroup);
-                    }
-                }
-                if flow_qa::button(ui, "Leave group").clicked() {
-                    return Some(Action::Leave);
                 }
             } else if self.handshake.is_none() {
                 if self.group_list.is_some() {
@@ -245,7 +459,7 @@ impl SyncPlay {
                             )
                             .clicked()
                             {
-                                join = Some(Action::Join(group.group_id));
+                                join = Some(MenuAction::Join(group.group_id));
                             }
                         }
                     },
@@ -254,7 +468,7 @@ impl SyncPlay {
                     return join;
                 }
                 if flow_qa::button(ui, "Refresh groups").clicked() {
-                    return Some(Action::Refresh);
+                    return Some(MenuAction::Refresh);
                 }
                 ui.separator();
                 #[cfg(not(target_os = "android"))]
@@ -273,7 +487,7 @@ impl SyncPlay {
                 let create =
                     ui.add_enabled(self.online && named, egui::Button::new("Create group"));
                 if flow_qa::control(create, "Create group", "button", "SyncPlay").clicked() {
-                    return Some(Action::Create);
+                    return Some(MenuAction::Create);
                 }
             } else {
                 ui.spinner();
@@ -286,29 +500,8 @@ impl SyncPlay {
         if modal.should_close() {
             self.menu_open = false;
         }
-        match modal.inner {
-            Some(Action::Refresh) => self.refresh(ctx, client),
-            Some(Action::Create) => {
-                #[cfg(not(target_os = "android"))]
-                self.create(self.name.clone());
-                #[cfg(target_os = "android")]
-                if let Err(error) = _host.prompt_sync_group() {
-                    self.error = Some(error.to_string());
-                }
-            }
-            Some(Action::Join(id)) => self.join(id),
-            Some(Action::Leave) => {
-                self.clear_group(playback);
-                self.send("Leave", json!({}));
-                self.refresh(ctx, client);
-            }
-            Some(Action::Follow) => {
-                if let Some(id) = self.group.as_ref().map(|group| group.group_id) {
-                    self.join(id);
-                }
-            }
-            Some(Action::StopGroup) => self.send("Stop", json!({})),
-            None => {}
+        if let Some(action) = modal.inner {
+            self.menu_action(ctx, client, playback, _host, action);
         }
     }
 
@@ -321,7 +514,10 @@ impl SyncPlay {
             self.error = Some("Enter a group name between 1 and 100 characters.".into());
             return;
         }
-        self.handshake = Some(Instant::now() + HANDSHAKE_TIMEOUT);
+        self.handshake = Some(Handshake {
+            deadline: Instant::now() + HANDSHAKE_TIMEOUT,
+            creating: true,
+        });
         self.error = None;
         self.send("New", json!({"GroupName": name}));
     }
@@ -425,6 +621,7 @@ impl SyncPlay {
     fn clear_group(&mut self, playback: &mut Playback) {
         self.stop_media(playback);
         self.group = None;
+        self.notice = None;
         self.handshake = None;
         self.following = false;
         self.reconnect = false;
@@ -435,7 +632,10 @@ impl SyncPlay {
 
     fn join(&mut self, id: Uuid) {
         self.error = None;
-        self.handshake = Some(Instant::now() + HANDSHAKE_TIMEOUT);
+        self.handshake = Some(Handshake {
+            deadline: Instant::now() + HANDSHAKE_TIMEOUT,
+            creating: false,
+        });
         self.send("Join", json!({"GroupId": id}));
     }
 
@@ -498,7 +698,10 @@ impl SyncPlay {
             }
         }
         let now = Instant::now();
-        if self.handshake.is_some_and(|deadline| now >= deadline) {
+        if self
+            .handshake
+            .is_some_and(|handshake| now >= handshake.deadline)
+        {
             self.clear_group(playback);
             self.error =
                 Some("Jellyfin did not confirm the SyncPlay group. Try joining again.".into());
@@ -579,17 +782,32 @@ impl SyncPlay {
     ) {
         match change {
             GroupChange::GroupJoined(group) if self.handshake.is_some() => {
+                let start = self
+                    .handshake
+                    .take()
+                    .filter(|handshake| handshake.creating)
+                    .and_then(|_| playback.solo_group_seed());
                 self.stop_media(playback);
                 self.group = Some(group);
                 self.reconnect = false;
                 self.following = true;
-                self.handshake = None;
+                self.notice = None;
                 self.last_command = None;
                 self.playlist = None;
                 if let Some(clock) = self.clock {
                     self.send("Ping", json!({"Ping": clock.ping_ms}));
                 }
                 self.send("SetIgnoreWait", json!({"IgnoreWait": false}));
+                if let Some((id, position)) = start {
+                    self.send("SetNewQueue", json!({
+                        "PlayingQueue": [id], "PlayingItemPosition": 0, "StartPositionTicks": ticks(position.millis),
+                    }));
+                    if position.paused {
+                        self.send("Pause", json!({}));
+                    }
+                } else if !playback.in_sync() {
+                    playback.stop();
+                }
                 self.menu_open = false;
             }
             GroupChange::GroupDoesNotExist
@@ -630,14 +848,24 @@ impl SyncPlay {
                         if let Some(group) = &mut self.group
                             && !group.participants.contains(&name)
                         {
+                            self.notice = Some((
+                                format!("{name} has joined the group."),
+                                Instant::now() + Duration::from_secs(3),
+                            ));
                             group.participants.push(name);
                         }
                     }
                     GroupChange::UserLeft(name) => {
-                        if let Some(group) = &mut self.group {
+                        if let Some(group) = &mut self.group
+                            && group.participants.contains(&name)
+                        {
                             group
                                 .participants
                                 .retain(|participant| participant != &name);
+                            self.notice = Some((
+                                format!("{name} has left the group."),
+                                Instant::now() + Duration::from_secs(3),
+                            ));
                         }
                     }
                     GroupChange::LibraryAccessDenied => {
@@ -694,6 +922,7 @@ impl SyncPlay {
                 load: Load::Fetching(Job::start(ctx, move || client.sync_item(&item_id))),
                 ready: Readiness::Pending(Instant::now()),
                 opening_deadline: Some(Instant::now() + PLAYER_TIMEOUT),
+                pause_aligned: false,
             });
         }
         self.playlist = Some(playlist);
@@ -787,17 +1016,16 @@ impl SyncPlay {
                 match command.action {
                     Transport::Seek => {
                         self.anchor = None;
+                        media.pause_aligned = true;
                         playback.sync_control(Some(true), target);
                         media.ready = Readiness::Pending(now + Duration::from_millis(250));
                     }
                     Transport::Pause => {
                         self.anchor = None;
-                        playback.sync_control(
-                            Some(true),
-                            target.filter(|ms| position.millis.abs_diff(*ms) > 160),
-                        );
+                        playback.sync_control(Some(true), media.align_pause(position, target));
                     }
                     Transport::Unpause => {
+                        media.pause_aligned = false;
                         self.anchor = Some(command);
                         self.next_correction = Some(now + Duration::from_secs(2));
                         let target =
@@ -815,6 +1043,10 @@ impl SyncPlay {
         }
         if let Some(anchor) = self.anchor
             && self.command.is_none()
+            && self
+                .group
+                .as_ref()
+                .is_some_and(|group| group.state == GroupState::Playing)
             && !buffering
             && self.next_correction.is_some_and(|when| now >= when)
         {
@@ -838,11 +1070,11 @@ impl SyncPlay {
                 media.opening_deadline = None;
                 Some("Ready")
             }
-            Readiness::Ready if buffering => {
+            Readiness::Ready if buffering && self.anchor.is_some() => {
                 media.ready = Readiness::StalledSince(now);
                 None
             }
-            Readiness::StalledSince(_) if !buffering => {
+            Readiness::StalledSince(_) if !buffering || self.anchor.is_none() => {
                 media.ready = Readiness::Ready;
                 None
             }
@@ -892,6 +1124,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pause_waits_on_the_same_frame_after_alignment() {
+        let mut media = Media {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            load: Load::Opened,
+            ready: Readiness::Ready,
+            opening_deadline: None,
+            pause_aligned: false,
+        };
+        let playing = PlaybackPosition {
+            millis: 12_000,
+            paused: false,
+        };
+        let paused = PlaybackPosition {
+            millis: 11_700,
+            paused: true,
+        };
+        assert_eq!(media.align_pause(playing, Some(11_650)), Some(11_650));
+        assert_eq!(media.align_pause(paused, Some(12_000)), None);
+        assert_eq!(media.align_pause(paused, Some(11_400)), None);
+    }
+
+    #[test]
     fn commands_from_a_previous_item_or_group_cannot_replace_a_current_command() {
         let group_id = Uuid::new_v4();
         let entry_id = Uuid::new_v4();
@@ -909,6 +1164,7 @@ mod tests {
                 load: Load::Opened,
                 ready: Readiness::Ready,
                 opening_deadline: None,
+                pause_aligned: false,
             }),
             ..SyncPlay::default()
         };

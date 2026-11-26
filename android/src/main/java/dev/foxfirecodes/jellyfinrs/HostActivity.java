@@ -39,6 +39,7 @@ public final class HostActivity extends NativeActivity {
     private final AtomicReference<String[]> credentials = new AtomicReference<>();
     private final AtomicReference<String> search = new AtomicReference<>();
     private final AtomicReference<String> syncGroupName = new AtomicReference<>();
+    private final AtomicReference<String> syncMenuAction = new AtomicReference<>();
     private final AtomicBoolean back = new AtomicBoolean();
     private final AtomicBoolean next = new AtomicBoolean();
     private final java.util.concurrent.ArrayBlockingQueue<long[]> transport =
@@ -49,6 +50,7 @@ public final class HostActivity extends NativeActivity {
     private volatile int[] safeInsets = new int[4];
     private Dialog playerDialog;
     private AlertDialog playerMenu;
+    private PlayerSyncMenu playerSyncMenu;
     private VideoControls controls;
     private VideoView video;
     private MediaPlayer mediaPlayer;
@@ -157,6 +159,35 @@ public final class HostActivity extends NativeActivity {
     }
 
     public String takeSyncGroupName() { return syncGroupName.getAndSet(null); }
+
+    public void showSyncNotice(String message) {
+        runOnUiThread(() -> {
+            if (foreground) Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    public String takePlayerSyncAction() { return syncMenuAction.getAndSet(null); }
+
+    public void showPlayerSyncMenu(String data) {
+        runOnUiThread(() -> {
+            if (data.isEmpty() || video == null) {
+                closePlayerSyncMenu();
+                return;
+            }
+            if (playerSyncMenu == null) {
+                handler.removeCallbacks(hideControls);
+                playerSyncMenu = new PlayerSyncMenu(this, syncMenuAction::set);
+            }
+            playerSyncMenu.update(data);
+        });
+    }
+
+    private void closePlayerSyncMenu() {
+        if (playerSyncMenu == null) return;
+        playerSyncMenu.dismiss();
+        playerSyncMenu = null;
+        keepControlsVisible();
+    }
     public boolean takeBack() { return back.getAndSet(false); }
     public boolean takeNext() { return next.getAndSet(false); }
 
@@ -195,13 +226,25 @@ public final class HostActivity extends NativeActivity {
     public long[] playbackStatus() { return playback; }
     public long[] takePlaybackIntent() { return transport.poll(); }
 
+    public void detachSyncPlayer(long key) {
+        runOnUiThread(() -> {
+            if (key != playbackKey || video == null) return;
+            syncPlaying = false;
+            controls.syncStatus(false, prepared);
+        });
+    }
+
     public void syncControl(long key, int pause, long target) {
         runOnUiThread(() -> {
             if (key != playbackKey || !prepared || !syncPlaying) return;
+            if (pause == 1) {
+                playWhenReady = false;
+                if (video.isPlaying()) video.pause();
+            }
             if (target >= 0) seek((int) Math.min(target, Integer.MAX_VALUE));
-            if (pause >= 0) {
-                playWhenReady = pause == 0;
-                if (foreground && playWhenReady) video.start(); else video.pause();
+            if (pause == 0) {
+                playWhenReady = true;
+                if (foreground && !video.isPlaying()) video.start();
             }
             updatePlayer();
             if (pause == 1) keepControlsVisible();
@@ -282,6 +325,7 @@ public final class HostActivity extends NativeActivity {
             @Override public void audio() { chooseTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO, "Audio tracks"); }
             @Override public void subtitles() { chooseTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE, "Subtitles"); }
             @Override public void info() { showPlaybackInfo(); }
+            @Override public void syncPlay() { syncMenuAction.set("open"); }
             @Override public void report() {
                 if (playerDialog != null) {
                     if (prepared && !syncPlaying) {
@@ -292,7 +336,7 @@ public final class HostActivity extends NativeActivity {
                     control.report("playback", playerDialog.getWindow(), video);
                 }
             }
-        }, audioOnly);
+        }, audioOnly, sync);
         overlay.addView(controls, new FrameLayout.LayoutParams(-1, -1));
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             private int firstSide;
@@ -601,6 +645,7 @@ public final class HostActivity extends NativeActivity {
         playback = new long[] {reason, position, 0, error};
         VideoView closing = video;
         video = null;
+        closePlayerSyncMenu();
         if (playerMenu != null) playerMenu.dismiss();
         mediaPlayer = null;
         prepared = false;

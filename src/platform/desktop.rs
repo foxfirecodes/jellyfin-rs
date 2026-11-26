@@ -149,11 +149,14 @@ impl Player {
     }
 
     pub fn sync_control(&self, paused: Option<bool>, position: Option<i64>) {
+        if paused == Some(true) {
+            self.command(Command::Pause(true));
+        }
         if let Some(position) = position {
             self.command(Command::Seek(position));
         }
-        if let Some(paused) = paused {
-            self.command(Command::Pause(paused));
+        if paused == Some(false) {
+            self.command(Command::Pause(false));
         }
     }
 
