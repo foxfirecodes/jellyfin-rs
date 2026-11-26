@@ -284,13 +284,10 @@ public final class HostActivity extends NativeActivity {
             @Override public void info() { showPlaybackInfo(); }
             @Override public void report() {
                 if (playerDialog != null) {
-                    if (prepared) {
-                        if (syncPlaying) transport.offer(new long[] {1, 1});
-                        else {
-                            playWhenReady = false;
-                            video.pause();
-                            updatePlayer();
-                        }
+                    if (prepared && !syncPlaying) {
+                        playWhenReady = false;
+                        video.pause();
+                        updatePlayer();
                     }
                     control.report("playback", playerDialog.getWindow(), video);
                 }

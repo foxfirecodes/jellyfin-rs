@@ -204,6 +204,9 @@ impl SyncPlay {
                 if !group.participants.is_empty() {
                     ui.label(group.participants.join(", "));
                 }
+                if group.state == GroupState::Waiting {
+                    ui.label("Waiting for players…");
+                }
                 if self.online {
                     if !self.following && flow_qa::button(ui, "Resume group playback").clicked() {
                         return Some(Action::Follow);
