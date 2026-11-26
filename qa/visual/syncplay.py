@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from fixture import MEDIA, ROOT, Server, render
 from flow_desktop import Candidate, Official, verify_fixture, wait_for
+from visual import QAError
 
 GUEST = "syncplay-guest"
 PASSWORD = "syncplay-guest-fixture"
@@ -126,11 +127,11 @@ def prepare(stack, server):
     return wait_for(find, bool, "the SyncPlay fixture movie", timeout=40, settle=False)
 
 
-def control(client, name):
+def control(client, name, *, timeout=10):
     def visible():
         return next((item for item in client.snapshot()["controls"]
                      if item["name"] == name and item["enabled"] and item["point"]), None)
-    return wait_for(visible, bool, name, settle=False)
+    return wait_for(visible, bool, name, timeout=timeout)
 
 
 def click(client, name):
@@ -178,8 +179,17 @@ def run(args):
                 wait_for(client.snapshot, lambda state: state["screen"] == "home" and state["ready"],
                          "signed-in Home", timeout=16)
             click(candidate, "SyncPlay")
-            candidate.window.type_into(control(candidate, "Group name"), group_name)
-            click(candidate, "Create group")
+            for attempt in range(3):
+                candidate.act("click", control(candidate, "Group name"))
+                candidate.window.xdo("key", "ctrl+a", "type", "--clearmodifiers", "--", group_name)
+                try:
+                    create = control(candidate, "Create group", timeout=3)
+                except QAError:
+                    if attempt == 2:
+                        raise
+                else:
+                    candidate.act("click", create)
+                    break
             wait_for(members, bool, "group creation", settle=False)
             click(reference, "SyncPlay")
             def join_button():
