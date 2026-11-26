@@ -148,11 +148,12 @@ impl Player {
             env.call_method(
                 activity,
                 jni_str!("openPlayer"),
-                jni_sig!((JString, JString, i64) -> ()),
+                jni_sig!((JString, JString, i64, bool) -> ()),
                 &[
                     JValue::Object(&url),
                     JValue::Object(&title),
                     JValue::Long(start_ms),
+                    JValue::Bool(stream.audio_only),
                 ],
             )?;
             Ok(())

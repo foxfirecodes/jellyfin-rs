@@ -28,6 +28,10 @@ pub struct Item {
     #[serde(default, rename = "Type")]
     pub kind: ItemKind,
     pub collection_type: Option<String>,
+    pub media_type: Option<String>,
+    pub status: Option<String>,
+    pub timer_id: Option<String>,
+    pub primary_image_aspect_ratio: Option<f32>,
     pub series_id: Option<String>,
     pub series_name: Option<String>,
     pub index_number: Option<i32>,
@@ -71,6 +75,8 @@ pub enum ItemKind {
     Person,
     MusicArtist,
     MusicAlbum,
+    Genre,
+    MusicGenre,
     Audio,
     AudioBook,
     Book,
@@ -123,6 +129,24 @@ pub struct UserData {
 }
 
 impl Item {
+    pub fn playable(&self) -> bool {
+        if self.kind != ItemKind::Program {
+            return self.kind.playable();
+        }
+        let now = jiff::Timestamp::now();
+        let start = self
+            .start_date
+            .as_deref()
+            .and_then(|date| date.parse::<jiff::Timestamp>().ok());
+        let end = self
+            .end_date
+            .as_deref()
+            .and_then(|date| date.parse::<jiff::Timestamp>().ok());
+        self.channel_id.is_some()
+            && start.is_none_or(|start| start <= now)
+            && end.is_none_or(|end| now < end)
+    }
+
     pub fn resume_ms(&self) -> i64 {
         self.user_data
             .as_ref()
@@ -254,6 +278,14 @@ pub struct ImageRef {
 }
 
 impl Item {
+    pub fn series_poster(&self) -> Option<ImageRef> {
+        Some(ImageRef {
+            item_id: self.series_id.clone()?,
+            kind: "Primary",
+            tag: self.series_primary_image_tag.clone()?,
+        })
+    }
+
     pub fn image(&self, landscape: bool, inherit_episode: bool) -> Option<ImageRef> {
         let image = |id: &str, kind, tag: &str| ImageRef {
             item_id: id.to_owned(),
@@ -284,12 +316,7 @@ impl Item {
                         .map(|(id, tag)| image(id, "Backdrop", tag))
                 })
         };
-        let series = || {
-            self.series_id
-                .as_deref()
-                .zip(self.series_primary_image_tag.as_deref())
-                .map(|(id, tag)| image(id, "Primary", tag))
-        };
+        let series = || self.series_poster();
         let album = || {
             self.album_id
                 .as_deref()

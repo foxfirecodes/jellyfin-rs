@@ -111,16 +111,16 @@ public final class HostActivity extends NativeActivity {
         return field;
     }
 
-    public void openPlayer(String url, String title, long startMs) {
+    public void openPlayer(String url, String title, long startMs, boolean audioOnly) {
         int start = (int) Math.min(startMs, Integer.MAX_VALUE);
         playback = new long[] {LOADING, start, 0, 0};
-        runOnUiThread(() -> showPlayer(url, title, start));
+        runOnUiThread(() -> showPlayer(url, title, start, audioOnly));
     }
 
     public long[] playbackStatus() { return playback; }
     public void closePlayer() { runOnUiThread(() -> finishPlayer(STOPPED, 0)); }
 
-    private void showPlayer(String url, String title, int start) {
+    private void showPlayer(String url, String title, int start, boolean audioOnly) {
         position = start;
         prepared = false;
         dragging = false;
@@ -134,7 +134,7 @@ public final class HostActivity extends NativeActivity {
         overlay.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
         loading = new TextView(this);
-        loading.setText("Loading video…");
+        loading.setText("Loading…");
         loading.setTextColor(Color.WHITE);
         overlay.addView(loading, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
         controls = new LinearLayout(this);
@@ -198,7 +198,12 @@ public final class HostActivity extends NativeActivity {
             player.setOnSeekCompleteListener(p -> {
                 if (opening == video) pendingSeek = -1;
             });
-            loading.setVisibility(View.GONE);
+            if (audioOnly) {
+                loading.setText(title);
+                loading.setTextSize(24);
+            } else {
+                loading.setVisibility(View.GONE);
+            }
             timeline.setMax(Math.max(0, video.getDuration()));
             timeline.setEnabled(video.getDuration() > 0);
             toggle.setEnabled(true);

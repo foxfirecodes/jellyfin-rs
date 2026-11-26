@@ -1,15 +1,21 @@
-use super::{Artwork, error_label, primary_button};
+use super::{Artwork, Play, error_label, primary_button};
 use crate::{
     jellyfin::{
-        Client, Item, ItemPage, PAGE_SIZE,
-        home::{FAVORITES, Favorite, HomeInfo, LiveView, NextUpOptions, Preferences, Section},
+        Client, Item, ItemKind, ItemPage, PAGE_SIZE,
+        home::{
+            FAVORITES, Favorite, HomeInfo, LiveView, NextUpOptions, Preferences, Section,
+            library::{self, Landing},
+            lists::ListKind,
+        },
     },
     job::Job,
 };
 use anyhow::Result;
 use eframe::egui::{self, RichText};
 
+mod list_editor;
 mod rail;
+use list_editor::ListEditor;
 mod settings;
 use rail::{RailStyle, Shape};
 use settings::Editor;
@@ -27,6 +33,7 @@ pub enum Catalog {
     Latest(Box<Item>),
     Favorites(Favorite),
     Live(LiveView),
+    Library(Box<Item>, Landing),
 }
 
 impl Catalog {
@@ -36,6 +43,7 @@ impl Catalog {
             Self::Latest(view) => format!("Recently Added in {}", view.name),
             Self::Favorites(favorite) => favorite.label.into(),
             Self::Live(view) => view.label().into(),
+            Self::Library(view, landing) => format!("{} · {}", view.name, landing.label),
         }
     }
 
@@ -48,6 +56,7 @@ impl Catalog {
             }),
             Self::Favorites(favorite) => client.favorites(*favorite, start, PAGE_SIZE),
             Self::Live(view) => client.live_items(*view, start, PAGE_SIZE),
+            Self::Library(view, landing) => client.library_landing(view, *landing, start),
         }
     }
 }
@@ -55,10 +64,13 @@ impl Catalog {
 pub enum Action {
     Library(Item),
     Open(Item),
-    Play(Item, bool),
+    Play(Item, Play),
     Browse(Catalog),
     Change(Item, Change),
     ManageLibraries,
+    Select(Item),
+    EditList(ListKind, Vec<Item>),
+    ConfirmRecording(Item, bool),
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +78,7 @@ pub enum Change {
     Favorite(bool),
     Played(bool),
     ClearResume,
+    Recording(bool),
 }
 
 impl Change {
@@ -74,6 +87,7 @@ impl Change {
             Self::Favorite(value) => client.set_favorite(&item.id, value),
             Self::Played(value) => client.set_played(&item.id, value),
             Self::ClearResume => client.clear_resume(&item.id),
+            Self::Recording(record) => client.change_recording(item, record),
         }
     }
 }
@@ -86,6 +100,8 @@ pub struct Home {
     rows: Vec<Row>,
     favorites: Vec<Row>,
     editor: Option<Editor>,
+    list_editor: Option<ListEditor>,
+    selection: Vec<Item>,
     pub next_up: NextUpOptions,
 }
 
@@ -201,6 +217,8 @@ impl Source {
                     _ => Shape::Wide,
                 };
                 style.count = true;
+                style.parent_poster = true;
+                style.series_first = view.collection_type.as_deref() == Some("tvshows");
                 style.show_title = view.collection_type.as_deref() != Some("photos");
                 style.second_line = matches!(
                     view.collection_type.as_deref(),
@@ -209,6 +227,8 @@ impl Source {
                 style.play = style.show_title;
             }
             Self::Favorite(favorite) => {
+                style.series_first = favorite.kind == "Episode";
+                style.instant_mix = favorite.kind == "Audio";
                 style.shape = match favorite.kind {
                     "Movie" | "Series" | "Season" | "BoxSet" | "Person" | "Book" => Shape::Portrait,
                     "Playlist" | "MusicArtist" | "MusicAlbum" | "Audio" => Shape::Square,
@@ -219,8 +239,11 @@ impl Source {
                     "Movie" | "Series" | "Season" | "Episode" | "MusicAlbum" | "Audio" | "Book"
                 );
             }
-            Self::LiveTv => {}
-            Self::Recordings => style.play = false,
+            Self::LiveTv => style.auto_shape = true,
+            Self::Recordings => {
+                style.play = false;
+                style.auto_shape = true;
+            }
         }
         style
     }
@@ -239,6 +262,8 @@ impl Home {
                 .map(|favorite| Row::new(Source::Favorite(favorite)))
                 .collect(),
             editor: None,
+            list_editor: None,
+            selection: Vec::new(),
             next_up,
         };
         home.reload(ctx, client);
@@ -253,6 +278,13 @@ impl Home {
 
     pub fn invalidate(&mut self, change: Option<Change>) {
         let playback = !matches!(change, Some(Change::Favorite(_)));
+        if matches!(change, Some(Change::Recording(_))) {
+            for row in &mut self.rows {
+                if matches!(row.source, Source::LiveTv | Source::Recordings) {
+                    row.state = Feed::Pending;
+                }
+            }
+        }
         if playback {
             for row in &mut self.rows {
                 if matches!(
@@ -297,6 +329,21 @@ impl Home {
         })
     }
 
+    pub fn landing(&self, view: &Item) -> Option<Catalog> {
+        let preferences = &self.info.as_ref()?.preferences;
+        let key = preferences.landing_screens.get(library::key(view))?;
+        library::choices(view)
+            .iter()
+            .find(|landing| landing.key == key && !key.is_empty())
+            .map(|landing| Catalog::Library(Box::new(view.clone()), *landing))
+    }
+
+    pub fn can_manage_recordings(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|info| info.recording_management)
+    }
+
     pub fn can_edit(&self) -> bool {
         self.info.is_some()
     }
@@ -307,14 +354,24 @@ impl Home {
             .and_then(|info| info.server_name.as_deref())
     }
 
-    pub fn edit(&mut self) {
+    pub fn edit(&mut self, ctx: &egui::Context, client: &Client) {
         if let Some(info) = &self.info {
-            self.editor = Some(Editor::new(info, self.next_up));
+            self.editor = Some(Editor::new(ctx, client, info, self.next_up));
         }
     }
 
     #[cfg(target_os = "android")]
     pub fn close_editor(&mut self) -> bool {
+        if let Some(editor) = &self.list_editor {
+            if editor.can_close() {
+                self.list_editor = None;
+            }
+            return true;
+        }
+        if !self.selection.is_empty() {
+            self.selection.clear();
+            return true;
+        }
         if self.editor.as_ref().is_some_and(Editor::can_close) {
             self.editor = None;
             true
@@ -339,8 +396,47 @@ impl Home {
         }
     }
 
+    pub fn select(&mut self, item: Item) {
+        if let Some(i) = self.selection.iter().position(|entry| entry.id == item.id) {
+            self.selection.remove(i);
+        } else {
+            self.selection.push(item);
+        }
+    }
+
+    pub fn edit_list(
+        &mut self,
+        ctx: &egui::Context,
+        client: &Client,
+        kind: ListKind,
+        items: Vec<Item>,
+    ) {
+        self.list_editor = Some(ListEditor::new(ctx, client, kind, items));
+    }
+
+    pub fn draw_list_editor(&mut self, ctx: &egui::Context, client: &Client) -> Option<Item> {
+        match self.list_editor.as_mut()?.draw(ctx, client) {
+            list_editor::Outcome::Open => None,
+            list_editor::Outcome::Closed => {
+                self.list_editor = None;
+                None
+            }
+            list_editor::Outcome::Added(item) => {
+                self.list_editor = None;
+                self.selection.clear();
+                self.reload(ctx, client);
+                item.map(|item| *item)
+            }
+        }
+    }
+
     pub fn open_tab(&mut self, tab: Tab) {
+        self.selection.clear();
         self.tab = tab;
+    }
+
+    pub fn is_favorites(&self) -> bool {
+        self.tab == Tab::Favorites
     }
 
     pub fn tick(&mut self, ctx: &egui::Context, client: &Client, visible: bool) {
@@ -427,6 +523,27 @@ impl Home {
             Tab::Home => &mut self.rows,
             Tab::Favorites => &mut self.favorites,
         };
+        let can_manage_collections = info.administrator || info.collection_management;
+        if !self.selection.is_empty() {
+            let mut action = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("{} selected", self.selection.len()));
+                for kind in [ListKind::Playlist, ListKind::Collection] {
+                    if (kind != ListKind::Collection || can_manage_collections)
+                        && self.selection.iter().all(|item| kind.accepts(item))
+                        && ui.button(kind.label()).clicked()
+                    {
+                        action = Some(Action::EditList(kind, self.selection.clone()));
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.selection.clear();
+                }
+            });
+            if action.is_some() {
+                return action;
+            }
+        }
         let tab = self.tab;
         let options = self.next_up;
         egui::ScrollArea::vertical()
@@ -461,13 +578,33 @@ impl Home {
                                 if matches!(row.source, Source::LibraryButtons) {
                                     ui.heading(RichText::new(title).size(24.0));
                                     ui.horizontal_wrapped(|ui| {
+                                        let screen = ui.ctx().screen_rect().width();
+                                        let columns = if screen <= 288.0 {
+                                            1.0
+                                        } else if screen <= 800.0 {
+                                            2.0
+                                        } else {
+                                            5.0
+                                        };
+                                        let gap = 14.0;
+                                        let usable = ui.available_width() - screen * 0.033;
+                                        let width = (usable - (columns - 1.0) * gap) / columns;
+                                        ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
                                         for item in items {
+                                            let label = format!(
+                                                "{}  {}",
+                                                rail::library_symbol(item),
+                                                item.name
+                                            );
                                             if ui
-                                                .button(format!(
-                                                    "{}  {}",
-                                                    rail::library_symbol(item),
-                                                    item.name
-                                                ))
+                                                .add_sized(
+                                                    [width, 46.0],
+                                                    egui::Button::new(
+                                                        RichText::new(label).strong(),
+                                                    )
+                                                    .right_text(" ")
+                                                    .truncate(),
+                                                )
                                                 .clicked()
                                             {
                                                 action = Some(Action::Library(item.clone()));
@@ -479,12 +616,21 @@ impl Home {
                                     artwork,
                                     &title,
                                     row.source.catalog(options),
-                                    row.source.style(&info.preferences),
+                                    rail::RailStyle {
+                                        can_manage_collections,
+                                        can_manage_recordings: info.recording_management,
+                                        ..row.source.style(&info.preferences)
+                                    },
                                     items,
+                                    &self.selection,
                                 ) {
                                     action = Some(picked);
                                 }
-                                ui.add_space(24.0);
+                                ui.add_space(if cfg!(target_os = "android") {
+                                    18.0
+                                } else {
+                                    30.0
+                                });
                             });
                         }
                         Feed::Failed(error) => {
@@ -552,6 +698,29 @@ fn home_rows(info: &HomeInfo) -> Vec<Row> {
     rows
 }
 
+pub fn recording_action(ui: &mut egui::Ui, item: &Item) -> Option<Action> {
+    let record = match item.kind {
+        ItemKind::Program => item.timer_id.is_none(),
+        ItemKind::Recording
+            if item.status.as_deref() == Some("InProgress") && item.timer_id.is_some() =>
+        {
+            false
+        }
+        ItemKind::Timer | ItemKind::SeriesTimer => false,
+        _ => return None,
+    };
+    let label = if record {
+        "Record"
+    } else if item.kind == ItemKind::SeriesTimer {
+        "Cancel series recording"
+    } else {
+        "Cancel recording"
+    };
+    ui.button(label)
+        .clicked()
+        .then(|| Action::ConfirmRecording(item.clone(), record))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +755,7 @@ mod tests {
                     Section::None,
                 ],
                 episode_images: false,
+                landing_screens: Default::default(),
                 libraries: LibraryPreferences {
                     latest_items_excludes: vec!["movies".into()],
                     my_media_excludes: vec!["boxes".into()],
@@ -594,6 +764,8 @@ mod tests {
             },
             live_tv: false,
             administrator: false,
+            collection_management: false,
+            recording_management: false,
         };
         let rows = home_rows(&info);
         assert_eq!(

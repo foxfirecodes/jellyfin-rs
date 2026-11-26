@@ -1251,6 +1251,7 @@ dependencies = [
  "jiff",
  "jni",
  "libloading",
+ "rand",
  "reqwest",
  "serde",
  "serde_json",

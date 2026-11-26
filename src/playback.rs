@@ -17,7 +17,7 @@ pub enum Playback {
     Saving {
         done: Job<()>,
         retry: Option<(Item, i64)>,
-        error: Option<String>,
+        ended: Ended,
     },
 }
 
@@ -40,7 +40,13 @@ pub struct Active {
 
 pub enum Update {
     None,
-    Ended(Option<String>),
+    Ended(Ended),
+}
+
+pub struct Ended {
+    pub item_id: String,
+    pub completed: bool,
+    pub error: Option<String>,
 }
 
 impl Playback {
@@ -79,7 +85,8 @@ impl Playback {
                 active.can_retry = false;
                 active.player.stop();
             }
-            _ => {}
+            Self::Saving { retry, .. } => *retry = None,
+            Self::Idle => {}
         }
     }
 
@@ -122,8 +129,13 @@ impl Playback {
                         });
                     }
                     Err(error) => {
+                        let ended = Ended {
+                            item_id: opening.item.id.clone(),
+                            completed: false,
+                            error: Some(format!("{error:#}")),
+                        };
                         *self = Self::Idle;
-                        return Update::Ended(Some(format!("{error:#}")));
+                        return Update::Ended(ended);
                     }
                 }
             }
@@ -163,31 +175,46 @@ impl Playback {
                             if let Some((item, start_ms)) = retry {
                                 *self = Self::open(ctx, client, item, start_ms, true);
                             } else {
+                                let ended = Ended {
+                                    item_id: active.item.id.clone(),
+                                    completed,
+                                    error,
+                                };
                                 *self = Self::Idle;
-                                return Update::Ended(error);
+                                return Update::Ended(ended);
                             }
                         } else {
                             if !active.started {
                                 active.reporter.progress(ReportKind::Started, position);
                             }
                             let done = active.reporter.finish(position);
-                            *self = Self::Saving { done, retry, error };
+                            let ended = Ended {
+                                item_id: active.item.id.clone(),
+                                completed,
+                                error,
+                            };
+                            *self = Self::Saving { done, retry, ended };
                         }
                     }
                 }
             }
-            Self::Saving { done, retry, error } => {
+            Self::Saving { done, retry, ended } => {
                 if let Some(result) = done.take() {
                     if let Some((item, start_ms)) = retry.take() {
                         *self = Self::open(ctx, client, item, start_ms, true);
                     } else {
-                        let error = error.take().or_else(|| {
+                        let error = ended.error.take().or_else(|| {
                             result
                                 .err()
                                 .map(|_| "Could not save your playback position".into())
                         });
+                        let result = Ended {
+                            item_id: std::mem::take(&mut ended.item_id),
+                            completed: ended.completed,
+                            error,
+                        };
                         *self = Self::Idle;
-                        return Update::Ended(error);
+                        return Update::Ended(result);
                     }
                 }
             }

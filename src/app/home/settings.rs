@@ -2,11 +2,15 @@ use super::{
     Client, HomeInfo, Item, Job, NextUpOptions, Preferences, Section, egui, error_label,
     primary_button,
 };
+use crate::jellyfin::home::library;
 
 pub struct Editor {
     start: Preferences,
     draft: Preferences,
     views: Vec<Item>,
+    grouping: Option<Job<Vec<Item>>>,
+    groupable: Vec<Item>,
+    grouping_error: Option<String>,
     next_up: NextUpOptions,
     saving: Option<Job<()>>,
     error: Option<String>,
@@ -19,11 +23,20 @@ pub enum Outcome {
 }
 
 impl Editor {
-    pub fn new(info: &HomeInfo, next_up: NextUpOptions) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        client: &Client,
+        info: &HomeInfo,
+        next_up: NextUpOptions,
+    ) -> Self {
+        let client = client.clone();
         Self {
             start: info.preferences.clone(),
             draft: info.preferences.clone(),
             views: info.views.clone(),
+            grouping: Some(Job::start(ctx, move || client.grouping_options())),
+            groupable: vec![],
+            grouping_error: None,
             next_up,
             saving: None,
             error: None,
@@ -41,6 +54,13 @@ impl Editor {
             match result {
                 Ok(()) => return Outcome::Saved(self.next_up),
                 Err(error) => self.error = Some(format!("{error:#}")),
+            }
+        }
+        if let Some(result) = self.grouping.as_ref().and_then(Job::take) {
+            self.grouping = None;
+            match result {
+                Ok(items) => self.groupable = items,
+                Err(error) => self.grouping_error = Some(format!("{error:#}")),
             }
         }
         let width = (ctx.screen_rect().width() - 36.0).clamp(240.0, 510.0);
@@ -87,7 +107,7 @@ impl Editor {
                             ui.push_id(&view.id, |ui| {
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .add_enabled(i > 0, egui::Button::new("↑"))
+                                        .add_enabled(i > 0, egui::Button::new("^"))
                                         .on_hover_text("Move up")
                                         .clicked()
                                     {
@@ -96,7 +116,7 @@ impl Editor {
                                     if ui
                                         .add_enabled(
                                             i + 1 < self.views.len(),
-                                            egui::Button::new("↓"),
+                                            egui::Button::new("v"),
                                         )
                                         .on_hover_text("Move down")
                                         .clicked()
@@ -113,10 +133,73 @@ impl Editor {
                                 self.views.iter().map(|view| view.id.clone()).collect();
                         }
                         ui.add_space(10.0);
+                        if !self.groupable.is_empty()
+                            || self.grouping.is_some()
+                            || self.grouping_error.is_some()
+                        {
+                            ui.heading("Group libraries");
+                            if self.grouping.is_some() {
+                                ui.spinner();
+                            }
+                            if let Some(error) = &self.grouping_error {
+                                error_label(ui, error);
+                            }
+                            for view in &self.groupable {
+                                let grouped = &mut self.draft.libraries.grouped_folders;
+                                let mut selected = grouped.contains(&view.id);
+                                if ui.checkbox(&mut selected, &view.name).changed() {
+                                    if selected {
+                                        grouped.push(view.id.clone());
+                                    } else {
+                                        grouped.retain(|id| id != &view.id);
+                                    }
+                                }
+                            }
+                            ui.add_space(10.0);
+                        }
                         ui.heading("Libraries");
                         for view in &self.views {
                             ui.push_id((&view.id, "visibility"), |ui| {
                                 ui.strong(&view.name);
+                                let choices = library::choices(view);
+                                if !choices.is_empty() {
+                                    let key = library::key(view);
+                                    let current = self
+                                        .draft
+                                        .landing_screens
+                                        .get(key)
+                                        .map(String::as_str)
+                                        .unwrap_or_default();
+                                    let selected = choices
+                                        .iter()
+                                        .find(|choice| choice.key == current)
+                                        .unwrap_or(&choices[0]);
+                                    let mut picked = None;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Default screen");
+                                        egui::ComboBox::from_id_salt("landing")
+                                            .selected_text(selected.label)
+                                            .show_ui(ui, |ui| {
+                                                for choice in choices {
+                                                    if ui
+                                                        .selectable_label(
+                                                            selected.key == choice.key,
+                                                            choice.label,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        picked = Some(choice.key);
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    if let Some(picked) = picked {
+                                        self.draft
+                                            .landing_screens
+                                            .insert(key.to_owned(), picked.to_owned());
+                                    }
+                                }
+
                                 if view.kind == crate::jellyfin::ItemKind::Channel
                                     || matches!(
                                         view.collection_type.as_deref(),

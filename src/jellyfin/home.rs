@@ -1,7 +1,11 @@
-use super::{Client, Item, ItemKind, ItemPage, Page, read, send};
-use anyhow::{Context, Result, bail};
+use super::{Client, Item, ItemKind, ItemPage, PAGE_SIZE, Page, read, send};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub mod library;
+pub mod lists;
 
 const HOME_PREFS: &[&str] = &["DisplayPreferences", "usersettings"];
 pub const HOME_SLOTS: usize = 10;
@@ -106,6 +110,7 @@ pub struct Preferences {
     pub sections: [Section; HOME_SLOTS],
     pub episode_images: bool,
     pub libraries: LibraryPreferences,
+    pub landing_screens: HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -146,6 +151,17 @@ impl Preferences {
             episode_images: custom["useEpisodeImagesInNextUpAndResume"].as_str() == Some("true"),
             libraries: serde_json::from_value(libraries.clone())
                 .context("Could not read Home library settings")?,
+            landing_screens: custom
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, value)| {
+                    Some((
+                        name.strip_prefix("landing-")?.to_owned(),
+                        value.as_str()?.to_owned(),
+                    ))
+                })
+                .collect(),
         })
     }
 }
@@ -156,6 +172,8 @@ pub struct HomeInfo {
     pub preferences: Preferences,
     pub live_tv: bool,
     pub administrator: bool,
+    pub collection_management: bool,
+    pub recording_management: bool,
 }
 
 impl HomeInfo {
@@ -289,69 +307,81 @@ impl Client {
     }
 
     pub fn related(&self, item: &Item, start: usize) -> Result<ItemPage> {
-        let filter = if item.kind == ItemKind::Person {
-            "personIds"
-        } else {
-            "studioIds"
+        let filter = match item.kind {
+            ItemKind::Person => "personIds",
+            ItemKind::Studio => "studioIds",
+            ItemKind::MusicArtist => "artistIds",
+            _ => "genreIds",
         };
         self.items(
             self.get(&["Items"]).query(&[
                 (filter, item.id.as_str()),
                 ("recursive", "true"),
-                ("includeItemTypes", "Movie,Series,Episode,Video,MusicVideo"),
+                (
+                    "includeItemTypes",
+                    "Movie,Series,Video,MusicVideo,MusicAlbum,Book,AudioBook",
+                ),
                 ("sortBy", "SortName"),
             ]),
             start,
         )
     }
 
-    pub fn first_playable(&self, item: &Item, resume: bool) -> Result<Item> {
+    pub fn playable_children(&self, item: &Item) -> Result<Vec<Item>> {
         let mut start = 0;
-        let mut first = None;
+        let mut result = Vec::new();
         loop {
             let page = match (item.kind, item.series_id.as_deref()) {
                 (ItemKind::Series, _) => self.episodes(&item.id, None, start)?,
                 (ItemKind::Season, Some(series)) => self.episodes(series, Some(&item.id), start)?,
-                (ItemKind::Playlist, _) => {
-                    self.items(self.get(&["Playlists", &item.id, "Items"]), start)?
+                (ItemKind::Playlist, _) => self.playlist_items(&item.id, start)?,
+                (kind, _) => {
+                    let parent = if kind == ItemKind::MusicArtist {
+                        "artistIds"
+                    } else {
+                        "parentId"
+                    };
+                    self.items(
+                        self.get(&["Items"]).query(&[
+                            (parent, item.id.as_str()),
+                            ("recursive", "true"),
+                            (
+                                "includeItemTypes",
+                                "Movie,Episode,Video,MusicVideo,Audio,AudioBook",
+                            ),
+                            ("sortBy", "ParentIndexNumber,IndexNumber,SortName"),
+                            ("isMissing", "false"),
+                        ]),
+                        start,
+                    )?
                 }
-                _ => self.items(
-                    self.get(&["Items"]).query(&[
-                        ("parentId", item.id.as_str()),
-                        ("recursive", "true"),
-                        (
-                            "includeItemTypes",
-                            "Movie,Episode,Video,MusicVideo,Audio,AudioBook",
-                        ),
-                        ("sortBy", "ParentIndexNumber,IndexNumber,SortName"),
-                    ]),
-                    start,
-                )?,
             };
-            for candidate in page
-                .items
-                .into_iter()
-                .filter(|candidate| candidate.kind.playable())
-            {
-                if !resume
-                    || !matches!(item.kind, ItemKind::Series | ItemKind::Season)
-                    || !candidate.played()
-                {
-                    return Ok(candidate);
-                }
-                if first.is_none() {
-                    first = Some(candidate);
-                }
+            result.extend(
+                page.items
+                    .into_iter()
+                    .filter(|candidate| candidate.kind.playable()),
+            );
+            match page.next {
+                Some(next) => start = next,
+                None => return Ok(result),
             }
-            let Some(next) = page.next else {
-                break;
-            };
-            start = next;
         }
-        if let Some(first) = first {
-            return Ok(first);
-        }
-        bail!("No playable items are available in {}", item.name)
+    }
+
+    pub fn playlist_items(&self, id: &str, start: usize) -> Result<ItemPage> {
+        self.items(self.get(&["Playlists", id, "Items"]), start)
+    }
+
+    pub fn instant_mix(&self, item: &Item) -> Result<Vec<Item>> {
+        let page: Page = read(
+            self.get(&["Items", &item.id, "InstantMix"])
+                .query(&[("userId", self.user_id.as_str()), ("limit", "200")]),
+        )?;
+        Ok(page
+            .items
+            .into_iter()
+            .filter(|item| item.kind.audio())
+            .collect())
     }
 
     pub fn home_info(&self) -> Result<HomeInfo> {
@@ -375,6 +405,12 @@ impl Client {
                 .as_bool()
                 .unwrap_or(false),
             administrator: user["Policy"]["IsAdministrator"].as_bool().unwrap_or(false),
+            collection_management: user["Policy"]["EnableCollectionManagement"]
+                .as_bool()
+                .unwrap_or(false),
+            recording_management: user["Policy"]["EnableLiveTvManagement"]
+                .as_bool()
+                .unwrap_or(false),
         })
     }
 
@@ -392,6 +428,7 @@ impl Client {
     ) -> Result<()> {
         if start.sections != preferences.sections
             || start.episode_images != preferences.episode_images
+            || start.landing_screens != preferences.landing_screens
         {
             let mut display = self.home_display_preferences()?;
             if !display["CustomPrefs"].is_object() {
@@ -410,6 +447,11 @@ impl Client {
                     "useEpisodeImagesInNextUpAndResume".into(),
                     json!(preferences.episode_images.to_string()),
                 );
+            }
+            for (id, value) in &preferences.landing_screens {
+                if start.landing_screens.get(id) != Some(value) {
+                    custom.insert(format!("landing-{id}"), json!(value));
+                }
             }
             send(
                 self.post(HOME_PREFS, &display)
@@ -536,21 +578,32 @@ impl Client {
             LiveView::Programs => (&["LiveTv", "Programs", "Recommended"], &[]),
             LiveView::Guide => (
                 &["LiveTv", "Programs"],
-                &[("isAiring", "true"), ("sortBy", "StartDate")],
+                &[("hasAired", "false"), ("sortBy", "StartDate")],
             ),
             LiveView::Channels => (&["LiveTv", "Channels"], &[]),
             LiveView::Recordings => (&["LiveTv", "Recordings"], &[]),
             LiveView::Schedule => (&["LiveTv", "Timers"], &[]),
             LiveView::Series => (&["LiveTv", "SeriesTimers"], &[]),
         };
-        let page: Page = read(
+        let mut page: Page = read(
             self.get(path)
                 .query(&[("userId", &self.user_id)])
                 .query(filter)
-                .query(IMAGE_FIELDS)
+                .query(&[
+                    ("fields", "ChannelInfo,PrimaryImageAspectRatio"),
+                    ("imageTypeLimit", "1"),
+                    ("enableImageTypes", "Primary,Thumb,Backdrop"),
+                ])
                 .query(&[("startIndex", start), ("limit", limit)]),
         )?;
         if matches!(view, LiveView::Schedule | LiveView::Series) {
+            for item in &mut page.items {
+                item.kind = if view == LiveView::Series {
+                    ItemKind::SeriesTimer
+                } else {
+                    ItemKind::Timer
+                };
+            }
             return Ok(ItemPage {
                 items: page.items,
                 next: None,
@@ -564,6 +617,57 @@ impl Client {
             self.get(&["Items", item_id])
                 .query(&[("userId", &self.user_id)]),
         )
+    }
+
+    pub fn live_item_details(&self, item: &Item) -> Result<Item> {
+        let route = match item.kind {
+            ItemKind::Program => "Programs",
+            ItemKind::TvChannel => "Channels",
+            ItemKind::Recording => "Recordings",
+            ItemKind::Timer => "Timers",
+            ItemKind::SeriesTimer => "SeriesTimers",
+            _ => return self.item_details(&item.id),
+        };
+        let mut result: Item = read(
+            self.get(&["LiveTv", route, &item.id])
+                .query(&[("userId", &self.user_id)]),
+        )?;
+        if result.kind == ItemKind::Other {
+            result.kind = item.kind;
+        }
+        Ok(result)
+    }
+
+    pub fn change_recording(&self, item: &Item, record: bool) -> Result<()> {
+        let request = if record {
+            ensure!(
+                item.kind == ItemKind::Program,
+                "Select a TV program to record"
+            );
+            let defaults: Value = read(
+                self.get(&["LiveTv", "Timers", "Defaults"])
+                    .query(&[("programId", &item.id)]),
+            )?;
+            self.post(&["LiveTv", "Timers"], &defaults)
+        } else {
+            let route = if item.kind == ItemKind::SeriesTimer {
+                "SeriesTimers"
+            } else {
+                "Timers"
+            };
+            let id = match item.kind {
+                ItemKind::Timer | ItemKind::SeriesTimer => item.id.as_str(),
+                _ => item
+                    .timer_id
+                    .as_deref()
+                    .context("Jellyfin did not return the recording timer")?,
+            };
+            self.http
+                .delete(self.url(&["LiveTv", route, id]))
+                .header(reqwest::header::AUTHORIZATION, &self.authorization)
+        };
+        send(request)?;
+        Ok(())
     }
 
     pub fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<()> {

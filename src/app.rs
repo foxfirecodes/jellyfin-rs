@@ -19,8 +19,10 @@ use uuid::Uuid;
 
 mod artwork;
 mod home;
+mod play_queue;
 use artwork::Artwork;
 use home::{Action as HomeAction, Catalog, Change, Home, Tab};
+use play_queue::{Play, Queue};
 
 pub struct App {
     host: Host,
@@ -73,12 +75,15 @@ struct Session {
     page: Page,
     home: Home,
     changing: Option<Job<(String, Change)>>,
-    preparing: Option<Job<(Item, bool)>>,
+    preparing: Option<Job<(Vec<Item>, Play)>>,
+    queue: Queue,
     artwork: Artwork,
     search: String,
     selected: Option<Item>,
     playback: Playback,
     page_id: u64,
+    drawer_open: bool,
+    recording: Option<(Item, bool)>,
 }
 
 #[derive(Clone)]
@@ -115,10 +120,13 @@ impl Destination {
             Self::Home => unreachable!("Home loads its own feeds"),
             Self::HomeList(catalog) => catalog.load(client, start),
             Self::Details(item) => Ok(ItemPage {
-                items: vec![client.item_details(&item.id)?],
+                items: vec![client.live_item_details(item)?],
                 next: None,
             }),
             Self::Related(item) => client.related(item, start),
+            Self::Folder(item) if item.kind == ItemKind::Playlist => {
+                client.playlist_items(&item.id, start)
+            }
             Self::Folder(item) => client.children(&item.id, start),
             Self::Series(item) if start == 0 => {
                 let seasons = client.seasons(&item.id)?;
@@ -294,7 +302,11 @@ impl App {
                 if session.preparing.take().is_some() {
                     return;
                 } else if session.playback.busy() {
-                    session.playback.stop();
+                    session.queue.stop(&mut session.playback);
+                } else if std::mem::take(&mut session.drawer_open)
+                    || session.recording.take().is_some()
+                {
+                    return;
                 } else if !session.home.close_editor()
                     && session.selected.take().is_none()
                     && !session.back(ctx)
@@ -323,12 +335,19 @@ impl eframe::App for App {
         let safe = self.host.safe_area(ctx);
         self.poll_sign_in(ctx);
         if let Some(session) = &mut self.session {
-            if let Update::Ended(error) = session.playback.poll(ctx, &session.client, &self.host) {
-                self.message = error;
+            if let Update::Ended(ended) = session.playback.poll(ctx, &session.client, &self.host) {
+                self.message = ended.error;
                 session.home.invalidate(None);
-                if matches!(session.destination(), Destination::Details(_)) {
+                if matches!(session.destination(), Destination::Details(item) if item.id == ended.item_id)
+                {
                     session.load(ctx);
                 }
+                session.queue.finished(
+                    &mut session.playback,
+                    ctx,
+                    &session.client,
+                    ended.completed,
+                );
             }
             let sign_out = session.draw(ctx, &self.host, safe, &mut self.message);
             let account = session.client.account_key();
@@ -381,10 +400,13 @@ impl Session {
             },
             changing: None,
             preparing: None,
+            queue: Queue::default(),
             search: String::new(),
             selected: None,
             playback: Playback::Idle,
             page_id: 0,
+            drawer_open: false,
+            recording: None,
         }
     }
 
@@ -424,6 +446,11 @@ impl Session {
 
     fn back(&mut self, ctx: &egui::Context) -> bool {
         if self.history.len() <= 1 {
+            if self.home.is_favorites() {
+                self.home.open_tab(Tab::Home);
+                self.load(ctx);
+                return true;
+            }
             return false;
         }
         self.history.pop();
@@ -433,7 +460,7 @@ impl Session {
 
     fn open_search(&mut self, ctx: &egui::Context, term: &str) {
         let term = term.trim();
-        if term.is_empty() || self.busy() {
+        if term.is_empty() || self.preparing.is_some() {
             return;
         }
         self.search = term.to_owned();
@@ -444,15 +471,23 @@ impl Session {
     }
 
     fn open_item(&mut self, ctx: &egui::Context, item: Item) {
-        if item.kind.playable() {
+        if item.playable() {
             if item.resume_ms() > 0 {
                 self.selected = Some(item);
             } else {
-                self.playback.start(ctx, &self.client, item, 0);
+                self.play_home_item(ctx, item, Play::Beginning);
             }
             return;
         }
         self.browse_item(ctx, item);
+    }
+
+    fn open_library(&mut self, ctx: &egui::Context, item: Item) {
+        if let Some(catalog) = self.home.landing(&item) {
+            self.navigate(ctx, Destination::HomeList(catalog));
+        } else {
+            self.browse_item(ctx, item);
+        }
     }
 
     fn browse_item(&mut self, ctx: &egui::Context, item: Item) {
@@ -473,7 +508,11 @@ impl Session {
                     Destination::Folder(item)
                 }
             }
-            ItemKind::Person | ItemKind::Studio => Destination::Related(item),
+            ItemKind::Person
+            | ItemKind::Studio
+            | ItemKind::Genre
+            | ItemKind::MusicGenre
+            | ItemKind::MusicArtist => Destination::Related(item),
             _ if item.collection_type.as_deref() == Some("livetv") => {
                 Destination::HomeList(Catalog::Live(LiveView::Programs))
             }
@@ -496,15 +535,14 @@ impl Session {
         }
     }
 
-    fn busy(&self) -> bool {
-        self.playback.busy() || self.preparing.is_some()
-    }
-
     fn advance_home_action(&mut self, ctx: &egui::Context, message: &mut Option<String>) {
         if let Some(result) = self.preparing.as_ref().and_then(Job::take) {
             self.preparing = None;
             match result {
-                Ok((item, resume)) => self.play_home_item(ctx, item, resume),
+                Ok((items, play)) => {
+                    self.queue
+                        .submit(&mut self.playback, ctx, &self.client, items, play)
+                }
                 Err(error) => *message = Some(format!("{error:#}")),
             }
         }
@@ -516,7 +554,7 @@ impl Session {
                     if matches!(self.destination(), Destination::Details(item) if item.id == item_id)
                         || matches!(
                             self.destination(),
-                            Destination::HomeList(Catalog::Favorites(_))
+                            Destination::HomeList(Catalog::Favorites(_) | Catalog::Live(_))
                         )
                     {
                         self.load(ctx);
@@ -527,14 +565,14 @@ impl Session {
         }
     }
 
-    fn play_home_item(&mut self, ctx: &egui::Context, item: Item, resume: bool) {
-        if item.kind.playable() {
-            let start = if resume { item.resume_ms() } else { 0 };
-            self.playback.start(ctx, &self.client, item, start);
-        } else if item.folder() {
+    fn play_home_item(&mut self, ctx: &egui::Context, item: Item, play: Play) {
+        if item.playable() && play != Play::InstantMix {
+            self.queue
+                .submit(&mut self.playback, ctx, &self.client, vec![item], play);
+        } else if item.folder() || play == Play::InstantMix {
             let client = self.client.clone();
             self.preparing = Some(Job::start(ctx, move || {
-                Ok((client.first_playable(&item, resume)?, resume))
+                Ok((play.items(&client, item)?, play))
             }));
         } else {
             self.navigate(ctx, Destination::Details(item));
@@ -549,10 +587,15 @@ impl Session {
     ) {
         *message = None;
         match action {
-            HomeAction::Library(item) => self.browse_item(ctx, item),
+            HomeAction::Library(item) => self.open_library(ctx, item),
             HomeAction::Open(item) => self.navigate(ctx, Destination::Details(item)),
-            HomeAction::Play(item, resume) => self.play_home_item(ctx, item, resume),
+            HomeAction::Play(item, play) => self.play_home_item(ctx, item, play),
             HomeAction::Browse(catalog) => self.navigate(ctx, Destination::HomeList(catalog)),
+            HomeAction::Select(item) => self.home.select(item),
+            HomeAction::EditList(kind, items) => {
+                self.home.edit_list(ctx, &self.client, kind, items)
+            }
+            HomeAction::ConfirmRecording(item, record) => self.recording = Some((item, record)),
             HomeAction::Change(item, change) if self.changing.is_none() => {
                 let client = self.client.clone();
                 self.changing = Some(Job::start(ctx, move || {
@@ -608,29 +651,12 @@ impl Session {
                     }),
             )
             .show(ctx, |ui| {
-                ui.add_enabled_ui(!self.busy(), |ui| {
+                ui.add_enabled_ui(self.preparing.is_none(), |ui| {
                     ui.horizontal(|ui| {
                         if compact {
-                            let menu = ui
-                                .add_sized([38.0, 40.0], egui::Button::new("☰").frame(false))
-                                .on_hover_text("Libraries");
-                            egui::Popup::menu(&menu).show(|ui| {
-                                if ui.button("Home").clicked() {
-                                    go_home = true;
-                                    ui.close();
-                                }
-                                if ui.button("Favorites").clicked() {
-                                    go_favorites = true;
-                                    ui.close();
-                                }
-                                ui.separator();
-                                for view in self.home.drawer_items() {
-                                    if ui.button(view.title()).clicked() {
-                                        picked_library = Some(view.clone());
-                                        ui.close();
-                                    }
-                                }
-                            });
+                            if header_icon(ui, HeaderIcon::Menu).clicked() {
+                                self.drawer_open = true;
+                            }
                         } else {
                             let name = self.home.server_name().unwrap_or(APP_NAME);
                             if ui
@@ -644,7 +670,16 @@ impl Session {
                                 go_home = true;
                             }
                             if ui
-                                .add(egui::Button::new("♥  Favorites").frame(false))
+                                .add(
+                                    egui::Button::new(RichText::new("♥  Favorites").color(
+                                        if self.is_home() && self.home.is_favorites() {
+                                            Color32::from_rgb(0, 164, 220)
+                                        } else {
+                                            Color32::WHITE
+                                        },
+                                    ))
+                                    .frame(false),
+                                )
                                 .clicked()
                             {
                                 go_favorites = true;
@@ -670,16 +705,7 @@ impl Session {
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let profile = ui
-                                .add_sized(
-                                    [40.0, 40.0],
-                                    egui::Button::new(
-                                        RichText::new("●").size(21.0).color(Color32::WHITE),
-                                    )
-                                    .corner_radius(20)
-                                    .fill(Color32::from_rgb(0, 113, 151)),
-                                )
-                                .on_hover_text("Account");
+                            let profile = header_icon(ui, HeaderIcon::Account);
                             egui::Popup::menu(&profile).show(|ui| {
                                 if ui
                                     .add_enabled(
@@ -688,7 +714,7 @@ impl Session {
                                     )
                                     .clicked()
                                 {
-                                    self.home.edit();
+                                    self.home.edit(ctx, &self.client);
                                     ui.close();
                                 }
                                 if ui.button("Sign out").clicked() {
@@ -696,7 +722,7 @@ impl Session {
                                     ui.close();
                                 }
                             });
-                            let search_button = ui.add(egui::Button::new("Search").frame(false));
+                            let search_button = header_icon(ui, HeaderIcon::Search);
                             #[cfg(not(target_os = "android"))]
                             egui::Popup::menu(&search_button).show(|ui| {
                                 let field = ui.add(
@@ -726,6 +752,54 @@ impl Session {
                     });
                 });
             });
+        if compact && self.drawer_open {
+            let screen = ctx.screen_rect();
+            let id = egui::Id::new("library-drawer");
+            let area =
+                egui::Modal::default_area(id).anchor(egui::Align2::LEFT_TOP, egui::Vec2::ZERO);
+            let modal = egui::Modal::new(id)
+                .area(area)
+                .frame(egui::Frame::new().fill(Color32::from_gray(28)))
+                .show(ctx, |ui| {
+                    let width = (screen.width() - 50.0).clamp(220.0, 320.0);
+                    ui.set_min_size(egui::vec2(width, screen.height()));
+                    ui.add_space(f32::from(safe.top) + 12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(15.0);
+                        ui.heading(self.home.server_name().unwrap_or(APP_NAME));
+                    });
+                    ui.add_space(12.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(
+                            (screen.height() - f32::from(safe.top + safe.bottom) - 65.0).max(100.0),
+                        )
+                        .show(ui, |ui| {
+                            go_home = drawer_link(
+                                ui,
+                                "Home",
+                                width,
+                                self.is_home() && !self.home.is_favorites(),
+                            );
+                            go_favorites = drawer_link(
+                                ui,
+                                "Favorites",
+                                width,
+                                self.is_home() && self.home.is_favorites(),
+                            );
+                            ui.separator();
+                            for view in self.home.drawer_items() {
+                                if drawer_link(ui, view.title(), width, false) {
+                                    picked_library = Some(view.clone());
+                                }
+                            }
+                        });
+                });
+            if modal.should_close() || go_home || go_favorites || picked_library.is_some() {
+                self.drawer_open = false;
+            }
+        } else if !compact {
+            self.drawer_open = false;
+        }
         if go_home || go_favorites {
             self.history.truncate(1);
             self.home.open_tab(if go_favorites {
@@ -738,10 +812,13 @@ impl Session {
             *message = None;
         }
         if let Some(item) = picked_library {
-            self.browse_item(ctx, item);
+            self.open_library(ctx, item);
             *message = None;
         }
-        if self.is_home() && !self.busy() && ctx.input(|input| input.key_pressed(egui::Key::F5)) {
+        if self.is_home()
+            && self.preparing.is_none()
+            && ctx.input(|input| input.key_pressed(egui::Key::F5))
+        {
             self.home.invalidate(Some(Change::Favorite(false)));
             self.home.reload(ctx, &self.client);
         }
@@ -758,6 +835,13 @@ impl Session {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         let stop = ui.button("Stop").clicked();
+                        if self.queue.titles().len() > 0 {
+                            ui.menu_button("Play queue", |ui| {
+                                for title in self.queue.titles() {
+                                    ui.label(title);
+                                }
+                            });
+                        }
                         if !started {
                             ui.spinner();
                         }
@@ -772,7 +856,7 @@ impl Session {
                 })
                 .inner;
             if stop {
-                self.playback.stop();
+                self.queue.stop(&mut self.playback);
             }
         }
 
@@ -791,7 +875,7 @@ impl Session {
             frame.inner_margin(egui::Margin { bottom, ..side } + 16)
         };
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-            ui.add_enabled_ui(!self.busy(), |ui| {
+            ui.add_enabled_ui(self.preparing.is_none(), |ui| {
                 if !self.is_home() && ui.button("‹  Back").clicked() {
                     self.back(ctx);
                     *message = None;
@@ -826,8 +910,12 @@ impl Session {
                     .show(ui, |ui| {
                         if matches!(self.destination(), Destination::Details(_)) {
                             if let Some(item) = self.page.contents.items.first() {
-                                let (selected, open_folder) =
-                                    draw_details(ui, &mut self.artwork, item);
+                                let (selected, open_folder) = draw_details(
+                                    ui,
+                                    &mut self.artwork,
+                                    item,
+                                    self.home.can_manage_recordings(),
+                                );
                                 action = selected;
                                 browse = open_folder.then(|| item.clone());
                             }
@@ -875,7 +963,46 @@ impl Session {
             self.home_action(ctx, action, message);
         }
         self.home.draw_editor(ctx, &self.client);
+        if let Some(item) = self.home.draw_list_editor(ctx, &self.client) {
+            self.navigate(ctx, Destination::Details(item));
+        }
         self.resume_dialog(ctx);
+        if let Some((item, record)) = &self.recording {
+            let title = if *record {
+                "Record program?"
+            } else {
+                "Cancel recording?"
+            };
+            let modal = egui::Modal::new(egui::Id::new("confirm-recording")).show(ctx, |ui| {
+                ui.heading(title);
+                ui.label(item.title());
+                ui.horizontal(|ui| {
+                    let confirm = primary_button(
+                        ui,
+                        if *record {
+                            "Record"
+                        } else {
+                            "Cancel recording"
+                        },
+                    )
+                    .clicked();
+                    let close = ui.button("Back").clicked();
+                    (confirm, close)
+                })
+                .inner
+            });
+            if modal.inner.0 {
+                if let Some((item, record)) = self.recording.take() {
+                    self.home_action(
+                        ctx,
+                        HomeAction::Change(item, Change::Recording(record)),
+                        message,
+                    );
+                }
+            } else if modal.inner.1 || modal.should_close() {
+                self.recording = None;
+            }
+        }
         sign_out
     }
 
@@ -900,17 +1027,96 @@ impl Session {
         });
         if let Some(start) = start {
             let item = self.selected.take().expect("selected item");
-            self.playback.start(ctx, &self.client, item, start);
+            self.play_home_item(
+                ctx,
+                item,
+                if start == 0 {
+                    Play::Beginning
+                } else {
+                    Play::Resume
+                },
+            );
         } else if modal.inner || modal.should_close() {
             self.selected = None;
         }
     }
 }
 
+fn drawer_link(ui: &mut egui::Ui, label: &str, width: f32, active: bool) -> bool {
+    ui.add_sized(
+        [width, 43.0],
+        egui::Button::new(RichText::new(label).size(16.0))
+            .right_text(" ")
+            .selected(active)
+            .frame_when_inactive(false),
+    )
+    .clicked()
+}
+
+enum HeaderIcon {
+    Menu,
+    Search,
+    Account,
+}
+
+fn header_icon(ui: &mut egui::Ui, icon: HeaderIcon) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(40.0), egui::Sense::click());
+    let center = rect.center();
+    let white = Color32::from_gray(245);
+    let stroke = egui::Stroke::new(1.8_f32, white);
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.circle_filled(center, 19.0, Color32::from_white_alpha(18));
+    }
+    let label = match icon {
+        HeaderIcon::Menu => {
+            for y in [-5.0, 0.0, 5.0] {
+                painter.line_segment(
+                    [center + egui::vec2(-8.0, y), center + egui::vec2(8.0, y)],
+                    stroke,
+                );
+            }
+            "Libraries"
+        }
+        HeaderIcon::Search => {
+            painter.circle_stroke(center - egui::Vec2::splat(2.1), 5.8, stroke);
+            painter.line_segment(
+                [
+                    center + egui::Vec2::splat(2.2),
+                    center + egui::Vec2::splat(8.0),
+                ],
+                stroke,
+            );
+            "Search"
+        }
+        HeaderIcon::Account => {
+            painter.circle_filled(center, 20.0, Color32::from_rgb(0, 113, 151));
+            painter.circle_filled(center + egui::vec2(0.0, -5.0), 4.8, white);
+            let body =
+                egui::Rect::from_center_size(center + egui::vec2(0.0, 6.7), egui::vec2(20.0, 8.0));
+            painter.rect_filled(
+                body,
+                egui::CornerRadius {
+                    nw: 7,
+                    ne: 7,
+                    ..Default::default()
+                },
+                white,
+            );
+            "Account"
+        }
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    response.on_hover_text(label)
+}
+
 fn draw_details(
     ui: &mut egui::Ui,
     artwork: &mut Artwork,
     item: &Item,
+    can_manage_recordings: bool,
 ) -> (Option<HomeAction>, bool) {
     let photo = item.kind == ItemKind::Photo;
     let width = ui.available_width().min(if photo { 720.0 } else { 185.0 });
@@ -926,7 +1132,7 @@ fn draw_details(
     let mut action = None;
     let mut browse = false;
     ui.horizontal_wrapped(|ui| {
-        if item.kind.playable() || item.folder() {
+        if item.playable() || item.folder() {
             let pos = item.resume_ms();
             let label = if pos > 0 {
                 format!("Resume at {}", timestamp(pos))
@@ -934,13 +1140,21 @@ fn draw_details(
                 "Play".into()
             };
             if primary_button(ui, &label).clicked() {
-                action = Some(HomeAction::Play(item.clone(), true));
+                action = Some(HomeAction::Play(item.clone(), Play::Resume));
             }
             if pos > 0 && ui.button("Play from beginning").clicked() {
-                action = Some(HomeAction::Play(item.clone(), false));
+                action = Some(HomeAction::Play(item.clone(), Play::Beginning));
             }
         }
-        if (item.folder() || matches!(item.kind, ItemKind::Person | ItemKind::Studio))
+        if (item.folder()
+            || matches!(
+                item.kind,
+                ItemKind::Person
+                    | ItemKind::Studio
+                    | ItemKind::Genre
+                    | ItemKind::MusicGenre
+                    | ItemKind::MusicArtist
+            ))
             && ui
                 .button(
                     if matches!(item.kind, ItemKind::Series | ItemKind::Season) {
@@ -991,6 +1205,9 @@ fn draw_details(
             ));
         }
     });
+    if can_manage_recordings && let Some(recording) = home::recording_action(ui, item) {
+        action = Some(recording);
+    }
     if let Some(overview) = &item.overview {
         ui.label(overview);
     }

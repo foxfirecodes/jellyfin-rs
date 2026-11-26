@@ -1,7 +1,7 @@
-use super::{Action, Catalog, Change};
+use super::{Action, Catalog, Change, Play};
 use crate::{
     app::Artwork,
-    jellyfin::{Item, ItemKind},
+    jellyfin::{Item, ItemKind, home::lists::ListKind},
 };
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Vec2};
 
@@ -19,10 +19,15 @@ pub struct RailStyle {
     pub show_title: bool,
     pub second_line: bool,
     pub inherit_episode: bool,
+    pub parent_poster: bool,
     pub series_first: bool,
+    pub instant_mix: bool,
     pub count: bool,
     pub play: bool,
     pub clear_resume: bool,
+    pub can_manage_collections: bool,
+    pub can_manage_recordings: bool,
+    pub auto_shape: bool,
 }
 
 impl Default for RailStyle {
@@ -33,39 +38,49 @@ impl Default for RailStyle {
             show_title: true,
             second_line: true,
             inherit_episode: false,
+            parent_poster: false,
             series_first: false,
+            instant_mix: false,
             count: false,
             play: true,
             clear_resume: false,
+            can_manage_collections: false,
+            can_manage_recordings: false,
+            auto_shape: false,
         }
     }
 }
 
 impl Shape {
-    fn size(self, available: f32) -> Vec2 {
-        let compact = available < 560.0;
-        match self {
-            Self::Wide => {
-                let width = (available * 0.232).max(280.0);
-                egui::vec2(width, width * 9.0 / 16.0)
-            }
-            Self::Portrait => {
-                let width = if compact {
-                    available * 0.37
-                } else {
-                    (available / 7.0 - 10.0).clamp(124.0, 210.0)
-                };
-                egui::vec2(width, width * 1.5)
-            }
-            Self::Square => {
-                let width = if compact {
-                    available * 0.39
-                } else {
-                    (available / 6.0 - 10.0).clamp(143.0, 210.0)
-                };
-                egui::Vec2::splat(width)
-            }
-        }
+    fn size(self, viewport: Vec2) -> Vec2 {
+        let width = viewport.x;
+        let landscape = width > viewport.y;
+        let fraction = match self {
+            Self::Wide if width >= 2500.0 => 0.156,
+            Self::Wide if width >= 1600.0 => 0.187,
+            Self::Wide if width >= 1200.0 || (landscape && width >= 770.0) => 0.231,
+            Self::Wide if width >= 770.0 || landscape => 0.30,
+            Self::Wide if width >= 560.0 => 0.455,
+            Self::Wide => 0.72,
+            _ if width >= 2100.0 => 0.093,
+            _ if width >= 1920.0 => 0.1041,
+            _ if width >= 1600.0 => 0.116,
+            _ if width >= 1400.0 => 0.133,
+            _ if width >= 1200.0 => 0.155,
+            _ if width >= 800.0 => 0.185,
+            _ if width >= 700.0 || landscape => 0.231,
+            Self::Portrait if width >= 400.0 => 0.312,
+            Self::Square if width >= 560.0 => 0.312,
+            _ => 0.40,
+        };
+        let width = (viewport.x * fraction - 18.0).max(90.0);
+        let height = width
+            * match self {
+                Self::Wide => 9.0 / 16.0,
+                Self::Portrait => 1.5,
+                Self::Square => 1.0,
+            };
+        egui::vec2(width, height)
     }
 }
 
@@ -76,13 +91,23 @@ pub fn draw(
     catalog: Option<Catalog>,
     style: RailStyle,
     items: &[Item],
+    selection: &[Item],
 ) -> Option<Action> {
     let mut action = None;
     let available = ui.available_width();
-    let size = style.shape.size(available);
+    let viewport = ui.ctx().screen_rect().size();
+    let size = |item: &Item| {
+        let shape = match item.primary_image_aspect_ratio.filter(|_| style.auto_shape) {
+            Some(ratio) if ratio < 0.9 => Shape::Portrait,
+            Some(ratio) if ratio < 1.3 => Shape::Square,
+            _ => style.shape,
+        };
+        shape.size(viewport)
+    };
     let gap = 18.0;
-    let width = size.x + gap;
-    let max_offset = (items.len() as f32 * width - gap - available).max(0.0);
+    let width = style.shape.size(viewport).x + gap;
+    let content_width = items.iter().map(|item| size(item).x + gap).sum::<f32>() - gap;
+    let max_offset = (content_width - available).max(0.0);
     let scroll_id = ui.make_persistent_id("items");
     let offset = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(0.0, |s| s.offset.x);
     let mut requested = None;
@@ -122,7 +147,11 @@ pub fn draw(
             });
         }
     });
-    ui.add_space(4.0);
+    ui.add_space(if cfg!(target_os = "android") {
+        4.0
+    } else {
+        8.0
+    });
     let mut scroller = egui::ScrollArea::horizontal()
         .id_salt("items")
         .auto_shrink([false, true])
@@ -134,7 +163,9 @@ pub fn draw(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for item in items {
-                if let Some(picked) = card(ui, artwork, item, size, style) {
+                let selected = (!selection.is_empty() && !style.library)
+                    .then(|| selection.iter().any(|entry| entry.id == item.id));
+                if let Some(picked) = card(ui, artwork, item, size(item), style, selected) {
                     action = Some(picked);
                 }
             }
@@ -149,6 +180,7 @@ fn card(
     item: &Item,
     size: Vec2,
     style: RailStyle,
+    selected: Option<bool>,
 ) -> Option<Action> {
     let title_height = if !style.show_title {
         0.0
@@ -168,12 +200,13 @@ fn card(
     let rect = Rect::from_min_size(full.min, size);
     ui.painter()
         .rect_filled(rect, 3, Color32::from_rgb(41, 45, 52));
-    if !artwork.paint(
-        ui,
-        rect,
-        item.image(matches!(style.shape, Shape::Wide), style.inherit_episode),
-        true,
-    ) {
+    let image = if style.parent_poster && item.kind == ItemKind::Episode {
+        item.series_poster()
+    } else {
+        None
+    }
+    .or_else(|| item.image(matches!(style.shape, Shape::Wide), style.inherit_episode));
+    if !artwork.paint(ui, rect, image, true) {
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -202,9 +235,9 @@ fn card(
     if style.count
         && let Some(count) = item.child_count.filter(|count| *count > 1)
     {
-        badge(ui, rect, &count.to_string());
+        badge(ui, rect, Some(count));
     } else if !style.library && item.played() {
-        badge(ui, rect, "✓");
+        badge(ui, rect, None);
     } else if !style.library
         && !style.count
         && item.kind == ItemKind::Series
@@ -214,7 +247,7 @@ fn card(
             .and_then(|data| data.unplayed_item_count)
             .filter(|count| *count > 0)
     {
-        badge(ui, rect, &count.to_string());
+        badge(ui, rect, Some(count));
     }
     if style.show_title {
         let series = style.series_first && item.kind == ItemKind::Episode;
@@ -234,16 +267,35 @@ fn card(
         }
     }
 
+    if let Some(selected) = selected {
+        let outline = if selected {
+            Color32::from_rgb(0, 164, 220)
+        } else {
+            Color32::from_gray(115)
+        };
+        ui.painter().rect_stroke(
+            rect,
+            3,
+            egui::Stroke::new(if selected { 3.0_f32 } else { 1.0_f32 }, outline),
+            egui::StrokeKind::Inside,
+        );
+        if selected {
+            badge(ui, rect, None);
+        }
+        return response.clicked().then(|| Action::Select(item.clone()));
+    }
     let mut action = response.clicked().then(|| {
         if style.library {
             Action::Library(item.clone())
+        } else if style.instant_mix {
+            Action::Play(item.clone(), Play::InstantMix)
         } else {
             Action::Open(item.clone())
         }
     });
     if !style.library {
         response.context_menu(|ui| {
-            if let Some(picked) = menu(ui, item, style.play, style.clear_resume) {
+            if let Some(picked) = menu(ui, item, style) {
                 action = Some(picked);
                 ui.close();
             }
@@ -252,33 +304,94 @@ fn card(
         if hovered && ui.is_enabled() {
             ui.painter()
                 .rect_filled(rect, 3, Color32::from_black_alpha(95));
-            if style.play && (item.kind.playable() || item.folder()) {
-                let button = ui.put(
-                    Rect::from_center_size(rect.center(), Vec2::splat(44.0)),
-                    egui::Button::new(RichText::new("▶").size(19.0)).corner_radius(22),
+            if style.play && (item.playable() || item.folder()) {
+                let button_rect = Rect::from_center_size(rect.center(), Vec2::splat(44.0));
+                let button =
+                    ui.interact(button_rect, response.id.with("play"), egui::Sense::click());
+                let label = if item.resume_ms() > 0 {
+                    "Resume"
+                } else {
+                    "Play"
+                };
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+                });
+                let center = button_rect.center();
+                ui.painter().circle_filled(
+                    center,
+                    21.0,
+                    Color32::from_black_alpha(if button.hovered() { 225 } else { 165 }),
                 );
-                if button
-                    .on_hover_text(if item.resume_ms() > 0 {
-                        "Resume"
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        center + egui::vec2(-5.0, -8.0),
+                        center + egui::vec2(8.0, 0.0),
+                        center + egui::vec2(-5.0, 8.0),
+                    ],
+                    Color32::WHITE,
+                    egui::Stroke::NONE,
+                ));
+                if button.clicked() {
+                    action = Some(Action::Play(item.clone(), Play::Resume));
+                }
+                button.on_hover_text(label);
+            }
+        }
+        if hovered && !cfg!(target_os = "android") && ui.is_enabled() {
+            let favorite = item.favorite();
+            let favorite_label = if favorite {
+                "Remove from favorites"
+            } else {
+                "Add to favorites"
+            };
+            let favorite_button = card_button(ui, rect, response.id, 1, favorite_label);
+            ui.painter().text(
+                favorite_button.rect.center(),
+                Align2::CENTER_CENTER,
+                if favorite { "♥" } else { "♡" },
+                FontId::proportional(19.0),
+                if favorite {
+                    Color32::from_rgb(255, 106, 116)
+                } else {
+                    Color32::WHITE
+                },
+            );
+            if favorite_button.clicked() {
+                action = Some(Action::Change(item.clone(), Change::Favorite(!favorite)));
+            }
+            if shows_watched(item) {
+                let watched = item.played();
+                let label = if watched {
+                    "Mark as unplayed"
+                } else {
+                    "Mark as played"
+                };
+                let button = card_button(ui, rect, response.id, 2, label);
+                check_mark(
+                    ui,
+                    button.rect.center(),
+                    if watched {
+                        Color32::from_rgb(0, 164, 220)
                     } else {
-                        "Play"
-                    })
-                    .clicked()
-                {
-                    action = Some(Action::Play(item.clone(), true));
+                        Color32::WHITE
+                    },
+                );
+                if button.clicked() {
+                    action = Some(Action::Change(item.clone(), Change::Played(!watched)));
                 }
             }
         }
         if (hovered || cfg!(target_os = "android")) && ui.is_enabled() {
-            let menu_rect = Rect::from_min_size(
-                rect.right_bottom() - egui::vec2(39.0, 36.0),
-                egui::vec2(34.0, 30.0),
-            );
-            let more = ui
-                .put(menu_rect, egui::Button::new("⋮"))
-                .on_hover_text("More");
+            let more = card_button(ui, rect, response.id, 0, "More");
+            for dy in [-5.0, 0.0, 5.0] {
+                ui.painter().circle_filled(
+                    more.rect.center() + egui::vec2(0.0, dy),
+                    1.5,
+                    Color32::WHITE,
+                );
+            }
             egui::Popup::menu(&more).show(|ui| {
-                if let Some(picked) = menu(ui, item, style.play, style.clear_resume) {
+                if let Some(picked) = menu(ui, item, style) {
                     action = Some(picked);
                     ui.close();
                 }
@@ -288,10 +401,10 @@ fn card(
     action
 }
 
-pub fn menu(ui: &mut egui::Ui, item: &Item, play: bool, clear_resume: bool) -> Option<Action> {
-    if play && (item.kind.playable() || item.folder()) {
+fn menu(ui: &mut egui::Ui, item: &Item, style: RailStyle) -> Option<Action> {
+    if style.play && (item.playable() || item.folder()) {
         if item.resume_ms() > 0 && ui.button("Resume").clicked() {
-            return Some(Action::Play(item.clone(), true));
+            return Some(Action::Play(item.clone(), Play::Resume));
         }
         if ui
             .button(if item.resume_ms() > 0 {
@@ -301,7 +414,40 @@ pub fn menu(ui: &mut egui::Ui, item: &Item, play: bool, clear_resume: bool) -> O
             })
             .clicked()
         {
-            return Some(Action::Play(item.clone(), false));
+            return Some(Action::Play(item.clone(), Play::Beginning));
+        }
+        if !item.kind.live() {
+            if ui.button("Add to play queue").clicked() {
+                return Some(Action::Play(item.clone(), Play::Append));
+            }
+            if ui.button("Play next").clicked() {
+                return Some(Action::Play(item.clone(), Play::Next));
+            }
+        }
+        if item.folder() && ui.button("Shuffle").clicked() {
+            return Some(Action::Play(item.clone(), Play::Shuffle));
+        }
+        if (item.kind.audio() || matches!(item.kind, ItemKind::MusicAlbum | ItemKind::MusicArtist))
+            && ui.button("Instant Mix").clicked()
+        {
+            return Some(Action::Play(item.clone(), Play::InstantMix));
+        }
+        ui.separator();
+    }
+    if style.can_manage_recordings
+        && let Some(action) = super::recording_action(ui, item)
+    {
+        return Some(action);
+    }
+    if ui.button("Select").clicked() {
+        return Some(Action::Select(item.clone()));
+    }
+    for kind in [ListKind::Collection, ListKind::Playlist] {
+        if (kind != ListKind::Collection || style.can_manage_collections)
+            && kind.accepts(item)
+            && ui.button(kind.label()).clicked()
+        {
+            return Some(Action::EditList(kind, vec![item.clone()]));
         }
     }
     if ui
@@ -317,25 +463,20 @@ pub fn menu(ui: &mut egui::Ui, item: &Item, play: bool, clear_resume: bool) -> O
             Change::Favorite(!item.favorite()),
         ));
     }
-    if matches!(
-        item.kind,
-        ItemKind::Movie
-            | ItemKind::Episode
-            | ItemKind::Series
-            | ItemKind::Season
-            | ItemKind::Video
-            | ItemKind::BoxSet
-    ) && ui
-        .button(if item.played() {
-            "Mark as unplayed"
-        } else {
-            "Mark as played"
-        })
-        .clicked()
+    if shows_watched(item)
+        && ui
+            .button(if item.played() {
+                "Mark as unplayed"
+            } else {
+                "Mark as played"
+            })
+            .clicked()
     {
         return Some(Action::Change(item.clone(), Change::Played(!item.played())));
     }
-    if clear_resume && item.resume_ms() > 0 && ui.button("Remove from Continue Watching").clicked()
+    if style.clear_resume
+        && item.resume_ms() > 0
+        && ui.button("Remove from Continue Watching").clicked()
     {
         return Some(Action::Change(item.clone(), Change::ClearResume));
     }
@@ -363,17 +504,67 @@ pub fn library_symbol(item: &Item) -> &'static str {
     }
 }
 
-fn badge(ui: &egui::Ui, rect: Rect, value: &str) {
+fn shows_watched(item: &Item) -> bool {
+    matches!(
+        item.kind,
+        ItemKind::Movie
+            | ItemKind::Episode
+            | ItemKind::Series
+            | ItemKind::Season
+            | ItemKind::Video
+            | ItemKind::BoxSet
+    )
+}
+
+fn card_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: egui::Id,
+    index: u8,
+    label: &str,
+) -> egui::Response {
+    let bounds = Rect::from_min_size(
+        rect.right_bottom() - egui::vec2(35.0 + 34.0 * f32::from(index), 33.0),
+        egui::vec2(30.0, 28.0),
+    );
+    let response = ui.interact(bounds, id.with(("action", index)), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    ui.painter().rect_filled(
+        bounds,
+        3,
+        Color32::from_black_alpha(if response.hovered() { 230 } else { 150 }),
+    );
+    response.on_hover_text(label)
+}
+
+fn check_mark(ui: &egui::Ui, center: Pos2, color: Color32) {
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + egui::vec2(-5.0, 0.0),
+            center + egui::vec2(-1.0, 4.0),
+            center + egui::vec2(5.0, -4.0),
+        ],
+        egui::Stroke::new(1.75_f32, color),
+    ));
+}
+
+fn badge(ui: &egui::Ui, rect: Rect, count: Option<u32>) {
     let center = rect.right_top() + egui::vec2(-14.0, 14.0);
     ui.painter()
         .circle_filled(center, 11.0, Color32::from_rgb(0, 164, 220));
-    ui.painter().text(
-        center,
-        Align2::CENTER_CENTER,
-        value,
-        FontId::proportional(12.0),
-        Color32::WHITE,
-    );
+    if let Some(count) = count {
+        ui.painter().text(
+            center,
+            Align2::CENTER_CENTER,
+            count.to_string(),
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+    } else {
+        check_mark(ui, center, Color32::WHITE);
+    }
 }
 
 fn centered_line(ui: &egui::Ui, text: &str, rect: Rect, y: f32, size: f32, color: Color32) {

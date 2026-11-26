@@ -1,6 +1,6 @@
 # Jellyfin Rust
 
-A native Jellyfin client prototype for Android, Linux, and Windows. Connect with your Jellyfin server URL and account, then open a movie or browse a show by season and episode. Search and Continue Watching are available from the library. The client reports playback progress to Jellyfin so you can resume from another client.
+A native Jellyfin client prototype for Android, Linux, and Windows. Connect with your Jellyfin server URL and account, then open a movie or browse a show by season and episode. Home, Favorites, and Search are available after sign-in. The client reports playback progress to Jellyfin so you can resume from another client.
 
 ## Run it
 
@@ -40,10 +40,18 @@ Pass `arm64-v8a` or `x86_64` to `mise run android:build` for a single-ABI APK. T
 
 A macOS build can reuse the Rust app and the libmpv adapter. It still needs a Cocoa playback window or an embedded libmpv render surface, plus macOS packaging and runtime testing.
 
+## Home and Favorites
+
+The native Home screen uses Jellyfin Web 12.4 as its baseline. Jellyfin Desktop and Jellyfin Android load the Web home page from the server. The Rust app uses the same native Home implementation across its platforms. [Jellyfin Web 12.4](https://github.com/jellyfin/jellyfin-web/tree/v12.4)
+
+Open Home Settings from the account menu. The account’s section order, library visibility and grouping, and default library tabs are stored on Jellyfin. Next Up’s rewatch range and rewatch toggle are stored locally per account. Use Favorites in the desktop header or the mobile navigation drawer. Cards open details and support their applicable playback, watched status, favorite, playlist, collection, and recording actions.
+
+To check the Home flow, start a movie, save a nonzero position, mark a show’s first episode watched, and favorite the movie and an episode. Check Continue Watching, Next Up, and Favorites using the same account in the native app and Web. Change a section in the native app and reload Web to check that the preference persisted. Test first-run and empty rows with a fresh profile.
+
+Full parity remains open for the native book reader, the Live TV guide grid, detailed library destination pages, and media administration commands. SyncPlay and casting are app-level features still to come.
+
 ## Playback smoke test
 
-With a test movie and a TV library on a real Jellyfin server, sign in, play the movie, pause and seek, stop, then open Continue Watching and resume. Open a show and season and play an episode. Use H.264/AAC in MP4 to test direct play and VP9/Opus in MKV to test Android’s HLS fallback. Use a server base path to cover stream URL resolution and check the server’s recorded position after stopping. Run `mise run test` for the URL regression tests.
+With a test movie and a TV library on a real Jellyfin server, sign in, play the movie, pause and seek, stop, then open Continue Watching on Home and resume. Open a show and season and play an episode. Use H.264/AAC in MP4 to test direct play and VP9/Opus in MKV to test Android’s HLS fallback. Use a server base path to cover stream URL resolution and check the server’s recorded position after stopping. Run `mise run test` for the URL regression tests.
 
 The prototype was exercised against Jellyfin 12.4 with a `/jellyfin` base path. Test environments included Linux X11 and nested Wayland, the Windows build under Wine, and Android on an x86-64 emulator. The checks covered resuming on Windows after stopping on Linux and saving a position after seeking through a server-transcoded episode on Android.
-
-The prototype covers the watch flow. Feature parity, SyncPlay, and QoL work are subsequent milestones.
