@@ -1,4 +1,4 @@
-use crate::jellyfin::{Client, Item};
+use crate::jellyfin::{Client, ImageRef, Item};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind, TextureHandle, Vec2};
 use std::{
     collections::HashMap,
@@ -6,12 +6,12 @@ use std::{
 };
 
 const TEXTURE_LIMIT: usize = 144;
-type Image = (String, Option<image::RgbaImage>);
+type Image = (ImageRef, Option<image::RgbaImage>);
 
 pub struct Artwork {
-    request: mpsc::SyncSender<(String, String)>,
+    request: mpsc::SyncSender<ImageRef>,
     result: mpsc::Receiver<Image>,
-    entries: HashMap<String, Entry>,
+    entries: HashMap<ImageRef, Entry>,
     frame: u64,
 }
 
@@ -22,7 +22,7 @@ struct Entry {
 
 impl Artwork {
     pub fn new(ctx: &egui::Context, client: &Client) -> Self {
-        let (request, work) = mpsc::sync_channel::<(String, String)>(40);
+        let (request, work) = mpsc::sync_channel::<ImageRef>(40);
         let (send, result) = mpsc::channel();
         let work = Arc::new(Mutex::new(work));
         for _ in 0..3 {
@@ -31,11 +31,11 @@ impl Artwork {
             std::thread::spawn(move || {
                 loop {
                     let next = work.lock().unwrap().recv();
-                    let Ok((id, tag)) = next else {
+                    let Ok(image) = next else {
                         break;
                     };
                     if send
-                        .send((id.clone(), client.artwork(&id, &tag).ok()))
+                        .send((image.clone(), client.artwork(&image).ok()))
                         .is_err()
                     {
                         break;
@@ -59,7 +59,7 @@ impl Artwork {
                 entry.texture = image.map(|image| {
                     let size = [image.width() as usize, image.height() as usize];
                     ctx.load_texture(
-                        &id,
+                        format!("{}:{}", id.item_id, id.kind),
                         egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
                         egui::TextureOptions::LINEAR,
                     )
@@ -72,7 +72,7 @@ impl Artwork {
                 .iter()
                 .map(|(id, entry)| (entry.last_seen, id.clone()))
                 .collect();
-            seen.sort_unstable();
+            seen.sort_unstable_by_key(|(frame, _)| *frame);
             for (_, id) in seen.into_iter().take(self.entries.len() - TEXTURE_LIMIT) {
                 self.entries.remove(&id);
             }
@@ -112,17 +112,7 @@ impl Artwork {
         let poster = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - 52.0));
         let painter = ui.painter();
         painter.rect_filled(poster, 6, Color32::from_rgb(35, 44, 63));
-        if let Some(texture) = self.texture(item) {
-            let size = texture.size_vec2();
-            let scale = (poster.width() / size.x).min(poster.height() / size.y);
-            let artwork = Rect::from_center_size(poster.center(), size * scale);
-            painter.image(
-                texture.id(),
-                artwork,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
+        if !self.paint(ui, poster, item.image(false, false), false) {
             let initials: String = item
                 .title()
                 .split_whitespace()
@@ -190,20 +180,49 @@ impl Artwork {
         clicked
     }
 
-    fn texture(&mut self, item: &Item) -> Option<&TextureHandle> {
-        if !self.entries.contains_key(&item.id) {
-            let tag = item.image_tags.as_ref()?.get("Primary")?;
-            self.request.try_send((item.id.clone(), tag.clone())).ok()?;
+    pub fn paint(
+        &mut self,
+        ui: &egui::Ui,
+        rect: Rect,
+        image: Option<ImageRef>,
+        cover: bool,
+    ) -> bool {
+        let Some(image) = image else {
+            return false;
+        };
+        if !self.entries.contains_key(&image) {
+            if self.request.try_send(image.clone()).is_err() {
+                return false;
+            }
             self.entries.insert(
-                item.id.clone(),
+                image.clone(),
                 Entry {
                     texture: None,
                     last_seen: self.frame,
                 },
             );
         }
-        let entry = self.entries.get_mut(&item.id)?;
+        let entry = self.entries.get_mut(&image).expect("image is queued");
         entry.last_seen = self.frame;
-        entry.texture.as_ref()
+        let Some(texture) = &entry.texture else {
+            return false;
+        };
+        let source = texture.size_vec2();
+        let scale_x = rect.width() / source.x;
+        let scale_y = rect.height() / source.y;
+        if cover {
+            let visible = rect.size() / (source * scale_x.max(scale_y));
+            let uv = Rect::from_center_size(Pos2::new(0.5, 0.5), visible);
+            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+        } else {
+            let fitted = Rect::from_center_size(rect.center(), source * scale_x.min(scale_y));
+            ui.painter().image(
+                texture.id(),
+                fitted,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        true
     }
 }

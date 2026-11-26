@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, io::Read, time::Duration};
 use uuid::Uuid;
 
+pub mod home;
+
 pub const PAGE_SIZE: usize = 48;
 const TICKS_PER_MS: i64 = 10_000;
 
@@ -18,25 +20,42 @@ pub struct Client {
     user_id: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Item {
     pub id: String,
     pub name: String,
-    #[serde(rename = "Type")]
+    #[serde(default, rename = "Type")]
     pub kind: ItemKind,
     pub collection_type: Option<String>,
     pub series_id: Option<String>,
     pub series_name: Option<String>,
-    pub index_number: Option<u32>,
-    pub parent_index_number: Option<u32>,
-    pub production_year: Option<u32>,
+    pub index_number: Option<i32>,
+    pub parent_index_number: Option<i32>,
+    pub production_year: Option<i32>,
     pub run_time_ticks: Option<i64>,
     pub image_tags: Option<HashMap<String, String>>,
     pub user_data: Option<UserData>,
+    pub overview: Option<String>,
+    pub album: Option<String>,
+    pub artists: Option<Vec<String>>,
+    pub is_folder: Option<bool>,
+    pub child_count: Option<u32>,
+    pub channel_id: Option<String>,
+    pub channel_name: Option<String>,
+    pub backdrop_image_tags: Option<Vec<String>>,
+    pub parent_thumb_item_id: Option<String>,
+    pub parent_thumb_image_tag: Option<String>,
+    pub parent_backdrop_item_id: Option<String>,
+    pub parent_backdrop_image_tags: Option<Vec<String>>,
+    pub series_primary_image_tag: Option<String>,
+    pub album_id: Option<String>,
+    pub album_primary_image_tag: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Hash)]
 pub enum ItemKind {
     Movie,
     Series,
@@ -46,28 +65,61 @@ pub enum ItemKind {
     CollectionFolder,
     BoxSet,
     Video,
+    MusicVideo,
+    Playlist,
+    Studio,
+    Person,
+    MusicArtist,
+    MusicAlbum,
+    Audio,
+    AudioBook,
+    Book,
+    #[serde(alias = "LiveTVChannel")]
+    TvChannel,
+    Channel,
+    Program,
+    Recording,
+    Timer,
+    SeriesTimer,
+    PhotoAlbum,
+    Photo,
+    #[default]
     #[serde(other)]
     Other,
 }
 
 impl ItemKind {
     pub fn playable(self) -> bool {
-        matches!(self, Self::Movie | Self::Episode | Self::Video)
+        matches!(
+            self,
+            Self::Movie
+                | Self::Episode
+                | Self::Video
+                | Self::MusicVideo
+                | Self::Audio
+                | Self::AudioBook
+                | Self::TvChannel
+                | Self::Program
+                | Self::Recording
+        )
     }
 
-    fn browsable(self) -> bool {
-        self.playable()
-            || matches!(
-                self,
-                Self::Series | Self::Season | Self::Folder | Self::CollectionFolder | Self::BoxSet
-            )
+    pub fn audio(self) -> bool {
+        matches!(self, Self::Audio | Self::AudioBook)
+    }
+
+    pub fn live(self) -> bool {
+        matches!(self, Self::TvChannel | Self::Program)
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct UserData {
     pub playback_position_ticks: Option<i64>,
+    pub is_favorite: Option<bool>,
+    pub played: Option<bool>,
+    pub unplayed_item_count: Option<u32>,
 }
 
 impl Item {
@@ -88,6 +140,36 @@ impl Item {
         &self.name
     }
 
+    pub fn favorite(&self) -> bool {
+        self.user_data
+            .as_ref()
+            .and_then(|data| data.is_favorite)
+            .unwrap_or(false)
+    }
+
+    pub fn played(&self) -> bool {
+        self.user_data
+            .as_ref()
+            .and_then(|data| data.played)
+            .unwrap_or(false)
+    }
+
+    pub fn folder(&self) -> bool {
+        self.is_folder.unwrap_or(matches!(
+            self.kind,
+            ItemKind::Series
+                | ItemKind::Season
+                | ItemKind::Folder
+                | ItemKind::CollectionFolder
+                | ItemKind::BoxSet
+                | ItemKind::MusicAlbum
+                | ItemKind::MusicArtist
+                | ItemKind::Channel
+                | ItemKind::Playlist
+                | ItemKind::PhotoAlbum
+        ))
+    }
+
     pub fn subtitle(&self) -> String {
         match self.kind {
             ItemKind::Episode => {
@@ -100,6 +182,33 @@ impl Item {
                     Some(series) if !number.is_empty() => format!("{series} · {number}"),
                     Some(series) => series.clone(),
                     None => number,
+                }
+            }
+            ItemKind::Audio | ItemKind::AudioBook | ItemKind::MusicAlbum => self
+                .artists
+                .as_deref()
+                .filter(|artists| !artists.is_empty())
+                .map(|artists| artists.join(", "))
+                .or_else(|| self.album.clone())
+                .unwrap_or_default(),
+            ItemKind::Program | ItemKind::Timer | ItemKind::SeriesTimer => {
+                let zone = jiff::tz::TimeZone::system();
+                let time = |raw: Option<&str>| {
+                    raw.and_then(|value| value.parse::<jiff::Timestamp>().ok())
+                        .map(|stamp| {
+                            stamp
+                                .to_zoned(zone.clone())
+                                .strftime("%-I:%M %p")
+                                .to_string()
+                        })
+                };
+                match (
+                    time(self.start_date.as_deref()),
+                    time(self.end_date.as_deref()),
+                ) {
+                    (Some(start), Some(end)) => format!("{start} – {end}"),
+                    (Some(start), None) => start,
+                    _ => self.channel_name.clone().unwrap_or_default(),
                 }
             }
             _ => self
@@ -120,6 +229,94 @@ pub struct Page {
 pub struct ItemPage {
     pub items: Vec<Item>,
     pub next: Option<usize>,
+}
+
+impl Page {
+    fn into_items(self, start: usize, limit: usize) -> ItemPage {
+        let end = start + self.items.len();
+        let more = !self.items.is_empty()
+            && self
+                .total_record_count
+                .filter(|count| *count > 0)
+                .map_or(self.items.len() == limit, |count| end < count);
+        ItemPage {
+            items: self.items,
+            next: more.then_some(end),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct ImageRef {
+    pub item_id: String,
+    pub kind: &'static str,
+    pub tag: String,
+}
+
+impl Item {
+    pub fn image(&self, landscape: bool, inherit_episode: bool) -> Option<ImageRef> {
+        let image = |id: &str, kind, tag: &str| ImageRef {
+            item_id: id.to_owned(),
+            kind,
+            tag: tag.to_owned(),
+        };
+        let own = |kind| {
+            self.image_tags
+                .as_ref()?
+                .get(kind)
+                .map(|tag| image(&self.id, kind, tag))
+        };
+        let backdrop = || {
+            self.backdrop_image_tags
+                .as_ref()?
+                .first()
+                .map(|tag| image(&self.id, "Backdrop", tag))
+        };
+        let inherited = || {
+            self.parent_thumb_item_id
+                .as_deref()
+                .zip(self.parent_thumb_image_tag.as_deref())
+                .map(|(id, tag)| image(id, "Thumb", tag))
+                .or_else(|| {
+                    self.parent_backdrop_item_id
+                        .as_deref()
+                        .zip(self.parent_backdrop_image_tags.as_ref()?.first())
+                        .map(|(id, tag)| image(id, "Backdrop", tag))
+                })
+        };
+        let series = || {
+            self.series_id
+                .as_deref()
+                .zip(self.series_primary_image_tag.as_deref())
+                .map(|(id, tag)| image(id, "Primary", tag))
+        };
+        let album = || {
+            self.album_id
+                .as_deref()
+                .zip(self.album_primary_image_tag.as_deref())
+                .map(|(id, tag)| image(id, "Primary", tag))
+        };
+        if landscape && inherit_episode && self.kind == ItemKind::Episode {
+            inherited()
+                .or_else(|| own("Thumb"))
+                .or_else(backdrop)
+                .or_else(|| own("Primary"))
+                .or_else(series)
+        } else if landscape {
+            own("Thumb")
+                .or_else(backdrop)
+                .or_else(|| own("Primary"))
+                .or_else(inherited)
+                .or_else(series)
+                .or_else(album)
+        } else {
+            own("Primary")
+                .or_else(series)
+                .or_else(album)
+                .or_else(|| own("Thumb"))
+                .or_else(backdrop)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -151,6 +348,7 @@ struct MediaSource {
     supports_direct_play: bool,
     supports_direct_stream: bool,
     transcoding_url: Option<String>,
+    live_stream_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -165,6 +363,8 @@ pub struct Stream {
     pub media_source_id: String,
     pub play_session_id: String,
     pub method: PlayMethod,
+    pub audio_only: bool,
+    pub live_stream_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -223,33 +423,6 @@ impl Client {
         &self.base
     }
 
-    pub fn views(&self) -> Result<Vec<Item>> {
-        let page: Page = read(self.get(&["UserViews"]).query(&[("userId", &self.user_id)]))?;
-        Ok(page
-            .items
-            .into_iter()
-            .filter(|item| {
-                matches!(
-                    item.collection_type.as_deref(),
-                    None | Some("movies" | "tvshows" | "mixed" | "homevideos" | "boxsets")
-                )
-            })
-            .collect())
-    }
-
-    pub fn resume(&self) -> Result<Vec<Item>> {
-        let page: Page = read(self.get(&["UserItems", "Resume"]).query(&[
-            ("userId", self.user_id.as_str()),
-            ("mediaTypes", "Video"),
-            ("limit", "16"),
-        ]))?;
-        Ok(page
-            .items
-            .into_iter()
-            .filter(|item| item.kind.playable())
-            .collect())
-    }
-
     pub fn children(&self, parent: &str, start: usize) -> Result<ItemPage> {
         self.items(
             self.get(&["Items"])
@@ -293,28 +466,19 @@ impl Client {
                 .query(&[("userId", &self.user_id)])
                 .query(&[("startIndex", start), ("limit", PAGE_SIZE)]),
         )?;
-        let end = start + page.items.len();
-        let more = !page.items.is_empty()
-            && page
-                .total_record_count
-                .map_or(page.items.len() == PAGE_SIZE, |count| end < count);
-        Ok(ItemPage {
-            items: page
-                .items
-                .into_iter()
-                .filter(|item| item.kind.browsable())
-                .collect(),
-            next: more.then_some(end),
-        })
+        Ok(page.into_items(start, PAGE_SIZE))
     }
 
-    pub fn artwork(&self, id: &str, tag: &str) -> Result<image::RgbaImage> {
-        let response = send(self.get(&["Items", id, "Images", "Primary"]).query(&[
-            ("tag", tag),
-            ("maxWidth", "320"),
-            ("maxHeight", "480"),
-            ("format", "Jpg"),
-        ]))?;
+    pub fn artwork(&self, image: &ImageRef) -> Result<image::RgbaImage> {
+        let response = send(
+            self.get(&["Items", &image.item_id, "Images", image.kind])
+                .query(&[
+                    ("tag", image.tag.as_str()),
+                    ("maxWidth", "480"),
+                    ("maxHeight", "540"),
+                    ("format", "Jpg"),
+                ]),
+        )?;
         let mut bytes = Vec::new();
         response.take(2 * 1024 * 1024).read_to_end(&mut bytes)?;
         let mut reader =
@@ -327,13 +491,21 @@ impl Client {
     }
 
     pub fn stream(&self, item: &Item, position_ms: i64, force_transcode: bool) -> Result<Stream> {
+        let item_id = if item.kind == ItemKind::Program {
+            item.channel_id
+                .as_deref()
+                .context("Jellyfin did not return the channel for this program")?
+        } else {
+            &item.id
+        };
+        let audio_only = item.kind.audio();
         let info: PlaybackInfo = read(self.post(
-            &["Items", &item.id, "PlaybackInfo"],
+            &["Items", item_id, "PlaybackInfo"],
             &json!({
                 "UserId": self.user_id,
                 "IsPlayback": true,
                 "StartTimeTicks": position_ms.saturating_mul(TICKS_PER_MS),
-                "AutoOpenLiveStream": false,
+                "AutoOpenLiveStream": item.kind.live(),
                 "EnableDirectPlay": !force_transcode,
                 "EnableDirectStream": !force_transcode,
                 "EnableTranscoding": true,
@@ -359,13 +531,20 @@ impl Client {
             })
             .context("The server did not offer a compatible video stream")?;
         let (url, method) = if !force_transcode && source.supports_direct_play {
-            let mut url = self.url(&["Videos", &item.id, "stream"]);
+            let mut url = self.url(&[
+                if audio_only { "Audio" } else { "Videos" },
+                item_id,
+                "stream",
+            ]);
             url.query_pairs_mut()
                 .append_pair("static", "true")
                 .append_pair("mediaSourceId", &source.id)
                 .append_pair("deviceId", &self.device_id.to_string())
                 .append_pair("playSessionId", &play_session_id)
                 .append_pair("api_key", &self.token);
+            if let Some(id) = &source.live_stream_id {
+                url.query_pairs_mut().append_pair("LiveStreamId", id);
+            }
             (url, PlayMethod::DirectPlay)
         } else {
             let path = source
@@ -391,6 +570,8 @@ impl Client {
             media_source_id: source.id.clone(),
             play_session_id,
             method,
+            audio_only,
+            live_stream_id: source.live_stream_id.clone(),
         })
     }
 
@@ -413,6 +594,7 @@ impl Client {
                     "ItemId": item.id,
                     "MediaSourceId": stream.media_source_id,
                     "PlaySessionId": stream.play_session_id,
+                    "LiveStreamId": stream.live_stream_id,
                     "PositionTicks": position.millis.saturating_mul(TICKS_PER_MS),
                     "IsPaused": position.paused,
                     "CanSeek": true,
@@ -539,11 +721,11 @@ fn device_profile() -> Value {
         "Name": "Jellyfin Rust",
         "MaxStreamingBitrate": 120_000_000,
         "MaxStaticBitrate": 200_000_000,
-        "DirectPlayProfiles": [direct],
+        "DirectPlayProfiles": [direct, {"Type": "Audio", "Container": "mp3,aac,m4a,mp4,flac,ogg,wav,opus", "AudioCodec": "mp3,aac,flac,vorbis,pcm_s16le,opus"}],
         "TranscodingProfiles": [{
             "Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts",
             "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "2"
-        }],
+        }, {"Type": "Audio", "Context": "Streaming", "Protocol": "http", "Container": "mp3", "AudioCodec": "mp3", "MaxAudioChannels": "2"}],
         "SubtitleProfiles": [
             {"Format": "srt", "Method": "Encode"},
             {"Format": "ass", "Method": "Encode"},

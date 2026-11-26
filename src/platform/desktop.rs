@@ -30,6 +30,7 @@ impl Player {
         let worker_status = status.clone();
         let title = title.to_owned();
         let url = stream.url.as_str().to_owned();
+        let audio_only = stream.audio_only;
         std::thread::Builder::new()
             .name("libmpv".into())
             .spawn(move || {
@@ -37,7 +38,14 @@ impl Player {
                     millis: start_ms,
                     paused: false,
                 };
-                let result = play(&url, &title, &mut position, &worker_status, receiver);
+                let result = play(
+                    &url,
+                    &title,
+                    audio_only,
+                    &mut position,
+                    &worker_status,
+                    receiver,
+                );
                 let (completed, error) = match result {
                     Ok(completed) => (completed, None),
                     Err(error) => (false, Some(format!("{error:#}"))),
@@ -69,6 +77,7 @@ impl Drop for Player {
 fn play(
     url: &str,
     title: &str,
+    audio_only: bool,
     position: &mut PlaybackPosition,
     status: &Mutex<PlayerStatus>,
     stop: mpsc::Receiver<()>,
@@ -87,6 +96,9 @@ fn play(
         (c"title", c"${media-title} — Jellyfin Rust"),
     ] {
         mpv.option(name, value)?;
+    }
+    if audio_only {
+        mpv.option(c"force-window", c"yes")?;
     }
     #[cfg(target_os = "linux")]
     {
