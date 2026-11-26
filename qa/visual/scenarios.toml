@@ -1,0 +1,34 @@
+[scenario.web-home]
+title = "Home · Web reference"
+size = [1280, 900]
+
+[scenario.web-favorites]
+title = "Favorites · Web reference"
+size = [1280, 900]
+
+[scenario.linux-home]
+title = "Home · Linux desktop"
+size = [1280, 900]
+
+[scenario.linux-favorites]
+title = "Favorites · Linux desktop"
+size = [1280, 900]
+
+[scenario.windows-home]
+title = "Home · Windows desktop"
+size = [1280, 900]
+
+[scenario.windows-favorites]
+title = "Favorites · Windows desktop"
+size = [1280, 900]
+
+[scenario.android-home]
+title = "Home · Android"
+size = [864, 1776]
+
+[scenario.android-favorites]
+title = "Favorites · Android"
+size = [864, 1776]
+
+# Optional [[scenario.android-home.exempt]] entries need an id, a rect in
+# [x, y, width, height] screenshot pixels, and a reviewable reason.

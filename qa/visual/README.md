@@ -1,0 +1,94 @@
+# Jellyfin visual QA
+
+The initial scenarios compare Home and Favorites against Jellyfin Desktop on Linux and Windows, Jellyfin Android, and Jellyfin Web. Each comparison uses the same fixture account, artwork, and viewport. The Web cases show the frontend reference separately from the released app wrappers.
+
+## Set up the fixture
+
+Install Docker, FFmpeg with libx264, and Python 3.11 or newer. Trust the repo's mise configuration and start the fixture.
+
+```sh
+mise run visual:fixture up
+```
+
+The task starts a disposable Jellyfin Server and Web 12.4 container on `http://127.0.0.1:18097` and seeds its media and account. Sign in as `visual-qa` with password `visual-qa-fixture`. Home contains Movies and Shows, a partially watched movie named Signal, and the Departure episode of Night Shift in Next Up. Favorites contains Signal and the Arrival episode. Re-run `up` to reseed the fixture. Run `mise run visual:fixture down` to stop and remove its container. Captures and generated media live under `target/visual`.
+
+Use the official [Desktop 2.1.0-pre2 release](https://github.com/jellyfin/jellyfin-desktop/releases/tag/v2.1.0-pre2) and [Android 2.7.3 libre release](https://github.com/jellyfin/jellyfin-android/releases/tag/v2.7.3) for these baselines. Use the Web app served by the fixture container. Record the exact client build and Web version in the reference receipt.
+
+| Release asset | SHA-256 |
+| --- | --- |
+| `jellyfin-desktop-v2.1.0-pre2-linux-appimage-x86_64.zip` | `a4b8a26e8b569c0623db1cada9c7899302a4844b26ebf8d6fd7bc645278e4bbf` |
+| `jellyfin-desktop-v2.1.0-pre2-windows-x64-portable.zip` | `17d83a6b035bd28a87e0961a78bc02abd6335b21a8e66511bcfdad9cfc785b85` |
+| `jellyfin-android-v2.7.3-libre-release.apk` | `f9f4b3ab46cc9434df811194c2d4351417f4db83a4c1a0facd0a662d69533f7f` |
+
+## Capture the same state in each build
+
+Open the same scenario in both apps. Use the default dark theme, English, 100% zoom, and the dimensions in [scenarios.toml](scenarios.toml). Keep the page at its initial scroll position and move the cursor away from cards. Check that the expected rows and artwork are present before recording. Captures from a live source are sampled twice to catch animations and late artwork updates.
+
+Use `--run` to keep captures for a comparison together. The default directory is `target/visual/current`. Each capture keeps the original PNG and a JSON receipt containing the source, build, dimensions, timestamp, and hash. Use `--replace` to intentionally refresh a capture.
+
+### Desktop
+
+On Linux, capture a particular X11 client window with ImageMagick. `mise run visual:x11 -- /path/to/executable` can launch it in a private display if Xvfb, xfwm4 and D-Bus are installed. The Desktop reference uses its desktop layout. You can use the official AppImage directly or run `AppRun` from its extracted directory. Resize the **client area** with `DISPLAY=:N xdotool windowsize WINDOW_ID 1280 900`.
+
+```sh
+mise run visual:capture -- linux-home reference --window REFERENCE_ID --display :N \
+  --build 'Jellyfin Desktop 2.1.0-pre2 · Web 12.4'
+mise run visual:capture -- linux-home candidate --window CANDIDATE_ID --display :M \
+  --build "Jellyfin Rust · $(git rev-parse --short HEAD)"
+```
+
+On Windows, capture the 1280 × 900 client area of both apps on the same host and import the original PNGs with `--png /path/to/capture.png`. Use the `windows-home` and `windows-favorites` scenarios. PNG import also works for Wayland. Keep the same compositor, display scale, and rendering environment on both sides. Record Wine as such if you use it.
+
+### Web
+
+Start a dedicated Chromium profile on localhost with remote debugging enabled, then sign in to the fixture Web app. Open Home or Favorites. Obtain the page target ID from `http://127.0.0.1:19225/json/list`. The capture command sets the exact viewport at scale 1. Use the Rust desktop screenshot of the same state as the candidate.
+
+```sh
+chromium --user-data-dir="$PWD/target/visual/chromium" \
+  --remote-debugging-address=127.0.0.1 --remote-debugging-port=19225 \
+  http://127.0.0.1:18097/web/
+mise run visual:capture -- web-home reference --chromium 19225 --tab TAB_ID \
+  --build 'Jellyfin Web 12.4 · Chromium'
+mise run visual:capture -- web-home candidate --png target/visual/current/captures/linux-home/candidate.png \
+  --build "Jellyfin Rust · $(git rev-parse --short HEAD)"
+```
+
+### Android
+
+Install both APKs on the same disposable emulator. Use the same system image, 864 × 1776 screenshot size, and display and font scale for both. The initial run used API 36.1, 420 dpi, and default font scale. On the emulator, you can freeze the status bar clock with System UI demo mode and keep the clock, battery, and network state consistent between captures. Dismiss any first-run prompts. On the fixture host, use `adb -s SERIAL reverse tcp:18097 tcp:18097`; both apps can then use `http://127.0.0.1:18097`.
+
+```sh
+adb -s SERIAL shell wm size 864x1776
+adb -s SERIAL shell settings put global sysui_demo_allowed 1
+adb -s SERIAL shell am broadcast -a com.android.systemui.demo -e command enter
+adb -s SERIAL shell am broadcast -a com.android.systemui.demo -e command clock -e hhmm 1200
+
+mise run visual:capture -- android-home reference --android SERIAL \
+  --build 'Jellyfin Android 2.7.3 libre · Web 12.4'
+mise run visual:capture -- android-home candidate --android SERIAL \
+  --build "Jellyfin Rust · $(git rev-parse --short HEAD)"
+```
+
+For Favorites, open it from the header or drawer in each app and use the corresponding `*-favorites` scenario. Explicitly name the emulator serial if multiple devices are connected.
+
+## Review and enforce parity
+
+```sh
+mise run visual:report
+mise run visual:check -- --case linux-home
+mise run visual:test
+```
+
+Open `target/visual/current/index.html`. The report includes both captures, an opacity slider, an exact pixel diff, changed-pixel counts, and a JSON report for automation. Pink marks differing pixels. Blue marks changes covered by exemptions. With `--run`, the report lives in that directory. With repeated `--case` flags, the report and check cover only those scenarios. The strict check exits with code 1 for differences or missing or invalid captures. Dimensions must match exactly and pixels are compared in RGBA, including single-step channel differences.
+
+Keep the approved exemptions in the scenario manifest so every addition is reviewable with the code. Use the smallest rectangle that captures a specific intended difference, record its reason, and review the raw count alongside the effective count. For example, for a device where demo mode cannot freeze the clock, an exemption could cover just the variable clock digits. There are currently no exemptions. Differences in artwork, spacing, text, or missing controls remain visible and counted.
+
+```toml
+# Example only. Measure the actual bounds in the raw screenshot.
+[[scenario.android-home.exempt]]
+id = "system-clock"
+rect = [38, 46, 105, 40]
+reason = "This device clock is rendered by Android and cannot be fixed in the capture environment."
+```
+
+Use distinct run directories to retain before and after results. To compare a new commit against an unchanged official reference, copy its `reference.png` and `reference.json` together into the matching scenario folder in the new run. Capture the candidate there and generate a fresh report.

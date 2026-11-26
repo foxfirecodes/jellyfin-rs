@@ -35,3 +35,31 @@ run = "./scripts/build-android.sh"
 [tasks."android:install"]
 description = "Install the built APK on a connected device or emulator"
 run = "./scripts/build-android.sh --install"
+
+[tasks."visual:capture"]
+description = "Capture an official or native Jellyfin visual QA scenario"
+tools.uv = "0.11.28"
+run = "uv run --script qa/visual/visual.py capture"
+
+[tasks."visual:report"]
+description = "Render the local Jellyfin visual diff report"
+tools.uv = "0.11.28"
+run = "uv run --script qa/visual/visual.py report"
+
+[tasks."visual:check"]
+description = "Fail if Jellyfin captures differ outside documented exemptions"
+tools.uv = "0.11.28"
+run = "uv run --script qa/visual/visual.py report --strict"
+
+[tasks."visual:fixture"]
+description = "Start or stop the disposable Jellyfin visual QA fixture"
+run = "python3 qa/visual/fixture.py"
+
+[tasks."visual:x11"]
+description = "Launch an app in an isolated X11 session for visual QA"
+run = "./qa/visual/x11.sh"
+
+[tasks."visual:test"]
+description = "Run the visual QA tooling regression tests"
+tools.uv = "0.11.28"
+run = "uv run --script qa/visual/visual.py test"

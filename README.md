@@ -50,6 +50,10 @@ To check the Home flow, start a movie, save a nonzero position, mark a show’s 
 
 Full parity remains open for the native book reader, the Live TV guide grid, detailed library destination pages, and media administration commands. SyncPlay and casting are app-level features still to come.
 
+## Visual QA
+
+Use the [visual QA workflow](qa/visual/README.md) to capture official and Rust Home and Favorites on the same fixture. `mise run visual:report` builds the side-by-side report and `mise run visual:check` enforces pixel parity outside reviewed exemptions.
+
 ## Playback smoke test
 
 With a test movie and a TV library on a real Jellyfin server, sign in, play the movie, pause and seek, stop, then open Continue Watching on Home and resume. Open a show and season and play an episode. Use H.264/AAC in MP4 to test direct play and VP9/Opus in MKV to test Android’s HLS fallback. Use a server base path to cover stream URL resolution and check the server’s recorded position after stopping. Run `mise run test` for the URL regression tests.
