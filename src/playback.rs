@@ -6,9 +6,12 @@ use crate::{
 use anyhow::Result;
 use eframe::egui;
 use std::{
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
+
+#[cfg(target_os = "android")]
+use std::sync::{Mutex, Weak};
 
 pub enum Playback {
     Idle,
@@ -88,10 +91,23 @@ impl Playback {
     }
 
     pub fn stop(&mut self) {
+        self.end(false);
+    }
+
+    pub fn replace(&mut self) {
+        self.end(true);
+    }
+
+    fn end(&mut self, transitioning: bool) {
+        #[cfg(not(target_os = "android"))]
+        let _ = transitioning;
         match self {
             Self::Opening(_) => *self = Self::Idle,
             Self::Active(active) => {
                 active.can_retry = false;
+                #[cfg(target_os = "android")]
+                active.player.stop(transitioning);
+                #[cfg(not(target_os = "android"))]
                 active.player.stop();
             }
             Self::Saving { retry, .. } => *retry = None,
@@ -178,7 +194,14 @@ impl Playback {
                 }) {
                     Ok((player, stream, can_retry)) => {
                         let item = opening.item.clone();
-                        let reporter = Reporter::new(ctx, client.clone(), item.clone(), stream);
+                        let reporter = Reporter::new(
+                            ctx,
+                            client.clone(),
+                            item.clone(),
+                            stream,
+                            #[cfg(target_os = "android")]
+                            player.checkpoint_key(),
+                        );
                         *self = Self::Active(Active {
                             item,
                             player,
@@ -214,7 +237,12 @@ impl Playback {
                             active.last_progress = Instant::now();
                         } else if active.position.paused != position.paused
                             || (active.position.millis - position.millis).abs() > 2_000
-                            || active.last_progress.elapsed() >= Duration::from_secs(8)
+                            || active.last_progress.elapsed()
+                                >= Duration::from_secs(if cfg!(target_os = "android") {
+                                    4
+                                } else {
+                                    8
+                                })
                         {
                             active.reporter.progress(ReportKind::Progress, position);
                             active.last_progress = Instant::now();
@@ -226,6 +254,9 @@ impl Playback {
                         completed,
                         error,
                     } => {
+                        if position.millis < 0 {
+                            position = active.position;
+                        }
                         if completed {
                             position.millis = active
                                 .item
@@ -293,11 +324,16 @@ impl Playback {
         let done = match self {
             Self::Active(active) if active.started => {
                 let position = match active.player.status() {
-                    PlayerStatus::Playing(position) | PlayerStatus::Finished { position, .. } => {
+                    PlayerStatus::Playing(position) | PlayerStatus::Finished { position, .. }
+                        if position.millis >= 0 =>
+                    {
                         position
                     }
-                    PlayerStatus::Loading => active.position,
+                    _ => active.position,
                 };
+                #[cfg(target_os = "android")]
+                active.player.stop(false);
+                #[cfg(not(target_os = "android"))]
                 active.player.stop();
                 Some(active.reporter.finish(position))
             }
@@ -316,7 +352,7 @@ impl Playback {
     }
 }
 
-struct Reporter(mpsc::Sender<Report>);
+struct Reporter(Arc<mpsc::Sender<Report>>);
 
 struct Report {
     kind: ReportKind,
@@ -324,13 +360,52 @@ struct Report {
     completion: Option<mpsc::Sender<Result<()>>>,
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_CHECKPOINT: Mutex<Option<(i64, Weak<mpsc::Sender<Report>>)>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+pub fn checkpoint(key: i64, millis: i64) {
+    let sender = ANDROID_CHECKPOINT.lock().ok().and_then(|current| {
+        let (active, sender) = current.as_ref()?;
+        (*active == key).then(|| sender.upgrade()).flatten()
+    });
+    if let Some(sender) = sender {
+        let _ = sender.send(Report {
+            kind: ReportKind::Progress,
+            position: PlaybackPosition {
+                millis,
+                paused: true,
+            },
+            completion: None,
+        });
+    }
+}
+
 impl Reporter {
-    fn new(ctx: &egui::Context, client: Client, item: Item, stream: Stream) -> Self {
+    fn new(
+        ctx: &egui::Context,
+        client: Client,
+        item: Item,
+        stream: Stream,
+        #[cfg(target_os = "android")] key: i64,
+    ) -> Self {
         let (send, recv) = mpsc::channel::<Report>();
+        let send = Arc::new(send);
+        #[cfg(target_os = "android")]
+        if let Ok(mut current) = ANDROID_CHECKPOINT.lock() {
+            *current = Some((key, Arc::downgrade(&send)));
+        }
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             while let Ok(report) = recv.recv() {
-                let result = client.report(&item, &stream, report.kind, report.position);
+                let attempt = || client.report(&item, &stream, report.kind, report.position);
+                let mut result = attempt();
+                if cfg!(target_os = "android")
+                    && result.is_err()
+                    && (report.completion.is_some() || report.position.paused)
+                {
+                    result = attempt();
+                }
                 if let Some(done) = report.completion {
                     let _ = done.send(result);
                     ctx.request_repaint();

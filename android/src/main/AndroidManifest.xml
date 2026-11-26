@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.foxfirecodes.jellyfinrs">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:label="Jellyfin Rust" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false" android:extractNativeLibs="false" android:usesCleartextTraffic="true" android:enableOnBackInvokedCallback="false">
+    <application android:label="Jellyfin Rust" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false" android:extractNativeLibs="false" android:usesCleartextTraffic="true" android:enableOnBackInvokedCallback="true">
         <activity android:name=".HostActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|density|uiMode">
             <meta-data android:name="android.app.lib_name" android:value="jellyfin_rs" />
             <intent-filter>

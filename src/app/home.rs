@@ -64,6 +64,7 @@ impl Catalog {
 pub enum Action {
     Library(Item),
     Open(Item),
+    OpenSeries { id: String, name: String },
     Play(Item, Play),
     Browse(Catalog),
     Change(Item, Change),
@@ -504,6 +505,27 @@ impl Home {
         artwork: &mut Artwork,
         client: &Client,
     ) -> Option<Action> {
+        let (action, refresh) = super::scroll::vertical(
+            ui,
+            ("home-vertical", self.tab),
+            self.request.is_some(),
+            |ui| self.draw_contents(ui, artwork, client),
+        );
+        if refresh {
+            for row in &mut self.favorites {
+                row.state = Feed::Pending;
+            }
+            self.reload(ui.ctx(), client);
+        }
+        action
+    }
+
+    fn draw_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        artwork: &mut Artwork,
+        client: &Client,
+    ) -> Option<Action> {
         if let Some(error) = &self.error {
             error_label(ui, error);
             if ui.button("Retry").clicked() {
@@ -557,115 +579,103 @@ impl Home {
                 return action;
             }
         }
-        let tab = self.tab;
         let options = self.next_up;
-        egui::ScrollArea::vertical()
-            .id_salt(("home-vertical", tab))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let mut action = None;
-                let mut loading = false;
-                for (i, row) in rows.iter_mut().enumerate() {
-                    match &row.state {
-                        Feed::Ready(items) if items.is_empty() => {}
-                        Feed::Ready(items) => {
-                            ui.push_id(i, |ui| {
-                                if matches!(row.source, Source::LiveTv) {
-                                    ui.heading(
-                                        RichText::new("Live TV")
-                                            .size(23.0)
-                                            .color(egui::Color32::from_gray(182)),
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        for view in LiveView::SHORTCUTS {
-                                            if ui.button(view.label()).clicked() {
-                                                action = Some(Action::Browse(Catalog::Live(view)));
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(16.0);
+        let mut action = None;
+        let mut loading = false;
+        for (i, row) in rows.iter_mut().enumerate() {
+            match &row.state {
+                Feed::Ready(items) if items.is_empty() => {}
+                Feed::Ready(items) => {
+                    ui.push_id(i, |ui| {
+                        if matches!(row.source, Source::LiveTv) {
+                            ui.heading(
+                                RichText::new("Live TV")
+                                    .size(23.0)
+                                    .color(egui::Color32::from_gray(182)),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for view in LiveView::SHORTCUTS {
+                                    if ui.button(view.label()).clicked() {
+                                        action = Some(Action::Browse(Catalog::Live(view)));
+                                    }
                                 }
-                                let title = row.source.title();
-                                if matches!(row.source, Source::LibraryButtons) {
-                                    ui.heading(RichText::new(title).size(24.0));
-                                    ui.horizontal_wrapped(|ui| {
-                                        let screen = ui.ctx().screen_rect().width();
-                                        let columns = if screen <= 288.0 {
-                                            1.0
-                                        } else if screen <= 800.0 {
-                                            2.0
-                                        } else {
-                                            5.0
-                                        };
-                                        let gap = 14.0;
-                                        let usable = ui.available_width() - screen * 0.033;
-                                        let width = (usable - (columns - 1.0) * gap) / columns;
-                                        ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                                        for item in items {
-                                            let label = format!(
-                                                "{}  {}",
-                                                rail::library_symbol(item),
-                                                item.name
-                                            );
-                                            if ui
-                                                .add_sized(
-                                                    [width, 46.0],
-                                                    egui::Button::new(
-                                                        RichText::new(label).strong(),
-                                                    )
-                                                    .right_text(" ")
-                                                    .truncate(),
-                                                )
-                                                .clicked()
-                                            {
-                                                action = Some(Action::Library(item.clone()));
-                                            }
-                                        }
-                                    });
-                                } else if let Some(picked) = rail::draw(
-                                    ui,
-                                    artwork,
-                                    &title,
-                                    row.source.catalog(options),
-                                    rail::RailStyle {
-                                        can_manage_collections,
-                                        can_manage_recordings: info.recording_management,
-                                        ..row.source.style(&info.preferences)
-                                    },
-                                    items,
-                                    &self.selection,
-                                ) {
-                                    action = Some(picked);
-                                }
-                                ui.add_space(if cfg!(target_os = "android") {
-                                    18.0
-                                } else {
-                                    30.0
-                                });
                             });
+                            ui.add_space(16.0);
                         }
-                        Feed::Failed(error) => {
-                            let retry = ui
-                                .horizontal_wrapped(|ui| {
-                                    ui.label(row.source.title());
-                                    error_label(ui, error);
-                                    ui.button("Retry").clicked()
-                                })
-                                .inner;
-                            if retry {
-                                row.state = Feed::Pending;
-                                ui.ctx().request_repaint();
-                            }
+                        let title = row.source.title();
+                        if matches!(row.source, Source::LibraryButtons) {
+                            ui.heading(RichText::new(title).size(24.0));
+                            ui.horizontal_wrapped(|ui| {
+                                let screen = ui.ctx().screen_rect().width();
+                                let columns = if screen <= 288.0 {
+                                    1.0
+                                } else if screen <= 800.0 {
+                                    2.0
+                                } else {
+                                    5.0
+                                };
+                                let gap = 14.0;
+                                let usable = ui.available_width() - screen * 0.033;
+                                let width = (usable - (columns - 1.0) * gap) / columns;
+                                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                                for item in items {
+                                    let label =
+                                        format!("{}  {}", rail::library_symbol(item), item.name);
+                                    if ui
+                                        .add_sized(
+                                            [width, 46.0],
+                                            egui::Button::new(RichText::new(label).strong())
+                                                .right_text(" ")
+                                                .truncate(),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(Action::Library(item.clone()));
+                                    }
+                                }
+                            });
+                        } else if let Some(picked) = rail::draw(
+                            ui,
+                            artwork,
+                            &title,
+                            row.source.catalog(options),
+                            rail::RailStyle {
+                                can_manage_collections,
+                                can_manage_recordings: info.recording_management,
+                                ..row.source.style(&info.preferences)
+                            },
+                            items,
+                            &self.selection,
+                        ) {
+                            action = Some(picked);
                         }
-                        Feed::Loading(_) | Feed::Pending => loading = true,
+                        ui.add_space(if cfg!(target_os = "android") {
+                            18.0
+                        } else {
+                            30.0
+                        });
+                    });
+                }
+                Feed::Failed(error) => {
+                    let retry = ui
+                        .horizontal_wrapped(|ui| {
+                            ui.label(row.source.title());
+                            error_label(ui, error);
+                            ui.button("Retry").clicked()
+                        })
+                        .inner;
+                    if retry {
+                        row.state = Feed::Pending;
+                        ui.ctx().request_repaint();
                     }
                 }
-                if loading {
-                    ui.spinner();
-                }
-                action
-            })
-            .inner
+                Feed::Loading(_) | Feed::Pending => loading = true,
+            }
+        }
+        if loading {
+            ui.spinner();
+        }
+        action
     }
 }
 

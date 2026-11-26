@@ -29,7 +29,13 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
     let settings = android_app
         .internal_data_path()
         .map(|dir| dir.join("settings.json"));
-    let host = platform::Host::new(android_app.clone());
+    let host = match platform::Host::new(android_app.clone()) {
+        Ok(host) => host,
+        Err(error) => {
+            eprintln!("Could not initialize the Android host: {error:#}");
+            return;
+        }
+    };
     let options = eframe::NativeOptions {
         android_app: Some(android_app),
         ..Default::default()

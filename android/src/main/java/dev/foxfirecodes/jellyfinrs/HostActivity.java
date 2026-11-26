@@ -4,20 +4,26 @@ import android.app.AlertDialog;
 import android.app.Dialog;
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.SurfaceHolder;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.Window;
 import android.view.WindowManager;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -45,14 +51,29 @@ public final class HostActivity extends NativeActivity {
     private MediaPlayer mediaPlayer;
     private ProgressBar loading;
     private boolean prepared;
+    private boolean foreground;
+    private boolean opened;
+    private boolean playWhenReady;
     private boolean fullscreen;
+    private boolean ownsPlaybackOrientation;
+    private int browsingOrientation;
+    private Runnable unregisterBack;
     private boolean nextAvailable;
     private float speed;
     private int position;
     private int pendingSeek = -1;
+    private int inFlightSeek = -1;
+    private long playbackKey;
+    private static native void checkpointPlayback(long key, long position);
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (Build.VERSION.SDK_INT >= 33) {
+            OnBackInvokedDispatcher backDispatcher = getOnBackInvokedDispatcher();
+            OnBackInvokedCallback callback = this::onBackPressed;
+            backDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            unregisterBack = () -> backDispatcher.unregisterOnBackInvokedCallback(callback);
+        }
         control = new ControlPanel(this);
         control.checkOnStartup();
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
@@ -131,26 +152,53 @@ public final class HostActivity extends NativeActivity {
         return field;
     }
 
-    public void openPlayer(String url, String title, long startMs, boolean audioOnly) {
+    public void openPlayer(String url, String title, long startMs, boolean audioOnly, long key) {
         int start = (int) Math.min(startMs, Integer.MAX_VALUE);
         playback = new long[] {LOADING, start, 0, 0};
-        runOnUiThread(() -> showPlayer(url, title, start, audioOnly));
+        runOnUiThread(() -> showPlayer(url, title, start, audioOnly, key));
     }
 
     public long[] playbackStatus() { return playback; }
-    public void closePlayer() { runOnUiThread(() -> finishPlayer(STOPPED, 0)); }
+    public void closePlayer(boolean transitioning) {
+        runOnUiThread(() -> finishPlayer(STOPPED, 0, transitioning));
+    }
 
-    private void showPlayer(String url, String title, int start, boolean audioOnly) {
+    public void releasePlaybackOrientation() {
+        runOnUiThread(() -> {
+            if (video == null) restoreBrowsingOrientation();
+        });
+    }
+
+    private void showPlayer(String url, String title, int start, boolean audioOnly, long key) {
         position = start;
+        playbackKey = key;
         prepared = false;
-        fullscreen = false;
+        opened = false;
+        playWhenReady = true;
+        boolean continuing = ownsPlaybackOrientation;
+        if (!continuing) {
+            browsingOrientation = getRequestedOrientation();
+            ownsPlaybackOrientation = true;
+        }
+        fullscreen = !audioOnly && (!continuing || fullscreen);
         speed = 1f;
         pendingSeek = -1;
+        inFlightSeek = -1;
         FrameLayout overlay = new FrameLayout(this);
         overlay.setBackgroundColor(Color.BLACK);
         overlay.setKeepScreenOn(true);
         video = new VideoView(this);
         VideoView opening = video;
+        opening.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder holder) {}
+            @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+            @Override public void surfaceDestroyed(SurfaceHolder holder) {
+                if (opening != video) return;
+                prepared = false;
+                mediaPlayer = null;
+                playback = new long[] {LOADING, position, 0, 0};
+            }
+        });
         overlay.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         loading = new ProgressBar(this);
         loading.setContentDescription("Loading");
@@ -160,7 +208,8 @@ public final class HostActivity extends NativeActivity {
             @Override public void next() { if (prepared && nextAvailable) next.set(true); }
             @Override public void toggle() {
                 if (!prepared) return;
-                if (video.isPlaying()) video.pause(); else video.start();
+                playWhenReady = !video.isPlaying();
+                if (playWhenReady) video.start(); else video.pause();
                 updatePlayer();
                 keepControlsVisible();
             }
@@ -176,6 +225,7 @@ public final class HostActivity extends NativeActivity {
             @Override public void report() {
                 if (playerDialog != null) {
                     if (prepared) {
+                        playWhenReady = false;
                         video.pause();
                         updatePlayer();
                     }
@@ -185,9 +235,42 @@ public final class HostActivity extends NativeActivity {
         }, audioOnly);
         overlay.addView(controls, new FrameLayout.LayoutParams(-1, -1));
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            private int firstSide;
+            private int lastSide;
+            private long lastSkipTime = -1;
+            private long consumedDownTime = -1;
+
+            private int side(MotionEvent event) {
+                float fraction = event.getX() / overlay.getWidth();
+                return fraction < 0.4f ? -1 : fraction > 0.6f ? 1 : 0;
+            }
+
+            private boolean skip(MotionEvent event, int side) {
+                if (side == 0 || opening != video || !prepared || controls.locked()) return false;
+                int duration = video.getDuration();
+                if (duration <= 0) return false;
+                samplePosition();
+                int offset = side < 0 ? -10_000 : 30_000;
+                seek((int) Math.max(0, Math.min(Math.max(0, duration - 250), (long) position + offset)));
+                lastSide = side;
+                lastSkipTime = event.getEventTime();
+                consumedDownTime = event.getDownTime();
+                keepControlsVisible();
+                return true;
+            }
+
             @Override public boolean onDown(MotionEvent event) { return true; }
+            @Override public boolean onSingleTapUp(MotionEvent event) {
+                int side = side(event);
+                if (lastSkipTime >= 0 && side == lastSide
+                        && event.getEventTime() - lastSkipTime <= ViewConfiguration.getDoubleTapTimeout()) {
+                    return skip(event, side);
+                }
+                lastSkipTime = -1;
+                return false;
+            }
             @Override public boolean onSingleTapConfirmed(MotionEvent event) {
-                if (opening != video) return true;
+                if (opening != video || event.getDownTime() == consumedDownTime) return true;
                 if (controls.isShown()) {
                     controls.setVisibility(View.INVISIBLE);
                 } else {
@@ -196,13 +279,12 @@ public final class HostActivity extends NativeActivity {
                 return true;
             }
             @Override public boolean onDoubleTap(MotionEvent event) {
-                if (opening != video || !prepared || controls.locked() || video.getDuration() <= 0) return true;
-                float fraction = event.getX() / overlay.getWidth();
-                if (fraction < 0.4f || fraction > 0.6f) {
-                    int offset = fraction < 0.4f ? -10000 : 30000;
-                    int last = Math.max(0, video.getDuration() - 250);
-                    seek((int) Math.max(0, Math.min(last, (long) position + offset)));
-                    keepControlsVisible();
+                firstSide = side(event);
+                return true;
+            }
+            @Override public boolean onDoubleTapEvent(MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_UP && side(event) == firstSide) {
+                    skip(event, firstSide);
                 }
                 return true;
             }
@@ -234,17 +316,28 @@ public final class HostActivity extends NativeActivity {
             if (opening != video) return;
             mediaPlayer = player;
             prepared = true;
+            opened = true;
+            pendingSeek = -1;
+            inFlightSeek = -1;
             player.setOnSeekCompleteListener(p -> {
-                if (opening == video) pendingSeek = -1;
+                if (opening != video || p != mediaPlayer) return;
+                if (pendingSeek != inFlightSeek) {
+                    sendSeek();
+                } else {
+                    pendingSeek = -1;
+                    inFlightSeek = -1;
+                    updatePlayer();
+                }
             });
             loading.setVisibility(View.GONE);
             controls.ready(video.getDuration(), hasTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE));
             controls.nextAvailable(nextAvailable);
-            if (start > 0) seek(start);
-            video.start();
-            if (!audioOnly && player.getVideoWidth() < player.getVideoHeight()) setPlayerFullscreen(true);
+            if (position > 0) seek(position);
+            if (foreground && playWhenReady) video.start(); else video.pause();
+            if (!audioOnly) setPlayerFullscreen(fullscreen);
             keepControlsVisible();
-            tick.run();
+            handler.removeCallbacks(tick);
+            if (foreground) tick.run();
         });
         video.setOnInfoListener((player, info, extra) -> {
             if (opening != video) return false;
@@ -253,33 +346,50 @@ public final class HostActivity extends NativeActivity {
             return false;
         });
         video.setOnCompletionListener(player -> {
-            if (opening == video) finishPlayer(COMPLETE, 0);
+            if (opening == video) finishPlayer(COMPLETE, 0, nextAvailable);
         });
         video.setOnErrorListener((player, what, extra) -> {
             if (opening == video) finishPlayer(ERROR, extra == 0 ? what : extra);
             return true;
         });
         video.setVideoURI(Uri.parse(url));
+        if (audioOnly && getRequestedOrientation() != browsingOrientation) {
+            setRequestedOrientation(browsingOrientation);
+        } else if (continuing && fullscreen) {
+            setPlayerFullscreen(true);
+        }
     }
 
     private void seek(int target) {
         position = target;
         pendingSeek = target;
-        mediaPlayer.seekTo(target, MediaPlayer.SEEK_CLOSEST);
+        if (inFlightSeek < 0) sendSeek();
         updatePlayer();
+    }
+
+    private void sendSeek() {
+        inFlightSeek = pendingSeek;
+        mediaPlayer.seekTo(inFlightSeek, MediaPlayer.SEEK_CLOSEST);
     }
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            if (video == null || !prepared) return;
+            if (!foreground || video == null || !prepared) return;
             updatePlayer();
             handler.postDelayed(this, 250);
         }
     };
 
+    private void samplePosition() {
+        if (!prepared || pendingSeek >= 0) return;
+        // VideoView returns zero after losing its player, including on a decoder error.
+        int sample = video.getCurrentPosition();
+        if (sample > 0) position = sample;
+    }
+
     private void updatePlayer() {
         if (!prepared || video == null) return;
-        if (pendingSeek < 0) position = Math.max(0, video.getCurrentPosition());
+        samplePosition();
         boolean playing = video.isPlaying();
         playback = new long[] {PLAYING, position, playing ? 0 : 1, 0};
         controls.update(position, playing);
@@ -302,6 +412,14 @@ public final class HostActivity extends NativeActivity {
     private void setPlayerFullscreen(boolean enabled) {
         if (playerDialog == null) return;
         fullscreen = enabled;
+        if (mediaPlayer != null && mediaPlayer.getVideoWidth() > 0) {
+            int orientation = browsingOrientation;
+            if (mediaPlayer.getVideoWidth() >= mediaPlayer.getVideoHeight()) {
+                orientation = enabled ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+            }
+            if (getRequestedOrientation() != orientation) setRequestedOrientation(orientation);
+        }
         View decor = playerDialog.getWindow().getDecorView();
         int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
             | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
@@ -404,12 +522,16 @@ public final class HostActivity extends NativeActivity {
     }
 
     private void finishPlayer(int reason, int error) {
+        finishPlayer(reason, error, false);
+    }
+
+    private void finishPlayer(int reason, int error, boolean transitioning) {
         if (video == null) return;
         next.set(false);
         handler.removeCallbacks(tick);
         handler.removeCallbacks(hideControls);
         if (reason == COMPLETE && video.getDuration() > 0) position = video.getDuration();
-        else if (prepared && pendingSeek < 0) position = Math.max(0, video.getCurrentPosition());
+        else if (reason != ERROR) samplePosition();
         playback = new long[] {reason, position, 0, error};
         VideoView closing = video;
         video = null;
@@ -421,6 +543,13 @@ public final class HostActivity extends NativeActivity {
         playerDialog = null;
         controls = null;
         dialog.dismiss();
+        if (!transitioning) restoreBrowsingOrientation();
+    }
+
+    private void restoreBrowsingOrientation() {
+        if (!ownsPlaybackOrientation) return;
+        ownsPlaybackOrientation = false;
+        if (getRequestedOrientation() != browsingOrientation) setRequestedOrientation(browsingOrientation);
     }
 
     @Override public void onBackPressed() {
@@ -429,16 +558,27 @@ public final class HostActivity extends NativeActivity {
     }
 
     @Override protected void onPause() {
-        if (video != null && prepared) {
-            video.pause();
-            updatePlayer();
+        foreground = false;
+        if (video != null) {
+            playWhenReady = false;
+            if (prepared) {
+                video.pause();
+                updatePlayer();
+            }
+            if (opened) checkpointPlayback(playbackKey, position);
         }
+        handler.removeCallbacks(tick);
+        handler.removeCallbacks(hideControls);
         super.onPause();
     }
 
-    @Override protected void onStop() {
-        finishPlayer(STOPPED, 0);
-        super.onStop();
+    @Override protected void onResume() {
+        super.onResume();
+        foreground = true;
+        if (video != null) {
+            keepControlsVisible();
+            if (prepared) tick.run();
+        }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -447,6 +587,9 @@ public final class HostActivity extends NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        finishPlayer(STOPPED, 0);
+        restoreBrowsingOrientation();
+        if (unregisterBack != null) unregisterBack.run();
         control.close();
         super.onDestroy();
     }

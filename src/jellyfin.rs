@@ -525,13 +525,32 @@ impl Client {
     }
 
     pub fn episodes(&self, series: &str, season: Option<&str>, start: usize) -> Result<ItemPage> {
-        let mut request = self
-            .get(&["Shows", series, "Episodes"])
-            .query(&[("isMissing", "false")]);
+        let mut request = self.episode_request(series);
         if let Some(season) = season {
             request = request.query(&[("seasonId", season)]);
         }
         self.items(request, start)
+    }
+
+    fn episode_request(&self, series: &str) -> http::RequestBuilder {
+        self.get(&["Shows", series, "Episodes"])
+            .query(&[("isMissing", "false"), ("isVirtualUnaired", "false")])
+    }
+
+    pub fn following_episodes(&self, series: &str, current: &str) -> Result<Vec<Item>> {
+        let page: Page = read(
+            self.episode_request(series)
+                .query(&[("userId", self.user_id.as_str()), ("startItemId", current)])
+                .query(&[("limit", 100)])
+                .timeout(Duration::from_secs(4)),
+        )?;
+        Ok(page
+            .items
+            .into_iter()
+            .skip_while(|item| item.id != current)
+            .skip(1)
+            .filter(|item| item.kind == ItemKind::Episode)
+            .collect())
     }
 
     fn items(&self, request: http::RequestBuilder, start: usize) -> Result<ItemPage> {

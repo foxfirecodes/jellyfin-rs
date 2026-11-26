@@ -18,11 +18,30 @@ pub enum Play {
 }
 
 impl Play {
+    pub fn queues_following_episodes(self, item: &Item) -> bool {
+        matches!(self, Self::Resume | Self::Beginning)
+            && item.kind == ItemKind::Episode
+            && item.series_id.is_some()
+    }
+
     pub fn items(self, client: &Client, item: Item) -> Result<Vec<Item>> {
         let mut items = if self == Self::InstantMix {
             client.instant_mix(&item)?
         } else if item.playable() {
-            vec![item.clone()]
+            let following = if self.queues_following_episodes(&item)
+                && let Some(series) = item.series_id.as_deref()
+            {
+                // A queue lookup can fail independently of starting the chosen episode.
+                client
+                    .following_episodes(series, &item.id)
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
+            let mut queue = Vec::with_capacity(1 + following.len());
+            queue.push(item.clone());
+            queue.extend(following);
+            queue
         } else {
             client.playable_children(&item)?
         };
@@ -89,7 +108,7 @@ impl Queue {
                     return;
                 };
                 self.upcoming = entries.collect();
-                playback.stop();
+                playback.replace();
                 if playback.busy() {
                     self.replacement = Some(head);
                 } else {
@@ -127,7 +146,7 @@ impl Queue {
     pub fn next(&mut self, playback: &mut Playback) {
         if let Some(entry) = self.upcoming.pop_front() {
             self.replacement = Some(entry);
-            playback.stop();
+            playback.replace();
         }
     }
 

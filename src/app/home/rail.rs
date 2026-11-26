@@ -1,6 +1,10 @@
 use super::{Action, Catalog, Change, Play};
 use crate::{
-    app::{Artwork, flow_qa},
+    app::{
+        Artwork,
+        action_menu::{self, Icon, row},
+        flow_qa,
+    },
     jellyfin::{Item, ItemKind, home::lists::ListKind},
 };
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Vec2};
@@ -108,7 +112,7 @@ pub fn draw(
     let width = style.shape.size(viewport).x + gap;
     let content_width = items.iter().map(|item| size(item).x + gap).sum::<f32>() - gap;
     let max_offset = (content_width - available).max(0.0);
-    let scroll_id = ui.make_persistent_id("items");
+    let scroll_id = ui.make_persistent_id(egui::Id::new("items"));
     let offset = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(0.0, |s| s.offset.x);
     let mut requested = None;
     ui.horizontal(|ui| {
@@ -167,7 +171,7 @@ pub fn draw(
     if let Some(offset) = requested {
         scroller = scroller.horizontal_scroll_offset(offset);
     }
-    scroller.show(ui, |ui| {
+    let contents = |ui: &mut egui::Ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for item in items {
@@ -178,7 +182,11 @@ pub fn draw(
                 }
             }
         });
-    });
+    };
+    #[cfg(target_os = "android")]
+    super::super::scroll::horizontal(ui, scroller, scroll_id, contents);
+    #[cfg(not(target_os = "android"))]
+    scroller.show(ui, contents);
     action
 }
 
@@ -198,11 +206,18 @@ fn card(
     } else {
         26.0
     };
-    let (full, response) =
-        ui.allocate_exact_size(size + egui::vec2(0.0, title_height), egui::Sense::click());
+    let (full, layout) =
+        ui.allocate_exact_size(size + egui::vec2(0.0, title_height), egui::Sense::hover());
     if !ui.is_rect_visible(full) {
         return None;
     }
+    let rect = Rect::from_min_size(full.min, size);
+    let separate_titles = selected.is_none() && !style.library && !style.instant_mix;
+    let response = ui.interact(
+        if separate_titles { rect } else { full },
+        layout.id.with("artwork"),
+        egui::Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), item.title())
     });
@@ -216,7 +231,6 @@ fn card(
         },
         group,
     );
-    let rect = Rect::from_min_size(full.min, size);
     ui.painter()
         .rect_filled(rect, 3, Color32::from_rgb(41, 45, 52));
     let image = if style.parent_poster && item.kind == ItemKind::Episode {
@@ -268,6 +282,7 @@ fn card(
     {
         badge(ui, rect, Some(count));
     }
+    let mut title_action = None;
     if style.show_title {
         let series = style.series_first && item.kind == ItemKind::Episode;
         let title = if series {
@@ -275,14 +290,38 @@ fn card(
         } else {
             item.title()
         };
-        centered_line(ui, title, rect, 8.0, 15.0, Color32::from_gray(182));
+        if let Some(bounds) = centered_line(ui, title, rect, 8.0, 15.0, Color32::from_gray(182))
+            && separate_titles
+            && title_link(ui, bounds, response.id.with("title"), title, group)
+        {
+            title_action = Some(match &item.series_id {
+                Some(id) if series => Action::OpenSeries {
+                    id: id.clone(),
+                    name: title.to_owned(),
+                },
+                _ => Action::Open(item.clone()),
+            });
+        }
         if style.second_line {
             let subtitle = if series {
                 episode_title(item)
             } else {
                 item.subtitle()
             };
-            centered_line(ui, &subtitle, rect, 28.0, 13.0, Color32::from_gray(182));
+            if let Some(bounds) =
+                centered_line(ui, &subtitle, rect, 28.0, 13.0, Color32::from_gray(182))
+                && separate_titles
+                && series
+                && title_link(
+                    ui,
+                    bounds,
+                    response.id.with("episode-title"),
+                    &subtitle,
+                    group,
+                )
+            {
+                title_action = Some(Action::Open(item.clone()));
+            }
         }
     }
 
@@ -303,59 +342,67 @@ fn card(
         }
         return response.clicked().then(|| Action::Select(item.clone()));
     }
-    let mut action = response.clicked().then(|| {
-        if style.library {
-            Action::Library(item.clone())
-        } else if style.instant_mix {
-            Action::Play(item.clone(), Play::InstantMix)
-        } else {
-            Action::Open(item.clone())
-        }
+    let mut action = title_action.or_else(|| {
+        response.clicked().then(|| {
+            if style.library {
+                Action::Library(item.clone())
+            } else if style.instant_mix {
+                Action::Play(item.clone(), Play::InstantMix)
+            } else {
+                Action::Open(item.clone())
+            }
+        })
     });
     if !style.library {
-        response.context_menu(|ui| {
-            if let Some(picked) = menu(ui, item, style) {
-                action = Some(picked);
-                ui.close();
-            }
-        });
+        if let Some(picked) = action_menu::show(egui::Popup::context_menu(&response), ui, |ui| {
+            menu(ui, item, style)
+        }) {
+            action = Some(picked);
+        }
         let hovered = response.has_focus() || ui.rect_contains_pointer(full);
-        if hovered && ui.is_enabled() {
+        let playable = style.play && (item.playable() || item.folder());
+        let mobile = cfg!(target_os = "android");
+        if hovered && ui.is_enabled() && !mobile {
             ui.painter()
                 .rect_filled(rect, 3, Color32::from_black_alpha(95));
-            if style.play && (item.playable() || item.folder()) {
-                let button_rect = Rect::from_center_size(rect.center(), Vec2::splat(44.0));
-                let button =
-                    ui.interact(button_rect, response.id.with("play"), egui::Sense::click());
-                let label = if item.resume_ms() > 0 {
-                    "Resume"
-                } else {
-                    "Play"
-                };
-                button.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-                });
-                let button = flow_qa::control(button, label, "button", group);
-                let center = button_rect.center();
-                ui.painter().circle_filled(
-                    center,
-                    21.0,
-                    Color32::from_black_alpha(if button.hovered() { 225 } else { 165 }),
-                );
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![
-                        center + egui::vec2(-5.0, -8.0),
-                        center + egui::vec2(8.0, 0.0),
-                        center + egui::vec2(-5.0, 8.0),
-                    ],
-                    Color32::WHITE,
-                    egui::Stroke::NONE,
-                ));
-                if button.clicked() {
-                    action = Some(Action::Play(item.clone(), Play::Resume));
-                }
-                button.on_hover_text(label);
+        }
+        if (mobile || hovered) && playable && ui.is_enabled() {
+            let center = if mobile {
+                rect.right_bottom() - egui::vec2(25.0, 25.0)
+            } else {
+                rect.center()
+            };
+            let button_rect =
+                Rect::from_center_size(center, Vec2::splat(if mobile { 34.0 } else { 44.0 }));
+            let button = ui.interact(button_rect, response.id.with("play"), egui::Sense::click());
+            let label = if item.resume_ms() > 0 {
+                "Resume"
+            } else {
+                "Play"
+            };
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+            });
+            let button = flow_qa::control(button, label, "button", group);
+            let center = button_rect.center();
+            ui.painter().circle_filled(
+                center,
+                if mobile { 17.0 } else { 21.0 },
+                Color32::from_black_alpha(if button.hovered() { 225 } else { 165 }),
+            );
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    center + egui::vec2(-5.0, -8.0),
+                    center + egui::vec2(8.0, 0.0),
+                    center + egui::vec2(-5.0, 8.0),
+                ],
+                Color32::WHITE,
+                egui::Stroke::NONE,
+            ));
+            if button.clicked() {
+                action = Some(Action::Play(item.clone(), Play::Resume));
             }
+            button.on_hover_text(label);
         }
         if hovered && !cfg!(target_os = "android") && ui.is_enabled() {
             let favorite = item.favorite();
@@ -401,8 +448,12 @@ fn card(
                 }
             }
         }
-        if (hovered || cfg!(target_os = "android")) && ui.is_enabled() {
-            let more = card_button(ui, rect, response.id, 0, "More");
+        let more_index = u8::from(mobile && playable);
+        let more_popup_id = response.id.with(("action", more_index)).with("popup");
+        if (hovered || mobile || egui::Popup::is_id_open(ui.ctx(), more_popup_id))
+            && ui.is_enabled()
+        {
+            let more = card_button(ui, rect, response.id, more_index, "More");
             for dy in [-5.0, 0.0, 5.0] {
                 ui.painter().circle_filled(
                     more.rect.center() + egui::vec2(0.0, dy),
@@ -410,12 +461,11 @@ fn card(
                     Color32::WHITE,
                 );
             }
-            egui::Popup::menu(&more).show(|ui| {
-                if let Some(picked) = menu(ui, item, style) {
-                    action = Some(picked);
-                    ui.close();
-                }
-            });
+            if let Some(picked) =
+                action_menu::show(egui::Popup::menu(&more), ui, |ui| menu(ui, item, style))
+            {
+                action = Some(picked);
+            }
         }
     }
     action
@@ -423,34 +473,33 @@ fn card(
 
 fn menu(ui: &mut egui::Ui, item: &Item, style: RailStyle) -> Option<Action> {
     if style.play && (item.playable() || item.folder()) {
-        if item.resume_ms() > 0 && flow_qa::button(ui, "Resume").clicked() {
+        if item.resume_ms() > 0 && row(ui, Icon::Play, "Resume") {
             return Some(Action::Play(item.clone(), Play::Resume));
         }
-        if flow_qa::button(
+        if row(
             ui,
+            Icon::Play,
             if item.resume_ms() > 0 {
                 "Play from beginning"
             } else {
                 "Play"
             },
-        )
-        .clicked()
-        {
+        ) {
             return Some(Action::Play(item.clone(), Play::Beginning));
         }
         if !item.kind.live() {
-            if flow_qa::button(ui, "Add to play queue").clicked() {
+            if row(ui, Icon::Queue, "Add to play queue") {
                 return Some(Action::Play(item.clone(), Play::Append));
             }
-            if flow_qa::button(ui, "Play next").clicked() {
+            if row(ui, Icon::Queue, "Play next") {
                 return Some(Action::Play(item.clone(), Play::Next));
             }
         }
-        if item.folder() && flow_qa::button(ui, "Shuffle").clicked() {
+        if item.folder() && row(ui, Icon::Shuffle, "Shuffle") {
             return Some(Action::Play(item.clone(), Play::Shuffle));
         }
         if (item.kind.audio() || matches!(item.kind, ItemKind::MusicAlbum | ItemKind::MusicArtist))
-            && flow_qa::button(ui, "Instant Mix").clicked()
+            && row(ui, Icon::Mix, "Instant Mix")
         {
             return Some(Action::Play(item.clone(), Play::InstantMix));
         }
@@ -461,52 +510,55 @@ fn menu(ui: &mut egui::Ui, item: &Item, style: RailStyle) -> Option<Action> {
     {
         return Some(action);
     }
-    if flow_qa::button(ui, "Select").clicked() {
+    if row(ui, Icon::Select, "Select") {
         return Some(Action::Select(item.clone()));
     }
     for kind in [ListKind::Collection, ListKind::Playlist] {
         if (kind != ListKind::Collection || style.can_manage_collections)
             && kind.accepts(item)
-            && flow_qa::button(ui, kind.label()).clicked()
+            && row(ui, Icon::Queue, kind.label())
         {
             return Some(Action::EditList(kind, vec![item.clone()]));
         }
     }
-    if flow_qa::button(
+    if row(
         ui,
+        if item.favorite() {
+            Icon::Unfavorite
+        } else {
+            Icon::Favorite
+        },
         if item.favorite() {
             "Remove from favorites"
         } else {
             "Add to favorites"
         },
-    )
-    .clicked()
-    {
+    ) {
         return Some(Action::Change(
             item.clone(),
             Change::Favorite(!item.favorite()),
         ));
     }
     if shows_watched(item)
-        && ui
-            .button(if item.played() {
+        && row(
+            ui,
+            Icon::Mark,
+            if item.played() {
                 "Mark as unplayed"
             } else {
                 "Mark as played"
-            })
-            .clicked()
+            },
+        )
     {
         return Some(Action::Change(item.clone(), Change::Played(!item.played())));
     }
     if style.clear_resume
         && item.resume_ms() > 0
-        && flow_qa::button(ui, "Remove from Continue Watching").clicked()
+        && row(ui, Icon::Clear, "Remove from Continue Watching")
     {
         return Some(Action::Change(item.clone(), Change::ClearResume));
     }
-    flow_qa::button(ui, "Open details")
-        .clicked()
-        .then(|| Action::Open(item.clone()))
+    row(ui, Icon::Info, "Open details").then(|| Action::Open(item.clone()))
 }
 
 pub fn library_symbol(item: &Item) -> &'static str {
@@ -591,9 +643,16 @@ fn badge(ui: &egui::Ui, rect: Rect, count: Option<u32>) {
     }
 }
 
-fn centered_line(ui: &egui::Ui, text: &str, rect: Rect, y: f32, size: f32, color: Color32) {
+fn centered_line(
+    ui: &egui::Ui,
+    text: &str,
+    rect: Rect,
+    y: f32,
+    size: f32,
+    color: Color32,
+) -> Option<Rect> {
     if text.is_empty() {
-        return;
+        return None;
     }
     let mut layout = egui::text::LayoutJob::simple_singleline(
         text.to_owned(),
@@ -605,7 +664,22 @@ fn centered_line(ui: &egui::Ui, text: &str, rect: Rect, y: f32, size: f32, color
     layout.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(layout);
     let pos = Pos2::new(rect.center().x - galley.size().x * 0.5, rect.bottom() + y);
+    let bounds = Rect::from_min_size(pos, galley.size());
     ui.painter().galley(pos, galley, color);
+    Some(bounds)
+}
+
+fn title_link(ui: &mut egui::Ui, bounds: Rect, id: egui::Id, title: &str, group: &str) -> bool {
+    let response = ui.interact(
+        bounds.expand2(egui::vec2(4.0, 2.0)),
+        id,
+        egui::Sense::click(),
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, ui.is_enabled(), title));
+    flow_qa::control(response, title, "link", group)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn episode_title(item: &Item) -> String {

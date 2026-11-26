@@ -18,12 +18,14 @@ use std::{
 };
 use uuid::Uuid;
 
+mod action_menu;
 mod artwork;
 mod flow_qa;
 mod home;
 mod play_queue;
 #[cfg(not(target_os = "android"))]
 mod player;
+mod scroll;
 use artwork::Artwork;
 use home::{Action as HomeAction, Catalog, Change, Home, Tab};
 use play_queue::{Play, Queue};
@@ -99,7 +101,8 @@ impl Settings {
 
 struct Session {
     client: Client,
-    history: Vec<Destination>,
+    destination: Destination,
+    history: Vec<(Destination, Page)>,
     page: Page,
     home: Home,
     changing: Option<Job<(String, Change)>>,
@@ -113,7 +116,7 @@ struct Session {
     player_overlay: player::Overlay,
     #[cfg(target_os = "android")]
     player_has_next: bool,
-    page_id: u64,
+    next_page_id: u64,
     drawer_open: bool,
     recording: Option<(Item, bool)>,
 }
@@ -125,7 +128,10 @@ enum Destination {
     Details(Item),
     Related(Item),
     Folder(Item),
-    Series(Item),
+    Series {
+        id: String,
+        name: String,
+    },
     Season {
         name: String,
         series: String,
@@ -139,10 +145,8 @@ impl Destination {
         match self {
             Self::Home => "Home".into(),
             Self::HomeList(catalog) => catalog.title(),
-            Self::Details(item) | Self::Related(item) | Self::Folder(item) | Self::Series(item) => {
-                item.name.clone()
-            }
-            Self::Season { name, .. } => name.clone(),
+            Self::Details(item) | Self::Related(item) | Self::Folder(item) => item.name.clone(),
+            Self::Series { name, .. } | Self::Season { name, .. } => name.clone(),
             Self::Search(_) => "Search results".into(),
         }
     }
@@ -160,10 +164,10 @@ impl Destination {
                 client.playlist_items(&item.id, start)
             }
             Self::Folder(item) => client.children(&item.id, start),
-            Self::Series(item) if start == 0 => {
-                let seasons = client.seasons(&item.id)?;
+            Self::Series { id, .. } if start == 0 => {
+                let seasons = client.seasons(id)?;
                 if seasons.is_empty() {
-                    client.episodes(&item.id, None, 0)
+                    client.episodes(id, None, 0)
                 } else {
                     Ok(ItemPage {
                         items: seasons,
@@ -171,7 +175,7 @@ impl Destination {
                     })
                 }
             }
-            Self::Series(item) => client.episodes(&item.id, None, start),
+            Self::Series { id, .. } => client.episodes(id, None, start),
             Self::Season { series, season, .. } => client.episodes(series, Some(season), start),
             Self::Search(term) => client.search(term, start),
         }
@@ -179,10 +183,26 @@ impl Destination {
 }
 
 struct Page {
+    id: u64,
     contents: ItemPage,
     request: Option<Job<ItemPage>>,
     error: Option<String>,
     offset: usize,
+}
+
+impl Page {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            contents: ItemPage {
+                items: vec![],
+                next: None,
+            },
+            request: None,
+            error: None,
+            offset: 0,
+        }
+    }
 }
 
 impl App {
@@ -192,6 +212,7 @@ impl App {
         settings_path: Option<PathBuf>,
     ) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
+        action_menu::install_font(&cc.egui_ctx);
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(17, 20, 29);
         visuals.extreme_bg_color = Color32::from_rgb(11, 13, 21);
@@ -398,17 +419,23 @@ impl App {
                 session.open_search(ctx, &term);
             }
             if self.host.take_back().unwrap_or(false) {
-                if session.preparing.take().is_some() {
+                if egui::Popup::is_any_open(ctx) {
+                    egui::Popup::close_all(ctx);
+                    return;
+                } else if session.preparing.take().is_some() {
                     return;
                 } else if session.playback.busy() {
                     session.queue.stop(&mut session.playback);
+                    if !session.playback.busy() {
+                        self.host.release_playback_orientation();
+                    }
                 } else if std::mem::take(&mut session.drawer_open)
                     || session.recording.take().is_some()
                 {
                     return;
                 } else if !session.home.close_editor()
                     && session.selected.take().is_none()
-                    && !session.back(ctx)
+                    && !session.back()
                 {
                     self.host.finish();
                 }
@@ -435,7 +462,10 @@ impl eframe::App for App {
             probe.begin();
         }
         #[cfg(target_os = "android")]
-        self.android_input(ctx);
+        {
+            scroll::update(ctx);
+            self.android_input(ctx);
+        }
         let safe = self.host.safe_area(ctx);
         self.poll_sign_in(ctx);
         if let Some(session) = &mut self.session {
@@ -452,6 +482,10 @@ impl eframe::App for App {
                     &session.client,
                     ended.completed,
                 );
+                #[cfg(target_os = "android")]
+                if !session.playback.busy() {
+                    self.host.release_playback_orientation();
+                }
             }
             let sign_out = session.draw(ctx, &self.host, safe, &mut self.message);
             let account = session.client.account_key();
@@ -535,16 +569,9 @@ impl Session {
             artwork: Artwork::new(ctx, &client),
             home: Home::new(ctx, &client, next_up),
             client,
-            history: vec![Destination::Home],
-            page: Page {
-                contents: ItemPage {
-                    items: vec![],
-                    next: None,
-                },
-                request: None,
-                error: None,
-                offset: 0,
-            },
+            destination: Destination::Home,
+            history: vec![],
+            page: Page::new(0),
             changing: None,
             preparing: None,
             queue: Queue::default(),
@@ -555,14 +582,14 @@ impl Session {
             player_overlay: player::Overlay::default(),
             #[cfg(target_os = "android")]
             player_has_next: false,
-            page_id: 0,
+            next_page_id: 1,
             drawer_open: false,
             recording: None,
         }
     }
 
     fn destination(&self) -> &Destination {
-        self.history.last().expect("home is always in the history")
+        &self.destination
     }
 
     fn is_home(&self) -> bool {
@@ -570,13 +597,7 @@ impl Session {
     }
 
     fn load(&mut self, ctx: &egui::Context) {
-        self.page_id += 1;
-        self.page.contents = ItemPage {
-            items: vec![],
-            next: None,
-        };
-        self.page.request = None;
-        self.page.error = None;
+        self.page = Page::new(self.page.id);
         if !self.is_home() {
             self.fetch(ctx, 0);
         }
@@ -591,21 +612,22 @@ impl Session {
     }
 
     fn navigate(&mut self, ctx: &egui::Context, destination: Destination) {
-        self.history.push(destination);
-        self.load(ctx);
+        let previous = std::mem::replace(&mut self.destination, destination);
+        let page = std::mem::replace(&mut self.page, Page::new(self.next_page_id));
+        self.next_page_id += 1;
+        self.history.push((previous, page));
+        self.fetch(ctx, 0);
     }
 
-    fn back(&mut self, ctx: &egui::Context) -> bool {
-        if self.history.len() <= 1 {
-            if self.home.is_favorites() {
-                self.home.open_tab(Tab::Home);
-                self.load(ctx);
-                return true;
-            }
+    fn back(&mut self) -> bool {
+        if let Some((destination, page)) = self.history.pop() {
+            self.destination = destination;
+            self.page = page;
+        } else if self.home.is_favorites() {
+            self.home.open_tab(Tab::Home);
+        } else {
             return false;
         }
-        self.history.pop();
-        self.load(ctx);
         true
     }
 
@@ -616,7 +638,7 @@ impl Session {
         }
         self.search = term.to_owned();
         if matches!(self.destination(), Destination::Search(_)) {
-            self.history.pop();
+            self.back();
         }
         self.navigate(ctx, Destination::Search(term.to_owned()));
     }
@@ -643,10 +665,13 @@ impl Session {
 
     fn browse_item(&mut self, ctx: &egui::Context, item: Item) {
         let destination = match item.kind {
-            ItemKind::Series => Destination::Series(item),
+            ItemKind::Series => Destination::Series {
+                id: item.id,
+                name: item.name,
+            },
             ItemKind::Season => {
                 let series = item.series_id.clone().or_else(|| match self.destination() {
-                    Destination::Series(series) => Some(series.id.clone()),
+                    Destination::Series { id, .. } => Some(id.clone()),
                     _ => None,
                 });
                 if let Some(series) = series {
@@ -677,6 +702,7 @@ impl Session {
         if let Some(result) = self.page.request.as_ref().and_then(Job::take) {
             self.page.request = None;
             match result {
+                Ok(page) if self.page.offset == 0 => self.page.contents = page,
                 Ok(page) => {
                     self.page.contents.items.extend(page.items);
                     self.page.contents.next = page.next;
@@ -721,14 +747,14 @@ impl Session {
     }
 
     fn play_home_item(&mut self, ctx: &egui::Context, item: Item, play: Play) {
-        if item.playable() && play != Play::InstantMix {
-            self.queue
-                .submit(&mut self.playback, ctx, &self.client, vec![item], play);
-        } else if item.folder() || play == Play::InstantMix {
+        if item.folder() || play == Play::InstantMix || play.queues_following_episodes(&item) {
             let client = self.client.clone();
             self.preparing = Some(Job::start(ctx, move || {
                 Ok((play.items(&client, item)?, play))
             }));
+        } else if item.playable() {
+            self.queue
+                .submit(&mut self.playback, ctx, &self.client, vec![item], play);
         } else {
             self.navigate(ctx, Destination::Details(item));
         }
@@ -744,6 +770,9 @@ impl Session {
         match action {
             HomeAction::Library(item) => self.open_library(ctx, item),
             HomeAction::Open(item) => self.navigate(ctx, Destination::Details(item)),
+            HomeAction::OpenSeries { id, name } => {
+                self.navigate(ctx, Destination::Series { id, name })
+            }
             HomeAction::Play(item, play) => self.play_home_item(ctx, item, play),
             HomeAction::Browse(catalog) => self.navigate(ctx, Destination::HomeList(catalog)),
             HomeAction::Select(item) => self.home.select(item),
@@ -1014,13 +1043,14 @@ impl Session {
             self.drawer_open = false;
         }
         if go_home || go_favorites {
-            self.history.truncate(1);
+            self.history.clear();
+            self.destination = Destination::Home;
+            self.page = Page::new(0);
             self.home.open_tab(if go_favorites {
                 Tab::Favorites
             } else {
                 Tab::Home
             });
-            self.load(ctx);
             ctx.request_repaint();
             *message = None;
         }
@@ -1097,7 +1127,7 @@ impl Session {
                     && flow_qa::control(ui.button("‹  Back"), "Back", "navigation", "header")
                         .clicked()
                 {
-                    self.back(ctx);
+                    self.back();
                     *message = None;
                 }
                 if let Some(text) = message.as_deref() {
@@ -1124,10 +1154,8 @@ impl Session {
                     ui.label(term);
                 }
                 ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(self.page_id)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                let (_, refresh) =
+                    scroll::vertical(ui, self.page.id, self.page.request.is_some(), |ui| {
                         if matches!(self.destination(), Destination::Details(_)) {
                             if let Some(item) = self.page.contents.items.first() {
                                 let (selected, open_folder) = draw_details(
@@ -1157,6 +1185,9 @@ impl Session {
                             ui.label("No items found.");
                         }
                     });
+                if refresh {
+                    self.fetch(ctx, 0);
+                }
             });
             if self.preparing.is_some() {
                 ui.horizontal(|ui| {

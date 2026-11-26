@@ -2,8 +2,8 @@ use super::PlayerStatus;
 use crate::jellyfin::{PlaybackPosition, Stream};
 use anyhow::{Context, Result};
 use jni::{
-    Env, JValue, JavaVM, errors, jni_sig, jni_str,
-    objects::{JIntArray, JLongArray, JObject, JObjectArray, JString},
+    Env, EnvUnowned, JValue, JavaVM, NativeMethod, errors, jni_sig, jni_str,
+    objects::{JClass, JIntArray, JLongArray, JObject, JObjectArray, JString},
     refs::Global,
 };
 use winit::platform::android::activity::AndroidApp;
@@ -12,8 +12,23 @@ use winit::platform::android::activity::AndroidApp;
 pub struct Host(AndroidApp);
 
 impl Host {
-    pub fn new(app: AndroidApp) -> Self {
-        Self(app)
+    pub fn new(app: AndroidApp) -> Result<Self> {
+        let host = Self(app);
+        host.with(|env, activity| {
+            let class = env.get_object_class(activity)?;
+            // SAFETY: The static HostActivity method takes a class and two Java longs.
+            unsafe {
+                env.register_native_methods(
+                    &class,
+                    &[NativeMethod::from_raw_parts(
+                        jni_str!("checkpointPlayback"),
+                        jni_str!("(JJ)V"),
+                        checkpoint_playback as *mut std::ffi::c_void,
+                    )],
+                )
+            }
+        })?;
+        Ok(host)
     }
 
     pub fn safe_area(&self, ctx: &eframe::egui::Context) -> eframe::egui::Margin {
@@ -168,29 +183,53 @@ impl Host {
             Ok(())
         });
     }
+
+    pub fn release_playback_orientation(&self) {
+        let _ = self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("releasePlaybackOrientation"),
+                jni_sig!(() -> ()),
+                &[],
+            )?;
+            Ok(())
+        });
+    }
 }
 
-pub struct Player(Host);
+extern "system" fn checkpoint_playback(_: EnvUnowned<'_>, _: JClass<'_>, key: i64, position: i64) {
+    crate::playback::checkpoint(key, position);
+}
+
+pub struct Player(Host, i64);
 
 impl Player {
     pub fn open(host: &Host, stream: &Stream, title: &str, start_ms: i64) -> Result<Self> {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static NEXT_KEY: AtomicI64 = AtomicI64::new(1);
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         host.with(|env, activity| {
             let url = env.new_string(stream.url.as_str())?;
             let title = env.new_string(title)?;
             env.call_method(
                 activity,
                 jni_str!("openPlayer"),
-                jni_sig!((JString, JString, i64, bool) -> ()),
+                jni_sig!((JString, JString, i64, bool, i64) -> ()),
                 &[
                     JValue::Object(&url),
                     JValue::Object(&title),
                     JValue::Long(start_ms),
                     JValue::Bool(stream.audio_only),
+                    JValue::Long(key),
                 ],
             )?;
             Ok(())
         })?;
-        Ok(Self(host.clone()))
+        Ok(Self(host.clone(), key))
+    }
+
+    pub fn checkpoint_key(&self) -> i64 {
+        self.1
     }
 
     pub fn status(&self) -> PlayerStatus {
@@ -224,16 +263,24 @@ impl Player {
                     .then(|| format!("Android could not play this video (error {code})")),
             },
             Err(error) => PlayerStatus::Finished {
-                position: PlaybackPosition::default(),
+                position: PlaybackPosition {
+                    millis: -1,
+                    paused: true,
+                },
                 completed: false,
                 error: Some(error.to_string()),
             },
         }
     }
 
-    pub fn stop(&self) {
+    pub fn stop(&self, transitioning: bool) {
         let _ = self.0.with(|env, activity| {
-            env.call_method(activity, jni_str!("closePlayer"), jni_sig!(() -> ()), &[])?;
+            env.call_method(
+                activity,
+                jni_str!("closePlayer"),
+                jni_sig!((bool) -> ()),
+                &[JValue::Bool(transitioning)],
+            )?;
             Ok(())
         });
     }
