@@ -92,3 +92,20 @@ reason = "This device clock is rendered by Android and cannot be fixed in the ca
 ```
 
 Use distinct run directories to retain before and after results. To compare a new commit against an unchanged official reference, copy its `reference.png` and `reference.json` together into the matching scenario folder in the new run. Capture the candidate there and generate a fresh report.
+
+## Replay flows and discover paths
+
+The first automated runner compares the official Linux Desktop AppImage with the Rust desktop client. It opens separate X11 sessions, signs into the fixture, and sends real pointer input to both app windows. Start the fixture first and pass the official AppImage or its extracted `AppRun`.
+
+```sh
+mise run visual:fixture up
+mise run visual:flow -- --official /path/to/AppRun --discover
+```
+
+The command builds a Rust binary with `flow-qa` enabled. Use `--candidate-build` to record its revision and `--run` to choose a fresh artifact directory. The default is a timestamped directory under `target/visual/flows`.
+
+Define a flow in [flows.toml](flows.toml). Every step names a checkpoint and the expected screen. Later steps also specify a gesture and a control selector. Selectors can use the control name, role, and group. Use `present` to require reachable controls at the checkpoint. Supported desktop gestures are click, hover, context click, and vertical scroll. The first flow opens Favorites from Home and opens Signal from the Movies row. The final checkpoint requires Resume to be reachable.
+
+Each checkpoint records a screenshot, the control inventory, and action outcomes. The report counts enabled state, pointer reachability, focusability, and repeated controls separately from pixel differences. The official inventory comes from the rendered DOM and hit testing. The Rust inventory comes from the rendered egui responses exposed by the opt-in probe. An unobserved control can indicate a gap in the probe. A successful flow requires that the real input reaches the expected screen. The command exits with code 1 for a blocked replay and preserves the last screenshot and control inventory for diagnosis.
+
+Discovery uses those same inventories. It tries enabled navigation controls and detail cards, resets to Home, and replays each branch. The default budget is 20 attempted edges per build with a depth of two. The report compares discovered paths side by side and records the reason for unconfirmed edges. Other platforms can use the same flow definitions by providing a control snapshot, input, a screenshot, and a reset to Home. Discovery leaves playback and mutation buttons alone. Review the JSON paths before turning them into named flows.

@@ -1,0 +1,24 @@
+[flow.home-favorites-signal]
+title = "Home → Favorites → Signal"
+size = [1280, 900]
+
+[[flow.home-favorites-signal.step]]
+id = "home"
+screen = "home"
+present = [{ name = "Signal", role = "card", group = "Continue Watching" },
+           { role = "card", group = "Next Up" }]
+
+[[flow.home-favorites-signal.step]]
+id = "favorites"
+gesture = "click"
+target = { name = "Favorites", group = "header" }
+screen = "favorites"
+present = [{ name = "Signal", role = "card", group = "Movies" }]
+
+[[flow.home-favorites-signal.step]]
+id = "signal"
+gesture = "click"
+target = { name = "Signal", role = "card", group = "Movies" }
+screen = "details"
+title = "Signal"
+present = [{ name_prefix = "Resume" }]

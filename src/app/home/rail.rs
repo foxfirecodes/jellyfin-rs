@@ -1,6 +1,6 @@
 use super::{Action, Catalog, Change, Play};
 use crate::{
-    app::Artwork,
+    app::{Artwork, flow_qa},
     jellyfin::{Item, ItemKind, home::lists::ListKind},
 };
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Vec2};
@@ -113,11 +113,15 @@ pub fn draw(
     let mut requested = None;
     ui.horizontal(|ui| {
         if let Some(catalog) = catalog {
-            if ui
-                .add(
+            if flow_qa::control(
+                ui.add(
                     egui::Button::new(RichText::new(format!("{title}  ›")).size(23.0)).frame(false),
-                )
-                .clicked()
+                ),
+                title,
+                "link",
+                title,
+            )
+            .clicked()
             {
                 action = Some(Action::Browse(catalog));
             }
@@ -169,7 +173,7 @@ pub fn draw(
             for item in items {
                 let selected = (!selection.is_empty() && !style.library)
                     .then(|| selection.iter().any(|entry| entry.id == item.id));
-                if let Some(picked) = card(ui, artwork, item, size(item), style, selected) {
+                if let Some(picked) = card(ui, artwork, item, size(item), style, selected, title) {
                     action = Some(picked);
                 }
             }
@@ -185,6 +189,7 @@ fn card(
     size: Vec2,
     style: RailStyle,
     selected: Option<bool>,
+    group: &str,
 ) -> Option<Action> {
     let title_height = if !style.show_title {
         0.0
@@ -201,6 +206,16 @@ fn card(
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), item.title())
     });
+    let response = flow_qa::control(
+        response,
+        item.title(),
+        if style.instant_mix || selected.is_some() {
+            "button"
+        } else {
+            "card"
+        },
+        group,
+    );
     let rect = Rect::from_min_size(full.min, size);
     ui.painter()
         .rect_filled(rect, 3, Color32::from_rgb(41, 45, 52));
@@ -320,6 +335,7 @@ fn card(
                 button.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
                 });
+                let button = flow_qa::control(button, label, "button", group);
                 let center = button_rect.center();
                 ui.painter().circle_filled(
                     center,
@@ -407,32 +423,34 @@ fn card(
 
 fn menu(ui: &mut egui::Ui, item: &Item, style: RailStyle) -> Option<Action> {
     if style.play && (item.playable() || item.folder()) {
-        if item.resume_ms() > 0 && ui.button("Resume").clicked() {
+        if item.resume_ms() > 0 && flow_qa::button(ui, "Resume").clicked() {
             return Some(Action::Play(item.clone(), Play::Resume));
         }
-        if ui
-            .button(if item.resume_ms() > 0 {
+        if flow_qa::button(
+            ui,
+            if item.resume_ms() > 0 {
                 "Play from beginning"
             } else {
                 "Play"
-            })
-            .clicked()
+            },
+        )
+        .clicked()
         {
             return Some(Action::Play(item.clone(), Play::Beginning));
         }
         if !item.kind.live() {
-            if ui.button("Add to play queue").clicked() {
+            if flow_qa::button(ui, "Add to play queue").clicked() {
                 return Some(Action::Play(item.clone(), Play::Append));
             }
-            if ui.button("Play next").clicked() {
+            if flow_qa::button(ui, "Play next").clicked() {
                 return Some(Action::Play(item.clone(), Play::Next));
             }
         }
-        if item.folder() && ui.button("Shuffle").clicked() {
+        if item.folder() && flow_qa::button(ui, "Shuffle").clicked() {
             return Some(Action::Play(item.clone(), Play::Shuffle));
         }
         if (item.kind.audio() || matches!(item.kind, ItemKind::MusicAlbum | ItemKind::MusicArtist))
-            && ui.button("Instant Mix").clicked()
+            && flow_qa::button(ui, "Instant Mix").clicked()
         {
             return Some(Action::Play(item.clone(), Play::InstantMix));
         }
@@ -443,24 +461,26 @@ fn menu(ui: &mut egui::Ui, item: &Item, style: RailStyle) -> Option<Action> {
     {
         return Some(action);
     }
-    if ui.button("Select").clicked() {
+    if flow_qa::button(ui, "Select").clicked() {
         return Some(Action::Select(item.clone()));
     }
     for kind in [ListKind::Collection, ListKind::Playlist] {
         if (kind != ListKind::Collection || style.can_manage_collections)
             && kind.accepts(item)
-            && ui.button(kind.label()).clicked()
+            && flow_qa::button(ui, kind.label()).clicked()
         {
             return Some(Action::EditList(kind, vec![item.clone()]));
         }
     }
-    if ui
-        .button(if item.favorite() {
+    if flow_qa::button(
+        ui,
+        if item.favorite() {
             "Remove from favorites"
         } else {
             "Add to favorites"
-        })
-        .clicked()
+        },
+    )
+    .clicked()
     {
         return Some(Action::Change(
             item.clone(),
@@ -480,11 +500,11 @@ fn menu(ui: &mut egui::Ui, item: &Item, style: RailStyle) -> Option<Action> {
     }
     if style.clear_resume
         && item.resume_ms() > 0
-        && ui.button("Remove from Continue Watching").clicked()
+        && flow_qa::button(ui, "Remove from Continue Watching").clicked()
     {
         return Some(Action::Change(item.clone(), Change::ClearResume));
     }
-    ui.button("Open details")
+    flow_qa::button(ui, "Open details")
         .clicked()
         .then(|| Action::Open(item.clone()))
 }
@@ -540,7 +560,7 @@ fn card_button(
         3,
         Color32::from_black_alpha(if response.hovered() { 230 } else { 150 }),
     );
-    response.on_hover_text(label)
+    flow_qa::control(response, label, "button", "").on_hover_text(label)
 }
 
 fn check_mark(ui: &egui::Ui, center: Pos2, color: Color32) {

@@ -435,6 +435,19 @@ impl Home {
         self.tab = tab;
     }
 
+    #[cfg(feature = "flow-qa")]
+    pub fn ready(&self) -> bool {
+        let rows = if self.is_favorites() {
+            &self.favorites
+        } else {
+            &self.rows
+        };
+        self.request.is_none()
+            && rows
+                .iter()
+                .all(|row| matches!(row.state, Feed::Ready(_) | Feed::Failed(_)))
+    }
+
     pub fn is_favorites(&self) -> bool {
         self.tab == Tab::Favorites
     }

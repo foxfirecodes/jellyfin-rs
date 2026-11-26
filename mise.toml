@@ -63,3 +63,11 @@ run = "./qa/visual/x11.sh"
 description = "Run the visual QA tooling regression tests"
 tools.uv = "0.11.28"
 run = "uv run --script qa/visual/visual.py test"
+
+[tasks."visual:flow"]
+description = "Replay a flow and compare interactions with official Jellyfin Desktop"
+tools.uv = "0.11.28"
+run = [
+  "cargo build --locked --release --bin jellyfin-rs --features flow-qa",
+  "uv run --script qa/visual/flow.py",
+]

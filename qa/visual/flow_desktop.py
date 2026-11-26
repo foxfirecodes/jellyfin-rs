@@ -1,0 +1,242 @@
+"""Desktop observers and X11 input for the two clients."""
+
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import time
+from urllib.request import urlopen
+
+import websocket
+
+from fixture import PASSWORD, SERVER_NAME, USER
+from visual import HERE, QAError, checked_output, read_png
+
+
+def wait_for(observe, expected, label, *, timeout=10, settle=True):
+    deadline = time.monotonic() + timeout
+    previous = None
+    last = None
+    while time.monotonic() < deadline:
+        last = observe()
+        if last and expected(last):
+            if not settle or last == previous:
+                return last
+            previous = last
+        else:
+            previous = None
+        time.sleep(0.14)
+    if isinstance(last, dict) and "screen" in last:
+        detail = f" (last screen {last['screen']!r}, title {last.get('title')!r})"
+    else:
+        detail = ""
+    raise QAError(f"Timed out waiting for {label}{detail}")
+
+
+class X11:
+    def __init__(self, stack: ExitStack, command, log, title, size, extra_env=None):
+        with log.open("wb") as output:
+            self.process = subprocess.Popen(
+                [str(HERE / "x11.sh"), *map(str, command)], stdout=output, stderr=subprocess.STDOUT,
+                env={**os.environ, **(extra_env or {})}, start_new_session=True,
+            )
+        self.window = None
+        self.env = os.environ.copy()
+        stack.callback(self.close)
+        self.env["DISPLAY"] = wait_for(
+            lambda: self.display_in(log), bool, f"X11 display in {log}", timeout=10, settle=False,
+        )
+        self.window = wait_for(lambda: self.find_window(title), bool, f"{title} window", timeout=15, settle=False)
+        self.xdo("windowactivate", "--sync", self.window, "windowsize", "--sync", self.window, *size)
+        self.park()
+
+    def display_in(self, log):
+        match = re.search(r"^Display (:[0-9]+)", log.read_text(errors="replace"), re.MULTILINE)
+        if self.process.poll() is not None:
+            raise QAError(f"The desktop session exited. See {log}")
+        return match[1] if match else None
+
+    def find_window(self, title):
+        result = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--name", title], env=self.env,
+            capture_output=True, text=True, timeout=4,
+        )
+        windows = result.stdout.split()
+        if len(windows) > 1:
+            raise QAError(f"Multiple client windows match {title}")
+        return windows[0] if windows else None
+
+    def xdo(self, *args):
+        checked_output(["xdotool", *map(str, args)], env=self.env)
+
+    def park(self):
+        self.xdo("mousemove", 1430, 980)
+
+    def pointer(self, point):
+        x, y = map(round, point)
+        self.xdo("mousemove", "--window", self.window, x, y)
+
+    def act(self, gesture, control):
+        name = control["name"]
+        if not control["enabled"] or control["point"] is None:
+            raise QAError(f"{name!r} has no enabled pointer target")
+        self.pointer(control["point"])
+        if gesture == "click":
+            self.xdo("sleep", 0.09, "click", 1)
+        elif gesture == "context":
+            self.xdo("sleep", 0.09, "click", 3)
+        elif gesture in ("scroll-down", "scroll-up"):
+            self.xdo("click", "--repeat", 3, "--delay", 45, 5 if gesture == "scroll-down" else 4)
+        elif gesture != "hover":
+            raise QAError(f"Unsupported desktop gesture {gesture!r}")
+        if gesture != "hover":
+            time.sleep(0.13)
+            self.park()
+
+    def type_into(self, control, value):
+        self.act("click", control)
+        self.xdo("type", "--clearmodifiers", "--delay", 28, "--", value)
+        time.sleep(0.15)
+
+    def screenshot(self):
+        return checked_output(["magick", "import", "-silent", "-window", self.window, "png:-"], env=self.env)
+
+    def close(self):
+        if self.process.poll() is not None:
+            return
+        if self.window:
+            subprocess.run(["xdotool", "windowclose", self.window], env=self.env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+        try:
+            self.process.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            self.process.wait(timeout=4)
+
+
+class DevTools:
+    def __init__(self, stack, port):
+        def page():
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as response:
+                    return next((tab for tab in json.load(response) if tab.get("type") == "page"), None)
+            except OSError:
+                return None
+
+        tab = wait_for(page, bool, "official Desktop DevTools page", timeout=15, settle=False)
+        self.socket = websocket.create_connection(
+            f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}", timeout=8, suppress_origin=True,
+        )
+        self.sequence = 0
+        stack.callback(self.socket.close)
+
+    def call(self, method, params):
+        self.sequence += 1
+        self.socket.send(json.dumps({"id": self.sequence, "method": method, "params": params}))
+        while True:
+            reply = json.loads(self.socket.recv())
+            if reply.get("id") == self.sequence:
+                if "error" in reply:
+                    raise QAError(f"{method}: {reply['error']['message']}")
+                return reply["result"]
+
+    def eval(self, expression):
+        result = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+        if "exceptionDetails" in result:
+            details = result["exceptionDetails"]
+            message = details.get("exception", {}).get("description", details["text"])
+            raise QAError(f"Official control observer: {message}")
+        return result["result"].get("value")
+
+
+class Desktop:
+    def act(self, gesture, control):
+        self.window.act(gesture, control)
+
+    def screenshot(self):
+        return self.window.screenshot()
+
+
+class Official(Desktop):
+    def __init__(self, stack, path, run, size, origin):
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        self.window = X11(stack, [path, "--desktop", "--windowed", "--scale-factor", "1", "--disable-gpu",
+                                 "--remote-debugging-port", port, "--log-level", "info"], run / "reference.log", "^Jellyfin", size)
+        self.cdp = DevTools(stack, port)
+        self.observe = (HERE / "web_controls.js").read_text()
+        # Bootstrap the disposable account, then use X11 input exclusively for flow steps.
+        wait_for(lambda: self.cdp.eval("!!document.querySelector('#address')"), bool, "official server form")
+        self.cdp.eval(f"""(() => {{
+            const field = document.querySelector('#address');
+            field.value = {json.dumps(origin)};
+            field.dispatchEvent(new Event('input', {{bubbles:true}}));
+            document.querySelector('#connect-button').click();
+        }})()""")
+        wait_for(lambda: self.cdp.eval("!!document.querySelector('#txtManualPassword')"), bool, "official login form")
+        self.cdp.eval(f"""(() => {{
+            const name = document.querySelector('#txtManualName'), pass = document.querySelector('#txtManualPassword');
+            const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+            set.call(name, {json.dumps(USER)}); set.call(pass, {json.dumps(PASSWORD)});
+            for (const field of [name, pass]) field.dispatchEvent(new Event('input', {{bubbles:true}}));
+            pass.form.querySelector('button[type=submit]').click();
+        }})()""")
+
+    def snapshot(self):
+        return self.cdp.eval(self.observe)
+
+    def reset(self):
+        self.window.park()
+        self.cdp.eval("location.hash='/home'")
+
+
+class Candidate(Desktop):
+    def __init__(self, stack, path, run, size, origin):
+        self.probe = run / "candidate-state.json"
+        self.window = X11(stack, [path], run / "candidate.log", "^Jellyfin Rust$", size,
+                          {"JELLYFIN_QA_SNAPSHOT": str(self.probe)})
+        login = wait_for(self.snapshot, lambda s: s["screen"] == "login" and s["ready"] and len(s["controls"]) >= 4,
+                         "Rust login inventory")
+        for label, value in (("Server address", origin), ("Username", USER), ("Password", PASSWORD)):
+            self.window.type_into(next(c for c in login["controls"] if c["name"] == label), value)
+        self.window.act("click", next(c for c in login["controls"] if c["name"] == "Connect"))
+
+    def snapshot(self):
+        try:
+            return json.loads(self.probe.read_bytes())
+        except FileNotFoundError:
+            return None
+
+    def reset(self):
+        current = self.snapshot()
+        self.window.park()
+        if current and current["screen"] != "home":
+            home = next((c for c in current["controls"] if c["name"] == "Home" and c["role"] == "navigation"), None)
+            if not home:
+                raise QAError("Rust did not expose the Home control for reset")
+            self.window.act("click", home)
+
+
+def verify_fixture(origin):
+    with urlopen(origin + "/System/Info/Public", timeout=5) as response:
+        info = json.load(response)
+    if info.get("ServerName") != SERVER_NAME or info.get("Version") != "12.4.0":
+        raise QAError("Start the pinned Jellyfin fixture with mise run visual:fixture up")
+
+
+def stable_png(client, size):
+    for _ in range(8):
+        first = read_png(client.screenshot())
+        time.sleep(0.18)
+        data = client.screenshot()
+        second = read_png(data)
+        if first.size != size or second.size != size:
+            raise QAError(f"Expected a {size[0]}×{size[1]} client window, got {second.size}")
+        if first.tobytes() == second.tobytes():
+            return data
+    raise QAError("The window pixels kept changing at the checkpoint")

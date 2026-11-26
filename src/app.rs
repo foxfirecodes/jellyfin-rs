@@ -18,6 +18,7 @@ use std::{
 use uuid::Uuid;
 
 mod artwork;
+mod flow_qa;
 mod home;
 mod play_queue;
 use artwork::Artwork;
@@ -32,6 +33,8 @@ pub struct App {
     sign_in: Option<Job<Client>>,
     session: Option<Session>,
     message: Option<String>,
+    #[cfg(feature = "flow-qa")]
+    probe: Option<flow_qa::Probe>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -185,6 +188,8 @@ impl App {
             sign_in: None,
             session: None,
             message: None,
+            #[cfg(feature = "flow-qa")]
+            probe: flow_qa::Probe::from_env(),
         }
     }
 
@@ -261,6 +266,9 @@ impl App {
                                     .password(true)
                                     .desired_width(width),
                             );
+                            let server = flow_qa::control(server, "Server address", "textbox", "");
+                            let name = flow_qa::control(name, "Username", "textbox", "");
+                            let password = flow_qa::control(password, "Password", "textbox", "");
                             let enter = [server, name, password]
                                 .iter()
                                 .any(|field| field.lost_focus())
@@ -330,6 +338,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(feature = "flow-qa")]
+        if let Some(probe) = &self.probe {
+            probe.begin();
+        }
         #[cfg(target_os = "android")]
         self.android_input(ctx);
         let safe = self.host.safe_area(ctx);
@@ -372,6 +384,29 @@ impl eframe::App for App {
             }
         } else {
             self.login_screen(ctx, safe);
+        }
+        #[cfg(feature = "flow-qa")]
+        if let Some(probe) = &mut self.probe {
+            let (screen, title, ready) = match self.session.as_ref() {
+                None => ("login", String::new(), self.sign_in.is_none()),
+                Some(session) => {
+                    let (screen, ready) = match session.destination() {
+                        Destination::Home if session.home.is_favorites() => {
+                            ("favorites", session.home.ready())
+                        }
+                        Destination::Home => ("home", session.home.ready()),
+                        Destination::Details(_) => ("details", session.page.request.is_none()),
+                        _ => ("browse", session.page.request.is_none()),
+                    };
+                    let title = if screen == "favorites" {
+                        "Favorites".into()
+                    } else {
+                        session.destination().title()
+                    };
+                    (screen, title, ready)
+                }
+            };
+            probe.finish(ctx, screen, &title, ready);
         }
     }
 
@@ -659,18 +694,22 @@ impl Session {
                             }
                         } else {
                             let name = self.home.server_name().unwrap_or(APP_NAME);
-                            if ui
-                                .add_sized(
+                            if flow_qa::control(
+                                ui.add_sized(
                                     [72.0, 40.0],
                                     egui::Button::new(RichText::new(name).strong()).frame(false),
-                                )
-                                .on_hover_text("Home")
-                                .clicked()
+                                ),
+                                "Home",
+                                "navigation",
+                                "header",
+                            )
+                            .on_hover_text("Home")
+                            .clicked()
                             {
                                 go_home = true;
                             }
-                            if ui
-                                .add(
+                            if flow_qa::control(
+                                ui.add(
                                     egui::Button::new(RichText::new("♥  Favorites").color(
                                         if self.is_home() && self.home.is_favorites() {
                                             Color32::from_rgb(0, 164, 220)
@@ -679,16 +718,24 @@ impl Session {
                                         },
                                     ))
                                     .frame(false),
-                                )
-                                .clicked()
+                                ),
+                                "Favorites",
+                                "navigation",
+                                "header",
+                            )
+                            .clicked()
                             {
                                 go_favorites = true;
                             }
                             let max_shortcuts = ((width - 400.0) / 122.0).clamp(1.0, 8.0) as usize;
                             for view in self.home.drawer_items().take(max_shortcuts) {
-                                if ui
-                                    .add(egui::Button::new(view.title()).frame(false).truncate())
-                                    .clicked()
+                                if flow_qa::control(
+                                    ui.add(egui::Button::new(view.title()).frame(false).truncate()),
+                                    view.title(),
+                                    "navigation",
+                                    "header",
+                                )
+                                .clicked()
                                 {
                                     picked_library = Some(view.clone());
                                 }
@@ -876,7 +923,10 @@ impl Session {
         };
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             ui.add_enabled_ui(self.preparing.is_none(), |ui| {
-                if !self.is_home() && ui.button("‹  Back").clicked() {
+                if !self.is_home()
+                    && flow_qa::control(ui.button("‹  Back"), "Back", "navigation", "header")
+                        .clicked()
+                {
                     self.back(ctx);
                     *message = None;
                 }
@@ -1109,7 +1159,7 @@ fn header_icon(ui: &mut egui::Ui, icon: HeaderIcon) -> egui::Response {
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
-    response.on_hover_text(label)
+    flow_qa::control(response, label, "button", "header").on_hover_text(label)
 }
 
 fn draw_details(
@@ -1142,7 +1192,7 @@ fn draw_details(
             if primary_button(ui, &label).clicked() {
                 action = Some(HomeAction::Play(item.clone(), Play::Resume));
             }
-            if pos > 0 && ui.button("Play from beginning").clicked() {
+            if pos > 0 && flow_qa::button(ui, "Play from beginning").clicked() {
                 action = Some(HomeAction::Play(item.clone(), Play::Beginning));
             }
         }
@@ -1155,28 +1205,30 @@ fn draw_details(
                     | ItemKind::MusicGenre
                     | ItemKind::MusicArtist
             ))
-            && ui
-                .button(
-                    if matches!(item.kind, ItemKind::Series | ItemKind::Season) {
-                        "Browse episodes"
-                    } else {
-                        "Browse"
-                    },
-                )
-                .clicked()
+            && flow_qa::button(
+                ui,
+                if matches!(item.kind, ItemKind::Series | ItemKind::Season) {
+                    "Browse episodes"
+                } else {
+                    "Browse"
+                },
+            )
+            .clicked()
         {
             browse = true;
         }
         if !matches!(
             item.kind,
             ItemKind::Other | ItemKind::Timer | ItemKind::SeriesTimer
-        ) && ui
-            .button(if item.favorite() {
+        ) && flow_qa::button(
+            ui,
+            if item.favorite() {
                 "Remove from favorites"
             } else {
                 "Add to favorites"
-            })
-            .clicked()
+            },
+        )
+        .clicked()
         {
             action = Some(HomeAction::Change(
                 item.clone(),
@@ -1191,13 +1243,15 @@ fn draw_details(
                 | ItemKind::Season
                 | ItemKind::Video
                 | ItemKind::BoxSet
-        ) && ui
-            .button(if item.played() {
+        ) && flow_qa::button(
+            ui,
+            if item.played() {
                 "Mark as unplayed"
             } else {
                 "Mark as played"
-            })
-            .clicked()
+            },
+        )
+        .clicked()
         {
             action = Some(HomeAction::Change(
                 item.clone(),
@@ -1229,7 +1283,14 @@ pub fn timestamp(ms: i64) -> String {
 }
 
 fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(text).strong()).fill(Color32::from_rgb(37, 88, 145)))
+    flow_qa::control(
+        ui.add(
+            egui::Button::new(RichText::new(text).strong()).fill(Color32::from_rgb(37, 88, 145)),
+        ),
+        text,
+        "button",
+        "",
+    )
 }
 
 fn error_label(ui: &mut egui::Ui, message: &str) {

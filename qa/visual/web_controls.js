@@ -1,0 +1,52 @@
+(() => {
+  const [route, query] = location.hash.replace(/^#\//, "").split("?");
+  const params = new URLSearchParams(query);
+  const screen = route === "home" ? (params.get("tab") === "1" ? "favorites" : "home")
+    : route === "details" ? "details" : route === "login" || location.protocol === "qrc:" ? "login" : "browse";
+  const widget = 'a[href],button,input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="tab"]';
+  const normalize = text => (text || "").replace(/\s+/g, " ").trim();
+  const title = screen === "details"
+    ? normalize(Array.from(document.querySelectorAll(".itemName, h1")).find(e => e.getClientRects().length)?.textContent)
+    : screen === "home" ? "Home" : screen === "favorites" ? "Favorites" : document.title;
+  const controls = Array.from(document.querySelectorAll(widget)).flatMap(element => {
+    const style = getComputedStyle(element);
+    if (style.visibility !== "visible" || Number(style.opacity) === 0) return [];
+    const r = element.getBoundingClientRect();
+    let left = Math.max(0, r.left), top = Math.max(0, r.top);
+    let right = Math.min(innerWidth, r.right), bottom = Math.min(innerHeight, r.bottom);
+    for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+      const clip = getComputedStyle(parent), bounds = parent.getBoundingClientRect();
+      if (Number(clip.opacity) === 0) return [];
+      if (clip.overflowX !== "visible") { left = Math.max(left, bounds.left); right = Math.min(right, bounds.right); }
+      if (clip.overflowY !== "visible") { top = Math.max(top, bounds.top); bottom = Math.min(bottom, bounds.bottom); }
+    }
+    if (right <= left || bottom <= top) return [];
+    const card = element.closest(".card");
+    const header = element.closest("header, [role=banner], .skinHeader");
+    const href = element.getAttribute("href") || "";
+    const cardAction = element.matches(".cardImageContainer") && card;
+    const opensCard = cardAction && href.startsWith("#/") && ["", "link"].includes(element.dataset.action || "");
+    const navigation = header && (element.matches('.headerHomeButton, .headerBackButton, .emby-tab-button, [role="tab"]') || href.startsWith("#/"));
+    const role = opensCard ? "card" : navigation ? "navigation"
+      : element.matches("input:not([type=checkbox]):not([type=radio]), textarea") ? "textbox"
+      : element.matches("select") ? "select" : element.matches("a") && !cardAction ? "link" : "button";
+    const text = element.cloneNode(true);
+    text.querySelectorAll('.material-icons, [aria-hidden="true"]').forEach(node => node.remove());
+    const visibleText = normalize(text.textContent);
+    const name = normalize(element.getAttribute("aria-label") || element.getAttribute("title") || visibleText
+      || element.getAttribute("placeholder") || element.labels?.[0]?.textContent);
+    if (!name) return [];
+    const group = header ? "header"
+      : normalize(element.closest(".verticalSection")?.querySelector("h2")?.textContent);
+    const enabled = !(element.matches(":disabled") || element.closest('[aria-disabled="true"], [inert]'));
+    const preferred = opensCard ? [[.22, .25], [.5, .5], [.78, .25]] : [[.5, .5], [.22, .25], [.78, .25]];
+    const point = enabled && preferred.map(([x, y]) => [left + (right - left) * x, top + (bottom - top) * y])
+      .find(([x, y]) => {
+        const hit = document.elementFromPoint(x, y);
+        return hit && (hit === element || (element.contains(hit) && hit.closest(widget) === element));
+      });
+    return [{name, role, group, bounds: [left, top, right-left, bottom-top], point: point || null,
+      enabled, focusable: enabled && element.tabIndex >= 0}];
+  });
+  return {screen, title, controls, ready: document.readyState === "complete" && document.fonts.status === "loaded"};
+})()

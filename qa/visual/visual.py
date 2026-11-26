@@ -217,22 +217,30 @@ def capture(args, scenario):
         image = read_png(data)
         if image.size != previous.size or apply_exemptions(pixel_mask(previous, image), scenario.exemptions).getbbox():
             raise QAError("Capture changed between samples. Wait for artwork, animation and scroll to settle.")
-    if not args.build.strip():
+    path = store_capture(args.run, scenario, args.side, args.build, method, data, replace=args.replace)
+    print(path)
+
+
+def store_capture(run, scenario, side, build, source, data, *, replace=False):
+    image = read_png(data)
+    if image.size != scenario.size:
+        raise QAError(f"{scenario.id} expects {scenario.size}, received {image.size}")
+    if not build.strip():
         raise QAError("Enter the exact app build in --build")
-    path = args.run / "captures" / scenario.id / f"{args.side}.png"
-    if path.exists() and not args.replace:
+    path = run / "captures" / scenario.id / f"{side}.png"
+    if path.exists() and not replace:
         raise QAError(f"{path} already exists. Use a new run or explicitly pass --replace.")
     atomic_write(path, data)
     write_json(path.with_suffix(".json"), {
         "scenario": scenario.id,
-        "side": args.side,
-        "build": args.build.strip(),
-        "source": method,
+        "side": side,
+        "build": build.strip(),
+        "source": source,
         "size": list(image.size),
         "sha256": sha256(data),
         "captured_at": datetime.now(timezone.utc).isoformat(),
     })
-    print(path)
+    return path
 
 
 def read_capture(run, scenario, side):
@@ -309,7 +317,7 @@ def panel(title, path, detail, label):
     )
 
 
-def render_case(result):
+def render_case(result, extra=""):
     title = result["title"]
     case = escape(title)
     id_ = escape(result["id"])
@@ -317,7 +325,7 @@ def render_case(result):
     w, h = result["size"]
     if status == "incomplete":
         problems = "".join(f"<li>{escape(problem)}</li>" for problem in result["problems"])
-        return f'<section id="{id_}"><h2>{case}</h2><p>{w} × {h} · Incomplete</p><ul>{problems}</ul></section>'
+        return f'<section id="{id_}"><h2>{case}</h2><p>{w} × {h} · Incomplete</p><ul>{problems}</ul>{extra}</section>'
     changed = result["changed_pixels"]
     raw = result["raw_changed_pixels"]
     waived = result["exempt_changed_pixels"]
@@ -348,11 +356,11 @@ def render_case(result):
     return (
         f'<section id="{id_}"><h2>{case}</h2>'
         f'<p><strong class="{status}">{status.title()}</strong> · {w} × {h} · {summary}</p>'
-        f'<div class="images">{images}</div>{overlay}{box}{notes}</section>'
+        f'<div class="images">{images}</div>{overlay}{box}{notes}{extra}</section>'
     )
 
 
-def render_report(results):
+def render_report(results, *, extras=None, introduction=""):
     summary = " · ".join(
         f"{sum(case['status'] == status for case in results)} {status}"
         for status in ("match", "different", "incomplete")
@@ -360,7 +368,7 @@ def render_report(results):
     links = "".join(
         f'<li><a href="#{escape(case["id"])}">{escape(case["title"])}</a></li>' for case in results
     )
-    sections = "\n".join(render_case(case) for case in results)
+    sections = "\n".join(render_case(case, (extras or {}).get(case["id"], "")) for case in results)
     return f"""<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -385,6 +393,7 @@ details {{ margin-top: 1rem; --candidate: 50%; }} summary {{ cursor: pointer; }}
 <main>
 <h1>Jellyfin visual QA</h1>
 <p>{summary}</p>
+{introduction}
 <nav aria-label="Scenarios"><ul>{links}</ul></nav>
 {sections}
 </main>
@@ -437,7 +446,7 @@ def main():
     if args.action == "test":
         import unittest
 
-        suite = unittest.defaultTestLoader.discover(str(HERE), pattern="test_visual.py")
+        suite = unittest.defaultTestLoader.discover(str(HERE), pattern="test_*.py")
         return int(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
     try:
         scenarios = load_scenarios(args.manifest)
