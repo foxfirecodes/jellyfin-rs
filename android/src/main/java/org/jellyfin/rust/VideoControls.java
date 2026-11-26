@@ -1,0 +1,352 @@
+package org.jellyfin.rust;
+
+import android.content.Context;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import java.util.Locale;
+
+final class VideoControls extends FrameLayout {
+    private static final int ACCENT = 0xff00a4dc;
+    private static final int CONTROL_SIZE = 42;
+    private final View chrome;
+    private final ImageButton lock;
+    private final ImageButton toggle;
+    private final ImageButton next;
+    private final ImageButton fullscreen;
+    private final ImageButton subtitles;
+    private final ImageButton speed;
+    private final SeekBar timeline;
+    private final TextView elapsed;
+    private final TextView duration;
+    private boolean locked;
+    private boolean paused;
+    private boolean dragging;
+
+    interface Actions {
+        void stop();
+        void next();
+        void toggle();
+        void seek(int position);
+        void fullscreen();
+        void audio();
+        void subtitles();
+        void speed();
+        void info();
+    }
+
+    VideoControls(Context context, String title, Actions actions, boolean audioOnly) {
+        super(context);
+        setBackgroundColor(0x60000000);
+        FrameLayout visibleControls = new FrameLayout(context);
+        chrome = visibleControls;
+        addView(visibleControls, new LayoutParams(-1, -1));
+        LinearLayout header = row();
+        ImageButton back = button("Back", Icon.BACK, 24, actions::stop);
+        header.addView(back, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        TextView heading = text(20);
+        heading.setText(title);
+        heading.setPadding(dp(4), 0, 0, 0);
+        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setSingleLine();
+        heading.setEllipsize(TextUtils.TruncateAt.END);
+        header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        visibleControls.addView(header, new LayoutParams(-1, dp(56), Gravity.TOP));
+
+        toggle = button("Pause", Icon.PAUSE, 42, actions::toggle);
+        toggle.setEnabled(false);
+        visibleControls.addView(toggle, new LayoutParams(dp(66), dp(66), Gravity.CENTER));
+        ImageButton previous = button("Previous track", Icon.PREVIOUS, 32, () -> actions.seek(0));
+        LayoutParams previousLayout = new LayoutParams(dp(56), dp(56), Gravity.CENTER);
+        previous.setTranslationX(-dp(85));
+        visibleControls.addView(previous, previousLayout);
+        next = button("Next track", Icon.NEXT, 32, actions::next);
+        next.setTranslationX(dp(85));
+        visibleControls.addView(next, new LayoutParams(dp(56), dp(56), Gravity.CENTER));
+        nextAvailable(false);
+
+        LinearLayout footer = new LinearLayout(context);
+        footer.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout progress = row();
+        progress.setPadding(dp(12), 0, dp(12), 0);
+        elapsed = text(14);
+        elapsed.setText("00:00");
+        progress.addView(elapsed);
+        timeline = new SeekBar(context);
+        timeline.setContentDescription("Seek");
+        timeline.setPadding(dp(11), 0, dp(11), 0);
+        timeline.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        timeline.setProgressBackgroundTintList(ColorStateList.valueOf(0xff333333));
+        timeline.setSecondaryProgressTintList(ColorStateList.valueOf(0xffcccccc));
+        GradientDrawable thumb = new GradientDrawable();
+        thumb.setShape(GradientDrawable.OVAL);
+        thumb.setSize(dp(16), dp(16));
+        thumb.setColor(ACCENT);
+        timeline.setThumb(thumb);
+        timeline.setEnabled(false);
+        LinearLayout.LayoutParams timelineLayout = new LinearLayout.LayoutParams(0, dp(26), 1);
+        timelineLayout.setMargins(dp(8), 0, dp(8), 0);
+        progress.addView(timeline, timelineLayout);
+        duration = text(14);
+        duration.setText("00:00");
+        progress.addView(duration);
+        LinearLayout.LayoutParams progressLayout = new LinearLayout.LayoutParams(-1, -2);
+        progressLayout.bottomMargin = dp(4);
+        footer.addView(progress, progressLayout);
+
+        LinearLayout tools = row();
+        tools.setPadding(dp(8 + CONTROL_SIZE), 0, dp(8), dp(8));
+        ImageButton audio = button("Audio tracks", Icon.AUDIO, 24, actions::audio);
+        subtitles = button("Subtitles", Icon.SUBTITLES, 24, actions::subtitles);
+        speed = button("Playback speed", Icon.SPEED, 24, actions::speed);
+        speed.setEnabled(false);
+        tools.addView(audio, square());
+        tools.addView(subtitles, square());
+        tools.addView(speed, square());
+        tools.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1));
+        tools.addView(button("Playback information", Icon.INFO, 24, actions::info), square());
+        fullscreen = button("Full screen", Icon.FULLSCREEN, 26, actions::fullscreen);
+        if (!audioOnly) {
+            LinearLayout.LayoutParams fullscreenLayout = square();
+            fullscreenLayout.leftMargin = dp(20);
+            tools.addView(fullscreen, fullscreenLayout);
+        }
+        footer.addView(tools);
+        LayoutParams footerLayout = new LayoutParams(-1, -2, Gravity.BOTTOM);
+        visibleControls.addView(footer, footerLayout);
+
+        lock = button("Lock controls", Icon.LOCK, 24, this::toggleLock);
+        LayoutParams lockLayout = new LayoutParams(dp(CONTROL_SIZE), dp(CONTROL_SIZE), Gravity.BOTTOM | Gravity.START);
+        lockLayout.setMargins(dp(8), 0, 0, dp(8));
+        addView(lock, lockLayout);
+
+        timeline.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onStartTrackingTouch(SeekBar bar) { dragging = true; }
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                if (fromUser) {
+                    elapsed.setText(clock(value));
+                    if (!dragging) actions.seek(value);
+                }
+            }
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                dragging = false;
+                actions.seek(bar.getProgress());
+            }
+        });
+    }
+
+    void ready(int total, boolean hasSubtitles) {
+        toggle.setEnabled(true);
+        speed.setEnabled(true);
+        timeline.setMax(Math.max(0, total));
+        timeline.setEnabled(total > 0);
+        duration.setText(clock(total));
+        subtitles.setVisibility(hasSubtitles ? VISIBLE : GONE);
+    }
+
+    void update(int position, boolean playing) {
+        boolean isPaused = !playing;
+        if (paused != isPaused) {
+            paused = isPaused;
+            toggle.setImageDrawable(new Glyph(playing ? Icon.PAUSE : Icon.PLAY, dp(42)));
+            toggle.setContentDescription(playing ? "Pause" : "Play");
+        }
+        if (!dragging) {
+            timeline.setProgress(position);
+            elapsed.setText(clock(position));
+        }
+    }
+
+    void buffered(int percent) {
+        timeline.setSecondaryProgress((int) (timeline.getMax() * (long) percent / 100));
+    }
+
+    boolean dragging() { return dragging; }
+    boolean locked() { return locked; }
+
+    void nextAvailable(boolean available) {
+        next.setEnabled(available);
+        next.setAlpha(available ? 1f : 0.3f);
+    }
+
+    private void toggleLock() {
+        locked = !locked;
+        chrome.setVisibility(locked ? GONE : VISIBLE);
+        lock.setContentDescription(locked ? "Unlock controls" : "Lock controls");
+        lock.setImageDrawable(new Glyph(locked ? Icon.UNLOCK : Icon.LOCK, dp(24)));
+    }
+
+    void fullscreen(boolean enabled) {
+        fullscreen.setImageDrawable(new Glyph(enabled ? Icon.EXIT_FULLSCREEN : Icon.FULLSCREEN, dp(26)));
+        fullscreen.setContentDescription(enabled ? "Exit full screen" : "Full screen");
+    }
+
+    private LinearLayout row() {
+        LinearLayout row = new LinearLayout(getContext());
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        return row;
+    }
+
+    private TextView text(int size) {
+        TextView text = new TextView(getContext());
+        text.setTextSize(size);
+        text.setTextColor(Color.WHITE);
+        return text;
+    }
+
+    private ImageButton button(String description, Icon icon, int glyphSize, Runnable action) {
+        ImageButton button = new ImageButton(getContext());
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.OVAL);
+        mask.setColor(Color.WHITE);
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x38ffffff), null, mask));
+        button.setImageDrawable(new Glyph(icon, dp(glyphSize)));
+        button.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+        button.setContentDescription(description);
+        button.setOnClickListener(view -> action.run());
+        return button;
+    }
+
+    private LinearLayout.LayoutParams square() {
+        return new LinearLayout.LayoutParams(dp(CONTROL_SIZE), dp(CONTROL_SIZE));
+    }
+
+    private int dp(int units) {
+        return Math.round(units * getResources().getDisplayMetrics().density);
+    }
+
+    private static String clock(int millis) {
+        int seconds = Math.max(0, millis / 1000);
+        if (seconds >= 3600)
+            return String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        return String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
+    }
+
+    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, INFO }
+
+    private static final class Glyph extends Drawable {
+        private final Icon icon;
+        private final int size;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        Glyph(Icon icon, int size) {
+            this.icon = icon;
+            this.size = size;
+            paint.setColor(Color.WHITE);
+            paint.setStrokeWidth(1.8f);
+        }
+
+        @Override public void draw(Canvas canvas) {
+            canvas.save();
+            canvas.translate(getBounds().left, getBounds().top);
+            canvas.scale(getBounds().width() / 24f, getBounds().height() / 24f);
+            switch (icon) {
+                case BACK:
+                    canvas.drawLine(4, 12, 20, 12, paint);
+                    canvas.drawLine(4, 12, 11, 5, paint);
+                    canvas.drawLine(4, 12, 11, 19, paint);
+                    break;
+                case PLAY:
+                    triangle(canvas, 8, 5, 19, 12, 8, 19);
+                    break;
+                case PAUSE:
+                    canvas.drawRect(6, 5, 10, 19, paint);
+                    canvas.drawRect(14, 5, 18, 19, paint);
+                    break;
+                case PREVIOUS:
+                    canvas.drawRect(6, 6, 8, 18, paint);
+                    triangle(canvas, 9, 12, 18, 6, 18, 18);
+                    break;
+                case NEXT:
+                    canvas.drawRect(16, 6, 18, 18, paint);
+                    triangle(canvas, 15, 12, 6, 6, 6, 18);
+                    break;
+                case FULLSCREEN:
+                case EXIT_FULLSCREEN:
+                    for (int x : new int[] {-1, 1}) {
+                        for (int y : new int[] {-1, 1}) {
+                            int corner = icon == Icon.FULLSCREEN ? 8 : 3;
+                            int edge = icon == Icon.FULLSCREEN ? 3 : 8;
+                            canvas.drawLine(12 + x * corner, 12 + y * corner, 12 + x * edge, 12 + y * corner, paint);
+                            canvas.drawLine(12 + x * corner, 12 + y * corner, 12 + x * corner, 12 + y * edge, paint);
+                        }
+                    }
+                    break;
+                case LOCK:
+                case UNLOCK:
+                    paint.setStyle(Paint.Style.STROKE);
+                    int left = icon == Icon.UNLOCK ? 11 : 8;
+                    canvas.drawArc(left, 3, left + 8, 12, 180, 180, false, paint);
+                    canvas.drawLine(left, 7.5f, left, 10, paint);
+                    canvas.drawLine(left + 8, 7.5f, left + 8, 10, paint);
+                    canvas.drawRoundRect(5, 10, 19, 21, 2, 2, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawCircle(12, 15.5f, 1.4f, paint);
+                    break;
+                case AUDIO:
+                    canvas.drawCircle(8, 17, 4, paint);
+                    canvas.drawRect(10, 4, 12, 17, paint);
+                    canvas.drawRect(12, 4, 18, 8, paint);
+                    break;
+                case SUBTITLES:
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawRoundRect(3, 5, 21, 19, 2, 2, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawLine(6, 14, 10, 14, paint);
+                    canvas.drawLine(12, 14, 18, 14, paint);
+                    canvas.drawLine(6, 16, 18, 16, paint);
+                    break;
+                case SPEED:
+                case INFO:
+                    paint.setStyle(Paint.Style.STROKE);
+                    if (icon == Icon.SPEED) {
+                        canvas.drawArc(3, 3, 21, 21, -90, 177, false, paint);
+                        for (int start = 102; start < 270; start += 50) {
+                            canvas.drawArc(3, 3, 21, 21, start, 33, false, paint);
+                        }
+                    } else {
+                        canvas.drawCircle(12, 12, 9, paint);
+                    }
+                    paint.setStyle(Paint.Style.FILL);
+                    if (icon == Icon.SPEED) triangle(canvas, 10, 8, 16, 12, 10, 16);
+                    else {
+                        canvas.drawCircle(12, 8, 1.15f, paint);
+                        canvas.drawRect(11, 10.5f, 13, 17, paint);
+                    }
+                    break;
+            }
+            canvas.restore();
+        }
+
+        private void triangle(Canvas canvas, float x, float y, float x2, float y2, float x3, float y3) {
+            Path path = new Path();
+            path.moveTo(x, y);
+            path.lineTo(x2, y2);
+            path.lineTo(x3, y3);
+            path.close();
+            canvas.drawPath(path, paint);
+        }
+
+        @Override public int getIntrinsicWidth() { return size; }
+        @Override public int getIntrinsicHeight() { return size; }
+        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
+        @Override public void setColorFilter(ColorFilter filter) { paint.setColorFilter(filter); }
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    }
+}

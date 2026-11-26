@@ -130,6 +130,25 @@ impl Host {
         })
     }
 
+    pub fn take_next(&self) -> Result<bool> {
+        self.with(|env, activity| {
+            env.call_method(activity, jni_str!("takeNext"), jni_sig!(() -> bool), &[])?
+                .z()
+        })
+    }
+
+    pub fn set_next_available(&self, available: bool) {
+        let _ = self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("setNextAvailable"),
+                jni_sig!((bool) -> ()),
+                &[JValue::Bool(available)],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn finish(&self) {
         let _ = self.with(|env, activity| {
             env.call_method(activity, jni_str!("finishHost"), jni_sig!(() -> ()), &[])?;

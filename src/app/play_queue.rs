@@ -124,6 +124,18 @@ impl Queue {
         playback.stop();
     }
 
+    pub fn next(&mut self, playback: &mut Playback) {
+        if let Some(entry) = self.upcoming.pop_front() {
+            self.replacement = Some(entry);
+            playback.stop();
+        }
+    }
+
+    pub fn has_next(&self) -> bool {
+        !self.upcoming.is_empty()
+    }
+
+    #[cfg(target_os = "android")]
     pub fn titles(&self) -> impl ExactSizeIterator<Item = &str> {
         self.upcoming.iter().map(|entry| entry.item.title())
     }

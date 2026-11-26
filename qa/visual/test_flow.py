@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from flow import (control_differences, discover, discovered_controls, playback_windowing,
-                  read_flow, select)
+                  read_flow, satisfies, select)
 from visual import HERE, QAError
 
 
@@ -95,6 +95,16 @@ class PlaybackWindowingTest(unittest.TestCase):
         self.assertEqual(playback_size, browsing_size)
         self.assertEqual(playback[:-1], browsing)
         self.assertEqual(playback[-1]["windowing"], "embedded")
+
+    def test_transport_checkpoint_checks_the_observed_pause_state_and_position(self):
+        step = {"screen": "playback", "paused": True, "position_ms": [8000, 10000]}
+        snapshot = {"screen": "playback", "ready": True, "controls": []}
+        self.assertFalse(satisfies(snapshot, step))
+        for paused, position, reached in [(False, 9000, False), (True, 6000, False),
+                                          (True, 8000, True), (True, 9000, True)]:
+            with self.subTest(paused=paused, position=position):
+                snapshot["playback"] = {"paused": paused, "position_ms": position}
+                self.assertEqual(satisfies(snapshot, step), reached)
 
 
 if __name__ == "__main__":

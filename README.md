@@ -36,9 +36,9 @@ Pass `arm64-v8a` or `x86_64` to `mise run android:build` for a single-ABI APK. T
 
 - `src/jellyfin.rs` owns authentication, browsing, stream negotiation, and Jellyfin’s reporting API.
 - `src/app.rs` and `src/playback.rs` run the same native Rust UI and playback lifecycle on all targets. The lifecycle handles loading, playback, progress, stop, and retry with server transcoding.
-- `src/platform` contains the player adapters. Desktop uses libmpv. Android uses a small Java host for the system keyboard, video surface, and media controls, with the rest of the app in Rust.
+- `src/platform` contains the player adapters. Desktop draws libmpv video inside the Rust window with native controls. The current surface uses software rendering and caps its resolution at 1920 × 1080. Android uses a small Java host for the system keyboard, video surface, and media controls, with the rest of the app in Rust.
 
-A macOS build can reuse the Rust app and the libmpv adapter. It still needs a Cocoa playback window or an embedded libmpv render surface, plus macOS packaging and runtime testing.
+A macOS build can reuse the Rust app and embedded libmpv adapter. Packaging and runtime testing are still pending.
 
 ## Home and Favorites
 

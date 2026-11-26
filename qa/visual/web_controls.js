@@ -29,12 +29,15 @@
     const opensCard = cardAction && href.startsWith("#/") && ["", "link"].includes(element.dataset.action || "");
     const navigation = header && (element.matches('.headerHomeButton, .headerBackButton, .emby-tab-button, [role="tab"]') || href.startsWith("#/"));
     const role = opensCard ? "card" : navigation ? "navigation"
+      : element.matches('input[type="range"]') ? "slider"
       : element.matches("input:not([type=checkbox]):not([type=radio]), textarea") ? "textbox"
       : element.matches("select") ? "select" : element.matches("a") && !cardAction ? "link" : "button";
     const text = element.cloneNode(true);
     text.querySelectorAll('.material-icons, [aria-hidden="true"]').forEach(node => node.remove());
     const visibleText = normalize(text.textContent);
-    const name = normalize(element.getAttribute("aria-label") || element.getAttribute("title") || visibleText
+    const sliderName = element.matches(".osdPositionSlider") ? "Seek"
+      : element.matches(".osdVolumeSlider") ? "Volume" : "";
+    const name = normalize(element.getAttribute("aria-label") || element.getAttribute("title") || sliderName || visibleText
       || element.getAttribute("placeholder") || element.labels?.[0]?.textContent);
     if (!name) return [];
     const group = header ? "header"
@@ -50,7 +53,12 @@
       enabled, focusable: enabled && element.tabIndex >= 0}];
   });
   const position = document.querySelector("#videoOsdPage .osdPositionText")?.textContent.trim();
+  const pauseButton = document.querySelector("#videoOsdPage .btnPause");
+  const seconds = /^\d+(?::\d\d)+$/.test(position || "")
+    ? position.split(":").reduce((total, segment) => total * 60 + Number(segment), 0) : null;
   const ready = document.readyState === "complete" && document.fonts.status === "loaded"
-    && (screen !== "playback" || /^\d+:\d\d/.test(position || ""));
-  return {screen, title, controls, ready};
+    && (screen !== "playback" || seconds !== null);
+  const playback = screen === "playback" && seconds !== null && pauseButton
+    ? {position_ms: seconds * 1000, paused: pauseButton.querySelector(".play_arrow") !== null} : null;
+  return {screen, title, controls, ready, playback};
 })()

@@ -1,0 +1,620 @@
+use super::{flow_qa, timestamp};
+use crate::{
+    platform::{Player, PlayerCommand as Command, PlayerControls, Track},
+    playback::PlayerView,
+};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Id, Key, Pos2, Rect, Response, Sense, Stroke, Ui, pos2, vec2,
+};
+use std::time::Duration;
+
+mod icons;
+use icons::Icon;
+
+const BLUE: Color32 = Color32::from_rgb(0, 164, 220);
+const HIDE_AFTER: f64 = 3.0;
+const REWIND_MS: i64 = 10_000;
+const FORWARD_MS: i64 = 30_000;
+
+pub enum Action {
+    Stop,
+    Favorite,
+    Next,
+}
+
+#[derive(Default)]
+pub struct Overlay {
+    item: Option<String>,
+    last_activity: f64,
+    pending_click: Option<f64>,
+    fullscreen: bool,
+    menu_open: bool,
+    pub has_frame: bool,
+}
+
+impl Overlay {
+    pub fn close(&mut self, ctx: &egui::Context) {
+        if self.fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        *self = Self::default();
+    }
+
+    pub fn draw(
+        &mut self,
+        ctx: &egui::Context,
+        view: PlayerView<'_>,
+        favorite_enabled: bool,
+        next: bool,
+    ) -> Option<Action> {
+        let now = ctx.input(|input| input.time);
+        if self.item.as_deref() != Some(&view.item.id) {
+            self.item = Some(view.item.id.clone());
+            self.last_activity = now;
+            self.pending_click = None;
+            self.has_frame = false;
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::BLACK))
+            .show(ctx, |ui| {
+                self.draw_video(ui, view, favorite_enabled, next, now)
+            })
+            .inner
+    }
+
+    fn draw_video(
+        &mut self,
+        ui: &mut Ui,
+        mut view: PlayerView<'_>,
+        favorite_enabled: bool,
+        next: bool,
+        now: f64,
+    ) -> Option<Action> {
+        let rect = ui.max_rect();
+        let ctx = ui.ctx().clone();
+        let has_frame = view
+            .player
+            .as_mut()
+            .is_some_and(|player| player.paint(ui, rect));
+        if has_frame && !self.has_frame {
+            self.last_activity = now;
+        }
+        self.has_frame = has_frame;
+        let controls = view
+            .player
+            .as_ref()
+            .map_or_else(PlayerControls::default, |player| player.controls());
+        let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
+        let toggle_fullscreen = |overlay: &mut Self| {
+            overlay.fullscreen = !fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        };
+        let key = |key| ctx.input(|input| input.key_pressed(key));
+        if key(Key::Escape) && !self.menu_open {
+            self.pending_click = None;
+            if fullscreen {
+                toggle_fullscreen(self);
+            } else {
+                return Some(Action::Stop);
+            }
+        }
+        let (pointer, moved) = ctx.input(|input| {
+            (
+                input.pointer.hover_pos(),
+                input.pointer.delta() != egui::Vec2::ZERO,
+            )
+        });
+        let transport_key = [
+            Key::F,
+            Key::K,
+            Key::J,
+            Key::L,
+            Key::M,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+            Key::Space,
+            Key::Tab,
+        ]
+        .into_iter()
+        .any(key);
+        if (view.started && transport_key) || (moved && pointer.is_some_and(|p| rect.contains(p))) {
+            self.last_activity = now;
+        }
+        let visible = !view.started
+            || view.audio_only
+            || self.menu_open
+            || now - self.last_activity < HIDE_AFTER;
+        let over_controls =
+            pointer.is_some_and(|p| p.y < rect.top() + 48.0 || p.y > rect.bottom() - 106.0);
+        if visible && over_controls {
+            self.last_activity = now;
+        }
+        if visible && view.started && !view.audio_only {
+            ctx.request_repaint_after(Duration::from_secs_f64(
+                (HIDE_AFTER - (now - self.last_activity)).max(0.0),
+            ));
+        } else if !visible {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+
+        // Keep the video click surface below the header and transport hit targets.
+        let mut surface = rect;
+        if visible {
+            surface.min.y += 48.0;
+            surface.max.y -= 106.0;
+        }
+        let surface = ui.interact(surface, Id::new("video-surface"), Sense::click());
+        if view.started && (surface.double_clicked() || key(Key::F)) {
+            self.pending_click = None;
+            toggle_fullscreen(self);
+        } else if view.started && surface.clicked() {
+            self.pending_click = Some(now + 0.30);
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        let pause_click = self.pending_click.is_some_and(|click| click <= now);
+        if pause_click {
+            self.pending_click = None;
+            self.last_activity = now;
+        }
+
+        if !view.started || (!self.has_frame && !view.audio_only) {
+            ui.put(
+                Rect::from_center_size(rect.center(), vec2(36.0, 36.0)),
+                egui::Spinner::new().size(36.0),
+            );
+        }
+        let player = view.player.as_deref();
+        let command = |command| {
+            if let Some(player) = player {
+                player.command(command);
+            }
+        };
+        let position = view.position.millis;
+        let paused = view.position.paused;
+        let duration = view
+            .item
+            .duration_ms()
+            .or(controls.duration_ms)
+            .filter(|&ms| ms > 0);
+        let jump = |offset| {
+            if controls.seekable
+                && let Some(duration) = duration
+            {
+                command(Command::Seek(
+                    position
+                        .saturating_add(offset)
+                        .clamp(0, duration.saturating_sub(250)),
+                ));
+            }
+        };
+        if view.started && !self.menu_open {
+            let focused = ctx.memory(|memory| memory.focused());
+            let slider_focused = ["Seek", "Volume"]
+                .into_iter()
+                .any(|slider| focused == Some(Id::new(("playback-slider", slider))));
+            let space = key(Key::Space) && (focused.is_none() || slider_focused);
+            if pause_click || space || key(Key::K) {
+                command(Command::Pause(!paused));
+            }
+            if key(Key::J) || (!slider_focused && key(Key::ArrowLeft)) {
+                jump(-REWIND_MS);
+            }
+            if key(Key::L) || (!slider_focused && key(Key::ArrowRight)) {
+                jump(FORWARD_MS);
+            }
+            if key(Key::M) {
+                command(Command::Mute(!controls.muted));
+            }
+        }
+        if !visible {
+            return None;
+        }
+
+        gradient(
+            ui,
+            Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 112.0)),
+            false,
+        );
+        let back = icon(
+            ui,
+            pos2(rect.left() + 38.0, rect.top() + 24.0),
+            46.0,
+            Icon::Back,
+            "Back",
+            "header",
+            true,
+            false,
+        );
+        text(
+            ui,
+            pos2(rect.left() + 62.0, rect.top() + 25.0),
+            Align2::LEFT_CENTER,
+            view.item.playback_title(),
+            15.0,
+        );
+        if back.clicked() {
+            return Some(Action::Stop);
+        }
+
+        gradient(
+            ui,
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - 208.0), rect.max),
+            true,
+        );
+        let timeline_y = rect.bottom() - 85.0;
+        let position_text = timestamp(position);
+        text(
+            ui,
+            pos2(rect.left() + 18.0, timeline_y),
+            Align2::LEFT_CENTER,
+            &position_text,
+            14.0,
+        );
+        if let Some(duration) = duration {
+            let remaining = (duration - position).max(0);
+            let remaining_text = format!("-{}", timestamp(remaining));
+            let font = FontId::proportional(14.0);
+            let text_width = |s: &str| {
+                ui.painter()
+                    .layout_no_wrap(s.into(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            };
+            let left = rect.left() + 31.0 + text_width(&position_text);
+            let right = rect.right() - 26.0 - text_width(&remaining_text);
+            text(
+                ui,
+                pos2(rect.right() - 12.0, timeline_y),
+                Align2::RIGHT_CENTER,
+                &remaining_text,
+                14.0,
+            );
+            if let Some(value) = slider(
+                ui,
+                "Seek",
+                left,
+                right,
+                timeline_y,
+                (position as f64 / duration as f64) as f32,
+                controls.seekable,
+                [
+                    REWIND_MS as f32 / duration as f32,
+                    FORWARD_MS as f32 / duration as f32,
+                ],
+            ) {
+                command(Command::Seek(
+                    (duration as f64 * value as f64).round() as i64
+                ));
+            }
+            if rect.width() >= 1_120.0 {
+                let finish = jiff::Timestamp::now().as_millisecond()
+                    + (remaining as f64 / controls.speed) as i64;
+                if let Ok(finish) = jiff::Timestamp::from_millisecond(finish) {
+                    let finish = finish.to_zoned(jiff::tz::TimeZone::system());
+                    let time = finish.strftime("%-I:%M %p");
+                    text(
+                        ui,
+                        pos2(rect.left() + 200.0, rect.bottom() - 46.7),
+                        Align2::LEFT_CENTER,
+                        format!("Ends at {time}"),
+                        14.0,
+                    );
+                }
+            }
+        }
+
+        let y = rect.bottom() - 46.7;
+        let middle = rect.left() + 36.9;
+        let transport = |ui: &mut Ui, x, glyph, name, enabled| {
+            icon(ui, pos2(x, y), 41.4, glyph, name, "", enabled, false)
+        };
+        let wide = rect.width() >= 760.0;
+        if wide && transport(ui, middle, Icon::Rewind, "Rewind", controls.seekable).clicked() {
+            jump(-REWIND_MS);
+        }
+        let pause_x = if wide { middle + 53.9 } else { middle };
+        let (glyph, label) = if paused {
+            (Icon::Play, "Play")
+        } else {
+            (Icon::Pause, "Pause")
+        };
+        if transport(ui, pause_x, glyph, label, view.started).clicked() {
+            command(Command::Pause(!paused));
+        }
+        if wide
+            && transport(
+                ui,
+                pause_x + 53.9,
+                Icon::Forward,
+                "Fast-forward",
+                controls.seekable,
+            )
+            .clicked()
+        {
+            jump(FORWARD_MS);
+        }
+        if view.started
+            && next
+            && transport(
+                ui,
+                pause_x + if wide { 107.8 } else { 53.9 },
+                Icon::Next,
+                "Next Track",
+                true,
+            )
+            .clicked()
+        {
+            return Some(Action::Next);
+        }
+        if !view.audio_only {
+            let (glyph, name) = if fullscreen {
+                (Icon::ExitFullscreen, "Exit full screen")
+            } else {
+                (Icon::Fullscreen, "Full screen")
+            };
+            if transport(ui, rect.right() - 36.9, glyph, name, true).clicked() {
+                toggle_fullscreen(self);
+            }
+        }
+        let settings_x = rect.right() - if view.audio_only { 36.9 } else { 86.9 };
+        let settings = transport(ui, settings_x, Icon::Settings, "Settings", view.started);
+        let settings = egui::Popup::menu(&settings);
+        let mut menu_open = settings.is_open();
+        if let Some(player) = player {
+            settings.show(|ui| settings_menu(ui, player, &controls, view.audio_only));
+        }
+
+        let mut right = settings_x - 50.0;
+        if rect.width() >= 660.0 {
+            let volume_right = settings_x - 49.0;
+            let volume_left = volume_right - 118.0;
+            let level = if controls.muted {
+                0.0
+            } else {
+                (controls.volume / 100.0) as f32
+            };
+            if let Some(value) = slider(
+                ui,
+                "Volume",
+                volume_left,
+                volume_right,
+                y,
+                level,
+                view.started,
+                [0.05, 0.05],
+            ) {
+                command(Command::Volume(value as f64 * 100.0));
+                if controls.muted {
+                    command(Command::Mute(false));
+                }
+            }
+            right = volume_left - 33.0;
+            let (glyph, name) = if controls.muted {
+                (Icon::Muted, "Unmute")
+            } else {
+                (Icon::Volume, "Mute")
+            };
+            if transport(ui, right, glyph, name, view.started).clicked() {
+                command(Command::Mute(!controls.muted));
+            }
+            right -= 54.3;
+        }
+        if let Some(player) = player {
+            if controls.audio.len() > 1 {
+                let audio = transport(ui, right, Icon::Audio, "Audio", true);
+                let menu = egui::Popup::menu(&audio);
+                menu_open |= menu.is_open();
+                menu.show(|ui| track_menu(ui, &controls.audio, controls.audio_id, false, player));
+                right -= 50.0;
+            }
+            if !controls.subtitles.is_empty() {
+                let subtitles = transport(ui, right, Icon::Subtitles, "Subtitles", true);
+                let menu = egui::Popup::menu(&subtitles);
+                menu_open |= menu.is_open();
+                menu.show(|ui| {
+                    track_menu(ui, &controls.subtitles, controls.subtitle_id, true, player)
+                });
+                right -= 50.0;
+            }
+        }
+        self.menu_open = menu_open;
+
+        if rect.width() >= 460.0
+            && icon(
+                ui,
+                pos2(right, y),
+                41.4,
+                Icon::Favorite,
+                "Favorite",
+                "",
+                favorite_enabled,
+                view.item.favorite(),
+            )
+            .clicked()
+        {
+            return Some(Action::Favorite);
+        }
+        None
+    }
+}
+
+fn text(ui: &Ui, position: Pos2, align: Align2, label: impl ToString, size: f32) {
+    ui.painter().text(
+        position,
+        align,
+        label,
+        FontId::proportional(size),
+        Color32::WHITE,
+    );
+}
+
+fn gradient(ui: &Ui, rect: Rect, bottom: bool) {
+    let solid = Color32::from_rgba_unmultiplied(16, 16, 16, 191);
+    let mut mesh = egui::Mesh::default();
+    let (top, bottom) = if bottom {
+        (Color32::TRANSPARENT, solid)
+    } else {
+        (solid, Color32::TRANSPARENT)
+    };
+    for (point, color) in [
+        (rect.left_top(), top),
+        (rect.right_top(), top),
+        (rect.right_bottom(), bottom),
+        (rect.left_bottom(), bottom),
+    ] {
+        mesh.colored_vertex(point, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(mesh);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icon(
+    ui: &mut Ui,
+    center: Pos2,
+    size: f32,
+    glyph: Icon,
+    label: &str,
+    group: &str,
+    enabled: bool,
+    selected: bool,
+) -> Response {
+    let id = Id::new((
+        "playback-button",
+        if label == "Play" { "Pause" } else { label },
+    ));
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            let rect = Rect::from_center_size(center, vec2(size, size));
+            ui.interact(rect, id, Sense::click())
+        })
+        .inner;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .circle_filled(center, size * 0.5, Color32::from_white_alpha(35));
+    }
+    let color = if selected {
+        Color32::from_rgb(212, 78, 78)
+    } else if enabled {
+        Color32::WHITE
+    } else {
+        Color32::GRAY
+    };
+    glyph.paint(ui.painter(), center, color);
+    flow_qa::control(response.on_hover_text(label), label, "button", group)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slider(
+    ui: &mut Ui,
+    label: &str,
+    left: f32,
+    right: f32,
+    y: f32,
+    value: f32,
+    enabled: bool,
+    steps: [f32; 2],
+) -> Option<f32> {
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            let rect = Rect::from_min_max(pos2(left, y - 13.0), pos2(right, y + 13.0));
+            ui.interact(
+                rect,
+                Id::new(("playback-slider", label)),
+                Sense::click_and_drag(),
+            )
+        })
+        .inner;
+    response.widget_info(|| egui::WidgetInfo::slider(enabled, value as f64, label));
+    let pointer = response
+        .interact_pointer_pos()
+        .map(|p| ((p.x - left) / (right - left)).clamp(0.0, 1.0));
+    let current = if response.dragged() {
+        pointer.unwrap_or(value)
+    } else {
+        value
+    };
+    let knob = egui::lerp(left..=right, current.clamp(0.0, 1.0));
+    ui.painter().line_segment(
+        [pos2(left, y), pos2(right, y)],
+        Stroke::new(2.0_f32, Color32::from_gray(150)),
+    );
+    ui.painter()
+        .line_segment([pos2(left, y), pos2(knob, y)], Stroke::new(2.0_f32, BLUE));
+    ui.painter().circle_filled(pos2(knob, y), 7.5, BLUE);
+    if response.has_focus() {
+        ui.painter()
+            .circle_stroke(pos2(knob, y), 12.0, Stroke::new(1.0_f32, Color32::WHITE));
+    }
+    let response = flow_qa::control(response, label, "slider", "");
+    if response.clicked() || response.drag_stopped() {
+        return pointer;
+    }
+    if response.has_focus() {
+        let delta = ui.input(|input| {
+            if input.key_pressed(Key::ArrowLeft) {
+                -steps[0]
+            } else if input.key_pressed(Key::ArrowRight) {
+                steps[1]
+            } else {
+                0.0
+            }
+        });
+        if delta != 0.0 {
+            return Some((value + delta).clamp(0.0, 1.0));
+        }
+    }
+    None
+}
+
+fn settings_menu(ui: &mut Ui, player: &Player, controls: &PlayerControls, audio_only: bool) {
+    if !audio_only {
+        ui.menu_button("Aspect Ratio", |ui| {
+            for (fill, name) in [(false, "Auto"), (true, "Zoom")] {
+                if ui.selectable_label(controls.fill == fill, name).clicked() {
+                    player.command(Command::Fill(fill));
+                    ui.close();
+                }
+            }
+        });
+    }
+    ui.menu_button("Playback Speed", |ui| {
+        for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0] {
+            if ui
+                .selectable_label(controls.speed == speed, format!("{speed}×"))
+                .clicked()
+            {
+                player.command(Command::Speed(speed));
+                ui.close();
+            }
+        }
+    });
+}
+
+fn track_menu(
+    ui: &mut Ui,
+    tracks: &[Track],
+    selected: Option<i64>,
+    subtitles: bool,
+    player: &Player,
+) {
+    if subtitles && ui.selectable_label(selected.is_none(), "Off").clicked() {
+        player.command(Command::Subtitle(None));
+        ui.close();
+    }
+    for track in tracks {
+        if ui
+            .selectable_label(selected == Some(track.id), &track.label)
+            .clicked()
+        {
+            player.command(if subtitles {
+                Command::Subtitle(Some(track.id))
+            } else {
+                Command::Audio(track.id)
+            });
+            ui.close();
+        }
+    }
+}

@@ -21,6 +21,8 @@ mod artwork;
 mod flow_qa;
 mod home;
 mod play_queue;
+#[cfg(not(target_os = "android"))]
+mod player;
 use artwork::Artwork;
 use home::{Action as HomeAction, Catalog, Change, Home, Tab};
 use play_queue::{Play, Queue};
@@ -84,6 +86,10 @@ struct Session {
     search: String,
     selected: Option<Item>,
     playback: Playback,
+    #[cfg(not(target_os = "android"))]
+    player_overlay: player::Overlay,
+    #[cfg(target_os = "android")]
+    player_has_next: bool,
     page_id: u64,
     drawer_open: bool,
     recording: Option<(Item, bool)>,
@@ -303,6 +309,9 @@ impl App {
     fn android_input(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
         if let Some(session) = &mut self.session {
+            if self.host.take_next().unwrap_or(false) {
+                session.queue.next(&mut session.playback);
+            }
             if let Ok(Some(term)) = self.host.take_search() {
                 session.open_search(ctx, &term);
             }
@@ -390,6 +399,8 @@ impl eframe::App for App {
             let (screen, title, ready) = match self.session.as_ref() {
                 None => ("login", String::new(), self.sign_in.is_none()),
                 Some(session) if let Some((title, started)) = session.playback.label() => {
+                    #[cfg(not(target_os = "android"))]
+                    let started = started && session.player_overlay.has_frame;
                     ("playback", title.to_owned(), started)
                 }
                 Some(session) => {
@@ -409,7 +420,11 @@ impl eframe::App for App {
                     (screen, title, ready)
                 }
             };
-            probe.finish(ctx, screen, &title, ready);
+            let playback = self
+                .session
+                .as_ref()
+                .and_then(|session| session.playback.position());
+            probe.finish(ctx, screen, &title, ready, playback);
         }
     }
 
@@ -442,6 +457,10 @@ impl Session {
             search: String::new(),
             selected: None,
             playback: Playback::Idle,
+            #[cfg(not(target_os = "android"))]
+            player_overlay: player::Overlay::default(),
+            #[cfg(target_os = "android")]
+            player_has_next: false,
             page_id: 0,
             drawer_open: false,
             recording: None,
@@ -588,6 +607,10 @@ impl Session {
             self.changing = None;
             match result {
                 Ok((item_id, change)) => {
+                    #[cfg(not(target_os = "android"))]
+                    if let Change::Favorite(favorite) = change {
+                        self.playback.favorite_changed(&item_id, favorite);
+                    }
                     self.home.item_changed(&item_id, change);
                     if matches!(self.destination(), Destination::Details(item) if item.id == item_id)
                         || matches!(
@@ -659,6 +682,36 @@ impl Session {
     ) -> bool {
         self.poll_page();
         self.advance_home_action(ctx, message);
+        #[cfg(target_os = "android")]
+        if self.player_has_next != self.queue.has_next() {
+            self.player_has_next = self.queue.has_next();
+            _host.set_next_available(self.player_has_next);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(view) = self.playback.view() {
+                let action = self.player_overlay.draw(
+                    ctx,
+                    view,
+                    self.changing.is_none(),
+                    self.queue.has_next(),
+                );
+                match action {
+                    Some(player::Action::Stop) => self.queue.stop(&mut self.playback),
+                    Some(player::Action::Favorite) => {
+                        if let Some(view) = self.playback.view() {
+                            let item = view.item.clone();
+                            let change = Change::Favorite(!item.favorite());
+                            self.home_action(ctx, HomeAction::Change(item, change), message);
+                        }
+                    }
+                    Some(player::Action::Next) => self.queue.next(&mut self.playback),
+                    None => {}
+                }
+                return false;
+            }
+            self.player_overlay.close(ctx);
+        }
         self.home.tick(ctx, &self.client, self.is_home());
         self.artwork.receive(ctx);
         let mut sign_out = false;
@@ -872,7 +925,11 @@ impl Session {
             self.home.invalidate(Some(Change::Favorite(false)));
             self.home.reload(ctx, &self.client);
         }
+        #[cfg(not(target_os = "android"))]
+        let bottom = safe.bottom;
+        #[cfg(target_os = "android")]
         let mut bottom = safe.bottom;
+        #[cfg(target_os = "android")]
         if let Some((title, started)) = self.playback.label() {
             bottom = 0;
             let stop = egui::TopBottomPanel::bottom("playback")

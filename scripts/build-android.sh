@@ -89,7 +89,7 @@ for abi in "$@"; do
 done
 
 javac --release 8 -classpath "$platform/android.jar" -d "$stage/classes" \
-    android/src/main/java/org/jellyfin/rust/HostActivity.java
+    android/src/main/java/org/jellyfin/rust/*.java
 find "$stage/classes" -name '*.class' -print0 | xargs -0 "$build_tools/d8" \
     --min-api 26 --lib "$platform/android.jar" --output "$stage"
 "$build_tools/aapt2" link -I "$platform/android.jar" --manifest android/src/main/AndroidManifest.xml -o "$stage/unsigned.apk"

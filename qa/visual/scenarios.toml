@@ -30,5 +30,9 @@ size = [864, 1776]
 title = "Favorites · Android"
 size = [864, 1776]
 
+[scenario.android-player-paused]
+title = "Signal paused at 00:09 · Android"
+size = [864, 1776]
+
 # Optional [[scenario.android-home.exempt]] entries need an id, a rect in
 # [x, y, width, height] screenshot pixels, and a reviewable reason.

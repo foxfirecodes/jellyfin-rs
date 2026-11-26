@@ -164,6 +164,26 @@ impl Item {
         &self.name
     }
 
+    pub fn playback_title(&self) -> String {
+        let mut title = String::new();
+        if self.kind == ItemKind::Episode {
+            if let Some(series) = &self.series_name {
+                title.push_str(series);
+                title.push_str(" - ");
+            }
+            if let (Some(season), Some(episode)) = (self.parent_index_number, self.index_number) {
+                title.push_str(&format!("S{season}:E{episode} - "));
+            }
+        }
+        title.push_str(&self.name);
+        if self.kind == ItemKind::Movie
+            && let Some(year) = self.production_year
+        {
+            title.push_str(&format!(" ({year})"));
+        }
+        title
+    }
+
     pub fn favorite(&self) -> bool {
         self.user_data
             .as_ref()

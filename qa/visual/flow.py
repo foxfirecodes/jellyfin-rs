@@ -45,15 +45,37 @@ def observed(scene):
 
 
 def satisfies(snapshot, step):
+    playback = (snapshot or {}).get("playback") or {}
+    min_ms, max_ms = step.get("position_ms", (0, sys.maxsize))
     return (observed(snapshot)
             and snapshot["screen"] == step["screen"]
             and ("title" not in step or snapshot["title"] == step["title"])
+            and ("paused" not in step or playback.get("paused") == step["paused"])
+            and ("position_ms" not in step or min_ms <= playback.get("position_ms", -1) <= max_ms)
             and all(any(matches(control, selector) and control["enabled"] and control["point"] is not None
                         for control in snapshot["controls"]) for selector in step.get("present", [])))
 
 
 def checkpoint(client, step):
-    return wait_for(client.snapshot, lambda snapshot: satisfies(snapshot, step), step["id"])
+    previous = None
+
+    def settled(snapshot):
+        nonlocal previous
+        if not satisfies(snapshot, step):
+            previous = None
+            return False
+        current = capture_shape(snapshot)
+        stable = current == previous
+        previous = current
+        return stable
+
+    return wait_for(client.snapshot, settled, step["id"], settle=False)
+
+
+def capture_shape(snapshot):
+    if not snapshot or not snapshot.get("playback"):
+        return snapshot
+    return {**snapshot, "playback": {"paused": snapshot["playback"]["paused"]}}
 
 
 def playback_windowing(inventory, expected):
@@ -71,8 +93,9 @@ def playback_windowing(inventory, expected):
     }
 
 
-def save_checkpoint(run, scenario, side, build, client, snapshot, expected_windowing):
+def save_checkpoint(run, scenario, side, build, client, snapshot, step):
     windowing = None
+    expected_windowing = step.get("windowing")
     if expected_windowing:
         # Motion and the transport clock can change pixels during playback.
         # Capture a live frame bracketed by identical window inventories.
@@ -82,16 +105,20 @@ def save_checkpoint(run, scenario, side, build, client, snapshot, expected_windo
             raise QAError("The window layout changed during the display capture")
         windowing = playback_windowing(inventory, expected_windowing)
         source = "X11 full display during playback"
+    elif snapshot["screen"] == "playback":
+        pixels = client.screenshot()
+        source = "X11 player client area"
     else:
         pixels = stable_png(client, scenario.size)
         source = "X11 flow checkpoint"
-    if client.snapshot() != snapshot:
-        raise QAError("Controls changed while capturing the checkpoint")
+    after = client.snapshot()
+    if capture_shape(after) != capture_shape(snapshot) or not satisfies(after, step):
+        return None
     image = store_capture(run, scenario, side, build, source, pixels)
     write_json(image.with_suffix(".controls.json"), snapshot)
     if windowing:
         write_json(image.with_suffix(".windows.json"), windowing)
-    return windowing
+    return snapshot, windowing
 
 
 def replay(client, steps, run, scenarios, side, build):
@@ -108,9 +135,17 @@ def replay(client, steps, run, scenarios, side, build):
                 control = select(snapshot, step["target"])
                 action["control"] = control
                 client.act(step["gesture"], control)
-            snapshot = checkpoint(client, step)
-            windowing = save_checkpoint(run, scenario, side, build, client, snapshot, expected_windowing)
+            for _ in range(3):
+                snapshot = checkpoint(client, step)
+                capture = save_checkpoint(run, scenario, side, build, client, snapshot, step)
+                if capture is not None:
+                    snapshot, windowing = capture
+                    break
+            else:
+                raise QAError("Controls changed while capturing the checkpoint")
             outcome.update(status="reached", screen=snapshot["screen"])
+            if transport := snapshot.get("playback"):
+                outcome["playback"] = transport
             if windowing:
                 outcome["windowing"] = windowing
                 if windowing["observed"] != windowing["expected"]:
@@ -365,6 +400,13 @@ def read_flow(path, name):
         if "windowing" in step and (
                 step["screen"] != "playback" or step["windowing"] not in ("embedded", "separate")):
             raise QAError(f"{id_}: windowing must be embedded or separate on a playback checkpoint")
+        if "paused" in step and (step["screen"] != "playback" or type(step["paused"]) is not bool):
+            raise QAError(f"{id_}: paused must be a boolean on a playback checkpoint")
+        if "position_ms" in step:
+            position = step["position_ms"]
+            if (step["screen"] != "playback" or not isinstance(position, list) or len(position) != 2
+                    or any(type(value) is not int for value in position) or not 0 <= position[0] <= position[1]):
+                raise QAError(f"{id_}: position_ms must be an inclusive playback range in milliseconds")
         if index and (step.get("gesture") not in ("click", "hover", "context", "scroll-down", "scroll-up")
                       or not step.get("target")):
             raise QAError(f"{id_} requires a gesture and target")

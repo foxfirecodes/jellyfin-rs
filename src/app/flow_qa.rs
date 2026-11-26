@@ -18,6 +18,7 @@ pub use active::Probe;
 #[cfg(feature = "flow-qa")]
 mod active {
     use super::*;
+    use crate::jellyfin::PlaybackPosition;
     use eframe::egui;
     use serde::Serialize;
     use std::{cell::RefCell, path::PathBuf};
@@ -68,6 +69,13 @@ mod active {
         title: &'a str,
         ready: bool,
         controls: Vec<Control>,
+        playback: Option<Transport>,
+    }
+
+    #[derive(Serialize)]
+    struct Transport {
+        position_ms: i64,
+        paused: bool,
     }
 
     impl Probe {
@@ -80,7 +88,14 @@ mod active {
             FRAME.set(Some(Vec::new()));
         }
 
-        pub fn finish(&mut self, ctx: &egui::Context, screen: &str, title: &str, ready: bool) {
+        pub fn finish(
+            &mut self,
+            ctx: &egui::Context,
+            screen: &str,
+            title: &str,
+            ready: bool,
+            playback: Option<PlaybackPosition>,
+        ) {
             let viewport = ctx.screen_rect();
             let scale = ctx.pixels_per_point();
             let widgets = FRAME.take().unwrap_or_default();
@@ -134,6 +149,10 @@ mod active {
                 title,
                 ready,
                 controls,
+                playback: playback.map(|position| Transport {
+                    position_ms: position.millis,
+                    paused: position.paused,
+                }),
             })
             .expect("QA snapshots serialize");
             if data == self.last {

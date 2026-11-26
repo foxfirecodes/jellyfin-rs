@@ -6,6 +6,8 @@ mod desktop;
 #[cfg(target_os = "android")]
 pub use android::{Host, Player};
 #[cfg(not(target_os = "android"))]
+pub use desktop::{Command as PlayerCommand, Controls as PlayerControls, Track};
+#[cfg(not(target_os = "android"))]
 pub use desktop::{Host, Player};
 
 use crate::jellyfin::PlaybackPosition;

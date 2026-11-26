@@ -34,3 +34,46 @@ target = { name_prefix = "Resume", role = "button" }
 screen = "playback"
 title = "Signal"
 windowing = "embedded"
+
+[flow.desktop-transport]
+title = "Desktop transport · pause, seek, play, return"
+extends = "desktop-playback"
+
+[[flow.desktop-transport.step]]
+id = "paused"
+gesture = "click"
+target = { name = "Pause", role = "button" }
+screen = "playback"
+paused = true
+present = [{ name = "Play", role = "button" }, { name = "Seek", role = "slider" }]
+
+[[flow.desktop-transport.step]]
+id = "rewound"
+gesture = "click"
+target = { name = "Rewind", role = "button" }
+screen = "playback"
+paused = true
+position_ms = [0, 1000]
+
+[[flow.desktop-transport.step]]
+id = "seeked"
+gesture = "click"
+target = { name = "Seek", role = "slider" }
+screen = "playback"
+paused = true
+position_ms = [8000, 10000]
+
+[[flow.desktop-transport.step]]
+id = "resumed"
+gesture = "click"
+target = { name = "Play", role = "button" }
+screen = "playback"
+paused = false
+present = [{ name = "Pause", role = "button" }]
+
+[[flow.desktop-transport.step]]
+id = "returned"
+gesture = "click"
+target = { name = "Back", group = "header" }
+screen = "details"
+title = "Signal"

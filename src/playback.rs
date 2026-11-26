@@ -38,6 +38,15 @@ pub struct Active {
     can_retry: bool,
 }
 
+#[cfg(not(target_os = "android"))]
+pub struct PlayerView<'a> {
+    pub item: &'a Item,
+    pub player: Option<&'a mut Player>,
+    pub position: PlaybackPosition,
+    pub started: bool,
+    pub audio_only: bool,
+}
+
 pub enum Update {
     None,
     Ended(Ended),
@@ -90,6 +99,7 @@ impl Playback {
         }
     }
 
+    #[cfg(any(feature = "flow-qa", target_os = "android"))]
     pub fn label(&self) -> Option<(&str, bool)> {
         match self {
             Self::Opening(opening) => Some((opening.item.title(), false)),
@@ -98,7 +108,54 @@ impl Playback {
         }
     }
 
+    #[cfg(feature = "flow-qa")]
+    pub fn position(&self) -> Option<PlaybackPosition> {
+        match self {
+            Self::Active(active) if active.started => Some(active.position),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn view(&mut self) -> Option<PlayerView<'_>> {
+        match self {
+            Self::Opening(opening) => Some(PlayerView {
+                item: &opening.item,
+                player: None,
+                position: PlaybackPosition {
+                    millis: opening.start_ms,
+                    paused: false,
+                },
+                started: false,
+                audio_only: opening.item.kind.audio(),
+            }),
+            Self::Active(active) => Some(PlayerView {
+                item: &active.item,
+                player: Some(&mut active.player),
+                position: active.position,
+                started: active.started,
+                audio_only: active.item.kind.audio(),
+            }),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn favorite_changed(&mut self, item_id: &str, favorite: bool) {
+        if let Self::Active(active) = self
+            && active.item.id == item_id
+        {
+            active
+                .item
+                .user_data
+                .get_or_insert_with(Default::default)
+                .is_favorite = Some(favorite);
+        }
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context, client: &Client, host: &Host) -> Update {
+        #[cfg(not(target_os = "android"))]
+        let _ = host;
         match self {
             Self::Idle => {}
             Self::Opening(opening) => {
@@ -106,8 +163,15 @@ impl Playback {
                     return Update::None;
                 };
                 match result.and_then(|stream| {
-                    let player =
-                        Player::open(host, &stream, opening.item.title(), opening.start_ms)?;
+                    #[cfg(target_os = "android")]
+                    let player = Player::open(
+                        host,
+                        &stream,
+                        &opening.item.playback_title(),
+                        opening.start_ms,
+                    )?;
+                    #[cfg(not(target_os = "android"))]
+                    let player = Player::open(ctx, &stream, opening.start_ms)?;
                     let can_retry =
                         !opening.force_transcode && stream.method != PlayMethod::Transcode;
                     Ok((player, stream, can_retry))

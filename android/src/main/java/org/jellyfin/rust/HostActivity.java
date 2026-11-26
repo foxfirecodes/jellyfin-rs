@@ -11,16 +11,19 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.SeekBar;
-import android.widget.TextView;
+import android.widget.ProgressBar;
+import android.widget.Toast;
 import android.widget.VideoView;
+import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -29,19 +32,20 @@ public final class HostActivity extends NativeActivity {
     private final AtomicReference<String[]> credentials = new AtomicReference<>();
     private final AtomicReference<String> search = new AtomicReference<>();
     private final AtomicBoolean back = new AtomicBoolean();
+    private final AtomicBoolean next = new AtomicBoolean();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private volatile long[] playback = {STOPPED, 0, 0, 0};
     private volatile int[] safeInsets = new int[4];
     private Dialog playerDialog;
-    private LinearLayout controls;
+    private AlertDialog playerMenu;
+    private VideoControls controls;
     private VideoView video;
     private MediaPlayer mediaPlayer;
-    private Button toggle;
-    private SeekBar timeline;
-    private TextView clock;
-    private TextView loading;
+    private ProgressBar loading;
     private boolean prepared;
-    private boolean dragging;
+    private boolean fullscreen;
+    private boolean nextAvailable;
+    private float speed;
     private int position;
     private int pendingSeek = -1;
 
@@ -92,6 +96,14 @@ public final class HostActivity extends NativeActivity {
 
     public String takeSearch() { return search.getAndSet(null); }
     public boolean takeBack() { return back.getAndSet(false); }
+    public boolean takeNext() { return next.getAndSet(false); }
+
+    public void setNextAvailable(boolean available) {
+        runOnUiThread(() -> {
+            nextAvailable = available;
+            if (controls != null) controls.nextAvailable(prepared && available);
+        });
+    }
     public void finishHost() { runOnUiThread(this::finish); }
 
     private LinearLayout form() {
@@ -123,53 +135,62 @@ public final class HostActivity extends NativeActivity {
     private void showPlayer(String url, String title, int start, boolean audioOnly) {
         position = start;
         prepared = false;
-        dragging = false;
+        fullscreen = false;
+        speed = 1f;
         pendingSeek = -1;
         FrameLayout overlay = new FrameLayout(this);
         overlay.setBackgroundColor(Color.BLACK);
         overlay.setKeepScreenOn(true);
-        overlay.setClickable(true);
-        overlay.setOnClickListener(v -> controls.setVisibility(controls.isShown() ? View.GONE : View.VISIBLE));
         video = new VideoView(this);
+        VideoView opening = video;
         overlay.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-
-        loading = new TextView(this);
-        loading.setText("Loading…");
-        loading.setTextColor(Color.WHITE);
-        overlay.addView(loading, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
-        controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.VERTICAL);
-        controls.setPadding(dp(12), dp(8), dp(12), dp(12));
-        controls.setBackgroundColor(0xc022232b);
-        controls.setClickable(true);
-        TextView label = new TextView(this);
-        label.setText(title);
-        label.setTextColor(Color.WHITE);
-        label.setTextSize(16);
-        controls.addView(label);
-        timeline = new SeekBar(this);
-        timeline.setContentDescription("Seek");
-        timeline.setEnabled(false);
-        controls.addView(timeline);
-        LinearLayout buttons = new LinearLayout(this);
-        Button close = new Button(this);
-        close.setText("Back");
-        close.setOnClickListener(v -> finishPlayer(STOPPED, 0));
-        buttons.addView(close);
-        toggle = new Button(this);
-        toggle.setText("Pause");
-        toggle.setEnabled(false);
-        toggle.setOnClickListener(v -> {
-            if (video.isPlaying()) video.pause(); else video.start();
-            updatePlayer();
+        loading = new ProgressBar(this);
+        loading.setContentDescription("Loading");
+        overlay.addView(loading, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER));
+        controls = new VideoControls(this, title, new VideoControls.Actions() {
+            @Override public void stop() { finishPlayer(STOPPED, 0); }
+            @Override public void next() { if (prepared && nextAvailable) next.set(true); }
+            @Override public void toggle() {
+                if (!prepared) return;
+                if (video.isPlaying()) video.pause(); else video.start();
+                updatePlayer();
+                keepControlsVisible();
+            }
+            @Override public void seek(int target) {
+                if (prepared && video.getDuration() > 0) HostActivity.this.seek(target);
+                keepControlsVisible();
+            }
+            @Override public void fullscreen() { setPlayerFullscreen(!fullscreen); }
+            @Override public void speed() { chooseSpeed(); }
+            @Override public void audio() { chooseTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO, "Audio tracks"); }
+            @Override public void subtitles() { chooseTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE, "Subtitles"); }
+            @Override public void info() { showPlaybackInfo(); }
+        }, audioOnly);
+        overlay.addView(controls, new FrameLayout.LayoutParams(-1, -1));
+        GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent event) { return true; }
+            @Override public boolean onSingleTapConfirmed(MotionEvent event) {
+                if (opening != video) return true;
+                if (controls.isShown()) {
+                    controls.setVisibility(View.INVISIBLE);
+                } else {
+                    keepControlsVisible();
+                }
+                return true;
+            }
+            @Override public boolean onDoubleTap(MotionEvent event) {
+                if (opening != video || !prepared || controls.locked() || video.getDuration() <= 0) return true;
+                float fraction = event.getX() / overlay.getWidth();
+                if (fraction < 0.4f || fraction > 0.6f) {
+                    int offset = fraction < 0.4f ? -10000 : 30000;
+                    int last = Math.max(0, video.getDuration() - 250);
+                    seek((int) Math.max(0, Math.min(last, (long) position + offset)));
+                    keepControlsVisible();
+                }
+                return true;
+            }
         });
-        buttons.addView(toggle);
-        clock = new TextView(this);
-        clock.setPadding(dp(12), 0, 0, 0);
-        clock.setTextColor(Color.WHITE);
-        buttons.addView(clock);
-        controls.addView(buttons);
-        overlay.addView(controls, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        overlay.setOnTouchListener((view, event) -> gestures.onTouchEvent(event));
         // NativeActivity's EGL surface owns its window. Playback uses a dialog so
         // Android can composite the video surface and media controls above it.
         playerDialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar);
@@ -178,19 +199,20 @@ public final class HostActivity extends NativeActivity {
             if (playerDialog == dialog) finishPlayer(STOPPED, 0);
         });
         playerDialog.show();
-        playerDialog.getWindow().setLayout(-1, -1);
-
-        timeline.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onStartTrackingTouch(SeekBar bar) { dragging = true; }
-            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                if (fromUser) setClock(value, bar.getMax());
+        Window window = playerDialog.getWindow();
+        window.setLayout(-1, -1);
+        window.setStatusBarColor(Color.BLACK);
+        window.setNavigationBarColor(Color.BLACK);
+        overlay.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (opening != video) return view.onApplyWindowInsets(insets);
+            if (fullscreen) {
+                controls.setPadding(insets.getStableInsetLeft(), insets.getStableInsetTop(),
+                    insets.getStableInsetRight(), insets.getStableInsetBottom());
+            } else {
+                controls.setPadding(0, 0, 0, 0);
             }
-            @Override public void onStopTrackingTouch(SeekBar bar) {
-                dragging = false;
-                if (prepared) seek(bar.getProgress());
-            }
+            return view.onApplyWindowInsets(insets);
         });
-        VideoView opening = video;
         video.setOnPreparedListener(player -> {
             if (opening != video) return;
             mediaPlayer = player;
@@ -198,18 +220,20 @@ public final class HostActivity extends NativeActivity {
             player.setOnSeekCompleteListener(p -> {
                 if (opening == video) pendingSeek = -1;
             });
-            if (audioOnly) {
-                loading.setText(title);
-                loading.setTextSize(24);
-            } else {
-                loading.setVisibility(View.GONE);
-            }
-            timeline.setMax(Math.max(0, video.getDuration()));
-            timeline.setEnabled(video.getDuration() > 0);
-            toggle.setEnabled(true);
+            loading.setVisibility(View.GONE);
+            controls.ready(video.getDuration(), hasTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE));
+            controls.nextAvailable(nextAvailable);
             if (start > 0) seek(start);
             video.start();
+            if (!audioOnly && player.getVideoWidth() < player.getVideoHeight()) setPlayerFullscreen(true);
+            keepControlsVisible();
             tick.run();
+        });
+        video.setOnInfoListener((player, info, extra) -> {
+            if (opening != video) return false;
+            if (info == MediaPlayer.MEDIA_INFO_BUFFERING_START) loading.setVisibility(View.VISIBLE);
+            if (info == MediaPlayer.MEDIA_INFO_BUFFERING_END) loading.setVisibility(View.GONE);
+            return false;
         });
         video.setOnCompletionListener(player -> {
             if (opening == video) finishPlayer(COMPLETE, 0);
@@ -241,35 +265,144 @@ public final class HostActivity extends NativeActivity {
         if (pendingSeek < 0) position = Math.max(0, video.getCurrentPosition());
         boolean playing = video.isPlaying();
         playback = new long[] {PLAYING, position, playing ? 0 : 1, 0};
-        toggle.setText(playing ? "Pause" : "Play");
-        if (!dragging) {
-            timeline.setProgress(position);
-            setClock(position, timeline.getMax());
+        controls.update(position, playing);
+        controls.buffered(video.getBufferPercentage());
+    }
+
+    private void keepControlsVisible() {
+        if (controls == null) return;
+        controls.setVisibility(View.VISIBLE);
+        handler.removeCallbacks(hideControls);
+        handler.postDelayed(hideControls, 2500);
+    }
+
+    private final Runnable hideControls = () -> {
+        if (video != null && video.isPlaying() && !controls.dragging()) {
+            controls.setVisibility(View.INVISIBLE);
         }
+    };
+
+    private void setPlayerFullscreen(boolean enabled) {
+        if (playerDialog == null) return;
+        fullscreen = enabled;
+        View decor = playerDialog.getWindow().getDecorView();
+        int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+        decor.setSystemUiVisibility(fullscreen ? flags : 0);
+        decor.requestApplyInsets();
+        controls.fullscreen(fullscreen);
+        keepControlsVisible();
     }
 
-    private void setClock(int value, int duration) {
-        clock.setText(formatTime(value) + " / " + formatTime(duration));
+    private boolean hasTrack(int type) {
+        for (MediaPlayer.TrackInfo track : mediaPlayer.getTrackInfo()) {
+            if (track.getTrackType() == type) return true;
+        }
+        return false;
     }
 
-    private static String formatTime(int millis) {
-        int seconds = millis / 1000;
-        return String.format(java.util.Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
+    private void chooseTrack(int type, String title) {
+        if (!prepared) return;
+        MediaPlayer player = mediaPlayer;
+        ArrayList<Integer> indices = new ArrayList<>();
+        ArrayList<String> labels = new ArrayList<>();
+        if (type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) {
+            indices.add(-1);
+            labels.add("Off");
+        }
+        MediaPlayer.TrackInfo[] tracks = player.getTrackInfo();
+        for (int i = 0; i < tracks.length; i++) {
+            if (tracks[i].getTrackType() == type) {
+                indices.add(i);
+                String language = tracks[i].getLanguage();
+                labels.add(language == null || "und".equals(language) ? "Track " + indices.size() : language);
+            }
+        }
+        int selected = player.getSelectedTrack(type);
+        if (labels.isEmpty()) {
+            playerMenu(new AlertDialog.Builder(this).setTitle(title).setMessage("No audio tracks")
+                .setPositiveButton("Close", null));
+            return;
+        }
+        playerMenu(new AlertDialog.Builder(this).setTitle(title)
+            .setSingleChoiceItems(labels.toArray(new String[0]), indices.indexOf(selected), (dialog, which) -> {
+                if (mediaPlayer == player) {
+                    int index = indices.get(which);
+                    try {
+                        if (index >= 0) player.selectTrack(index);
+                        else if (selected >= 0) player.deselectTrack(selected);
+                    } catch (IllegalArgumentException | IllegalStateException error) {
+                        Toast.makeText(this, "Could not change the track", Toast.LENGTH_SHORT).show();
+                    }
+                }
+                dialog.dismiss();
+            }));
+    }
+
+    private void chooseSpeed() {
+        if (!prepared) return;
+        float[] options = {.5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f};
+        String[] labels = new String[options.length];
+        int selected = -1;
+        for (int i = 0; i < options.length; i++) {
+            labels[i] = options[i] + "×";
+            if (options[i] == speed) selected = i;
+        }
+        MediaPlayer player = mediaPlayer;
+        playerMenu(new AlertDialog.Builder(this).setTitle("Playback speed")
+            .setSingleChoiceItems(labels, selected, (dialog, which) -> {
+                if (mediaPlayer == player) {
+                    boolean playing = video.isPlaying();
+                    try {
+                        player.setPlaybackParams(player.getPlaybackParams().setSpeed(options[which]));
+                        speed = options[which];
+                        if (!playing) video.pause();
+                        updatePlayer();
+                    } catch (IllegalArgumentException | IllegalStateException error) {
+                        Toast.makeText(this, "Could not change playback speed", Toast.LENGTH_SHORT).show();
+                    }
+                }
+                dialog.dismiss();
+            }));
+    }
+
+    private void showPlaybackInfo() {
+        if (!prepared) return;
+        playerMenu(new AlertDialog.Builder(this).setTitle("Playback information")
+            .setMessage(mediaPlayer.getVideoWidth() + " × " + mediaPlayer.getVideoHeight())
+            .setPositiveButton("Close", null));
+    }
+
+    private void playerMenu(AlertDialog.Builder builder) {
+        handler.removeCallbacks(hideControls);
+        AlertDialog menu = builder.create();
+        VideoView opening = video;
+        playerMenu = menu;
+        menu.setOnDismissListener(dialog -> {
+            if (playerMenu == menu) playerMenu = null;
+            if (opening == video) keepControlsVisible();
+        });
+        menu.show();
     }
 
     private void finishPlayer(int reason, int error) {
         if (video == null) return;
+        next.set(false);
         handler.removeCallbacks(tick);
+        handler.removeCallbacks(hideControls);
         if (reason == COMPLETE && video.getDuration() > 0) position = video.getDuration();
-        else if (prepared && pendingSeek < 0) position = Math.max(position, video.getCurrentPosition());
+        else if (prepared && pendingSeek < 0) position = Math.max(0, video.getCurrentPosition());
         playback = new long[] {reason, position, 0, error};
         VideoView closing = video;
         video = null;
+        if (playerMenu != null) playerMenu.dismiss();
         mediaPlayer = null;
         prepared = false;
         closing.stopPlayback();
         Dialog dialog = playerDialog;
         playerDialog = null;
+        controls = null;
         dialog.dismiss();
     }
 

@@ -71,6 +71,8 @@ mise run visual:capture -- android-home candidate --android SERIAL \
 
 For Favorites, open it from the header or drawer in each app and use the corresponding `*-favorites` scenario. Explicitly name the emulator serial if multiple devices are connected.
 
+For `android-player-paused`, play Signal from Continue Watching in portrait. Use the official app's native player, pause with the center button, and tap the midpoint of the timeline. Wait for the video frame at 00:09 with the controls visible. Capture each build in the same emulator using `mise run visual:capture -- android-player-paused SIDE --android SERIAL --build BUILD --run RUN`. An `adb shell uiautomator dump` beside each capture records the Android control bounds and enabled states. Try the gestures on the visible controls in each build and record the outcomes alongside the captures.
+
 ## Review and enforce parity
 
 ```sh
@@ -119,3 +121,9 @@ mise run visual:flow -- desktop-playback --official /path/to/AppRun
 ```
 
 The `windowing = "embedded"` assertion passes when playback starts and the main client is the only visible window. A separate player or an ambiguous layout fails the checkpoint and returns exit code 1. Both full-display images and both window inventories remain in the report so a windowing failure can be reviewed alongside the visual diff. The capture records live playback and checks window-layout stability.
+
+```sh
+mise run visual:flow -- desktop-transport --official /path/to/AppRun
+```
+
+The transport flow pauses, rewinds, seeks to the midpoint, resumes, and returns to Signal's details. Use `paused` and the inclusive `position_ms` range to assert observed playback state. The transport checkpoints compare the client area and retain the observed position and pause state in `flow.json`. The earlier windowing checkpoint keeps the full display.

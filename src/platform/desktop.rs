@@ -1,13 +1,17 @@
 use super::PlayerStatus;
 use crate::jellyfin::{PlaybackPosition, Stream};
 use anyhow::{Context, Result, ensure};
+use eframe::egui;
 use libloading::Library;
 use std::{
-    ffi::{CString, c_char, c_double, c_int, c_void},
+    ffi::{CStr, CString, c_char, c_double, c_int, c_void},
     ptr::{self, NonNull},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+mod video;
+use video::{RenderApi, Video};
 
 #[derive(Clone)]
 pub struct Host;
@@ -19,16 +23,81 @@ impl Host {
 }
 
 pub struct Player {
-    status: Arc<Mutex<PlayerStatus>>,
-    stop: mpsc::Sender<()>,
+    state: Arc<Mutex<State>>,
+    frames: FrameSlot,
+    commands: mpsc::Sender<Command>,
+    surface: Option<egui::TextureHandle>,
+    size: [usize; 2],
+}
+
+type FrameSlot = Arc<Mutex<Option<Arc<egui::ColorImage>>>>;
+
+#[derive(Clone)]
+struct State {
+    status: PlayerStatus,
+    controls: Controls,
+}
+
+#[derive(Clone)]
+pub struct Controls {
+    pub duration_ms: Option<i64>,
+    pub seekable: bool,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub fill: bool,
+    pub audio: Arc<[Track]>,
+    pub subtitles: Arc<[Track]>,
+    pub audio_id: Option<i64>,
+    pub subtitle_id: Option<i64>,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            duration_ms: None,
+            seekable: false,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            fill: false,
+            audio: Arc::default(),
+            subtitles: Arc::default(),
+            audio_id: None,
+            subtitle_id: None,
+        }
+    }
+}
+
+pub struct Track {
+    pub id: i64,
+    pub label: String,
+}
+
+pub enum Command {
+    Stop,
+    Resize([usize; 2]),
+    Pause(bool),
+    Seek(i64),
+    Volume(f64),
+    Mute(bool),
+    Speed(f64),
+    Fill(bool),
+    Audio(i64),
+    Subtitle(Option<i64>),
 }
 
 impl Player {
-    pub fn open(_: &Host, stream: &Stream, title: &str, start_ms: i64) -> Result<Self> {
-        let status = Arc::new(Mutex::new(PlayerStatus::Loading));
-        let (stop, receiver) = mpsc::channel();
-        let worker_status = status.clone();
-        let title = title.to_owned();
+    pub fn open(ctx: &egui::Context, stream: &Stream, start_ms: i64) -> Result<Self> {
+        let state = Arc::new(Mutex::new(State {
+            status: PlayerStatus::Loading,
+            controls: Controls::default(),
+        }));
+        let frames = FrameSlot::default();
+        let (commands, receiver) = mpsc::channel();
+        let worker_state = state.clone();
+        let worker_frames = frames.clone();
+        let ctx = ctx.clone();
         let url = stream.url.as_str().to_owned();
         let audio_only = stream.audio_only;
         std::thread::Builder::new()
@@ -40,31 +109,75 @@ impl Player {
                 };
                 let result = play(
                     &url,
-                    &title,
                     audio_only,
                     &mut position,
-                    &worker_status,
+                    &worker_state,
+                    &worker_frames,
                     receiver,
+                    &ctx,
                 );
                 let (completed, error) = match result {
                     Ok(completed) => (completed, None),
                     Err(error) => (false, Some(format!("{error:#}"))),
                 };
-                *worker_status.lock().unwrap() = PlayerStatus::Finished {
+                worker_state.lock().unwrap().status = PlayerStatus::Finished {
                     position,
                     completed,
                     error,
                 };
+                ctx.request_repaint();
             })?;
-        Ok(Self { status, stop })
+        Ok(Self {
+            state,
+            frames,
+            commands,
+            surface: None,
+            size: [0, 0],
+        })
     }
 
     pub fn status(&self) -> PlayerStatus {
-        self.status.lock().unwrap().clone()
+        self.state.lock().unwrap().status.clone()
+    }
+
+    pub fn controls(&self) -> Controls {
+        self.state.lock().unwrap().controls.clone()
+    }
+
+    pub fn command(&self, command: Command) {
+        let _ = self.commands.send(command);
     }
 
     pub fn stop(&self) {
-        let _ = self.stop.send(());
+        self.command(Command::Stop);
+    }
+
+    pub fn paint(&mut self, ui: &egui::Ui, rect: egui::Rect) -> bool {
+        let pixels = rect.size() * ui.ctx().pixels_per_point();
+        let scale = (1920.0 / pixels.x).min(1080.0 / pixels.y).min(1.0);
+        let size = [
+            (pixels.x * scale).round() as usize,
+            (pixels.y * scale).round() as usize,
+        ];
+        if size != self.size && size.iter().all(|&dimension| dimension > 0) {
+            self.size = size;
+            self.command(Command::Resize(size));
+        }
+        let newest_frame = self.frames.lock().unwrap().take();
+        if let Some(frame) = newest_frame {
+            let options = egui::TextureOptions::LINEAR;
+            if let Some(texture) = &mut self.surface {
+                texture.set(frame, options);
+            } else {
+                self.surface = Some(ui.ctx().load_texture("Video", frame, options));
+            }
+        }
+        if let Some(texture) = &self.surface {
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            ui.painter()
+                .image(texture.id(), rect, uv, egui::Color32::WHITE);
+        }
+        self.surface.is_some()
     }
 }
 
@@ -76,42 +189,28 @@ impl Drop for Player {
 
 fn play(
     url: &str,
-    title: &str,
     audio_only: bool,
     position: &mut PlaybackPosition,
-    status: &Mutex<PlayerStatus>,
-    stop: mpsc::Receiver<()>,
+    state: &Mutex<State>,
+    frames: &FrameSlot,
+    commands: mpsc::Receiver<Command>,
+    ctx: &egui::Context,
 ) -> Result<bool> {
     let mpv = Mpv::new()?;
     for (name, value) in [
         (c"config", c"no"),
         (c"load-scripts", c"no"),
-        (c"osc", c"yes"),
-        (c"input-default-bindings", c"yes"),
-        (c"input-vo-keyboard", c"yes"),
+        (c"osc", c"no"),
+        (c"input-default-bindings", c"no"),
         (c"tls-verify", c"yes"),
         (c"network-timeout", c"15"),
-        (c"vo", c"gpu"),
-        (c"hwdec", c"auto-safe"),
-        (c"title", c"${media-title} — Jellyfin Rust"),
+        (c"vo", c"libmpv"),
     ] {
         mpv.option(name, value)?;
     }
     if audio_only {
-        mpv.option(c"force-window", c"yes")?;
+        mpv.option(c"vid", c"no")?;
     }
-    #[cfg(target_os = "linux")]
-    {
-        mpv.option(c"gpu-api", c"opengl")?;
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            mpv.option(c"gpu-context", c"wayland")?;
-        } else if std::env::var_os("DISPLAY").is_some() {
-            // Use GLX on X11; Mesa's EGL probe can crash under Xvfb.
-            mpv.option(c"gpu-context", c"x11")?;
-        }
-    }
-    let title = CString::new(title.replace('\0', ""))?;
-    mpv.option(c"force-media-title", &title)?;
     if position.millis > 0 {
         let start = CString::new(format!("{:.3}", position.millis as f64 / 1000.0))?;
         mpv.option(c"start", &start)?;
@@ -121,29 +220,49 @@ fn play(
         unsafe { (mpv.api.initialize)(mpv.handle.as_ptr()) } >= 0,
         "Could not initialize libmpv"
     );
+    let mut video = (!audio_only).then(|| Video::new(&mpv)).transpose()?;
     let url = CString::new(url)?;
-    let args = [c"loadfile".as_ptr(), url.as_ptr(), ptr::null()];
-    // SAFETY: Args are a null-terminated list of live C strings.
-    ensure!(
-        unsafe { (mpv.api.command)(mpv.handle.as_ptr(), args.as_ptr()) } >= 0,
-        "Could not open the video in libmpv"
-    );
+    mpv.command([c"loadfile", &url])
+        .context("Could not open the media")?;
 
     let mut loaded = false;
+    let mut last_sample = Instant::now();
+    let mut controls = Controls::default();
     loop {
-        match stop.try_recv() {
-            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
-            Err(mpsc::TryRecvError::Empty) => {}
+        let mut sample = false;
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                    if loaded {
+                        mpv.read_position(position);
+                    }
+                    return Ok(false);
+                }
+                Ok(Command::Resize(size)) => {
+                    if let Some(video) = &mut video {
+                        video.resize(size);
+                    }
+                }
+                Ok(command) if loaded => {
+                    if let Err(error) = mpv.apply(command) {
+                        eprintln!("Playback control: {error}");
+                    }
+                    sample = true;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
         }
         // SAFETY: The event and its data remain valid until the next wait_event call.
         let event = unsafe {
-            &*(mpv.api.wait_event)(
-                mpv.handle.as_ptr(),
-                Duration::from_millis(200).as_secs_f64(),
-            )
+            &*(mpv.api.wait_event)(mpv.handle.as_ptr(), Duration::from_millis(8).as_secs_f64())
         };
         match event.id {
-            MPV_EVENT_FILE_LOADED => loaded = true,
+            MPV_EVENT_FILE_LOADED => {
+                loaded = true;
+                sample = true;
+                (controls.audio, controls.subtitles) = mpv.tracks();
+            }
             MPV_EVENT_SHUTDOWN => return Ok(false),
             MPV_EVENT_END_FILE => {
                 // SAFETY: END_FILE events always have mpv_event_end_file data.
@@ -157,15 +276,33 @@ fn play(
             }
             _ => {}
         }
-        if loaded {
-            if let Some(seconds) = mpv.property::<f64>(c"time-pos", MPV_FORMAT_DOUBLE) {
-                position.millis = (seconds * 1000.0).round().max(0.0) as i64;
-            }
-            position.paused = mpv
-                .property::<c_int>(c"pause", MPV_FORMAT_FLAG)
-                .unwrap_or(0)
-                != 0;
-            *status.lock().unwrap() = PlayerStatus::Playing(*position);
+        if loaded && (sample || last_sample.elapsed() >= Duration::from_millis(100)) {
+            mpv.read_position(position);
+            controls.duration_ms = mpv
+                .property::<f64>(c"duration", MPV_FORMAT_DOUBLE)
+                .map(|seconds| (seconds * 1000.0).round() as i64);
+            controls.seekable = mpv.flag(c"seekable");
+            controls.volume = mpv.property(c"volume", MPV_FORMAT_DOUBLE).unwrap_or(100.0);
+            controls.muted = mpv.flag(c"mute");
+            controls.speed = mpv.property(c"speed", MPV_FORMAT_DOUBLE).unwrap_or(1.0);
+            controls.fill = mpv
+                .property::<f64>(c"panscan", MPV_FORMAT_DOUBLE)
+                .unwrap_or(0.0)
+                > 0.0;
+            controls.audio_id = mpv.property(c"aid", MPV_FORMAT_INT64);
+            controls.subtitle_id = mpv.property(c"sid", MPV_FORMAT_INT64);
+            *state.lock().unwrap() = State {
+                status: PlayerStatus::Playing(*position),
+                controls: controls.clone(),
+            };
+            last_sample = Instant::now();
+            ctx.request_repaint();
+        }
+        if let Some(video) = &mut video
+            && let Some(frame) = video.render()?
+        {
+            *frames.lock().unwrap() = Some(Arc::new(frame));
+            ctx.request_repaint();
         }
     }
 }
@@ -176,6 +313,7 @@ const MPV_EVENT_FILE_LOADED: c_int = 8;
 const MPV_END_FILE_EOF: c_int = 0;
 const MPV_END_FILE_ERROR: c_int = 4;
 const MPV_FORMAT_FLAG: c_int = 3;
+const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 
 #[repr(C)]
@@ -219,10 +357,107 @@ impl Mpv {
         Ok(())
     }
 
+    fn command<const N: usize>(&self, args: [&CStr; N]) -> Result<()> {
+        let pointers: Vec<_> = args
+            .into_iter()
+            .map(CStr::as_ptr)
+            .chain([ptr::null()])
+            .collect();
+        // SAFETY: This is a null-terminated array of pointers to live C strings.
+        let result = unsafe { (self.api.command)(self.handle.as_ptr(), pointers.as_ptr()) };
+        ensure!(
+            result >= 0,
+            "libmpv rejected {} (error {result})",
+            args[0].to_string_lossy()
+        );
+        Ok(())
+    }
+
+    fn apply(&self, command: Command) -> Result<()> {
+        match command {
+            Command::Stop | Command::Resize(_) => unreachable!(),
+            Command::Pause(paused) => {
+                self.command([c"set", c"pause", if paused { c"yes" } else { c"no" }])
+            }
+            Command::Seek(millis) => self.command([
+                c"seek",
+                &CString::new(format!("{:.3}", millis as f64 / 1000.0))?,
+                c"absolute+exact",
+            ]),
+            Command::Volume(volume) => {
+                self.command([c"set", c"volume", &CString::new(volume.to_string())?])
+            }
+            Command::Mute(muted) => {
+                self.command([c"set", c"mute", if muted { c"yes" } else { c"no" }])
+            }
+            Command::Speed(speed) => {
+                self.command([c"set", c"speed", &CString::new(speed.to_string())?])
+            }
+            Command::Fill(fill) => {
+                self.command([c"set", c"panscan", if fill { c"1" } else { c"0" }])
+            }
+            Command::Audio(id) => self.command([c"set", c"aid", &CString::new(id.to_string())?]),
+            Command::Subtitle(id) => match id {
+                Some(id) => self.command([c"set", c"sid", &CString::new(id.to_string())?]),
+                None => self.command([c"set", c"sid", c"no"]),
+            },
+        }
+    }
+
+    fn flag(&self, name: &CStr) -> bool {
+        self.property::<c_int>(name, MPV_FORMAT_FLAG).unwrap_or(0) != 0
+    }
+
+    fn read_position(&self, position: &mut PlaybackPosition) {
+        if let Some(seconds) = self.property::<f64>(c"time-pos", MPV_FORMAT_DOUBLE) {
+            position.millis = (seconds * 1000.0).round().max(0.0) as i64;
+        }
+        position.paused = self.flag(c"pause");
+    }
+
+    fn string(&self, name: &CStr) -> Option<String> {
+        // SAFETY: mpv returns a null pointer or an owned C string to release with mpv_free.
+        let value = unsafe { (self.api.get_property_string)(self.handle.as_ptr(), name.as_ptr()) };
+        if value.is_null() {
+            return None;
+        }
+        let text = unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { (self.api.free)(value.cast()) };
+        Some(text)
+    }
+
+    fn tracks(&self) -> (Arc<[Track]>, Arc<[Track]>) {
+        let count = self
+            .property::<i64>(c"track-list/count", MPV_FORMAT_INT64)
+            .unwrap_or(0);
+        let (mut audio, mut subtitles) = (Vec::new(), Vec::new());
+        for index in 0..count {
+            let key = |property| CString::new(format!("track-list/{index}/{property}")).unwrap();
+            let destination = match self.string(&key("type")).as_deref() {
+                Some("audio") => &mut audio,
+                Some("sub") => &mut subtitles,
+                _ => continue,
+            };
+            let Some(id) = self.property(&key("id"), MPV_FORMAT_INT64) else {
+                continue;
+            };
+            let label = self
+                .string(&key("title"))
+                .filter(|title| !title.is_empty())
+                .or_else(|| self.string(&key("lang")))
+                .or_else(|| self.string(&key("codec")))
+                .unwrap_or_else(|| format!("Track {}", destination.len() + 1));
+            destination.push(Track { id, label });
+        }
+        (audio.into(), subtitles.into())
+    }
+
     // The caller pairs the specified libmpv format with its C representation.
     fn property<T: Default>(&self, name: &std::ffi::CStr, format: c_int) -> Option<T> {
         let mut value = T::default();
-        // SAFETY: All call sites use either c_int/FLAG or f64/DOUBLE.
+        // SAFETY: Call sites pair c_int/FLAG, i64/INT64, and f64/DOUBLE.
         let result = unsafe {
             (self.api.get_property)(
                 self.handle.as_ptr(),
@@ -250,7 +485,10 @@ struct Api {
     set_option_string: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
     get_property: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
+    get_property_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+    free: unsafe extern "C" fn(*mut c_void),
     wait_event: unsafe extern "C" fn(*mut c_void, c_double) -> *const Event,
+    render: RenderApi,
 }
 
 impl Api {
@@ -295,7 +533,10 @@ impl Api {
                 set_option_string: *library.get(b"mpv_set_option_string\0")?,
                 command: *library.get(b"mpv_command\0")?,
                 get_property: *library.get(b"mpv_get_property\0")?,
+                get_property_string: *library.get(b"mpv_get_property_string\0")?,
+                free: *library.get(b"mpv_free\0")?,
                 wait_event: *library.get(b"mpv_wait_event\0")?,
+                render: RenderApi::load(&library)?,
                 _library: library,
             })
         }
