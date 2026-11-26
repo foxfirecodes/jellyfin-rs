@@ -616,12 +616,16 @@ impl Client {
     }
 
     pub fn artwork(&self, image: &ImageRef) -> Result<Vec<u8>> {
+        self.artwork_at(image, "480", "540")
+    }
+
+    pub fn artwork_at(&self, image: &ImageRef, width: &str, height: &str) -> Result<Vec<u8>> {
         let response = send(
             self.get(&["Items", &image.item_id, "Images", image.kind])
                 .query(&[
                     ("tag", image.tag.as_str()),
-                    ("maxWidth", "480"),
-                    ("maxHeight", "540"),
+                    ("maxWidth", width),
+                    ("maxHeight", height),
                     ("format", "Jpg"),
                 ]),
         )?;

@@ -250,7 +250,8 @@ impl Playback {
                     let player = Player::open(
                         host,
                         &stream,
-                        &opening.item.playback_title(),
+                        client,
+                        &opening.item,
                         opening.start_ms,
                         opening.sync,
                     )?;

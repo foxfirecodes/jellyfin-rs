@@ -1,5 +1,5 @@
 use super::{PlaybackIntent, PlayerStatus};
-use crate::jellyfin::{PlaybackPosition, Stream};
+use crate::jellyfin::{Client, Item, ItemKind, PlaybackPosition, Stream};
 use anyhow::{Context, Result};
 use jni::{
     Env, EnvUnowned, JValue, JavaVM, NativeMethod, errors, jni_sig, jni_str,
@@ -423,6 +423,29 @@ extern "system" fn send_feedback<'local>(
 
 pub struct Player(Host, i64);
 
+fn media_subtitle(item: &Item) -> String {
+    let label = match item.kind {
+        ItemKind::Episode => item.series_name.as_ref().map(|series| {
+            match (item.parent_index_number, item.index_number) {
+                (Some(season), Some(episode)) => format!("{series} · S{season} E{episode}"),
+                _ => series.clone(),
+            }
+        }),
+        ItemKind::Movie => item.production_year.map(|year| year.to_string()),
+        ItemKind::Audio | ItemKind::AudioBook | ItemKind::MusicVideo => item
+            .artists
+            .as_ref()
+            .filter(|artists| !artists.is_empty())
+            .map(|artists| artists.join(", "))
+            .or_else(|| item.album.clone()),
+        ItemKind::Program | ItemKind::TvChannel => item.channel_name.clone(),
+        _ => None,
+    };
+    label
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| crate::APP_NAME.into())
+}
+
 impl Player {
     pub fn detach_sync(&self) {
         let _ = self.0.with(|env, activity| {
@@ -439,7 +462,8 @@ impl Player {
     pub fn open(
         host: &Host,
         stream: &Stream,
-        title: &str,
+        client: &Client,
+        item: &Item,
         start_ms: i64,
         sync: bool,
     ) -> Result<Self> {
@@ -448,14 +472,18 @@ impl Player {
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         host.with(|env, activity| {
             let url = env.new_string(stream.url.as_str())?;
-            let title = env.new_string(title)?;
+            let title = env.new_string(item.playback_title())?;
+            let card_title = env.new_string(item.title())?;
+            let subtitle = env.new_string(media_subtitle(item))?;
             env.call_method(
                 activity,
                 jni_str!("openPlayer"),
-                jni_sig!((JString, JString, i64, bool, i64, bool) -> ()),
+                jni_sig!((JString, JString, JString, JString, i64, bool, i64, bool) -> ()),
                 &[
                     JValue::Object(&url),
                     JValue::Object(&title),
+                    JValue::Object(&card_title),
+                    JValue::Object(&subtitle),
                     JValue::Long(start_ms),
                     JValue::Bool(stream.audio_only),
                     JValue::Long(key),
@@ -464,6 +492,23 @@ impl Player {
             )?;
             Ok(())
         })?;
+        if let Some(image) = item.image(!stream.audio_only, false) {
+            let (host, client) = (host.clone(), client.clone());
+            std::thread::spawn(move || {
+                if let Ok(bytes) = client.artwork_at(&image, "384", "384") {
+                    let _ = host.with(|env, activity| {
+                        let art = env.byte_array_from_slice(&bytes)?;
+                        env.call_method(
+                            activity,
+                            jni_str!("setPlayerArtwork"),
+                            jni_sig!((i64, [i8]) -> ()),
+                            &[JValue::Long(key), JValue::Object(&art)],
+                        )?;
+                        Ok(())
+                    });
+                }
+            });
+        }
         Ok(Self(host.clone(), key))
     }
 

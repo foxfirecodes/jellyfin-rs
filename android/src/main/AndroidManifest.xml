@@ -5,7 +5,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <application android:label="Jellyfin Rust" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false" android:extractNativeLibs="false" android:usesCleartextTraffic="true" android:enableOnBackInvokedCallback="true">
         <activity android:name=".HostActivity" android:exported="true" android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|density|uiMode">
+            android:supportsPictureInPicture="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|keyboard|navigation|screenLayout|density|uiMode">
             <meta-data android:name="android.app.lib_name" android:value="jellyfin_rs" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

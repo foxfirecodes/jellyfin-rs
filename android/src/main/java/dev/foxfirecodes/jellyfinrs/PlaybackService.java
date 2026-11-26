@@ -6,10 +6,12 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.IBinder;
+import android.os.SystemClock;
 import java.lang.ref.WeakReference;
 
 public final class PlaybackService extends Service {
@@ -22,6 +24,10 @@ public final class PlaybackService extends Service {
     private MediaSession session;
     private boolean setup;
     private boolean playing;
+    private long position;
+    private long updatedAt;
+    private float rate;
+    private boolean seekable;
 
     static boolean start(HostActivity activity) {
         owner = new WeakReference<>(activity);
@@ -37,7 +43,14 @@ public final class PlaybackService extends Service {
     static HostActivity owner() { return owner.get(); }
 
     static void update(HostActivity activity, boolean playing, int position, float speed) {
-        if (running != null && owner() == activity) running.publish(playing, position, speed);
+        if (running != null && owner() == activity && running.setup) running.publish(playing, position, speed);
+    }
+
+    static void updateMetadata(HostActivity activity) {
+        if (running != null && owner() == activity && running.setup) {
+            running.setMetadata(activity);
+            running.showNotification();
+        }
     }
 
     static void stop(HostActivity activity) {
@@ -59,6 +72,10 @@ public final class PlaybackService extends Service {
                 HostActivity activity = owner();
                 if (activity != null) activity.closePlayer();
             }
+            @Override public void onSeekTo(long position) {
+                HostActivity activity = owner();
+                if (activity != null) activity.backgroundSeek(position);
+            }
         });
     }
 
@@ -76,13 +93,27 @@ public final class PlaybackService extends Service {
             command(false);
             return START_NOT_STICKY;
         }
-        session.setMetadata(new MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, activity.backgroundTitle())
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, activity.backgroundDuration()).build());
+        setMetadata(activity);
         session.setActive(true);
         setup = false;
         publish(activity.backgroundPlaying(), activity.backgroundPosition(), activity.backgroundSpeed());
         return START_NOT_STICKY;
+    }
+
+    private void setMetadata(HostActivity activity) {
+        MediaMetadata.Builder metadata = new MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, activity.backgroundTitle())
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, activity.backgroundTitle())
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, activity.backgroundSubtitle())
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, activity.backgroundSubtitle())
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, activity.backgroundDuration());
+        Bitmap artwork = activity.backgroundArtwork();
+        if (artwork != null) {
+            metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork);
+            metadata.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, artwork);
+        }
+        seekable = activity.backgroundDuration() > 0;
+        session.setMetadata(metadata.build());
     }
 
     private void command(boolean play) {
@@ -91,22 +122,38 @@ public final class PlaybackService extends Service {
     }
 
     private void publish(boolean playing, int position, float speed) {
-        if (setup && this.playing == playing) return;
+        long now = SystemClock.elapsedRealtime();
+        float newRate = playing ? speed : 0f;
+        boolean stateChanged = !setup || this.playing != playing;
+        long expected = this.position + (long) ((now - updatedAt) * rate);
+        if (!stateChanged && rate == newRate && Math.abs(expected - position) < 1200) return;
         this.playing = playing;
+        this.position = position;
+        rate = newRate;
+        updatedAt = now;
         session.setPlaybackState(new PlaybackState.Builder()
             .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
-                | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP)
+                | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP
+                | (seekable ? PlaybackState.ACTION_SEEK_TO : 0))
             .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                position, playing ? speed : 0f).build());
+                position, rate, now).build());
+        if (stateChanged) showNotification();
+        setup = true;
+    }
+
+    private void showNotification() {
         Intent launch = new Intent(this, HostActivity.class)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent reopen = PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE);
         Intent command = new Intent(this, PlaybackService.class).setAction(playing ? PAUSE : PLAY);
         PendingIntent change = PendingIntent.getService(this, 0, command, PendingIntent.FLAG_IMMUTABLE);
         session.setSessionActivity(reopen);
+        MediaMetadata metadata = session.getController().getMetadata();
         startForeground(NOTIFICATION, new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(session.getController().getMetadata().getString(MediaMetadata.METADATA_KEY_TITLE))
+            .setContentTitle(metadata.getString(MediaMetadata.METADATA_KEY_TITLE))
+            .setContentText(metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE))
+            .setLargeIcon(metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART))
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(reopen)
             .setOngoing(playing)
@@ -115,7 +162,6 @@ public final class PlaybackService extends Service {
                 playing ? "Pause" : "Play", change).build())
             .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0))
             .build());
-        setup = true;
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
