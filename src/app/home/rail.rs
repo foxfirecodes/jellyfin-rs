@@ -5,7 +5,7 @@ use crate::{
         action_menu::{self, Icon, row},
         flow_qa,
     },
-    jellyfin::{Item, ItemKind, home::lists::ListKind},
+    jellyfin::{ImageRef, Item, ItemKind, home::lists::ListKind},
 };
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Vec2};
 
@@ -192,6 +192,13 @@ pub fn draw(
     action
 }
 
+pub(super) fn image_for(item: &Item, style: RailStyle) -> Option<ImageRef> {
+    (style.parent_poster && item.kind == ItemKind::Episode)
+        .then(|| item.series_poster())
+        .flatten()
+        .or_else(|| item.image(matches!(style.shape, Shape::Wide), style.inherit_episode))
+}
+
 fn card(
     ui: &mut egui::Ui,
     artwork: &mut Artwork,
@@ -236,13 +243,7 @@ fn card(
     let mobile = cfg!(target_os = "android");
     ui.painter()
         .rect_filled(rect, 3, Color32::from_rgb(41, 45, 52));
-    let image = if style.parent_poster && item.kind == ItemKind::Episode {
-        item.series_poster()
-    } else {
-        None
-    }
-    .or_else(|| item.image(matches!(style.shape, Shape::Wide), style.inherit_episode));
-    if !artwork.paint(ui, rect, image, true) {
+    if !artwork.paint(ui, rect, image_for(item, style), true) {
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,

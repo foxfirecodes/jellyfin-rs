@@ -3,7 +3,10 @@ use std::{io::Write, path::Path};
 use uuid::Uuid;
 
 pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
+    write_bytes(path, &serde_json::to_vec(value)?)
+}
+
+pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -16,7 +19,7 @@ pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temp)?;
-    let written = file.write_all(&bytes);
+    let written = file.write_all(bytes);
     drop(file);
     if let Err(error) = written.and_then(|()| std::fs::rename(&temp, path)) {
         let _ = std::fs::remove_file(temp);

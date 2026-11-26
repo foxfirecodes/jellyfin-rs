@@ -36,7 +36,7 @@ const IMAGE_FIELDS: &[(&str, &str)] = &[
     ("enableImageTypes", "Primary,Thumb,Backdrop"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Section {
     MyMedia,
     LibraryButtons,
@@ -126,7 +126,7 @@ pub struct LibraryPreferences {
     pub hide_played_in_latest: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Preferences {
     pub sections: [Section; HOME_SLOTS],
     pub episode_images: bool,
@@ -187,6 +187,7 @@ impl Preferences {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 pub struct HomeInfo {
     pub server_name: Option<String>,
     pub views: Vec<Item>,

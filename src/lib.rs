@@ -10,8 +10,11 @@ const APP_NAME: &str = "Jellyfin Rust";
 
 #[cfg(not(target_os = "android"))]
 pub fn run_desktop() -> eframe::Result {
-    let settings = directories::ProjectDirs::from("org", "Jellyfin Rust", "Jellyfin Rust")
+    let dirs = directories::ProjectDirs::from("org", "Jellyfin Rust", "Jellyfin Rust");
+    let settings = dirs
+        .as_ref()
         .map(|dirs| dirs.config_dir().join("settings.json"));
+    let cache = dirs.as_ref().map(|dirs| dirs.cache_dir().to_owned());
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1080.0, 740.0])
@@ -21,16 +24,19 @@ pub fn run_desktop() -> eframe::Result {
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, platform::Host, settings)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, platform::Host, settings, cache)))),
     )
 }
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
-    let settings = android_app
-        .internal_data_path()
-        .map(|dir| dir.join("settings.json"));
+    let data = android_app.internal_data_path();
+    let settings = data.as_ref().map(|dir| dir.join("settings.json"));
+    let cache = data
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(|dir| dir.join("cache"));
     let host = match platform::Host::new(android_app.clone()) {
         Ok(host) => host,
         Err(error) => {
@@ -45,7 +51,7 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
     if let Err(error) = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, host, settings)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, host, settings, cache)))),
     ) {
         eprintln!("Could not open Jellyfin Rust: {error}");
     }

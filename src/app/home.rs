@@ -1,4 +1,4 @@
-use super::{Artwork, Play, action_menu, error_label, primary_button};
+use super::{Artwork, Play, action_menu, artwork, cache::Cache, error_label, primary_button};
 use crate::{
     jellyfin::{
         Client, Item, ItemKind, ItemPage, PAGE_SIZE,
@@ -12,6 +12,12 @@ use crate::{
 };
 use anyhow::Result;
 use eframe::egui::{self, RichText};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 mod list_editor;
 mod rail;
@@ -113,12 +119,78 @@ pub struct Home {
     list_editor: Option<ListEditor>,
     selection: Vec<Item>,
     pub next_up: NextUpOptions,
+    cache: Option<Arc<Cache>>,
+    cache_dirty: bool,
+    cache_write: Option<Job<()>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Snapshot {
+    info: HomeInfo,
+    feeds: HashMap<String, Vec<Item>>,
+    next_up: NextUpOptions,
+}
+
+pub(super) struct Startup {
+    pub cache: Option<Arc<Cache>>,
+    snapshot: Option<Snapshot>,
+    pub artwork: Vec<artwork::CachedImage>,
+}
+
+impl Startup {
+    pub fn load(root: Option<&Path>, client: &Client) -> Self {
+        let cache = root.map(|root| Arc::new(Cache::new(root, &client.account_key())));
+        let snapshot: Option<Snapshot> = cache.as_ref().and_then(|cache| cache.load_home());
+        let mut artwork = Vec::new();
+        if let (Some(cache), Some(snapshot)) = (&cache, &snapshot) {
+            let mut seen = HashSet::new();
+            'rows: for row in home_rows(&snapshot.info) {
+                if matches!(row.source, Source::LibraryButtons) {
+                    continue;
+                }
+                let style = row.source.style(&snapshot.info.preferences);
+                let items = row
+                    .items
+                    .as_deref()
+                    .or_else(|| {
+                        snapshot
+                            .feeds
+                            .get(&row.source.cache_key()?)
+                            .map(Vec::as_slice)
+                    })
+                    .unwrap_or_default();
+                for image in items
+                    .iter()
+                    .take(8)
+                    .filter_map(|item| rail::image_for(item, style))
+                {
+                    if artwork.len() >= 24 || seen.len() >= 64 {
+                        break 'rows;
+                    }
+                    if seen.insert(image.clone())
+                        && let Some(decoded) = artwork::cached(cache, &image)
+                    {
+                        artwork.push((image, decoded));
+                    }
+                }
+            }
+        }
+        Self {
+            cache,
+            snapshot,
+            artwork,
+        }
+    }
+
+    pub fn has_home(&self) -> bool {
+        self.snapshot.is_some()
+    }
 }
 
 struct Row {
     source: Source,
     state: Feed,
-    items: Vec<Item>,
+    items: Option<Vec<Item>>,
 }
 
 #[derive(Clone)]
@@ -145,7 +217,7 @@ impl Row {
         Self {
             source,
             state: Feed::Pending,
-            items: vec![],
+            items: None,
         }
     }
 
@@ -153,12 +225,21 @@ impl Row {
         Self {
             source,
             state: Feed::Ready,
-            items: items.to_vec(),
+            items: Some(items.to_vec()),
         }
     }
 }
 
 impl Source {
+    fn cache_key(&self) -> Option<String> {
+        match self {
+            Self::Resume(section) => Some(format!("resume-{}", section.media_type())),
+            Self::NextUp => Some("next-up".into()),
+            Self::Latest(view) => Some(format!("latest-{}", view.id)),
+            _ => None,
+        }
+    }
+
     fn title(&self) -> String {
         match self {
             Self::LibraryTiles | Self::LibraryButtons => "My Media".into(),
@@ -359,7 +440,12 @@ impl Home {
             ..RailStyle::default()
         }
     }
-    pub fn new(ctx: &egui::Context, client: &Client, next_up: NextUpOptions) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        client: &Client,
+        next_up: NextUpOptions,
+        startup: Startup,
+    ) -> Self {
         let mut home = Self {
             tab: Tab::Home,
             info: None,
@@ -374,7 +460,19 @@ impl Home {
             list_editor: None,
             selection: Vec::new(),
             next_up,
+            cache: startup.cache,
+            cache_dirty: false,
+            cache_write: None,
         };
+        if let Some(snapshot) = startup.snapshot {
+            let mut feeds = snapshot.feeds;
+            if snapshot.next_up != next_up {
+                feeds.remove("next-up");
+            }
+            home.rows = home_rows(&snapshot.info);
+            Self::restore_feeds(&mut home.rows, &feeds);
+            home.info = Some(snapshot.info);
+        }
         home.reload(ctx, client);
         home
     }
@@ -414,12 +512,18 @@ impl Home {
     pub fn item_changed(&mut self, item_id: &str, change: Change) {
         if let Change::Favorite(value) = change {
             for row in &mut self.rows {
-                for item in row.items.iter_mut().filter(|item| item.id == item_id) {
+                for item in row
+                    .items
+                    .iter_mut()
+                    .flatten()
+                    .filter(|item| item.id == item_id)
+                {
                     item.user_data
                         .get_or_insert_with(Default::default)
                         .is_favorite = Some(value);
                 }
             }
+            self.cache_dirty = true;
         }
         self.invalidate(Some(change));
     }
@@ -612,7 +716,6 @@ impl Home {
         self.tab = tab;
     }
 
-    #[cfg(feature = "flow-qa")]
     pub fn ready(&self) -> bool {
         let rows = if self.is_favorites() {
             &self.favorites
@@ -634,25 +737,39 @@ impl Home {
             self.request = None;
             match result {
                 Ok(info) => {
+                    let feeds = self
+                        .rows
+                        .iter_mut()
+                        .filter_map(|row| Some((row.source.cache_key()?, row.items.take()?)))
+                        .collect();
                     self.rows = home_rows(&info);
+                    Self::restore_feeds(&mut self.rows, &feeds);
                     self.info = Some(info);
+                    self.cache_dirty = true;
                 }
                 Err(error) => self.error = Some(format!("{error:#}")),
             }
         }
-        for row in self.rows.iter_mut().chain(self.favorites.iter_mut()) {
+        for (row, home) in self
+            .rows
+            .iter_mut()
+            .map(|row| (row, true))
+            .chain(self.favorites.iter_mut().map(|row| (row, false)))
+        {
             if let Feed::Loading(job) = &row.state
                 && let Some(result) = job.take()
             {
                 row.state = match result {
                     Ok(items) => {
-                        row.items = items;
+                        row.items = Some(items);
+                        self.cache_dirty |= home;
                         Feed::Ready
                     }
                     Err(error) => Feed::Failed(format!("{error:#}")),
                 };
             }
         }
+        self.save_cache(ctx);
         if !visible || self.info.is_none() || self.request.is_some() {
             return;
         }
@@ -676,6 +793,47 @@ impl Home {
             let options = self.next_up;
             row.state = Feed::Loading(Job::start(ctx, move || source.fetch(&client, options)));
         }
+    }
+
+    fn restore_feeds(rows: &mut [Row], feeds: &HashMap<String, Vec<Item>>) {
+        for row in rows {
+            if let Some(key) = row.source.cache_key() {
+                row.items = feeds.get(&key).cloned();
+            }
+        }
+    }
+
+    fn save_cache(&mut self, ctx: &egui::Context) {
+        if self.cache_write.as_ref().and_then(Job::take).is_some() {
+            self.cache_write = None;
+        }
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        let Some(info) = self.info.as_ref() else {
+            return;
+        };
+        if !self.cache_dirty
+            || self.cache_write.is_some()
+            || self.request.is_some()
+            || self.rows.iter().any(|row| {
+                matches!(row.state, Feed::Pending | Feed::Loading(_))
+                    && row.source.cache_key().is_some()
+            })
+        {
+            return;
+        }
+        let snapshot = Snapshot {
+            info: info.clone(),
+            feeds: self
+                .rows
+                .iter()
+                .filter_map(|row| Some((row.source.cache_key()?, row.items.clone()?)))
+                .collect(),
+            next_up: self.next_up,
+        };
+        self.cache_dirty = false;
+        self.cache_write = Some(Job::start(ctx, move || cache.save_home(&snapshot)));
     }
 
     pub fn draw(
@@ -762,7 +920,7 @@ impl Home {
         let mut action = None;
         let mut loading = false;
         for (i, row) in rows.iter_mut().enumerate() {
-            let items = &row.items;
+            let items = row.items.as_deref().unwrap_or_default();
             if !items.is_empty() {
                 ui.push_id(i, |ui| {
                     if matches!(row.source, Source::LiveTv) {
@@ -848,7 +1006,7 @@ impl Home {
                         ui.ctx().request_repaint();
                     }
                 }
-                Feed::Loading(_) | Feed::Pending => loading |= items.is_empty(),
+                Feed::Loading(_) | Feed::Pending => loading |= row.items.is_none(),
                 Feed::Ready => {}
             }
         }
@@ -977,6 +1135,7 @@ mod tests {
             rows[2]
                 .items
                 .iter()
+                .flatten()
                 .map(|item| item.name.as_str())
                 .collect::<Vec<_>>(),
             ["Shows", "Movies"]

@@ -1,3 +1,4 @@
+use super::cache::Cache;
 use crate::jellyfin::{Client, ImageRef, Item};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind, TextureHandle, Vec2};
 use std::{
@@ -7,6 +8,7 @@ use std::{
 
 const TEXTURE_LIMIT: usize = 144;
 type Image = (ImageRef, Option<image::RgbaImage>);
+pub(super) type CachedImage = (ImageRef, image::RgbaImage);
 
 pub struct Artwork {
     request: mpsc::SyncSender<ImageRef>,
@@ -21,23 +23,41 @@ struct Entry {
 }
 
 impl Artwork {
-    pub fn new(ctx: &egui::Context, client: &Client) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        client: &Client,
+        cache: Option<Arc<Cache>>,
+        warmed: Vec<CachedImage>,
+    ) -> Self {
         let (request, work) = mpsc::sync_channel::<ImageRef>(40);
         let (send, result) = mpsc::channel();
         let work = Arc::new(Mutex::new(work));
         for _ in 0..3 {
-            let (work, send, ctx, client) =
-                (work.clone(), send.clone(), ctx.clone(), client.clone());
+            let (work, send, ctx, client, cache) = (
+                work.clone(),
+                send.clone(),
+                ctx.clone(),
+                client.clone(),
+                cache.clone(),
+            );
             std::thread::spawn(move || {
                 loop {
                     let next = work.lock().unwrap().recv();
                     let Ok(image) = next else {
                         break;
                     };
-                    if send
-                        .send((image.clone(), client.artwork(&image).ok()))
-                        .is_err()
-                    {
+                    let decoded = cache
+                        .as_deref()
+                        .and_then(|cache| cached(cache, &image))
+                        .or_else(|| {
+                            let bytes = client.artwork(&image).ok()?;
+                            let decoded = decode(&bytes)?;
+                            if let Some(cache) = &cache {
+                                cache.save_artwork(&image, &bytes);
+                            }
+                            Some(decoded)
+                        });
+                    if send.send((image, decoded)).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -47,7 +67,19 @@ impl Artwork {
         Self {
             request,
             result,
-            entries: HashMap::new(),
+            entries: warmed
+                .into_iter()
+                .map(|(id, image)| {
+                    let texture = Some(texture(ctx, &id, image));
+                    (
+                        id,
+                        Entry {
+                            texture,
+                            last_seen: 0,
+                        },
+                    )
+                })
+                .collect(),
             frame: 0,
         }
     }
@@ -56,14 +88,7 @@ impl Artwork {
         self.frame += 1;
         for (id, image) in self.result.try_iter() {
             if let Some(entry) = self.entries.get_mut(&id) {
-                entry.texture = image.map(|image| {
-                    let size = [image.width() as usize, image.height() as usize];
-                    ctx.load_texture(
-                        format!("{}:{}", id.item_id, id.kind),
-                        egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
-                        egui::TextureOptions::LINEAR,
-                    )
-                });
+                entry.texture = image.map(|image| texture(ctx, &id, image));
             }
         }
         if self.entries.len() > TEXTURE_LIMIT {
@@ -226,4 +251,28 @@ impl Artwork {
         }
         true
     }
+}
+
+pub(super) fn cached(cache: &Cache, image: &ImageRef) -> Option<image::RgbaImage> {
+    decode(&cache.load_artwork(image)?)
+}
+
+fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgba8())
+}
+
+fn texture(ctx: &egui::Context, id: &ImageRef, image: image::RgbaImage) -> TextureHandle {
+    let size = [image.width() as usize, image.height() as usize];
+    ctx.load_texture(
+        format!("{}:{}", id.item_id, id.kind),
+        egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+        egui::TextureOptions::LINEAR,
+    )
 }

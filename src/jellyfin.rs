@@ -21,7 +21,7 @@ pub struct Client {
     user_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Item {
     pub id: String,
@@ -68,7 +68,7 @@ pub struct Item {
     pub end_date: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MediaStream {
     #[serde(rename = "Type")]
@@ -78,7 +78,7 @@ pub struct MediaStream {
     pub index: i32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ItemMediaSource {
     pub id: String,
@@ -94,7 +94,7 @@ pub struct PlaybackOptions {
     pub subtitle: Option<i32>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub enum ItemKind {
     Movie,
     Series,
@@ -154,7 +154,7 @@ impl ItemKind {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct UserData {
     pub playback_position_ticks: Option<i64>,
@@ -615,7 +615,7 @@ impl Client {
         Ok(page.into_items(start, PAGE_SIZE))
     }
 
-    pub fn artwork(&self, image: &ImageRef) -> Result<image::RgbaImage> {
+    pub fn artwork(&self, image: &ImageRef) -> Result<Vec<u8>> {
         let response = send(
             self.get(&["Items", &image.item_id, "Images", image.kind])
                 .query(&[
@@ -626,14 +626,9 @@ impl Client {
                 ]),
         )?;
         let mut bytes = Vec::new();
-        response.take(2 * 1024 * 1024).read_to_end(&mut bytes)?;
-        let mut reader =
-            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(1024);
-        limits.max_image_height = Some(1024);
-        reader.limits(limits);
-        Ok(reader.decode()?.into_rgba8())
+        response.take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 2 * 1024 * 1024, "Artwork is too large");
+        Ok(bytes)
     }
 
     pub fn stream(&self, item: &Item, position_ms: i64, force_transcode: bool) -> Result<Stream> {

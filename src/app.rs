@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 mod action_menu;
 mod artwork;
+mod cache;
 mod episodes;
 #[cfg(not(target_os = "android"))]
 mod feedback;
@@ -36,12 +37,14 @@ use play_queue::{Play, Queue, Selection};
 pub struct App {
     host: Host,
     settings_path: Option<PathBuf>,
+    cache_root: Option<PathBuf>,
     settings: Settings,
     #[cfg(not(target_os = "android"))]
     login: LoginFields,
     #[cfg(not(target_os = "android"))]
     feedback: Option<feedback::Dialog>,
     sign_in: Option<Job<Option<SignIn>>>,
+    show_credentials: bool,
     session: Option<Session>,
     message: Option<String>,
     #[cfg(feature = "flow-qa")]
@@ -51,6 +54,7 @@ pub struct App {
 struct SignIn {
     client: Client,
     username: String,
+    startup: home::Startup,
 }
 
 enum SessionAction {
@@ -106,6 +110,7 @@ struct Session {
     history: Vec<(Destination, Page)>,
     page: Page,
     home: Home,
+    starting_home: bool,
     changing: Option<Job<(String, Change)>>,
     preparing: Option<Job<(Selection, Play)>>,
     queue: Queue,
@@ -225,6 +230,7 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         host: Host,
         settings_path: Option<PathBuf>,
+        cache_root: Option<PathBuf>,
     ) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         action_menu::install_font(&cc.egui_ctx);
@@ -249,6 +255,7 @@ impl App {
         let mut app = Self {
             host,
             settings_path,
+            cache_root,
             #[cfg(not(target_os = "android"))]
             login: LoginFields {
                 server: settings.server.clone(),
@@ -258,6 +265,7 @@ impl App {
             #[cfg(not(target_os = "android"))]
             feedback: None,
             sign_in: None,
+            show_credentials: false,
             settings,
             session: None,
             message: None,
@@ -276,6 +284,7 @@ impl App {
             return;
         }
         let id = self.settings.device_id;
+        let cache_root = self.cache_root.clone();
         self.message = None;
         #[cfg(target_os = "android")]
         let journal = self.host.journal().cloned();
@@ -285,7 +294,12 @@ impl App {
             if let Some(journal) = journal {
                 journal.recover(&client);
             }
-            Ok(Some(SignIn { client, username }))
+            let startup = home::Startup::load(cache_root.as_deref(), &client);
+            Ok(Some(SignIn {
+                client,
+                username,
+                startup,
+            }))
         }));
     }
 
@@ -296,9 +310,11 @@ impl App {
         let server = self.settings.server.clone();
         let username = self.settings.username.clone();
         let id = self.settings.device_id;
+        let cache_root = self.cache_root.clone();
         #[cfg(target_os = "android")]
         let journal = self.host.journal().cloned();
         self.message = None;
+        self.show_credentials = false;
         self.sign_in = Some(Job::start(ctx, move || {
             let Some(client) = Client::restore(&server, token, id)? else {
                 return Ok(None);
@@ -307,7 +323,12 @@ impl App {
             if let Some(journal) = journal {
                 journal.recover(&client);
             }
-            Ok(Some(SignIn { client, username }))
+            let startup = home::Startup::load(cache_root.as_deref(), &client);
+            Ok(Some(SignIn {
+                client,
+                username,
+                startup,
+            }))
         }));
     }
 
@@ -325,7 +346,11 @@ impl App {
         if let Some(result) = self.sign_in.as_ref().and_then(Job::take) {
             self.sign_in = None;
             match result {
-                Ok(Some(SignIn { client, username })) => {
+                Ok(Some(SignIn {
+                    client,
+                    username,
+                    startup,
+                })) => {
                     self.settings.server = client.server().as_str().to_owned();
                     self.settings.username = username;
                     self.settings.access_token = Some(client.access_token().to_owned());
@@ -345,7 +370,7 @@ impl App {
                         .get(&client.account_key())
                         .copied()
                         .unwrap_or_default();
-                    self.session = Some(Session::new(ctx, client, next_up));
+                    self.session = Some(Session::new(ctx, client, next_up, startup));
                 }
                 Ok(None) => {
                     self.settings.access_token = None;
@@ -355,6 +380,41 @@ impl App {
                 Err(error) => self.message = Some(format!("{error:#}")),
             }
         }
+    }
+
+    fn saved_session_screen(&mut self, ctx: &egui::Context, safe: egui::Margin) {
+        if self.sign_in.is_some() {
+            startup_screen(ctx, safe, "Connecting…");
+            return;
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(safe + 24))
+            .show(ctx, |ui| {
+                ui.add_space((ui.available_height() * 0.20).max(24.0));
+                ui.vertical_centered(|ui| {
+                    ui.heading(APP_NAME);
+                    if let Some(message) = &self.message {
+                        error_label(ui, message);
+                    }
+                    if primary_button(ui, "Retry saved session").clicked() {
+                        self.restore(ctx);
+                    }
+                    if flow_qa::button(ui, "Sign in").clicked() {
+                        self.show_credentials = true;
+                        self.message = None;
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    if flow_qa::button(ui, "Feedback").clicked() {
+                        self.open_feedback();
+                    }
+                    #[cfg(target_os = "android")]
+                    if flow_qa::button(ui, "Updates & feedback").clicked()
+                        && let Err(error) = self.host.show_control("login")
+                    {
+                        self.message = Some(error.to_string());
+                    }
+                });
+            });
     }
 
     #[cfg(not(target_os = "android"))]
@@ -640,6 +700,8 @@ impl eframe::App for App {
                 Some(SessionAction::Feedback) => self.open_feedback(),
                 None => {}
             }
+        } else if self.settings.access_token.is_some() && !self.show_credentials {
+            self.saved_session_screen(ctx, safe);
         } else {
             self.login_screen(ctx, safe);
         }
@@ -648,7 +710,17 @@ impl eframe::App for App {
         #[cfg(feature = "flow-qa")]
         if let Some(probe) = &mut self.probe {
             let (screen, title, ready) = match self.session.as_ref() {
+                None if self.settings.access_token.is_some() && !self.show_credentials => (
+                    if self.sign_in.is_some() {
+                        "starting"
+                    } else {
+                        "reconnect"
+                    },
+                    String::new(),
+                    self.sign_in.is_none(),
+                ),
                 None => ("login", String::new(), self.sign_in.is_none()),
+                Some(session) if session.starting_home => ("starting", String::new(), false),
                 Some(session) if let Some((title, started)) = session.playback.label() => {
                     #[cfg(not(target_os = "android"))]
                     let started = started && session.player_overlay.has_frame;
@@ -689,10 +761,23 @@ impl eframe::App for App {
 }
 
 impl Session {
-    fn new(ctx: &egui::Context, client: Client, next_up: NextUpOptions) -> Self {
+    fn new(
+        ctx: &egui::Context,
+        client: Client,
+        next_up: NextUpOptions,
+        mut startup: home::Startup,
+    ) -> Self {
+        let starting_home = !startup.has_home();
+        let artwork = Artwork::new(
+            ctx,
+            &client,
+            startup.cache.clone(),
+            std::mem::take(&mut startup.artwork),
+        );
         Self {
-            artwork: Artwork::new(ctx, &client),
-            home: Home::new(ctx, &client, next_up),
+            artwork,
+            home: Home::new(ctx, &client, next_up, startup),
+            starting_home,
             client,
             destination: Destination::Home,
             history: vec![],
@@ -908,9 +993,23 @@ impl Session {
     }
 
     fn play_home_item(&mut self, ctx: &egui::Context, item: Item, play: Play) {
-        if item.folder() || play == Play::InstantMix || play.queues_following_episodes(&item) {
+        let refresh_position = play == Play::Resume
+            && self.is_home()
+            && !self.home.ready()
+            && item.playable()
+            && !item.kind.live();
+        if refresh_position
+            || item.folder()
+            || play == Play::InstantMix
+            || play.queues_following_episodes(&item)
+        {
             let client = self.client.clone();
             self.preparing = Some(Job::start(ctx, move || {
+                let item = if refresh_position {
+                    client.item_details(&item.id)?
+                } else {
+                    item
+                };
                 Ok((play.items(&client, item)?, play))
             }));
         } else if item.playable() {
@@ -1063,6 +1162,13 @@ impl Session {
             self.player_overlay.close(ctx);
         }
         self.home.tick(ctx, &self.client, self.is_home());
+        if self.starting_home {
+            if !self.home.ready() {
+                startup_screen(ctx, safe, "Loading Home…");
+                return None;
+            }
+            self.starting_home = false;
+        }
         self.artwork.receive(ctx);
         let mut session_action = None;
         let mut picked_library = None;
@@ -1867,6 +1973,20 @@ fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
         "button",
         "",
     )
+}
+
+fn startup_screen(ctx: &egui::Context, safe: egui::Margin, label: &str) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(safe + 24))
+        .show(ctx, |ui| {
+            ui.add_space((ui.available_height() * 0.35).max(24.0));
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(APP_NAME).size(36.0).strong());
+                ui.add_space(12.0);
+                ui.spinner();
+                ui.label(label);
+            });
+        });
 }
 
 fn error_label(ui: &mut egui::Ui, message: &str) {
