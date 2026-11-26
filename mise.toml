@@ -36,6 +36,18 @@ run = "./scripts/build-android.sh"
 description = "Install the built APK on a connected device or emulator"
 run = "./scripts/build-android.sh --install"
 
+[tasks."control:serve"]
+description = "Serve the private tracker and Android release feed"
+run = "python3 control/server.py"
+
+[tasks."control:test"]
+description = "Test the private control server and its release feed"
+run = "python3 -m unittest discover -s control -v"
+
+[tasks.tickets]
+description = "Read and triage private tickets over the control server"
+run = "python3 control/tickets.py"
+
 [tasks."visual:capture"]
 description = "Capture an official or native Jellyfin visual QA scenario"
 tools.uv = "0.11.28"
