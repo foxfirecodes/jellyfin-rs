@@ -1,8 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.foxfirecodes.jellyfinrs">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <application android:label="Jellyfin Rust" android:theme="@android:style/Theme.Material.NoActionBar" android:allowBackup="false" android:extractNativeLibs="false" android:usesCleartextTraffic="true" android:enableOnBackInvokedCallback="false">
         <activity android:name=".HostActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|screenLayout|density|uiMode">
             <meta-data android:name="android.app.lib_name" android:value="jellyfin_rs" />
@@ -11,6 +9,5 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <receiver android:name=".UpdateReceiver" android:exported="false" />
     </application>
 </manifest>

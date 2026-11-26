@@ -1,6 +1,7 @@
 package dev.foxfirecodes.jellyfinrs;
 
 import android.app.AlertDialog;
+import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -12,7 +13,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.util.Base64;
@@ -42,7 +42,7 @@ import org.json.JSONObject;
 
 final class ControlPanel {
     private static final int PICK_SCREENSHOT = 8931;
-    private static final int ALLOW_INSTALL = 8932;
+    private static final int SAVE_UPDATE = 8932;
     private static final int MAX_SCREENSHOT = 5 * 1024 * 1024;
     private static final String[] KINDS = {"bug", "parity", "request"};
     private final HostActivity activity;
@@ -50,9 +50,9 @@ final class ControlPanel {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private ReportForm pendingPick;
-    private Runnable pendingInstall;
+    private Consumer<Uri> pendingSave;
     private boolean checking;
-    private boolean installing;
+    private boolean downloading;
 
     ControlPanel(HostActivity activity) {
         this.activity = activity;
@@ -181,7 +181,7 @@ final class ControlPanel {
     }
 
     private void check(boolean manual) {
-        if (checking || installing || !alive()) return;
+        if (checking || downloading || pendingSave != null || !alive()) return;
         String source = server();
         checking = true;
         if (manual) toast("Checking for updates…");
@@ -192,7 +192,7 @@ final class ControlPanel {
                 new AlertDialog.Builder(activity).setTitle("Update to " + update.version)
                     .setMessage(update.notes.isEmpty() ? "Android build " + update.code : update.notes)
                     .setNegativeButton("Later", null)
-                    .setPositiveButton("Update", (dialog, which) -> authorizeInstall(source, update)).show();
+                    .setPositiveButton("Download APK", (dialog, which) -> chooseDownload(source, update)).show();
             } else if (manual) {
                 toast("You're up to date");
             }
@@ -205,50 +205,66 @@ final class ControlPanel {
         });
     }
 
-    private void authorizeInstall(String source, ReleaseUpdate update) {
-        if (activity.getPackageManager().canRequestPackageInstalls()) {
-            install(source, update);
+    private void chooseDownload(String source, ReleaseUpdate update) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            download(source, update, null);
             return;
         }
-        Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-            Uri.parse("package:" + activity.getPackageName()));
+        Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(ReleaseUpdate.APK_MIME)
+            .putExtra(Intent.EXTRA_TITLE, update.filename());
         try {
-            pendingInstall = () -> install(source, update);
-            activity.startActivityForResult(settings, ALLOW_INSTALL);
+            pendingSave = destination -> download(source, update, destination);
+            activity.startActivityForResult(picker, SAVE_UPDATE);
         } catch (ActivityNotFoundException error) {
-            pendingInstall = null;
-            toast("Android couldn't open the install permission screen");
+            pendingSave = null;
+            toast("Android couldn't open the file picker");
         }
     }
 
-    private void install(String source, ReleaseUpdate update) {
-        if (installing || !source.equals(server())) return;
-        installing = true;
+    private void download(String source, ReleaseUpdate update, Uri destination) {
+        if (downloading || !source.equals(server())) return;
+        downloading = true;
         LinearLayout progress = column();
         progress.addView(new ProgressBar(activity));
         AlertDialog dialog = new AlertDialog.Builder(activity).setTitle("Downloading update")
             .setView(progress).setCancelable(false).show();
         background(() -> {
-            update.install(activity, new ControlApi(source));
+            update.save(activity, new ControlApi(source), destination);
             return null;
         }, result -> {
-            installing = false;
-            if (dialog.isShowing()) dialog.dismiss();
-        }, error -> {
-            installing = false;
+            downloading = false;
             dialog.dismiss();
-            new AlertDialog.Builder(activity).setTitle("Update failed").setMessage(message(error))
+            AlertDialog.Builder saved = new AlertDialog.Builder(activity).setTitle("Verified APK saved")
+                .setMessage(destination == null
+                    ? "Open the Jellyfin Rust APK in Downloads to install it."
+                    : "Open the saved APK in Files to install it.")
+                .setNegativeButton("Done", null);
+            if (destination == null) {
+                saved.setPositiveButton("Open Downloads", (d, which) -> {
+                    try {
+                        activity.startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));
+                    } catch (ActivityNotFoundException error) {
+                        toast("Open Downloads in Files");
+                    }
+                });
+            }
+            saved.show();
+        }, error -> {
+            downloading = false;
+            dialog.dismiss();
+            new AlertDialog.Builder(activity).setTitle("Download failed").setMessage(message(error))
                 .setPositiveButton("Close", null).show();
         });
     }
 
     boolean activityResult(int request, int result, Intent data) {
-        if (request == ALLOW_INSTALL) {
-            Runnable install = pendingInstall;
-            pendingInstall = null;
-            if (install != null) {
-                if (activity.getPackageManager().canRequestPackageInstalls()) install.run();
-                else toast("Allow installs from Jellyfin Rust to update");
+        if (request == SAVE_UPDATE) {
+            Consumer<Uri> save = pendingSave;
+            pendingSave = null;
+            if (save != null && result == android.app.Activity.RESULT_OK && data != null && data.getData() != null) {
+                save.accept(data.getData());
             }
             return true;
         }

@@ -1,12 +1,14 @@
 package dev.foxfirecodes.jellyfinrs;
 
-import android.app.PendingIntent;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
-import android.content.Intent;
 import android.content.pm.PackageInfo;
-import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.util.Base64;
 import java.io.File;
 import java.io.FileInputStream;
@@ -24,6 +26,7 @@ import java.util.Arrays;
 import org.json.JSONObject;
 
 final class ReleaseUpdate {
+    static final String APK_MIME = "application/vnd.android.package-archive";
     private static final int MAX_APK = 160 * 1024 * 1024;
     final long code;
     final String version;
@@ -77,12 +80,21 @@ final class ReleaseUpdate {
         return Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
     }
 
-    void install(Context context, ControlApi api) throws Exception {
+    String filename() {
+        return "jellyfin-rs-" + version + ".apk";
+    }
+
+    void save(Context context, ControlApi api, Uri document) throws Exception {
         File file = File.createTempFile("jellyfin-update-", ".apk", context.getCacheDir());
         try {
             download(file, api);
             checkApk(context, file);
-            submit(context, file);
+            ContentResolver files = context.getContentResolver();
+            if (document == null) {
+                saveToDownloads(files, file);
+            } else {
+                copyApk(files, document, file);
+            }
         } finally {
             file.delete();
         }
@@ -112,7 +124,7 @@ final class ReleaseUpdate {
     }
 
     private void checkApk(Context context, File file) throws Exception {
-        // This project uses one long-lived APK signer. Android also verifies the update at commit.
+        // Android also verifies the signing identity when the user installs the APK.
         int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES
             : PackageManager.GET_SIGNATURES;
         PackageInfo current = installed(context, flags);
@@ -134,32 +146,33 @@ final class ReleaseUpdate {
         return info.signatures;
     }
 
-    private void submit(Context context, File file) throws Exception {
-        PackageInstaller installer = context.getPackageManager().getPackageInstaller();
-        PackageInstaller.SessionParams parameters = new PackageInstaller.SessionParams(
-            PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-        parameters.setAppPackageName(context.getPackageName());
-        parameters.setSize(size);
-        if (Build.VERSION.SDK_INT >= 31) {
-            parameters.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
-        }
-        int id = installer.createSession(parameters);
-        boolean committed = false;
-        try (PackageInstaller.Session session = installer.openSession(id)) {
-            try (InputStream input = new FileInputStream(file);
-                    OutputStream output = session.openWrite("base.apk", 0, size)) {
-                byte[] buffer = new byte[64 * 1024];
-                for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
-                session.fsync(output);
-            }
-            Intent result = new Intent(context, UpdateReceiver.class);
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
-            PendingIntent callback = PendingIntent.getBroadcast(context, id, result, flags);
-            session.commit(callback.getIntentSender());
-            committed = true;
+    private void saveToDownloads(ContentResolver files, File file) throws IOException {
+        if (Build.VERSION.SDK_INT < 29) throw new IOException("Choose where to save the update");
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Downloads.DISPLAY_NAME, filename());
+        values.put(MediaStore.Downloads.MIME_TYPE, APK_MIME);
+        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+        values.put(MediaStore.Downloads.IS_PENDING, 1);
+        Uri destination = files.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+        if (destination == null) throw new IOException("Could not create the download");
+        boolean saved = false;
+        try {
+            copyApk(files, destination, file);
+            ContentValues finished = new ContentValues();
+            finished.put(MediaStore.Downloads.IS_PENDING, 0);
+            saved = files.update(destination, finished, null, null) == 1;
+            if (!saved) throw new IOException("Could not finish saving the APK");
         } finally {
-            if (!committed) installer.abandonSession(id);
+            if (!saved) files.delete(destination, null, null);
+        }
+    }
+
+    private static void copyApk(ContentResolver files, Uri destination, File file) throws IOException {
+        try (InputStream source = new FileInputStream(file);
+                OutputStream output = files.openOutputStream(destination, "w")) {
+            if (output == null) throw new IOException("Could not open the APK destination");
+            byte[] buffer = new byte[64 * 1024];
+            for (int count; (count = source.read(buffer)) != -1;) output.write(buffer, 0, count);
         }
     }
 }

@@ -45,6 +45,6 @@ The signing directory defaults to `$XDG_STATE_HOME/jellyfin-rs-signing`, with `~
 
 Install the first release from **Android APK** in the portal. The application ID is `dev.foxfirecodes.jellyfinrs`. Android treats pre-release prototypes with the former `org.jellyfin.rust` ID as separate apps, so configure the new installation once. Jellyfin retains server-side library and playback data. Android requires a matching signer for in-place updates to the same application ID.
 
-After configuring the control origin, the app checks on launch and offers **Check for updates** in its menu. Tap **Update** to verify both the feed and APK and start the Android installation. Android may request the install-from-this-source setting on first use and may ask you to confirm the install. Subsequent same-signer upgrades retain app settings. For rollback, build the last good code under a new, higher version code.
+After configuring the control origin, the app checks on launch and offers **Check for updates** in its menu. Tap **Download APK** to verify the feed and APK and save the file. Android 10 and newer save it in Downloads. On older versions, choose a location in Android's file picker. Open the saved APK from Files to install it. Same-signer upgrades retain app settings. For rollback, build the last good code under a new, higher version code.
 
 `mise run android:build` still creates the debug APK for local development. Reports work in that APK. Installing signed updates requires a release build with the feed public key embedded.
