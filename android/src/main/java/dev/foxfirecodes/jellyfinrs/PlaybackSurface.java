@@ -1,6 +1,7 @@
 package dev.foxfirecodes.jellyfinrs;
 
 import android.content.Context;
+import android.os.Build;
 import android.view.SurfaceView;
 
 final class PlaybackSurface extends SurfaceView {
@@ -9,11 +10,15 @@ final class PlaybackSurface extends SurfaceView {
 
     PlaybackSurface(Context context) {
         super(context);
+        if (Build.VERSION.SDK_INT >= 34) setSurfaceLifecycle(SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT);
     }
 
     void aspectRatio(int width, int height) {
+        if (width <= 0 || height <= 0 || (width == videoWidth && height == videoHeight)) return;
         videoWidth = width;
         videoHeight = height;
+        // Scale the existing video buffer as the window changes size.
+        getHolder().setFixedSize(width, height);
         requestLayout();
     }
 

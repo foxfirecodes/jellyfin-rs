@@ -77,6 +77,7 @@ public final class HostActivity extends NativeActivity {
     private TextView subtitles;
     private boolean prepared;
     private boolean foreground;
+    private boolean started;
     private boolean background;
     private boolean playWhenReady;
     private boolean syncPlaying;
@@ -715,7 +716,8 @@ public final class HostActivity extends NativeActivity {
 
     private void updateSurface() {
         if (mediaPlayer == null || audioOnly) return;
-        Surface surface = foreground || pip || isInPictureInPictureMode() ? mainSurface : null;
+        // PiP pauses the activity while its video window is still visible.
+        Surface surface = started || pip || isInPictureInPictureMode() ? mainSurface : null;
         if (displayedSurface == surface) return;
         displayedSurface = surface;
         mediaPlayer.setSurface(surface);
@@ -976,7 +978,6 @@ public final class HostActivity extends NativeActivity {
         if (video != null) {
             if (!background) playWhenReady = false;
             if (primingFrame) finishFrame.run();
-            updateSurface();
             if (prepared) {
                 applyPlayIntent();
                 updatePlayer();
@@ -986,6 +987,18 @@ public final class HostActivity extends NativeActivity {
         if (!background) handler.removeCallbacks(tick);
         handler.removeCallbacks(hideControls);
         super.onPause();
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        started = true;
+        updateSurface();
+    }
+
+    @Override protected void onStop() {
+        started = false;
+        updateSurface();
+        super.onStop();
     }
 
     @Override protected void onResume() {
