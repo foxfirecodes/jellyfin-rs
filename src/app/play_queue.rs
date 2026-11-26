@@ -17,6 +17,17 @@ pub enum Play {
     InstantMix,
 }
 
+pub struct Selection {
+    pub items: Vec<Item>,
+    pub index: usize,
+}
+
+impl From<Vec<Item>> for Selection {
+    fn from(items: Vec<Item>) -> Self {
+        Self { items, index: 0 }
+    }
+}
+
 impl Play {
     pub fn queues_following_episodes(self, item: &Item) -> bool {
         matches!(self, Self::Resume | Self::Beginning)
@@ -24,7 +35,7 @@ impl Play {
             && item.series_id.is_some()
     }
 
-    pub fn items(self, client: &Client, item: Item) -> Result<Vec<Item>> {
+    pub fn items(self, client: &Client, item: Item) -> Result<Selection> {
         let mut items = if self == Self::InstantMix {
             client.instant_mix(&item)?
         } else if item.playable() {
@@ -50,15 +61,16 @@ impl Play {
             "No playable items are available in {}",
             item.name
         );
+        let mut index = 0;
         if self == Self::Shuffle {
             items.shuffle(&mut rand::rng());
         } else if self == Self::Resume
             && matches!(item.kind, ItemKind::Series | ItemKind::Season)
             && let Some(next) = items.iter().position(|candidate| !candidate.played())
         {
-            items.drain(..next);
+            index = next;
         }
-        Ok(items)
+        Ok(Selection { items, index })
     }
 }
 
@@ -67,14 +79,10 @@ struct Entry {
     start_ms: i64,
 }
 
-impl Entry {
-    fn start(self, playback: &mut Playback, ctx: &egui::Context, client: &Client) {
-        playback.start(ctx, client, self.item, self.start_ms);
-    }
-}
-
 #[derive(Default)]
 pub struct Queue {
+    previous: Vec<Item>,
+    current: Option<Item>,
     upcoming: VecDeque<Entry>,
     replacement: Option<Entry>,
 }
@@ -85,10 +93,12 @@ impl Queue {
         playback: &mut Playback,
         ctx: &egui::Context,
         client: &Client,
-        items: Vec<Item>,
+        selection: Selection,
         play: Play,
     ) {
-        let mut entries = items.into_iter().enumerate().map(|(index, item)| Entry {
+        let mut items = selection.items.into_iter();
+        let previous = items.by_ref().take(selection.index).collect();
+        let mut entries = items.enumerate().map(|(index, item)| Entry {
             start_ms: if index == 0 && play == Play::Resume {
                 item.resume_ms()
             } else {
@@ -107,13 +117,15 @@ impl Queue {
                 let Some(head) = entries.next() else {
                     return;
                 };
+                self.previous = previous;
+                self.current = None;
                 self.upcoming = entries.collect();
                 playback.replace();
                 if playback.busy() {
                     self.replacement = Some(head);
                 } else {
                     self.replacement = None;
-                    head.start(playback, ctx, client);
+                    self.start(playback, ctx, client, head);
                 }
             }
         }
@@ -127,27 +139,68 @@ impl Queue {
         completed: bool,
     ) {
         if let Some(entry) = self.replacement.take() {
-            entry.start(playback, ctx, client);
+            self.start(playback, ctx, client, entry);
         } else if completed {
             if let Some(entry) = self.upcoming.pop_front() {
-                entry.start(playback, ctx, client);
+                self.remember_current();
+                self.start(playback, ctx, client, entry);
+            } else {
+                *self = Self::default();
             }
         } else {
-            self.upcoming.clear();
+            *self = Self::default();
         }
     }
 
     pub fn stop(&mut self, playback: &mut Playback) {
-        self.replacement = None;
-        self.upcoming.clear();
+        *self = Self::default();
         playback.stop();
     }
 
     pub fn next(&mut self, playback: &mut Playback) {
-        if let Some(entry) = self.upcoming.pop_front() {
+        if self.replacement.is_none()
+            && let Some(entry) = self.upcoming.pop_front()
+        {
+            self.remember_current();
             self.replacement = Some(entry);
             playback.replace();
         }
+    }
+
+    pub fn previous(&mut self, playback: &mut Playback) {
+        if self.replacement.is_none()
+            && let Some(item) = self.previous.pop()
+        {
+            if let Some(current) = self.current.take() {
+                self.upcoming.push_front(Entry {
+                    item: current,
+                    start_ms: 0,
+                });
+            }
+            self.replacement = Some(Entry { item, start_ms: 0 });
+            playback.replace();
+        }
+    }
+
+    fn start(
+        &mut self,
+        playback: &mut Playback,
+        ctx: &egui::Context,
+        client: &Client,
+        entry: Entry,
+    ) {
+        self.current = Some(entry.item.clone());
+        playback.start(ctx, client, entry.item, entry.start_ms);
+    }
+
+    fn remember_current(&mut self) {
+        if let Some(item) = self.current.take() {
+            self.previous.push(item);
+        }
+    }
+
+    pub fn has_previous(&self) -> bool {
+        self.replacement.is_none() && !self.previous.is_empty()
     }
 
     pub fn has_next(&self) -> bool {

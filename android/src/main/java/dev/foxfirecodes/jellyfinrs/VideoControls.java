@@ -29,6 +29,7 @@ final class VideoControls extends FrameLayout {
     private final ImageButton syncPlay;
     private final ImageButton lock;
     private final ImageButton toggle;
+    private final ImageButton previous;
     private final ImageButton next;
     private final ImageButton fullscreen;
     private final ImageButton subtitles;
@@ -42,6 +43,7 @@ final class VideoControls extends FrameLayout {
 
     interface Actions {
         void stop();
+        void previous();
         void next();
         void toggle();
         void seek(int position);
@@ -80,14 +82,14 @@ final class VideoControls extends FrameLayout {
         toggle = button("Pause", Icon.PAUSE, 42, actions::toggle);
         toggle.setEnabled(false);
         visibleControls.addView(toggle, new LayoutParams(dp(66), dp(66), Gravity.CENTER));
-        ImageButton previous = button("Previous track", Icon.PREVIOUS, 32, () -> actions.seek(0));
+        previous = button("Previous track", Icon.PREVIOUS, 32, actions::previous);
         LayoutParams previousLayout = new LayoutParams(dp(56), dp(56), Gravity.CENTER);
         previous.setTranslationX(-dp(85));
         visibleControls.addView(previous, previousLayout);
         next = button("Next track", Icon.NEXT, 32, actions::next);
         next.setTranslationX(dp(85));
         visibleControls.addView(next, new LayoutParams(dp(56), dp(56), Gravity.CENTER));
-        nextAvailable(false);
+        trackAvailability(false, false);
 
         LinearLayout footer = new LinearLayout(context);
         footer.setOrientation(LinearLayout.VERTICAL);
@@ -194,9 +196,11 @@ final class VideoControls extends FrameLayout {
     boolean dragging() { return dragging; }
     boolean locked() { return locked; }
 
-    void nextAvailable(boolean available) {
-        next.setEnabled(available);
-        next.setAlpha(available ? 1f : 0.3f);
+    void trackAvailability(boolean hasPrevious, boolean hasNext) {
+        previous.setEnabled(hasPrevious);
+        previous.setAlpha(hasPrevious ? 1f : 0.3f);
+        next.setEnabled(hasNext);
+        next.setAlpha(hasNext ? 1f : 0.3f);
     }
 
     private void toggleLock() {

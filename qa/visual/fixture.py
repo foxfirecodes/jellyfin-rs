@@ -134,6 +134,18 @@ class Server:
             "PlaybackPositionTicks": SIGNAL_RESUME_TICKS, "Played": False, "PlayCount": 0,
         })
 
+    def reset_episode_progress(self):
+        self.sign_in()
+        episodes = self.call("/Items?recursive=true&includeItemTypes=Episode")["Items"]
+        for item in episodes:
+            if item.get("SeriesName") != "Night Shift":
+                continue
+            played = item.get("IndexNumber") == 1
+            data = {"PlaybackPositionTicks": 0, "Played": played, "PlayCount": int(played)}
+            if played:
+                data["LastPlayedDate"] = datetime.now(timezone.utc).isoformat()
+            self.call(f"/UserItems/{item['Id']}/UserData", data)
+
     def seed(self):
         info = self.wait_until_ready()
         if not info["StartupWizardCompleted"]:

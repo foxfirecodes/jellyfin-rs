@@ -49,6 +49,7 @@ pub(super) struct SyncPlay {
     request: Option<(Request, Job<()>)>,
     playlist: Option<Playlist>,
     media: Option<Media>,
+    playback_options: Option<(String, crate::jellyfin::PlaybackOptions)>,
     command: Option<Command>,
     last_command: Option<jiff::Timestamp>,
     anchor: Option<Command>,
@@ -210,6 +211,12 @@ impl SyncPlay {
             let index = usize::try_from(queue.playing_item_index).ok();
             index.is_some_and(|index| index + 1 < queue.playlist.len()) || queue.repeats()
         })
+    }
+
+    pub fn has_previous(&self) -> bool {
+        self.playlist
+            .as_ref()
+            .is_some_and(|queue| queue.playing_item_index > 0 || queue.repeats())
     }
 
     pub fn open_menu(&mut self, ctx: &egui::Context, client: &Client) {
@@ -522,7 +529,8 @@ impl SyncPlay {
         self.send("New", json!({"GroupName": name}));
     }
 
-    pub fn submit(&mut self, items: &[Item], play: Play) {
+    pub fn submit(&mut self, selection: &super::play_queue::Selection, play: Play) {
+        let items = &selection.items;
         if !self.online || self.handshake.is_some() || self.group.is_none() {
             self.error = Some("SyncPlay is connecting. Try again when the group is ready.".into());
             self.menu_open = true;
@@ -551,13 +559,16 @@ impl SyncPlay {
         } else {
             self.following = true;
             self.send("SetIgnoreWait", json!({"IgnoreWait": false}));
+            let item = &items[selection.index];
+            self.playback_options = (item.playback_options != Default::default())
+                .then(|| (item.id.clone(), item.playback_options.clone()));
             let start = if play == Play::Resume {
-                items[0].resume_ms()
+                item.resume_ms()
             } else {
                 0
             };
             self.send("SetNewQueue", json!({
-                "PlayingQueue": ids, "PlayingItemPosition": 0, "StartPositionTicks": ticks(start),
+                "PlayingQueue": ids, "PlayingItemPosition": selection.index, "StartPositionTicks": ticks(start),
             }));
         }
     }
@@ -576,6 +587,11 @@ impl SyncPlay {
             }
             PlaybackIntent::Seek(ms) => self.send("Seek", json!({"PositionTicks": ticks(ms)})),
             PlaybackIntent::Next => self.next(),
+            PlaybackIntent::Previous => {
+                if let Some(id) = self.media.as_ref().map(|media| media.id) {
+                    self.send("PreviousItem", json!({"PlaylistItemId": id}));
+                }
+            }
             PlaybackIntent::Stop => unreachable!(),
         }
     }
@@ -627,6 +643,7 @@ impl SyncPlay {
         self.reconnect = false;
         self.last_command = None;
         self.playlist = None;
+        self.playback_options = None;
         self.requests.clear();
     }
 
@@ -996,7 +1013,13 @@ impl SyncPlay {
         if matches!(media.load, Load::Fetched(_)) {
             if playback.busy() {
                 playback.replace();
-            } else if let Load::Fetched(item) = std::mem::replace(&mut media.load, Load::Opened) {
+            } else if let Load::Fetched(mut item) = std::mem::replace(&mut media.load, Load::Opened)
+            {
+                if let Some((id, options)) = &self.playback_options
+                    && id == &item.id
+                {
+                    item.playback_options = options.clone();
+                }
                 playback.start_sync(ctx, client, *item, media.start_ms);
             }
         }

@@ -32,6 +32,7 @@ pub struct RailStyle {
     pub can_manage_collections: bool,
     pub can_manage_recordings: bool,
     pub auto_shape: bool,
+    pub selectable: bool,
 }
 
 impl Default for RailStyle {
@@ -51,6 +52,7 @@ impl Default for RailStyle {
             can_manage_collections: false,
             can_manage_recordings: false,
             auto_shape: false,
+            selectable: true,
         }
     }
 }
@@ -358,7 +360,7 @@ fn card(
         return (response.clicked() || mobile && response.long_touched())
             .then(|| Action::Select(item.clone()));
     }
-    if mobile && !style.library && response.long_touched() {
+    if mobile && style.selectable && !style.library && response.long_touched() {
         return Some(Action::Select(item.clone()));
     }
     let mut action = title_action.or_else(|| {
@@ -376,7 +378,7 @@ fn card(
         if !mobile
             && let Some(picked) =
                 action_menu::show(egui::Popup::context_menu(&response), ui, |ui| {
-                    menu(ui, item, style, true)
+                    menu(ui, item, style, style.selectable)
                 })
         {
             action = Some(picked);
@@ -420,7 +422,7 @@ fn card(
                 Color32::WHITE,
                 egui::Stroke::NONE,
             ));
-            if mobile && button.long_touched() {
+            if mobile && style.selectable && button.long_touched() {
                 action = Some(Action::Select(item.clone()));
             } else if button.clicked() {
                 action = Some(Action::Play(item.clone(), Play::Resume));
@@ -485,7 +487,7 @@ fn card(
                 );
             }
             if let Some(picked) = action_menu::show(egui::Popup::menu(&more), ui, |ui| {
-                menu(ui, item, style, true)
+                menu(ui, item, style, style.selectable)
             }) {
                 action = Some(picked);
             }

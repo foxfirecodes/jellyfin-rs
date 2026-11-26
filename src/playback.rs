@@ -188,12 +188,18 @@ impl Playback {
     }
 
     #[cfg(any(feature = "flow-qa", target_os = "android"))]
-    pub fn label(&self) -> Option<(&str, bool)> {
-        match self {
-            Self::Opening(opening) => Some((opening.item.title(), false)),
-            Self::Active(active) => Some((active.item.title(), active.started)),
-            _ => None,
-        }
+    pub fn label(&self) -> Option<(String, bool)> {
+        let (item, started) = match self {
+            Self::Opening(opening) => (&opening.item, false),
+            Self::Active(active) => (&active.item, active.started),
+            _ => return None,
+        };
+        let title = if item.kind == crate::jellyfin::ItemKind::Episode {
+            item.playback_title()
+        } else {
+            item.title().to_owned()
+        };
+        Some((title, started))
     }
 
     #[cfg(feature = "flow-qa")]

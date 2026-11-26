@@ -269,10 +269,35 @@ impl Host {
         })
     }
 
-    pub fn take_next(&self) -> Result<bool> {
+    pub fn copy_media_link(&self, text: &str) -> Result<()> {
         self.with(|env, activity| {
-            env.call_method(activity, jni_str!("takeNext"), jni_sig!(() -> bool), &[])?
-                .z()
+            let text = env.new_string(text)?;
+            env.call_method(
+                activity,
+                jni_str!("copyMediaLink"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&text)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn save_media(&self, url: &str, authorization: &str, filename: &str) -> Result<()> {
+        self.with(|env, activity| {
+            let url = env.new_string(url)?;
+            let authorization = env.new_string(authorization)?;
+            let filename = env.new_string(filename)?;
+            env.call_method(
+                activity,
+                jni_str!("saveMedia"),
+                jni_sig!((JString, JString, JString) -> ()),
+                &[
+                    JValue::Object(&url),
+                    JValue::Object(&authorization),
+                    JValue::Object(&filename),
+                ],
+            )?;
+            Ok(())
         })
     }
 
@@ -295,18 +320,20 @@ impl Host {
             Ok(match intent {
                 [1, pause] => Some(PlaybackIntent::Pause(pause != 0)),
                 [2, position] => Some(PlaybackIntent::Seek(position)),
+                [3, _] => Some(PlaybackIntent::Next),
+                [4, _] => Some(PlaybackIntent::Previous),
                 _ => None,
             })
         })
     }
 
-    pub fn set_next_available(&self, available: bool) {
+    pub fn set_track_availability(&self, previous: bool, next: bool) {
         let _ = self.with(|env, activity| {
             env.call_method(
                 activity,
-                jni_str!("setNextAvailable"),
-                jni_sig!((bool) -> ()),
-                &[JValue::Bool(available)],
+                jni_str!("setTrackAvailability"),
+                jni_sig!((bool, bool) -> ()),
+                &[JValue::Bool(previous), JValue::Bool(next)],
             )?;
             Ok(())
         });

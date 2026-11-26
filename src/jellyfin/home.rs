@@ -7,6 +7,27 @@ use std::collections::HashMap;
 pub mod library;
 pub mod lists;
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct EpisodeMetadata {
+    pub title: String,
+    pub overview: String,
+}
+
+impl EpisodeMetadata {
+    fn from_item(item: &Value) -> Self {
+        let text = |field| {
+            item.get(field)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Self {
+            title: text("Name"),
+            overview: text("Overview"),
+        }
+    }
+}
+
 const HOME_PREFS: &[&str] = &["DisplayPreferences", "usersettings"];
 pub const HOME_SLOTS: usize = 10;
 const IMAGE_FIELDS: &[(&str, &str)] = &[
@@ -518,6 +539,16 @@ impl Client {
         Ok(page.into_items(start, limit))
     }
 
+    pub fn series_next_up(&self, series: &str) -> Result<Vec<Item>> {
+        let page: Page = read(
+            self.get(&["Shows", "NextUp"])
+                .query(&[("userId", self.user_id.as_str()), ("seriesId", series)])
+                .query(IMAGE_FIELDS)
+                .timeout(std::time::Duration::from_secs(4)),
+        )?;
+        Ok(page.items)
+    }
+
     pub fn latest(&self, view: &Item, limit: usize) -> Result<Vec<Item>> {
         let items: Vec<Item> = read(
             self.get(&["Items", "Latest"])
@@ -617,6 +648,122 @@ impl Client {
             self.get(&["Items", item_id])
                 .query(&[("userId", &self.user_id)]),
         )
+    }
+
+    pub fn episode_metadata(&self, id: &str) -> Result<EpisodeMetadata> {
+        let data: Value = read(self.get(&["Items", id]).query(&[("userId", &self.user_id)]))?;
+        Ok(EpisodeMetadata::from_item(&data))
+    }
+
+    pub fn update_episode_metadata(
+        &self,
+        id: &str,
+        original: &EpisodeMetadata,
+        draft: &EpisodeMetadata,
+    ) -> Result<()> {
+        let mut current: Value =
+            read(self.get(&["Items", id]).query(&[("userId", &self.user_id)]))?;
+        let values = current
+            .as_object_mut()
+            .context("Jellyfin returned invalid item metadata")?;
+        for (field, old, new) in [
+            ("Name", &original.title, &draft.title),
+            ("Overview", &original.overview, &draft.overview),
+        ] {
+            if new == old {
+                continue;
+            }
+            let live = values
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            ensure!(
+                live == old || live == new,
+                "{field} changed on the server. Reopen the editor."
+            );
+            values.insert(field.into(), json!(new));
+        }
+        send(self.post(&["Items", id], &current))?;
+        Ok(())
+    }
+
+    pub fn download_url(&self, item_id: &str) -> reqwest::Url {
+        self.url(&["Items", item_id, "Download"])
+    }
+
+    pub fn copy_stream_url(&self, item_id: &str) -> reqwest::Url {
+        let mut url = self.download_url(item_id);
+        url.query_pairs_mut().append_pair("ApiKey", &self.token);
+        url
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn download_authorization(&self) -> &str {
+        &self.authorization
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn download_episode(&self, id: &str, destination: &std::path::Path) -> Result<()> {
+        use std::{fs, io};
+        let mut response = send(
+            self.get(&["Items", id, "Download"])
+                .timeout(std::time::Duration::from_secs(6 * 3600)),
+        )?;
+        ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            "Jellyfin did not return a media file"
+        );
+        let temporary = destination.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        let copied = io::copy(&mut response, &mut file);
+        drop(file);
+        let result = copied.and_then(|_| fs::hard_link(&temporary, destination));
+        let _ = fs::remove_file(&temporary);
+        result?;
+        Ok(())
+    }
+
+    pub fn refresh_metadata(
+        &self,
+        item_id: &str,
+        full: bool,
+        replace_metadata: bool,
+        replace_images: bool,
+        regenerate_trickplay: bool,
+    ) -> Result<()> {
+        let mode = if full { "FullRefresh" } else { "Default" };
+        send(
+            self.post(&["Items", item_id, "Refresh"], &json!({}))
+                .query(&[
+                    ("Recursive", "true"),
+                    ("ImageRefreshMode", mode),
+                    ("MetadataRefreshMode", mode),
+                    (
+                        "ReplaceAllImages",
+                        if replace_images { "true" } else { "false" },
+                    ),
+                    (
+                        "RegenerateTrickplay",
+                        if regenerate_trickplay {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    ),
+                    (
+                        "ReplaceAllMetadata",
+                        if replace_metadata { "true" } else { "false" },
+                    ),
+                ]),
+        )?;
+        Ok(())
     }
 
     pub fn live_item_details(&self, item: &Item) -> Result<Item> {

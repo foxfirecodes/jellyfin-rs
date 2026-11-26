@@ -5,8 +5,12 @@
     : route === "video" ? "playback" : route === "details" ? "details" : route === "login" || location.protocol === "qrc:" ? "login" : "browse";
   const widget = 'a[href],button,input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="tab"]';
   const normalize = text => (text || "").replace(/\s+/g, " ").trim();
+  const detailName = Array.from(document.querySelectorAll(".itemName")).find(e => e.getClientRects().length);
+  const nameClone = detailName?.cloneNode(true);
+  const seasonPrefix = nameClone?.querySelector('[data-type="Season"]');
+  seasonPrefix?.remove();
   const title = screen === "details"
-    ? normalize(Array.from(document.querySelectorAll(".itemName, h1")).find(e => e.getClientRects().length)?.textContent)
+    ? (seasonPrefix ? normalize(nameClone?.textContent).replace(/^-\s*(?:\d+\.\s*)?/, "") : normalize(nameClone?.textContent))
     : screen === "playback" ? document.title.replace(/ \(\d{4}\)$/, "")
     : screen === "home" ? "Home" : screen === "favorites" ? "Favorites" : document.title;
   const controls = Array.from(document.querySelectorAll(widget)).flatMap(element => {
@@ -37,11 +41,14 @@
     const visibleText = normalize(text.textContent);
     const sliderName = element.matches(".osdPositionSlider") ? "Seek"
       : element.matches(".osdVolumeSlider") ? "Volume" : "";
-    const name = normalize(element.getAttribute("aria-label") || element.getAttribute("title") || sliderName || visibleText
+    const label = normalize(element.getAttribute("aria-label") || element.getAttribute("title") || sliderName || visibleText
       || element.getAttribute("placeholder") || element.labels?.[0]?.textContent);
-    if (!name) return [];
+    if (!label) return [];
     const group = header ? "header"
       : normalize(element.closest(".verticalSection")?.querySelector("h2")?.textContent);
+    const episode = group === "Episodes" &&
+      normalize(element.closest(".listItem")?.querySelector(".listItemBodyText")?.textContent).replace(/^\d+\.\s*/, "");
+    const name = episode && role === "button" ? label + " · " + episode : label;
     const enabled = !(element.matches(":disabled") || element.closest('[aria-disabled="true"], [inert]'));
     const preferred = opensCard ? [[.22, .25], [.5, .5], [.78, .25]] : [[.5, .5], [.22, .25], [.78, .25]];
     const point = enabled && preferred.map(([x, y]) => [left + (right - left) * x, top + (bottom - top) * y])

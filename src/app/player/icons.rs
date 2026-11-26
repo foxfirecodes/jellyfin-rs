@@ -8,6 +8,7 @@ pub enum Icon {
     Pause,
     Rewind,
     Forward,
+    Previous,
     Next,
     Favorite,
     Volume,
@@ -73,9 +74,18 @@ impl Icon {
                     ]);
                 }
             }
-            Self::Next => {
-                polygon(&[(-7.0, -6.0), (3.0, 0.0), (-7.0, 6.0)]);
-                fill((4.0, -6.0), (7.0, 6.0));
+            Self::Previous | Self::Next => {
+                let direction = if matches!(self, Self::Next) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                polygon(&[
+                    (-7.0 * direction, -6.0),
+                    (3.0 * direction, 0.0),
+                    (-7.0 * direction, 6.0),
+                ]);
+                fill((4.0 * direction, -6.0), (7.0 * direction, 6.0));
             }
             Self::Favorite => {
                 painter.circle_filled(point((-4.8, -3.0)), 5.2, color);

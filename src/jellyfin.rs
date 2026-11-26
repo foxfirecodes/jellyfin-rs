@@ -35,6 +35,8 @@ pub struct Item {
     pub primary_image_aspect_ratio: Option<f32>,
     pub series_id: Option<String>,
     pub series_name: Option<String>,
+    pub season_id: Option<String>,
+    pub season_name: Option<String>,
     pub index_number: Option<i32>,
     pub parent_index_number: Option<i32>,
     pub production_year: Option<i32>,
@@ -42,6 +44,12 @@ pub struct Item {
     pub image_tags: Option<HashMap<String, String>>,
     pub user_data: Option<UserData>,
     pub overview: Option<String>,
+    pub media_streams: Option<Vec<MediaStream>>,
+    pub media_sources: Option<Vec<ItemMediaSource>>,
+    #[serde(skip)]
+    pub playback_options: PlaybackOptions,
+    pub container: Option<String>,
+    pub can_download: Option<bool>,
     pub album: Option<String>,
     pub artists: Option<Vec<String>>,
     pub is_folder: Option<bool>,
@@ -58,6 +66,32 @@ pub struct Item {
     pub album_primary_image_tag: Option<String>,
     pub start_date: Option<String>,
     pub end_date: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MediaStream {
+    #[serde(rename = "Type")]
+    pub kind: String,
+    pub codec: Option<String>,
+    pub display_title: Option<String>,
+    pub index: i32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ItemMediaSource {
+    pub id: String,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub media_streams: Vec<MediaStream>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaybackOptions {
+    pub source: Option<String>,
+    pub audio: Option<i32>,
+    pub subtitle: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Hash)]
@@ -535,7 +569,9 @@ impl Client {
     }
 
     pub fn episodes(&self, series: &str, season: Option<&str>, start: usize) -> Result<ItemPage> {
-        let mut request = self.episode_request(series);
+        let mut request = self
+            .episode_request(series)
+            .query(&[("fields", "Overview")]);
         if let Some(season) = season {
             request = request.query(&[("seasonId", season)]);
         }
@@ -545,6 +581,15 @@ impl Client {
     fn episode_request(&self, series: &str) -> http::RequestBuilder {
         self.get(&["Shows", series, "Episodes"])
             .query(&[("isMissing", "false"), ("isVirtualUnaired", "false")])
+    }
+
+    pub fn season_episode_rail(&self, series: &str, season: &str) -> Result<Vec<Item>> {
+        let page: Page = read(
+            self.episode_request(series)
+                .query(&[("seasonId", season), ("userId", self.user_id.as_str())])
+                .timeout(Duration::from_secs(4)),
+        )?;
+        Ok(page.items)
     }
 
     pub fn following_episodes(&self, series: &str, current: &str) -> Result<Vec<Item>> {
@@ -602,6 +647,9 @@ impl Client {
             &item.id
         };
         let audio_only = item.kind.audio();
+        let choices = &item.playback_options;
+        let customized_tracks = choices.audio.is_some() || choices.subtitle.is_some();
+        let needs_stream_selection = force_transcode || customized_tracks;
         let response = send(self.post(
             &["Items", item_id, "PlaybackInfo"],
             &json!({
@@ -609,9 +657,13 @@ impl Client {
                 "IsPlayback": true,
                 "StartTimeTicks": position_ms.saturating_mul(TICKS_PER_MS),
                 "AutoOpenLiveStream": item.kind.live(),
-                "EnableDirectPlay": !force_transcode,
-                "EnableDirectStream": !force_transcode,
+                "MediaSourceId": choices.source,
+                "AudioStreamIndex": choices.audio,
+                "SubtitleStreamIndex": choices.subtitle,
+                "EnableDirectPlay": !needs_stream_selection,
+                "EnableDirectStream": !needs_stream_selection,
                 "EnableTranscoding": true,
+                "AlwaysBurnInSubtitleWhenTranscoding": choices.subtitle.is_some_and(|index| index >= 0),
                 "AllowVideoStreamCopy": !force_transcode,
                 "AllowAudioStreamCopy": !force_transcode,
                 "DeviceProfile": device_profile(),
@@ -634,17 +686,22 @@ impl Client {
         let play_session_id = info
             .play_session_id
             .context("The server did not create a playback session")?;
-        let source = info
-            .media_sources
-            .iter()
-            .find(|source| !force_transcode && source.supports_direct_play)
+        let sources = info.media_sources.iter().filter(|source| {
+            choices
+                .source
+                .as_ref()
+                .is_none_or(|requested| requested == &source.id)
+        });
+        let source = sources
+            .clone()
+            .find(|source| !needs_stream_selection && source.supports_direct_play)
             .or_else(|| {
-                info.media_sources
-                    .iter()
+                sources
+                    .into_iter()
                     .find(|source| source.transcoding_url.is_some())
             })
             .context("The server did not offer a compatible video stream")?;
-        let (url, method) = if !force_transcode && source.supports_direct_play {
+        let (url, method) = if !needs_stream_selection && source.supports_direct_play {
             let mut url = self.url(&[
                 if audio_only { "Audio" } else { "Videos" },
                 item_id,
@@ -655,7 +712,7 @@ impl Client {
                 .append_pair("mediaSourceId", &source.id)
                 .append_pair("deviceId", &self.device_id.to_string())
                 .append_pair("playSessionId", &play_session_id)
-                .append_pair("api_key", &self.token);
+                .append_pair("ApiKey", &self.token);
             if let Some(id) = &source.live_stream_id {
                 url.query_pairs_mut().append_pair("LiveStreamId", id);
             }
@@ -668,9 +725,9 @@ impl Client {
             let mut url = stream_url(&self.base, path)?;
             if !url
                 .query_pairs()
-                .any(|(key, _)| key.eq_ignore_ascii_case("api_key"))
+                .any(|(key, _)| key.eq_ignore_ascii_case("ApiKey"))
             {
-                url.query_pairs_mut().append_pair("api_key", &self.token);
+                url.query_pairs_mut().append_pair("ApiKey", &self.token);
             }
             let method = if !force_transcode && source.supports_direct_stream {
                 PlayMethod::DirectStream

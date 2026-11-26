@@ -433,6 +433,7 @@ def run_flow(args):
         try:
             if fixture:
                 fixture.reset_signal_progress()
+                fixture.reset_episode_progress()
             with ExitStack() as stack:
                 client = driver(stack, binary.resolve(), run, size, origin)
                 if args.discover:

@@ -33,4 +33,5 @@ pub enum PlaybackIntent {
     Seek(i64),
     Stop,
     Next,
+    Previous,
 }

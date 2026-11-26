@@ -109,6 +109,7 @@ impl Artwork {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), item.title())
         });
+        let response = super::flow_qa::control(response, item.title(), "card", "Items");
         let poster = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - 52.0));
         let painter = ui.painter();
         painter.rect_filled(poster, 6, Color32::from_rgb(35, 44, 63));

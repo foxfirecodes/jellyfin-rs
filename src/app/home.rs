@@ -1,4 +1,4 @@
-use super::{Artwork, Play, error_label, primary_button};
+use super::{Artwork, Play, action_menu, error_label, primary_button};
 use crate::{
     jellyfin::{
         Client, Item, ItemKind, ItemPage, PAGE_SIZE,
@@ -64,7 +64,15 @@ impl Catalog {
 pub enum Action {
     Library(Item),
     Open(Item),
-    OpenSeries { id: String, name: String },
+    OpenSeries {
+        id: String,
+        name: String,
+    },
+    OpenSeason {
+        series: String,
+        season: String,
+        name: String,
+    },
     Play(Item, Play),
     Browse(Catalog),
     Change(Item, Change),
@@ -72,6 +80,7 @@ pub enum Action {
     Select(Item),
     EditList(ListKind, Vec<Item>),
     ConfirmRecording(Item, bool),
+    EpisodeDialog(Item, super::episodes::DialogKind),
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +263,102 @@ impl Source {
 }
 
 impl Home {
+    pub(super) fn item_menu(
+        &self,
+        ui: &egui::Ui,
+        popup: egui::Popup<'_>,
+        item: &Item,
+    ) -> Option<Action> {
+        let style = self.details_style();
+        super::action_menu::show(popup, ui, |ui| {
+            if item.kind == ItemKind::Episode && item.can_download == Some(true) {
+                if action_menu::row(ui, action_menu::Icon::Download, "Download") {
+                    return Some(Action::EpisodeDialog(
+                        item.clone(),
+                        super::episodes::DialogKind::Download,
+                    ));
+                }
+                if action_menu::row(ui, action_menu::Icon::Copy, "Copy Stream URL") {
+                    return Some(Action::EpisodeDialog(
+                        item.clone(),
+                        super::episodes::DialogKind::CopyStreamUrl,
+                    ));
+                }
+            }
+            if matches!(item.kind, ItemKind::Episode)
+                && action_menu::row(ui, action_menu::Icon::Info, "Media Info")
+            {
+                return Some(Action::EpisodeDialog(
+                    item.clone(),
+                    super::episodes::DialogKind::MediaInfo,
+                ));
+            }
+            if self.info.as_ref().is_some_and(|info| info.administrator)
+                && matches!(
+                    item.kind,
+                    ItemKind::Series | ItemKind::Season | ItemKind::Episode
+                )
+            {
+                if item.kind == ItemKind::Episode
+                    && action_menu::row(ui, action_menu::Icon::Edit, "Edit metadata")
+                {
+                    return Some(Action::EpisodeDialog(
+                        item.clone(),
+                        super::episodes::DialogKind::EditMetadata,
+                    ));
+                }
+                if action_menu::row(ui, action_menu::Icon::Refresh, "Refresh metadata") {
+                    return Some(Action::EpisodeDialog(
+                        item.clone(),
+                        super::episodes::DialogKind::RefreshMetadata,
+                    ));
+                }
+            }
+            rail::menu(ui, item, style, false)
+        })
+    }
+
+    pub(super) fn episode_rail(
+        &self,
+        ui: &mut egui::Ui,
+        artwork: &mut Artwork,
+        title: &str,
+        items: &[Item],
+    ) -> Option<Action> {
+        ui.push_id(title, |ui| {
+            rail::draw(ui, artwork, title, None, self.details_style(), items, &[])
+        })
+        .inner
+    }
+
+    pub(super) fn season_rail(
+        &self,
+        ui: &mut egui::Ui,
+        artwork: &mut Artwork,
+        items: &[Item],
+    ) -> Option<Action> {
+        let style = RailStyle {
+            shape: Shape::Portrait,
+            second_line: false,
+            ..self.details_style()
+        };
+        ui.push_id("seasons", |ui| {
+            rail::draw(ui, artwork, "Seasons", None, style, items, &[])
+        })
+        .inner
+    }
+
+    fn details_style(&self) -> RailStyle {
+        RailStyle {
+            selectable: false,
+            can_manage_collections: self
+                .info
+                .as_ref()
+                .is_some_and(|info| info.administrator || info.collection_management),
+            can_manage_recordings: self.can_manage_recordings(),
+            ..RailStyle::default()
+        }
+    }
     pub fn new(ctx: &egui::Context, client: &Client, next_up: NextUpOptions) -> Self {
         let mut home = Self {
             tab: Tab::Home,

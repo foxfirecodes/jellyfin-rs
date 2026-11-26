@@ -36,12 +36,12 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public final class HostActivity extends NativeActivity {
     private static final int LOADING = 1, PLAYING = 2, STOPPED = 3, COMPLETE = 4, ERROR = 5;
+    private final MediaExports mediaExports = new MediaExports(this);
     private final AtomicReference<String[]> credentials = new AtomicReference<>();
     private final AtomicReference<String> search = new AtomicReference<>();
     private final AtomicReference<String> syncGroupName = new AtomicReference<>();
     private final AtomicReference<String> syncMenuAction = new AtomicReference<>();
     private final AtomicBoolean back = new AtomicBoolean();
-    private final AtomicBoolean next = new AtomicBoolean();
     private final java.util.concurrent.ArrayBlockingQueue<long[]> transport =
         new java.util.concurrent.ArrayBlockingQueue<>(32);
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -66,6 +66,7 @@ public final class HostActivity extends NativeActivity {
     private int browsingOrientation;
     private Runnable unregisterBack;
     private boolean nextAvailable;
+    private boolean previousAvailable;
     private float speed;
     private int position;
     private int pendingSeek = -1;
@@ -189,15 +190,18 @@ public final class HostActivity extends NativeActivity {
         keepControlsVisible();
     }
     public boolean takeBack() { return back.getAndSet(false); }
-    public boolean takeNext() { return next.getAndSet(false); }
-
-    public void setNextAvailable(boolean available) {
+    public void setTrackAvailability(boolean hasPrevious, boolean hasNext) {
         runOnUiThread(() -> {
-            nextAvailable = available;
-            if (controls != null) controls.nextAvailable(prepared && available);
+            previousAvailable = hasPrevious;
+            nextAvailable = hasNext;
+            if (controls != null) controls.trackAvailability(prepared && hasPrevious, prepared && hasNext);
         });
     }
     public void finishHost() { runOnUiThread(this::finish); }
+    public void copyMediaLink(String url) { mediaExports.copyLink(url); }
+    public void saveMedia(String url, String authorization, String filename) {
+        mediaExports.save(url, authorization, filename);
+    }
 
     private LinearLayout form() {
         LinearLayout form = new LinearLayout(this);
@@ -303,7 +307,8 @@ public final class HostActivity extends NativeActivity {
         overlay.addView(loading, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER));
         controls = new VideoControls(this, title, new VideoControls.Actions() {
             @Override public void stop() { finishPlayer(STOPPED, 0); }
-            @Override public void next() { if (prepared && nextAvailable) next.set(true); }
+            @Override public void previous() { if (prepared && previousAvailable) transport.offer(new long[] {4, 0}); }
+            @Override public void next() { if (prepared && nextAvailable) transport.offer(new long[] {3, 0}); }
             @Override public void toggle() {
                 if (!prepared) return;
                 if (syncPlaying) {
@@ -435,7 +440,7 @@ public final class HostActivity extends NativeActivity {
             });
             loading.setVisibility(View.GONE);
             controls.ready(video.getDuration(), hasTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE), syncPlaying);
-            controls.nextAvailable(nextAvailable);
+            controls.trackAvailability(previousAvailable, nextAvailable);
             if (position > 0) seek(position);
             if (foreground && playWhenReady) video.start(); else video.pause();
             if (!audioOnly) setPlayerFullscreen(fullscreen);
@@ -637,7 +642,7 @@ public final class HostActivity extends NativeActivity {
 
     private void finishPlayer(int reason, int error, boolean transitioning) {
         if (video == null) return;
-        next.set(false);
+        transport.clear();
         handler.removeCallbacks(tick);
         handler.removeCallbacks(hideControls);
         if (reason == COMPLETE && video.getDuration() > 0) position = video.getDuration();
@@ -695,6 +700,7 @@ public final class HostActivity extends NativeActivity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         control.activityResult(request, result, data);
+        mediaExports.activityResult(request, result, data);
     }
 
     @Override protected void onDestroy() {

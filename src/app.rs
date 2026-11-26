@@ -1,7 +1,7 @@
 use crate::{
     APP_NAME,
     jellyfin::{
-        Client, Item, ItemKind, ItemPage,
+        Client, Item, ItemKind, ItemPage, PlaybackOptions,
         home::{LiveView, NextUpOptions},
     },
     job::Job,
@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 mod action_menu;
 mod artwork;
+mod episodes;
 mod flow_qa;
 mod home;
 mod play_queue;
@@ -28,7 +29,7 @@ mod scroll;
 mod syncplay;
 use artwork::Artwork;
 use home::{Action as HomeAction, Catalog, Change, Home, Tab};
-use play_queue::{Play, Queue};
+use play_queue::{Play, Queue, Selection};
 
 pub struct App {
     host: Host,
@@ -87,7 +88,7 @@ struct Session {
     page: Page,
     home: Home,
     changing: Option<Job<(String, Change)>>,
-    preparing: Option<Job<(Vec<Item>, Play)>>,
+    preparing: Option<Job<(Selection, Play)>>,
     queue: Queue,
     artwork: Artwork,
     search: String,
@@ -97,10 +98,11 @@ struct Session {
     #[cfg(not(target_os = "android"))]
     player_overlay: player::Overlay,
     #[cfg(target_os = "android")]
-    player_has_next: bool,
+    player_tracks: (bool, bool),
     next_page_id: u64,
     drawer_open: bool,
     recording: Option<(Item, bool)>,
+    episode_dialog: Option<episodes::Dialog>,
 }
 
 #[derive(Clone)]
@@ -167,9 +169,18 @@ impl Destination {
 struct Page {
     id: u64,
     contents: ItemPage,
-    request: Option<Job<ItemPage>>,
+    summary: Option<Item>,
+    episode_rail: Vec<Item>,
+    playback_options: PlaybackOptions,
+    request: Option<Job<LoadedPage>>,
     error: Option<String>,
     offset: usize,
+}
+
+struct LoadedPage {
+    contents: ItemPage,
+    summary: Option<Item>,
+    episode_rail: Vec<Item>,
 }
 
 impl Page {
@@ -180,6 +191,9 @@ impl Page {
                 items: vec![],
                 next: None,
             },
+            summary: None,
+            episode_rail: Vec::new(),
+            playback_options: PlaybackOptions::default(),
             request: None,
             error: None,
             offset: 0,
@@ -425,11 +439,10 @@ impl App {
             if let Ok(Some(name)) = self.host.take_sync_group_name() {
                 session.syncplay.create(name);
             }
-            if self.host.take_next().unwrap_or(false) {
-                session.next_playback();
-            }
             while let Ok(Some(intent)) = self.host.take_playback_intent() {
-                if session.playback.in_sync() {
+                if matches!(intent, PlaybackIntent::Next | PlaybackIntent::Previous) {
+                    session.skip_playback(intent);
+                } else if session.playback.in_sync() {
                     session.syncplay.intent(intent, &mut session.playback);
                 }
             }
@@ -451,6 +464,7 @@ impl App {
                     }
                 } else if std::mem::take(&mut session.drawer_open)
                     || session.recording.take().is_some()
+                    || session.episode_dialog.take().is_some()
                 {
                     return;
                 } else if !session.home.close_editor()
@@ -493,6 +507,10 @@ impl eframe::App for App {
                 self.message.clone_from(&ended.error);
                 session.home.invalidate(None);
                 if matches!(session.destination(), Destination::Details(item) if item.id == ended.item_id)
+                    || matches!(
+                        session.destination(),
+                        Destination::Season { .. } | Destination::Series { .. }
+                    )
                 {
                     session.fetch(ctx, 0);
                 }
@@ -557,7 +575,7 @@ impl eframe::App for App {
                 Some(session) if let Some((title, started)) = session.playback.label() => {
                     #[cfg(not(target_os = "android"))]
                     let started = started && session.player_overlay.has_frame;
-                    ("playback", title.to_owned(), started)
+                    ("playback", title, started)
                 }
                 Some(session) => {
                     let (screen, ready) = match session.destination() {
@@ -565,7 +583,9 @@ impl eframe::App for App {
                             ("favorites", session.home.ready())
                         }
                         Destination::Home => ("home", session.home.ready()),
-                        Destination::Details(_) => ("details", session.page.request.is_none()),
+                        Destination::Details(_)
+                        | Destination::Series { .. }
+                        | Destination::Season { .. } => ("details", session.page.request.is_none()),
                         _ => ("browse", session.page.request.is_none()),
                     };
                     let title = if screen == "favorites" {
@@ -610,10 +630,11 @@ impl Session {
             #[cfg(not(target_os = "android"))]
             player_overlay: player::Overlay::default(),
             #[cfg(target_os = "android")]
-            player_has_next: false,
+            player_tracks: (false, false),
             next_page_id: 1,
             drawer_open: false,
             recording: None,
+            episode_dialog: None,
         }
     }
 
@@ -625,19 +646,46 @@ impl Session {
         matches!(self.destination(), Destination::Home)
     }
 
-    fn load(&mut self, ctx: &egui::Context) {
-        self.page = Page::new(self.page.id);
-        if !self.is_home() {
-            self.fetch(ctx, 0);
-        }
-    }
-
     fn fetch(&mut self, ctx: &egui::Context, offset: usize) {
         let client = self.client.clone();
         let destination = self.destination().clone();
         self.page.error = None;
         self.page.offset = offset;
-        self.page.request = Some(Job::start(ctx, move || destination.load(&client, offset)));
+        self.page.request = Some(Job::start(ctx, move || {
+            let contents = destination.load(&client, offset)?;
+            let summary = match &destination {
+                Destination::Season { season: id, .. } | Destination::Series { id, .. }
+                    if offset == 0 =>
+                {
+                    client.item_details(id).ok()
+                }
+                _ => None,
+            };
+            let episode_rail = match &destination {
+                Destination::Series { id, .. } if offset == 0 => {
+                    client.series_next_up(id).unwrap_or_default()
+                }
+                Destination::Details(_) => contents
+                    .items
+                    .first()
+                    .filter(|item| item.kind == ItemKind::Episode)
+                    .and_then(|item| {
+                        client
+                            .season_episode_rail(
+                                item.series_id.as_deref()?,
+                                item.season_id.as_deref()?,
+                            )
+                            .ok()
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            Ok(LoadedPage {
+                contents,
+                summary,
+                episode_rail,
+            })
+        }));
     }
 
     fn navigate(&mut self, ctx: &egui::Context, destination: Destination) {
@@ -673,6 +721,10 @@ impl Session {
     }
 
     fn open_item(&mut self, ctx: &egui::Context, item: Item) {
+        if item.kind == ItemKind::Episode {
+            self.navigate(ctx, Destination::Details(item));
+            return;
+        }
         if item.playable() {
             if item.resume_ms() > 0 {
                 self.selected = Some(item);
@@ -731,10 +783,14 @@ impl Session {
         if let Some(result) = self.page.request.as_ref().and_then(Job::take) {
             self.page.request = None;
             match result {
-                Ok(page) if self.page.offset == 0 => self.page.contents = page,
+                Ok(page) if self.page.offset == 0 => {
+                    self.page.contents = page.contents;
+                    self.page.summary = page.summary;
+                    self.page.episode_rail = page.episode_rail;
+                }
                 Ok(page) => {
-                    self.page.contents.items.extend(page.items);
-                    self.page.contents.next = page.next;
+                    self.page.contents.items.extend(page.contents.items);
+                    self.page.contents.next = page.contents.next;
                 }
                 Err(error) => self.page.error = Some(format!("{error:#}")),
             }
@@ -762,9 +818,11 @@ impl Session {
                         || matches!(
                             self.destination(),
                             Destination::HomeList(Catalog::Favorites(_) | Catalog::Live(_))
+                                | Destination::Series { .. }
+                                | Destination::Season { .. }
                         )
                     {
-                        self.load(ctx);
+                        self.fetch(ctx, 0);
                     }
                 }
                 Err(error) => *message = Some(format!("{error:#}")),
@@ -779,35 +837,36 @@ impl Session {
                 Ok((play.items(&client, item)?, play))
             }));
         } else if item.playable() {
-            self.submit_playback(ctx, vec![item], play);
+            self.submit_playback(ctx, vec![item].into(), play);
         } else {
             self.navigate(ctx, Destination::Details(item));
         }
     }
 
-    fn submit_playback(&mut self, ctx: &egui::Context, items: Vec<Item>, play: Play) {
+    fn submit_playback(&mut self, ctx: &egui::Context, selection: Selection, play: Play) {
         if self.syncplay.joined() {
             self.queue = Queue::default();
-            self.syncplay.submit(&items, play);
+            self.syncplay.submit(&selection, play);
         } else {
             self.queue
-                .submit(&mut self.playback, ctx, &self.client, items, play);
+                .submit(&mut self.playback, ctx, &self.client, selection, play);
         }
     }
 
-    fn has_next(&self) -> bool {
+    fn player_tracks(&self) -> (bool, bool) {
         if self.playback.in_sync() {
-            self.syncplay.has_next()
+            (self.syncplay.has_previous(), self.syncplay.has_next())
         } else {
-            self.queue.has_next()
+            (self.queue.has_previous(), self.queue.has_next())
         }
     }
 
-    fn next_playback(&mut self) {
+    fn skip_playback(&mut self, intent: PlaybackIntent) {
         if self.playback.in_sync() {
-            self.syncplay
-                .intent(PlaybackIntent::Next, &mut self.playback);
-        } else {
+            self.syncplay.intent(intent, &mut self.playback);
+        } else if matches!(intent, PlaybackIntent::Previous) {
+            self.queue.previous(&mut self.playback);
+        } else if matches!(intent, PlaybackIntent::Next) {
             self.queue.next(&mut self.playback);
         }
     }
@@ -830,10 +889,28 @@ impl Session {
         *message = None;
         match action {
             HomeAction::Library(item) => self.open_library(ctx, item),
-            HomeAction::Open(item) => self.navigate(ctx, Destination::Details(item)),
+            HomeAction::Open(item) => {
+                if matches!(item.kind, ItemKind::Series | ItemKind::Season) {
+                    self.browse_item(ctx, item);
+                } else {
+                    self.navigate(ctx, Destination::Details(item));
+                }
+            }
             HomeAction::OpenSeries { id, name } => {
                 self.navigate(ctx, Destination::Series { id, name })
             }
+            HomeAction::OpenSeason {
+                series,
+                season,
+                name,
+            } => self.navigate(
+                ctx,
+                Destination::Season {
+                    series,
+                    season,
+                    name,
+                },
+            ),
             HomeAction::Play(item, play) => self.play_home_item(ctx, item, play),
             HomeAction::Browse(catalog) => self.navigate(ctx, Destination::HomeList(catalog)),
             HomeAction::Select(item) => self.home.select(item),
@@ -841,6 +918,9 @@ impl Session {
                 self.home.edit_list(ctx, &self.client, kind, items)
             }
             HomeAction::ConfirmRecording(item, record) => self.recording = Some((item, record)),
+            HomeAction::EpisodeDialog(item, kind) => {
+                self.episode_dialog = Some(episodes::Dialog::new(ctx, &self.client, item, kind));
+            }
             HomeAction::Change(item, change) if self.changing.is_none() => {
                 let client = self.client.clone();
                 self.changing = Some(Job::start(ctx, move || {
@@ -866,21 +946,21 @@ impl Session {
     ) -> bool {
         self.poll_page();
         self.advance_home_action(ctx, message);
+        let tracks = self.player_tracks();
         #[cfg(target_os = "android")]
-        if self.player_has_next != self.has_next() {
-            self.player_has_next = self.has_next();
-            _host.set_next_available(self.player_has_next);
+        if self.player_tracks != tracks {
+            self.player_tracks = tracks;
+            _host.set_track_availability(tracks.0, tracks.1);
         }
         #[cfg(not(target_os = "android"))]
         {
-            let has_next = self.has_next();
             if let Some(view) = self.playback.view() {
                 let intent = std::cell::Cell::new(None);
                 let action = self.player_overlay.draw(
                     ctx,
                     view,
                     self.changing.is_none(),
-                    has_next,
+                    tracks,
                     &|command| intent.set(Some(command)),
                 );
                 match action {
@@ -892,7 +972,7 @@ impl Session {
                             self.home_action(ctx, HomeAction::Change(item, change), message);
                         }
                     }
-                    Some(player::Action::Next) => self.next_playback(),
+                    Some(player::Action::Skip(intent)) => self.skip_playback(intent),
                     Some(player::Action::SyncPlay) => self.syncplay.open_menu(ctx, &self.client),
                     None => {}
                 }
@@ -1216,6 +1296,10 @@ impl Session {
         let mut clicked = None;
         let mut browse = None;
         let frame = egui::Frame::central_panel(&ctx.style());
+        let television = matches!(
+            self.destination(),
+            Destination::Series { .. } | Destination::Season { .. }
+        ) || matches!(self.destination(), Destination::Details(item) if item.kind == ItemKind::Episode);
         let frame = if self.is_home() {
             frame.fill(background).inner_margin(egui::Margin {
                 left,
@@ -1223,6 +1307,10 @@ impl Session {
                 top: 9,
                 bottom,
             })
+        } else if television {
+            frame
+                .fill(background)
+                .inner_margin(egui::Margin { bottom, ..side } + 16)
         } else {
             frame.inner_margin(egui::Margin { bottom, ..side } + 16)
         };
@@ -1250,11 +1338,17 @@ impl Session {
                     action = self.home.draw(ui, &mut self.artwork, &self.client);
                     return;
                 }
-                ui.heading(
-                    RichText::new(self.destination().title())
-                        .size(27.0)
-                        .strong(),
-                );
+                if !television
+                    || (self.page.summary.is_none()
+                        && (!matches!(self.destination(), Destination::Details(_))
+                            || self.page.contents.items.is_empty()))
+                {
+                    ui.heading(
+                        RichText::new(self.destination().title())
+                            .size(27.0)
+                            .strong(),
+                    );
+                }
                 if let Destination::Search(term) = self.destination() {
                     ui.label(term);
                 }
@@ -1267,10 +1361,69 @@ impl Session {
                                     ui,
                                     &mut self.artwork,
                                     item,
-                                    self.home.can_manage_recordings(),
+                                    &self.home,
+                                    &mut self.page.playback_options,
                                 );
                                 action = selected;
                                 browse = open_folder.then(|| item.clone());
+                                if self.page.episode_rail.len() > 1 {
+                                    let title = item.season_name.as_deref().map_or_else(
+                                        || "More episodes".into(),
+                                        |season| format!("More from {season}"),
+                                    );
+                                    if let Some(selected) = self.home.episode_rail(
+                                        ui,
+                                        &mut self.artwork,
+                                        &title,
+                                        &self.page.episode_rail,
+                                    ) {
+                                        action = Some(selected);
+                                    }
+                                }
+                            }
+                        } else if matches!(
+                            self.destination(),
+                            Destination::Series { .. } | Destination::Season { .. }
+                        ) {
+                            if let Some(summary) = &self.page.summary {
+                                action = episodes::details(
+                                    ui,
+                                    &self.home,
+                                    &mut self.artwork,
+                                    summary,
+                                    &mut self.page.playback_options,
+                                );
+                            }
+                            if !self.page.episode_rail.is_empty()
+                                && let Some(selected) = self.home.episode_rail(
+                                    ui,
+                                    &mut self.artwork,
+                                    "Next Up",
+                                    &self.page.episode_rail,
+                                )
+                            {
+                                action = Some(selected);
+                            }
+                            let items = &self.page.contents.items;
+                            let season = matches!(self.destination(), Destination::Season { .. });
+                            if season
+                                || items
+                                    .first()
+                                    .is_some_and(|item| item.kind == ItemKind::Episode)
+                            {
+                                if !items.is_empty() {
+                                    ui.heading("Episodes");
+                                    if let Some(selected) =
+                                        episodes::rows(ui, &self.home, &mut self.artwork, items)
+                                    {
+                                        action = Some(selected);
+                                    }
+                                }
+                            } else if !items.is_empty()
+                                && let Some(selected) =
+                                    self.home.season_rail(ui, &mut self.artwork, items)
+                            {
+                                action = Some(selected);
                             }
                         } else {
                             clicked = self.artwork.grid(ui, &self.page.contents.items);
@@ -1327,6 +1480,16 @@ impl Session {
         self.resume_dialog(ctx);
         self.syncplay
             .draw(ctx, &self.client, &mut self.playback, _host);
+        if let Some(dialog) = &mut self.episode_dialog {
+            let (close, updated) = dialog.draw(ctx, &self.client, _host);
+            if updated {
+                self.home.invalidate(None);
+                self.fetch(ctx, 0);
+            }
+            if close {
+                self.episode_dialog = None;
+            }
+        }
         if let Some((item, record)) = &self.recording {
             let title = if *record {
                 "Record program?"
@@ -1497,21 +1660,32 @@ fn draw_details(
     ui: &mut egui::Ui,
     artwork: &mut Artwork,
     item: &Item,
-    can_manage_recordings: bool,
+    home: &Home,
+    playback_options: &mut PlaybackOptions,
 ) -> (Option<HomeAction>, bool) {
+    if matches!(
+        item.kind,
+        ItemKind::Series | ItemKind::Season | ItemKind::Episode
+    ) {
+        return (
+            episodes::details(ui, home, artwork, item, playback_options),
+            false,
+        );
+    }
     let photo = item.kind == ItemKind::Photo;
     let width = ui.available_width().min(if photo { 720.0 } else { 185.0 });
     if let Some(image) = item.image(photo, false) {
-        let size = egui::vec2(width, width * if photo { 0.68 } else { 1.48 });
+        let ratio = if photo { 0.68 } else { 1.48 };
+        let size = egui::vec2(width, width * ratio);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         artwork.paint(ui, rect, Some(image), false);
     }
+    let mut action = None;
+    let mut browse = false;
     let subtitle = item.subtitle();
     if !subtitle.is_empty() {
         ui.label(subtitle);
     }
-    let mut action = None;
-    let mut browse = false;
     ui.horizontal_wrapped(|ui| {
         if item.playable() || item.folder() {
             let pos = item.resume_ms();
@@ -1536,15 +1710,7 @@ fn draw_details(
                     | ItemKind::MusicGenre
                     | ItemKind::MusicArtist
             ))
-            && flow_qa::button(
-                ui,
-                if matches!(item.kind, ItemKind::Series | ItemKind::Season) {
-                    "Browse episodes"
-                } else {
-                    "Browse"
-                },
-            )
-            .clicked()
+            && flow_qa::button(ui, "Browse").clicked()
         {
             browse = true;
         }
@@ -1568,12 +1734,7 @@ fn draw_details(
         }
         if matches!(
             item.kind,
-            ItemKind::Movie
-                | ItemKind::Episode
-                | ItemKind::Series
-                | ItemKind::Season
-                | ItemKind::Video
-                | ItemKind::BoxSet
+            ItemKind::Movie | ItemKind::Video | ItemKind::BoxSet
         ) && flow_qa::button(
             ui,
             if item.played() {
@@ -1590,7 +1751,9 @@ fn draw_details(
             ));
         }
     });
-    if can_manage_recordings && let Some(recording) = home::recording_action(ui, item) {
+    if home.can_manage_recordings()
+        && let Some(recording) = home::recording_action(ui, item)
+    {
         action = Some(recording);
     }
     if let Some(overview) = &item.overview {

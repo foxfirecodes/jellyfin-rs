@@ -14,6 +14,17 @@ pub enum Icon {
     Mark = 0xe5ca,
     Clear = 0xe15c,
     Info = 0xe88e,
+    More = 0xe5d4,
+    Refresh = 0xe5d5,
+    Download = 0xe2c4,
+    Copy = 0xe14d,
+    Edit = 0xe3c9,
+}
+
+pub fn glyph(icon: Icon, size: f32) -> RichText {
+    RichText::new(char::from_u32(icon as u32).unwrap().to_string())
+        .family(FontFamily::Name(MATERIAL_ICONS.into()))
+        .size(size)
 }
 
 pub fn install_font(ctx: &egui::Context) {

@@ -19,7 +19,7 @@ const FORWARD_MS: i64 = 30_000;
 pub enum Action {
     Stop,
     Favorite,
-    Next,
+    Skip(PlaybackIntent),
     SyncPlay,
 }
 
@@ -46,7 +46,7 @@ impl Overlay {
         ctx: &egui::Context,
         view: PlayerView<'_>,
         favorite_enabled: bool,
-        next: bool,
+        tracks: (bool, bool),
         group_intent: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let now = ctx.input(|input| input.time);
@@ -59,7 +59,7 @@ impl Overlay {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK))
             .show(ctx, |ui| {
-                self.draw_video(ui, view, favorite_enabled, next, now, group_intent)
+                self.draw_video(ui, view, favorite_enabled, tracks, now, group_intent)
             })
             .inner
     }
@@ -69,7 +69,7 @@ impl Overlay {
         ui: &mut Ui,
         mut view: PlayerView<'_>,
         favorite_enabled: bool,
-        next: bool,
+        tracks: (bool, bool),
         now: f64,
         group_intent: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
@@ -328,11 +328,24 @@ impl Overlay {
         }
 
         let y = rect.bottom() - 46.7;
-        let middle = rect.left() + 36.9;
+        let (previous, next) = tracks;
+        let left = rect.left() + 36.9;
         let transport = |ui: &mut Ui, x, glyph, name, enabled| {
             icon(ui, pos2(x, y), 41.4, glyph, name, "", enabled, false)
         };
         let wide = rect.width() >= 760.0;
+        if transport(
+            ui,
+            left,
+            Icon::Previous,
+            "Skip to previous",
+            view.started && previous,
+        )
+        .clicked()
+        {
+            return Some(Action::Skip(PlaybackIntent::Previous));
+        }
+        let middle = left + 53.9;
         if wide && transport(ui, middle, Icon::Rewind, "Rewind", controls.seekable).clicked() {
             jump(-REWIND_MS);
         }
@@ -357,18 +370,16 @@ impl Overlay {
         {
             jump(FORWARD_MS);
         }
-        if view.started
-            && next
-            && transport(
-                ui,
-                pause_x + if wide { 107.8 } else { 53.9 },
-                Icon::Next,
-                "Next Track",
-                true,
-            )
-            .clicked()
+        if transport(
+            ui,
+            pause_x + if wide { 107.8 } else { 53.9 },
+            Icon::Next,
+            "Skip to next",
+            view.started && next,
+        )
+        .clicked()
         {
-            return Some(Action::Next);
+            return Some(Action::Skip(PlaybackIntent::Next));
         }
         if !view.audio_only {
             let (glyph, name) = if fullscreen {

@@ -77,3 +77,65 @@ gesture = "click"
 target = { name = "Back", group = "header" }
 screen = "details"
 title = "Signal"
+
+[flow.desktop-episode]
+title = "Home → Series → Season → Episode → Playback"
+size = [1280, 900]
+
+[[flow.desktop-episode.step]]
+id = "home"
+screen = "home"
+present = [{ name = "Night Shift", role = "link", group = "Next Up" }]
+
+[[flow.desktop-episode.step]]
+id = "series"
+gesture = "click"
+target = { name = "Night Shift", role = "link", group = "Next Up" }
+screen = "details"
+title = "Night Shift"
+present = [{ name = "Season 1", role = "card", group = "Seasons" }]
+
+[[flow.desktop-episode.step]]
+id = "season"
+gesture = "click"
+target = { name = "Season 1", role = "card", group = "Seasons" }
+screen = "details"
+title = "Season 1"
+present = [{ name = "Info · Arrival", role = "button", group = "Episodes" }]
+
+[[flow.desktop-episode.step]]
+id = "episode"
+gesture = "click"
+target = { name = "Info · Arrival", role = "button", group = "Episodes" }
+screen = "details"
+title = "Arrival"
+present = [{ name = "Departure", role = "card", group = "More from Season 1" }]
+
+[[flow.desktop-episode.step]]
+id = "playing"
+gesture = "click"
+target = { name = "Play", role = "button" }
+screen = "playback"
+title = "Night Shift - S1:E1 - Arrival"
+windowing = "embedded"
+
+[[flow.desktop-episode.step]]
+id = "next-episode"
+gesture = "click"
+target = { name = "Skip to next", role = "button" }
+screen = "playback"
+title = "Night Shift - S1:E2 - Departure"
+
+[[flow.desktop-episode.step]]
+id = "previous-episode"
+gesture = "click"
+target = { name = "Skip to previous", role = "button" }
+screen = "playback"
+title = "Night Shift - S1:E1 - Arrival"
+
+[[flow.desktop-episode.step]]
+id = "returned-to-details"
+gesture = "click"
+target = { name = "Back", group = "header" }
+screen = "details"
+title = "Arrival"
