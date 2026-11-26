@@ -19,6 +19,7 @@ LABEL = "org.jellyfin-rs.visual-qa"
 CONTAINER = "jellyfin-rs-visual-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:10]
 IMAGE = "jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771"
 SERVER_NAME = "Visual QA"
+SIGNAL_RESUME_TICKS = 65_000_000
 USER = "visual-qa"
 PASSWORD = "visual-qa-fixture"
 AUTH = 'MediaBrowser Client="Jellyfin Visual QA", Device="Fixture", DeviceId="visual-qa-seed", Version="1"'
@@ -117,6 +118,22 @@ class Server:
             time.sleep(0.5)
         raise RuntimeError("The visual fixture server did not become ready. Check docker logs.")
 
+    def sign_in(self):
+        self.auth = AUTH
+        auth = self.call("/Users/AuthenticateByName", {"Username": USER, "Pw": PASSWORD})
+        self.auth = AUTH + f', Token="{auth["AccessToken"]}"'
+        return auth["User"]["Id"]
+
+    def reset_signal_progress(self):
+        self.sign_in()
+        items = self.call("/Items?recursive=true&includeItemTypes=Movie&searchTerm=Signal")["Items"]
+        signal = [item for item in items if item["Name"] == "Signal"]
+        if len(signal) != 1:
+            raise RuntimeError("Expected a single Signal movie in the visual fixture")
+        self.call(f"/UserItems/{signal[0]['Id']}/UserData", {
+            "PlaybackPositionTicks": SIGNAL_RESUME_TICKS, "Played": False, "PlayCount": 0,
+        })
+
     def seed(self):
         info = self.wait_until_ready()
         if not info["StartupWizardCompleted"]:
@@ -126,9 +143,7 @@ class Server:
             self.call("/Startup/User")
             self.call("/Startup/User", {"Name": USER, "Password": PASSWORD})
             self.call("/Startup/Complete", {})
-        auth = self.call("/Users/AuthenticateByName", {"Username": USER, "Pw": PASSWORD})
-        self.auth = AUTH + f', Token="{auth["AccessToken"]}"'
-        user_id = auth["User"]["Id"]
+        user_id = self.sign_in()
         if info["ServerName"] != SERVER_NAME:
             config = self.call("/System/Configuration")
             config["ServerName"] = SERVER_NAME
@@ -155,7 +170,7 @@ class Server:
             time.sleep(0.5)
         else:
             raise RuntimeError("Jellyfin did not index the four visual fixture videos")
-        for item, ticks, played in [(movie, 65_000_000, False), (episodes[1], 0, True),
+        for item, ticks, played in [(movie, SIGNAL_RESUME_TICKS, False), (episodes[1], 0, True),
                                      (episodes[2], 0, False), (episodes[3], 0, False)]:
             data = {"PlaybackPositionTicks": ticks, "Played": played, "PlayCount": int(played)}
             if played:

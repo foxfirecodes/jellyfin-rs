@@ -2,11 +2,12 @@
   const [route, query] = location.hash.replace(/^#\//, "").split("?");
   const params = new URLSearchParams(query);
   const screen = route === "home" ? (params.get("tab") === "1" ? "favorites" : "home")
-    : route === "details" ? "details" : route === "login" || location.protocol === "qrc:" ? "login" : "browse";
+    : route === "video" ? "playback" : route === "details" ? "details" : route === "login" || location.protocol === "qrc:" ? "login" : "browse";
   const widget = 'a[href],button,input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[role="tab"]';
   const normalize = text => (text || "").replace(/\s+/g, " ").trim();
   const title = screen === "details"
     ? normalize(Array.from(document.querySelectorAll(".itemName, h1")).find(e => e.getClientRects().length)?.textContent)
+    : screen === "playback" ? document.title.replace(/ \(\d{4}\)$/, "")
     : screen === "home" ? "Home" : screen === "favorites" ? "Favorites" : document.title;
   const controls = Array.from(document.querySelectorAll(widget)).flatMap(element => {
     const style = getComputedStyle(element);
@@ -48,5 +49,8 @@
     return [{name, role, group, bounds: [left, top, right-left, bottom-top], point: point || null,
       enabled, focusable: enabled && element.tabIndex >= 0}];
   });
-  return {screen, title, controls, ready: document.readyState === "complete" && document.fonts.status === "loaded"};
+  const position = document.querySelector("#videoOsdPage .osdPositionText")?.textContent.trim();
+  const ready = document.readyState === "complete" && document.fonts.status === "loaded"
+    && (screen !== "playback" || /^\d+:\d\d/.test(position || ""));
+  return {screen, title, controls, ready};
 })()

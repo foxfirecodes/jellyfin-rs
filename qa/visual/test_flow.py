@@ -1,8 +1,9 @@
 import unittest
 from unittest.mock import patch
 
-from flow import control_differences, discover, discovered_controls, select
-from visual import QAError
+from flow import (control_differences, discover, discovered_controls, playback_windowing,
+                  read_flow, select)
+from visual import HERE, QAError
 
 
 def control(name, role="navigation", group="header", *, enabled=True, point=(23, 42), focusable=True):
@@ -65,6 +66,35 @@ class FlowTest(unittest.TestCase):
             edges = discover(Client(), {"id": "home", "screen": "home"}, depth=2, budget=6)
         self.assertEqual([edge["screen"] for edge in edges], ["browse", "details"])
         self.assertEqual([step["name"] for step in edges[-1]["path"]], ["Collection", "New item"])
+
+
+class PlaybackWindowingTest(unittest.TestCase):
+    def test_embedded_playback_uses_the_main_window(self):
+        window = {"id": 42, "kind": "normal", "transient": False}
+        observed = playback_windowing((42, [window]), "embedded")
+        self.assertEqual((observed["observed"], observed["player_window"]), ("embedded", 42))
+
+    def test_a_new_player_window_is_separate_even_if_the_main_window_is_hidden(self):
+        main = {"id": 42, "kind": "normal", "transient": False}
+        player = {"id": 43, "kind": "normal", "transient": False}
+        for windows in ([main, player], [player]):
+            with self.subTest(windows=windows):
+                observed = playback_windowing((42, windows), "embedded")
+                self.assertEqual((observed["observed"], observed["player_window"]), ("separate", 43))
+
+    def test_a_dialog_does_not_identify_a_player_window(self):
+        main = {"id": 42, "kind": "normal", "transient": False}
+        dialog = {"id": 43, "kind": "dialog", "transient": True}
+        observed = playback_windowing((42, [main, dialog]), "embedded")
+        self.assertEqual((observed["observed"], observed["player_window"]), ("undetermined", None))
+
+    def test_desktop_playback_inherits_the_browsing_checkpoint_sequence(self):
+        manifest = HERE / "flows.toml"
+        _, browsing_size, browsing = read_flow(manifest, "home-favorites-signal")
+        _, playback_size, playback = read_flow(manifest, "desktop-playback")
+        self.assertEqual(playback_size, browsing_size)
+        self.assertEqual(playback[:-1], browsing)
+        self.assertEqual(playback[-1]["windowing"], "embedded")
 
 
 if __name__ == "__main__":

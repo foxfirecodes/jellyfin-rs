@@ -17,7 +17,8 @@ import tomllib
 
 import websocket
 
-from flow_desktop import Candidate, Official, stable_png, verify_fixture, wait_for
+from fixture import Server
+from flow_desktop import DISPLAY_SIZE, Candidate, Official, stable_png, verify_fixture, wait_for
 from visual import HERE, ROOT, QAError, Scenario, atomic_write, compare, render_report, store_capture, write_json
 
 
@@ -55,12 +56,42 @@ def checkpoint(client, step):
     return wait_for(client.snapshot, lambda snapshot: satisfies(snapshot, step), step["id"])
 
 
-def save_checkpoint(run, scenario, side, build, client, snapshot):
-    pixels = stable_png(client, scenario.size)
+def playback_windowing(inventory, expected):
+    main, windows = inventory
+    extra = [window for window in windows if window["id"] != main]
+    if not extra and any(window["id"] == main for window in windows):
+        observed, player = "embedded", main
+    elif len(extra) == 1 and extra[0]["kind"] == "normal" and not extra[0]["transient"]:
+        observed, player = "separate", extra[0]["id"]
+    else:
+        observed, player = "undetermined", None
+    return {
+        "expected": expected, "observed": observed, "main_window": main,
+        "player_window": player, "windows": windows,
+    }
+
+
+def save_checkpoint(run, scenario, side, build, client, snapshot, expected_windowing):
+    windowing = None
+    if expected_windowing:
+        # Motion and the transport clock can change pixels during playback.
+        # Capture a live frame bracketed by identical window inventories.
+        inventory = wait_for(client.window_inventory, lambda data: bool(data[1]), "window inventory", timeout=3)
+        pixels = client.screenshot(display=True)
+        if inventory != client.window_inventory():
+            raise QAError("The window layout changed during the display capture")
+        windowing = playback_windowing(inventory, expected_windowing)
+        source = "X11 full display during playback"
+    else:
+        pixels = stable_png(client, scenario.size)
+        source = "X11 flow checkpoint"
     if client.snapshot() != snapshot:
         raise QAError("Controls changed while capturing the checkpoint")
-    image = store_capture(run, scenario, side, build, "X11 flow checkpoint", pixels)
+    image = store_capture(run, scenario, side, build, source, pixels)
     write_json(image.with_suffix(".controls.json"), snapshot)
+    if windowing:
+        write_json(image.with_suffix(".windows.json"), windowing)
+    return windowing
 
 
 def replay(client, steps, run, scenarios, side, build):
@@ -69,6 +100,7 @@ def replay(client, steps, run, scenarios, side, build):
     for step, scenario in zip(steps, scenarios, strict=True):
         outcome = {"id": step["id"]}
         outcomes.append(outcome)
+        expected_windowing = step.get("windowing")
         try:
             if "gesture" in step:
                 action = {"gesture": step["gesture"], "selector": step["target"]}
@@ -77,16 +109,24 @@ def replay(client, steps, run, scenarios, side, build):
                 action["control"] = control
                 client.act(step["gesture"], control)
             snapshot = checkpoint(client, step)
-            save_checkpoint(run, scenario, side, build, client, snapshot)
-            print(f"{side}: {step['id']} reached", flush=True)
+            windowing = save_checkpoint(run, scenario, side, build, client, snapshot, expected_windowing)
             outcome.update(status="reached", screen=snapshot["screen"])
+            if windowing:
+                outcome["windowing"] = windowing
+                if windowing["observed"] != windowing["expected"]:
+                    outcome.update(status="failed", reason=(
+                        f"Expected {windowing['expected']} playback, observed {windowing['observed']} windowing"
+                    ))
+                    print(f"{side}: {step['id']} failed ({outcome['reason']})", flush=True)
+                    break
+            print(f"{side}: {step['id']} reached", flush=True)
         except QAError as error:
             outcome.update(status="blocked", reason=str(error))
             print(f"{side}: {step['id']} blocked ({error})", flush=True)
             current = client.snapshot()
             path = run / "failures" / side / step["id"]
             write_json(path.with_suffix(".controls.json"), current)
-            atomic_write(path.with_suffix(".png"), client.screenshot())
+            atomic_write(path.with_suffix(".png"), client.screenshot(display=bool(expected_windowing)))
             outcome["evidence"] = path.with_suffix(".png").relative_to(run).as_posix()
             break
     return outcomes
@@ -234,6 +274,28 @@ def discovery_html(discovery):
     )
 
 
+def windowing_html(scenario, windowing):
+    rows = []
+    for side, layout in windowing.items():
+        windows = []
+        for window in layout["windows"]:
+            x, y, width, height = window["bounds"]
+            roles = []
+            if window["id"] == layout["main_window"]:
+                roles.append("main")
+            if window["id"] == layout["player_window"]:
+                roles.append("player")
+            label = escape(window["title"] or "Untitled")
+            role = " · " + " and ".join(roles) if roles else ""
+            windows.append(f"<li>{label}{role} · {width} × {height} at ({x}, {y})</li>")
+        inventory = f'<a href="captures/{scenario.id}/{side}.windows.json">Window inventory</a>'
+        rows.append(
+            f"<li><strong>{side.title()}</strong> · {escape(layout['observed'])} "
+            f"(expected {escape(layout['expected'])}) · {inventory}<ul>{''.join(windows)}</ul></li>"
+        )
+    return "<h3>Playback windowing</h3><ul>" + "".join(rows) + "</ul>"
+
+
 def write_report(run, scenarios, outcomes, discovery):
     results = []
     extra = {}
@@ -245,6 +307,14 @@ def write_report(run, scenarios, outcomes, discovery):
                     for side in ("reference", "candidate"))
             result["interaction_differences"] = control_differences(a, b)
             extra[scenario.id] = interaction_html(scenario, result)
+        windowing = {
+            side: step["windowing"]
+            for side, steps in outcomes.items() for step in steps
+            if step["id"] == scenario.id and "windowing" in step
+        }
+        if windowing:
+            result["windowing"] = windowing
+            extra[scenario.id] = windowing_html(scenario, windowing) + extra.get(scenario.id, "")
         results.append(result)
     def outcome_text(step):
         summary = f"{escape(step['id'])} ({escape(step.get('reason', step['status']))})"
@@ -268,9 +338,20 @@ def write_report(run, scenarios, outcomes, discovery):
 
 def read_flow(path, name):
     with path.open("rb") as source:
-        flow = tomllib.load(source)["flow"][name]
-    size = tuple(flow["size"])
-    steps = flow["step"]
+        flows = tomllib.load(source)["flow"]
+    flow = flows[name]
+    steps = list(flow["step"])
+    size = flow.get("size")
+    ancestors = {name}
+    while parent := flow.get("extends"):
+        if parent in ancestors:
+            raise QAError(f"Flow inheritance cycle at {parent}")
+        ancestors.add(parent)
+        flow = flows[parent]
+        steps = flow["step"] + steps
+        if size is None:
+            size = flow.get("size")
+    size = tuple(size or ())
     if len(size) != 2 or any(type(n) is not int or n < 1 for n in size):
         raise QAError("Flow size must contain two positive pixel dimensions")
     if not steps or steps[0]["screen"] != "home" or "gesture" in steps[0]:
@@ -281,20 +362,25 @@ def read_flow(path, name):
         if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", id_) or id_ in ids:
             raise QAError(f"Invalid or duplicate step id {id_!r}")
         ids.add(id_)
+        if "windowing" in step and (
+                step["screen"] != "playback" or step["windowing"] not in ("embedded", "separate")):
+            raise QAError(f"{id_}: windowing must be embedded or separate on a playback checkpoint")
         if index and (step.get("gesture") not in ("click", "hover", "context", "scroll-down", "scroll-up")
                       or not step.get("target")):
             raise QAError(f"{id_} requires a gesture and target")
-    return flow["title"], size, steps
+    return flows[name]["title"], size, steps
 
 
 def run_flow(args):
     title, size, steps = read_flow(args.manifest, args.flow)
-    scenarios = [Scenario(step["id"], f"{index}. {step['id'].replace('-', ' ').title()}", size, ())
+    scenarios = [Scenario(step["id"], f"{index}. {step['id'].replace('-', ' ').title()}",
+                          DISPLAY_SIZE if "windowing" in step else size, ())
                  for index, step in enumerate(steps, 1)]
     run = args.run.resolve()
     run.mkdir(parents=True, exist_ok=False)
     origin = f"http://127.0.0.1:{args.port}"
     verify_fixture(origin)
+    fixture = Server(args.port) if any(step["screen"] == "playback" for step in steps) else None
     print(f"{title} · {run}", flush=True)
     outcomes = {}
     discovery = {}
@@ -303,18 +389,23 @@ def run_flow(args):
         ("candidate", Candidate, args.native, args.candidate_build),
     ):
         try:
+            if fixture:
+                fixture.reset_signal_progress()
             with ExitStack() as stack:
                 client = driver(stack, binary.resolve(), run, size, origin)
-                outcomes[side] = replay(client, steps, run, scenarios, side, build)
                 if args.discover:
                     discovery[side] = discover(client, steps[0], args.depth, args.budget)
                     reached = sum(edge["status"] == "reached" for edge in discovery[side])
                     print(f"{side}: {reached} confirmed discovery edges", flush=True)
-        except (QAError, OSError, websocket.WebSocketException) as error:
+                    client.reset()
+                outcomes[side] = replay(client, steps, run, scenarios, side, build)
+        except (QAError, RuntimeError, OSError, websocket.WebSocketException) as error:
             outcomes.setdefault(side, []).append({"id": "session", "status": "blocked", "reason": str(error)})
             print(f"{side}: {error}", flush=True)
     write_report(run, scenarios, outcomes, discovery)
     print(run / "index.html")
+    if fixture:
+        fixture.reset_signal_progress()
     return int(any(len(items) != len(steps) or any(item["status"] != "reached" for item in items)
                    for items in outcomes.values()))
 

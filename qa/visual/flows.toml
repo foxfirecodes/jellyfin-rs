@@ -22,3 +22,15 @@ target = { name = "Signal", role = "card", group = "Movies" }
 screen = "details"
 title = "Signal"
 present = [{ name_prefix = "Resume" }]
+
+[flow.desktop-playback]
+title = "Home → Favorites → Signal → Playback"
+extends = "home-favorites-signal"
+
+[[flow.desktop-playback.step]]
+id = "playback"
+gesture = "click"
+target = { name_prefix = "Resume", role = "button" }
+screen = "playback"
+title = "Signal"
+windowing = "embedded"

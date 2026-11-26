@@ -389,6 +389,9 @@ impl eframe::App for App {
         if let Some(probe) = &mut self.probe {
             let (screen, title, ready) = match self.session.as_ref() {
                 None => ("login", String::new(), self.sign_in.is_none()),
+                Some(session) if let Some((title, started)) = session.playback.label() => {
+                    ("playback", title.to_owned(), started)
+                }
                 Some(session) => {
                     let (screen, ready) = match session.destination() {
                         Destination::Home if session.home.is_favorites() => {
@@ -881,7 +884,7 @@ impl Session {
                 ))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let stop = ui.button("Stop").clicked();
+                        let stop = flow_qa::button(ui, "Stop").clicked();
                         if self.queue.titles().len() > 0 {
                             ui.menu_button("Play queue", |ui| {
                                 for title in self.queue.titles() {

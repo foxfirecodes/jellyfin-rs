@@ -17,6 +17,9 @@ from fixture import PASSWORD, SERVER_NAME, USER
 from visual import HERE, QAError, checked_output, read_png
 
 
+DISPLAY_SIZE = (1440, 1000)
+
+
 def wait_for(observe, expected, label, *, timeout=10, settle=True):
     deadline = time.monotonic() + timeout
     previous = None
@@ -50,8 +53,14 @@ class X11:
         self.env["DISPLAY"] = wait_for(
             lambda: self.display_in(log), bool, f"X11 display in {log}", timeout=10, settle=False,
         )
+        wait_for(
+            lambda: checked_output(["xprop", "-root", "_NET_SUPPORTED"], env=self.env),
+            lambda supported: b"_NET_ACTIVE_WINDOW" in supported,
+            "the X11 window manager to start", settle=False,
+        )
         self.window = wait_for(lambda: self.find_window(title), bool, f"{title} window", timeout=15, settle=False)
         self.xdo("windowactivate", "--sync", self.window, "windowsize", "--sync", self.window, *size)
+        self.xdo("windowmove", self.window, 64, 48)
         self.park()
 
     def display_in(self, log):
@@ -102,8 +111,46 @@ class X11:
         self.xdo("type", "--clearmodifiers", "--delay", 28, "--", value)
         time.sleep(0.15)
 
-    def screenshot(self):
-        return checked_output(["magick", "import", "-silent", "-window", self.window, "png:-"], env=self.env)
+    def screenshot(self, display=False):
+        target = "root" if display else self.window
+        return checked_output(["magick", "import", "-silent", "-window", target, "png:-"], env=self.env)
+
+    def windows(self):
+        env = {**self.env, "LC_ALL": "C.UTF-8"}
+        root = checked_output(["xprop", "-root", "_NET_CLIENT_LIST"], env=env).decode()
+        ids = re.findall(r"0x[0-9a-f]+", root)
+        # Some window managers omit the EWMH list. ICCCM window state still
+        # identifies managed client windows without counting their child surfaces.
+        if not ids:
+            tree = checked_output(["xwininfo", "-root", "-tree"], env=env).decode(errors="replace")
+            ids = re.findall(r"^\s+(0x[0-9a-f]+) ", tree, re.MULTILINE)
+        windows = []
+        for id_ in dict.fromkeys(ids):
+            info = checked_output(
+                ["xprop", "-id", id_, "WM_STATE", "_NET_WM_PID", "_NET_WM_WINDOW_TYPE", "WM_TRANSIENT_FOR"],
+                env=env,
+            ).decode(errors="replace")
+            if not re.search(r"window state:\s+Normal\b", info):
+                continue
+            geometry = checked_output(["xwininfo", "-id", id_], env=env).decode(errors="replace")
+            if "Map State: IsViewable" not in geometry:
+                continue
+            bounds = [re.search(rf"^\s*{field}:\s+(-?\d+)", geometry, re.MULTILINE)
+                      for field in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height")]
+            if not all(bounds):
+                raise QAError(f"Could not read window geometry for {id_}")
+            kind = re.search(r"_NET_WM_WINDOW_TYPE_(\w+)", info)
+            pid = re.search(r"_NET_WM_PID\(CARDINAL\) = (\d+)", info)
+            name = re.search(r'^xwininfo: Window id: 0x[0-9a-f]+ "(.*)"$', geometry, re.MULTILINE)
+            windows.append({
+                "id": int(id_, 0),
+                "title": name[1] if name else "",
+                "pid": int(pid[1]) if pid else None,
+                "kind": kind[1].lower() if kind else "normal",
+                "transient": bool(re.search(r"^WM_TRANSIENT_FOR\(WINDOW\): window id # 0x[1-9a-f]", info, re.MULTILINE)),
+                "bounds": [int(field[1]) for field in bounds],
+            })
+        return sorted(windows, key=lambda item: item["id"])
 
     def close(self):
         if self.process.poll() is not None:
@@ -157,8 +204,11 @@ class Desktop:
     def act(self, gesture, control):
         self.window.act(gesture, control)
 
-    def screenshot(self):
-        return self.window.screenshot()
+    def screenshot(self, display=False):
+        return self.window.screenshot(display)
+
+    def window_inventory(self):
+        return int(self.window.window), self.window.windows()
 
 
 class Official(Desktop):

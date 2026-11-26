@@ -109,3 +109,13 @@ Define a flow in [flows.toml](flows.toml). Every step names a checkpoint and the
 Each checkpoint records a screenshot, the control inventory, and action outcomes. The report counts enabled state, pointer reachability, focusability, and repeated controls separately from pixel differences. The official inventory comes from the rendered DOM and hit testing. The Rust inventory comes from the rendered egui responses exposed by the opt-in probe. An unobserved control can indicate a gap in the probe. A successful flow requires that the real input reaches the expected screen. The command exits with code 1 for a blocked replay and preserves the last screenshot and control inventory for diagnosis.
 
 Discovery uses those same inventories. It tries enabled navigation controls and detail cards, resets to Home, and replays each branch. The default budget is 20 attempted edges per build with a depth of two. The report compares discovered paths side by side and records the reason for unconfirmed edges. Other platforms can use the same flow definitions by providing a control snapshot, input, a screenshot, and a reset to Home. Discovery leaves playback and mutation buttons alone. Review the JSON paths before turning them into named flows.
+
+### Desktop playback windowing
+
+The `desktop-playback` flow extends Home → Favorites → Signal, then clicks Resume. Both clients start with the fixture's saved position. The playback checkpoint captures the entire 1440 × 1000 X11 display and inventories visible top-level client windows with their IDs, titles, and bounds. The runner uses `xprop` and `xwininfo` to inspect those windows.
+
+```sh
+mise run visual:flow -- desktop-playback --official /path/to/AppRun
+```
+
+The `windowing = "embedded"` assertion passes when playback starts and the main client is the only visible window. A separate player or an ambiguous layout fails the checkpoint and returns exit code 1. Both full-display images and both window inventories remain in the report so a windowing failure can be reviewed alongside the visual diff. The capture records live playback and checks window-layout stability.
