@@ -93,3 +93,11 @@ run = [
   "cargo build --locked --release --bin jellyfin-rs --features flow-qa",
   "uv run --script qa/visual/flow.py",
 ]
+
+[tasks."visual:syncplay"]
+description = "Run SyncPlay with official and Rust desktop clients, latency, and reconnect"
+tools.uv = "0.11.28"
+run = [
+  "cargo build --locked --release --bin jellyfin-rs --features flow-qa",
+  "uv run --script qa/visual/syncplay.py",
+]

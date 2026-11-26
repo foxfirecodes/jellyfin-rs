@@ -75,6 +75,21 @@ For `android-player-paused`, play Signal from Continue Watching in portrait. Use
 
 ## Review and enforce parity
 
+### SyncPlay interoperability
+
+Start the fixture and run the two-client flow with the pinned official Desktop build.
+
+```sh
+mise run visual:fixture up
+mise run visual:syncplay -- --official target/visual/official/linux/squashfs-root/AppRun --rtt-ms 250
+```
+
+The runner uses separate accounts, starts a group, and verifies that both players respond to pause, resume, and seek. It adds round-trip delay to the Rust client, interrupts its connection during playback, and checks that it rejoins the same group and recovers the shared position. The run directory contains the observed positions, paused states, and screenshots.
+
+For Android interoperability, sign in to the fixture on an emulator with a separate account. Open SyncPlay on Android and desktop, join the same group, and play the same fixture clip. Exercise pause, resume, and a seek from both sides. Repeat with official Jellyfin Android and Rust desktop, and with official Jellyfin Desktop and Rust Android. For rotation, pause in landscape, rotate to reverse landscape, resume, and check that the desktop player resumes at the same position.
+
+### Screenshot comparison
+
 ```sh
 mise run visual:report
 mise run visual:check -- --case linux-home
