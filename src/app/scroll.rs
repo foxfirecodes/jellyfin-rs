@@ -2,7 +2,7 @@ use eframe::egui;
 use std::hash::Hash;
 
 #[cfg(target_os = "linux")]
-pub(super) const LINUX_SCROLL_MULTIPLIER: f32 = 3.0;
+pub(super) const LINUX_SCROLL_MULTIPLIER: f32 = 4.0;
 
 #[cfg(all(target_os = "linux", feature = "flow-qa"))]
 pub(super) mod calibration;
@@ -81,7 +81,7 @@ mod linux_tests {
     use egui::{Event, Modifiers, MouseWheelUnit, RawInput, vec2};
 
     #[test]
-    fn small_touchpad_movements_scroll_a_page_three_times_farther() {
+    fn small_touchpad_movements_scroll_a_page_four_times_farther() {
         fn distance(scale: bool) -> f32 {
             let ctx = egui::Context::default();
             let mut offset = 0.0;
@@ -96,7 +96,7 @@ mod linux_tests {
                         Event::PointerMoved(egui::pos2(50.0, 100.0)),
                         Event::MouseWheel {
                             unit: MouseWheelUnit::Point,
-                            delta: vec2(0.0, -2.0),
+                            delta: vec2(0.0, -1.5),
                             modifiers: Modifiers::NONE,
                         },
                     ],
@@ -125,7 +125,7 @@ mod linux_tests {
 
         let baseline = distance(false);
         assert!(baseline > 0.0);
-        assert_eq!(distance(true), baseline * 3.0);
+        assert_eq!(distance(true), baseline * 4.0);
     }
 
     #[test]
