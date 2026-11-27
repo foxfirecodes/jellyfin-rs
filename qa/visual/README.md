@@ -106,6 +106,10 @@ With no candidate specified, the task builds an x86_64 debug APK. Use `--apk` or
 
 ## Review and enforce parity
 
+### Linux desktop audio recovery
+
+Run `mise run visual:audio-switch` on a Linux host with PipeWire, WirePlumber, and the X11 and fixture dependencies above. The replay removes a synthetic output, starts playback during the device gap, and checks that the app sends audio to a replacement and keeps advancing. It starts its own Jellyfin fixture and audio graph. Captures and the result are under `target/visual/audio-switch`.
+
 ### SyncPlay interoperability
 
 Start the fixture and run the two-client flow with the pinned official Desktop build.

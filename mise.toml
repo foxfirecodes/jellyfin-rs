@@ -112,6 +112,14 @@ tools.java = "17"
 tools.uv = "0.11.28"
 run = "uv run --script qa/visual/android.py"
 
+[tasks."visual:audio-switch"]
+description = "Verify desktop playback recovers from a change of audio output"
+tools.uv = "0.11.28"
+run = [
+  "cargo build --locked --release --bin jellyfin-rs --features flow-qa",
+  "dbus-run-session -- uv run --script qa/visual/audio_switch.py",
+]
+
 [tasks.ship]
 description = "Verify and publish a signed Android release and update the private tickets"
 tools.java = "17"

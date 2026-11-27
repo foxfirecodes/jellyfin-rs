@@ -14,6 +14,8 @@ use std::{
 mod video;
 use video::{RenderApi, Video};
 
+const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
 #[derive(Clone)]
 pub struct Host;
 
@@ -241,10 +243,14 @@ fn play(
         (c"input-default-bindings", c"no"),
         (c"tls-verify", c"yes"),
         (c"network-timeout", c"15"),
+        (c"audio-fallback-to-null", c"yes"),
         (c"vo", c"libmpv"),
     ] {
         mpv.option(name, value)?;
     }
+    #[cfg(target_os = "linux")]
+    // JACK can open while the desktop output is missing and stay detached when it returns.
+    mpv.option(c"ao", c"pipewire,pulse,alsa")?;
     if audio_only {
         mpv.option(c"vid", c"no")?;
     }
@@ -269,6 +275,7 @@ fn play(
 
     let mut loaded = false;
     let mut last_sample = Instant::now();
+    let mut next_audio_retry = Some(last_sample + AUDIO_RETRY_INTERVAL);
     loop {
         let mut sample = false;
         loop {
@@ -334,6 +341,18 @@ fn play(
             };
             controls.audio_id = mpv.property(c"aid", MPV_FORMAT_INT64);
             controls.subtitle_id = mpv.property(c"sid", MPV_FORMAT_INT64);
+            if next_audio_retry.is_some_and(|deadline| deadline <= Instant::now()) {
+                next_audio_retry = Some(Instant::now() + AUDIO_RETRY_INTERVAL);
+                // A device can take a moment to return after the OS changes its output.
+                // Keep the file open on mpv's silent output and try the default device again.
+                if controls.audio_id.is_some_and(|id| id > 0)
+                    && mpv.string(c"current-ao").as_deref() == Some("null")
+                    && let Err(error) = mpv.command([c"ao-reload"])
+                {
+                    eprintln!("Audio output recovery: {error}");
+                    next_audio_retry = None;
+                }
+            }
             *state.lock().unwrap() = State {
                 status: PlayerStatus::Playing {
                     position: *position,
