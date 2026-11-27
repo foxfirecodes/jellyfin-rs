@@ -124,6 +124,7 @@ struct Session {
     search: String,
     selected: Option<Item>,
     playback: Playback,
+    playback_refresh_page: Option<u64>,
     syncplay: syncplay::SyncPlay,
     #[cfg(not(target_os = "android"))]
     player_overlay: player::Overlay,
@@ -652,15 +653,7 @@ impl eframe::App for App {
                 self.settings.player,
             ) {
                 self.message.clone_from(&ended.error);
-                session.home.invalidate(None);
-                if matches!(session.destination(), Destination::Details(item) if item.id == ended.item_id)
-                    || matches!(
-                        session.destination(),
-                        Destination::Season { .. } | Destination::Series { .. }
-                    )
-                {
-                    session.fetch(ctx, 0);
-                }
+                session.refresh_after_playback(ctx, &ended.item_id);
                 if ended.sync {
                     session.syncplay.ended(&mut session.playback, &ended);
                 } else if !session.syncplay.joined() {
@@ -833,6 +826,7 @@ impl Session {
             search: String::new(),
             selected: None,
             playback: Playback::Idle,
+            playback_refresh_page: None,
             syncplay: syncplay::SyncPlay::default(),
             #[cfg(not(target_os = "android"))]
             player_overlay: player::Overlay::default(),
@@ -851,6 +845,39 @@ impl Session {
 
     fn is_home(&self) -> bool {
         matches!(self.destination(), Destination::Home)
+    }
+
+    fn details_refresh_after_playback(&self, item_id: &str) -> bool {
+        matches!(self.destination(), Destination::Details(item) if item.id == item_id)
+            || matches!(
+                self.destination(),
+                Destination::Season { .. } | Destination::Series { .. }
+            )
+    }
+
+    fn refresh_after_playback(&mut self, ctx: &egui::Context, item_id: &str) {
+        self.home.invalidate(None);
+        let refresh_details = self.details_refresh_after_playback(item_id);
+        if refresh_details {
+            self.fetch(ctx, 0);
+        }
+        self.playback_refresh_page = (self.is_home() || refresh_details).then_some(self.page.id);
+    }
+
+    fn refreshing_playback(&mut self) -> bool {
+        let pending = if self.is_home() {
+            !self.home.ready()
+        } else {
+            self.page.request.is_some()
+        };
+        self.playback_refresh_page = self
+            .playback_refresh_page
+            .filter(|&page| page == self.page.id && pending);
+        self.playback_refresh_page.is_some()
+            || self
+                .playback
+                .saving_item()
+                .is_some_and(|id| self.is_home() || self.details_refresh_after_playback(id))
     }
 
     fn fetch(&mut self, ctx: &egui::Context, offset: usize) {
@@ -1238,7 +1265,7 @@ impl Session {
         let selecting = self.is_home() && self.home.has_selection();
         #[cfg(target_os = "android")]
         let mut selected_action = None;
-        egui::TopBottomPanel::top("navigation")
+        let navigation = egui::TopBottomPanel::top("navigation")
             .show_separator_line(false)
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
@@ -1409,6 +1436,9 @@ impl Session {
                     });
                 });
             });
+        if self.refreshing_playback() {
+            paint_playback_refresh(ctx, &navigation.response);
+        }
         #[cfg(target_os = "android")]
         if let Some(action) = selected_action {
             self.home_action(ctx, action, message);
@@ -1982,6 +2012,32 @@ fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
         "button",
         "",
     )
+}
+
+fn paint_playback_refresh(ctx: &egui::Context, navigation: &egui::Response) {
+    let mut track = navigation.rect;
+    track.min.y = track.max.y - 2.0;
+    let length = (track.width() * 0.28).clamp(48.0, 180.0);
+    let phase = ctx.input(|input| (input.time / 1.25).fract() as f32);
+    let left = egui::lerp((track.left() - length)..=track.right(), phase);
+    let mut mesh = egui::Mesh::default();
+    for (fraction, color) in [
+        (0.0, Color32::TRANSPARENT),
+        (0.7, Color32::from_rgba_unmultiplied(0, 164, 220, 152)),
+        (1.0, Color32::TRANSPARENT),
+    ] {
+        let x = left + length * fraction;
+        mesh.colored_vertex(egui::pos2(x, track.top()), color);
+        mesh.colored_vertex(egui::pos2(x, track.bottom()), color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    mesh.add_triangle(2, 3, 4);
+    mesh.add_triangle(3, 4, 5);
+    ctx.layer_painter(navigation.layer_id)
+        .with_clip_rect(track)
+        .add(egui::Shape::mesh(mesh));
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 fn startup_screen(ctx: &egui::Context, safe: egui::Margin, label: &str) {

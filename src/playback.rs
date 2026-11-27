@@ -203,6 +203,13 @@ impl Playback {
         !matches!(self, Self::Idle)
     }
 
+    pub fn saving_item(&self) -> Option<&str> {
+        match self {
+            Self::Saving { ended, .. } => Some(&ended.item_id),
+            _ => None,
+        }
+    }
+
     #[cfg(not(target_os = "android"))]
     pub fn saving_completed_item(&self) -> bool {
         matches!(self, Self::Saving { ended, .. } if ended.completed && !ended.sync)
