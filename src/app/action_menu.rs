@@ -19,6 +19,7 @@ pub enum Icon {
     Download = 0xe2c4,
     Copy = 0xe14d,
     Edit = 0xe3c9,
+    Delete = 0xe872,
 }
 
 pub fn glyph(icon: Icon, size: f32) -> RichText {

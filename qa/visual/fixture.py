@@ -92,13 +92,13 @@ class Server:
         self.origin = f"http://127.0.0.1:{port}"
         self.auth = AUTH
 
-    def call(self, route, data=None):
-        body = None if data is None else json.dumps(data).encode()
-        request = Request(self.origin + route, body,
-                          headers={"Content-Type": "application/json", "Authorization": self.auth})
+    def call(self, route, data=None, *, method=None, content_type="application/json"):
+        body = data if data is None or isinstance(data, bytes) else json.dumps(data).encode()
+        request = Request(self.origin + route, body, method=method,
+                          headers={"Content-Type": content_type, "Authorization": self.auth})
         with urlopen(request, timeout=12) as response:
             raw = response.read()
-            return json.loads(raw) if raw else None
+            return json.loads(raw) if raw and response.headers.get_content_type() == "application/json" else raw or None
 
     def wait_until_ready(self):
         deadline = time.monotonic() + 120
@@ -118,9 +118,9 @@ class Server:
             time.sleep(0.5)
         raise RuntimeError("The visual fixture server did not become ready. Check docker logs.")
 
-    def sign_in(self):
+    def sign_in(self, username=USER, password=PASSWORD):
         self.auth = AUTH
-        auth = self.call("/Users/AuthenticateByName", {"Username": USER, "Pw": PASSWORD})
+        auth = self.call("/Users/AuthenticateByName", {"Username": username, "Pw": password})
         self.auth = AUTH + f', Token="{auth["AccessToken"]}"'
         return auth["User"]["Id"]
 
@@ -199,13 +199,14 @@ class Server:
         print(f"{self.origin} · {USER} / {PASSWORD}")
 
 
-def start(port, *, container=CONTAINER, media=MEDIA):
+def start(port, *, container=CONTAINER, media=MEDIA, readonly=True):
     info = container_info(container)
     if info is None:
         make_assets(media)
+        mount = f"type=bind,src={media},dst=/media" + (",readonly" if readonly else "")
         execute("docker", "run", "--detach", "--rm", "--name", container,
                 "--label", f"{LABEL}={ROOT}", "--hostname", "visual-qa", "--publish", f"127.0.0.1:{port}:8096",
-                "--mount", f"type=bind,src={media},dst=/media,readonly", IMAGE,
+                "--mount", mount, IMAGE,
                 stdout=subprocess.DEVNULL)
     else:
         binding, = info["NetworkSettings"]["Ports"].get("8096/tcp") or [{}]

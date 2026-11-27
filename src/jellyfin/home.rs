@@ -13,6 +13,16 @@ pub struct EpisodeMetadata {
     pub overview: String,
 }
 
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ItemImage {
+    pub image_type: String,
+    pub image_index: Option<i32>,
+    image_tag: Option<String>,
+    path: Option<String>,
+    size: Option<u64>,
+}
+
 impl EpisodeMetadata {
     fn from_item(item: &Value) -> Self {
         let text = |field| {
@@ -645,10 +655,66 @@ impl Client {
     }
 
     pub fn item_details(&self, item_id: &str) -> Result<Item> {
-        read(
-            self.get(&["Items", item_id])
-                .query(&[("userId", &self.user_id)]),
-        )
+        read(self.get(&["Items", item_id]).query(&[
+            ("userId", self.user_id.as_str()),
+            ("fields", "CanDelete,MediaSources,MediaStreams"),
+        ]))
+    }
+
+    pub fn delete_item(&self, item_id: &str) -> Result<()> {
+        send(
+            self.http
+                .delete(self.url(&["Items", item_id]))
+                .header(reqwest::header::AUTHORIZATION, &self.authorization),
+        )?;
+        Ok(())
+    }
+
+    pub fn item_images(&self, id: &str) -> Result<Vec<ItemImage>> {
+        read(self.get(&["Items", id, "Images"]))
+    }
+
+    pub fn delete_item_image(&self, id: &str, image: &ItemImage) -> Result<()> {
+        ensure!(
+            self.item_images(id)?.contains(image),
+            "The image changed on the server. Reload the editor."
+        );
+        let mut path = vec!["Items", id, "Images", &image.image_type];
+        let index = image.image_index.map(|index| index.to_string());
+        if let Some(index) = &index {
+            path.push(index);
+        }
+        send(
+            self.http
+                .delete(self.url(&path))
+                .header(reqwest::header::AUTHORIZATION, &self.authorization),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_external_subtitle(&self, id: &str, selected: &super::MediaStream) -> Result<()> {
+        let current = self.item_details(id)?;
+        ensure!(
+            current
+                .media_streams
+                .unwrap_or_default()
+                .iter()
+                .any(|track| {
+                    track.kind == "Subtitle"
+                        && track.is_external == Some(true)
+                        && track.index == selected.index
+                        && track.path == selected.path
+                        && track.codec == selected.codec
+                        && track.language == selected.language
+                }),
+            "The subtitle changed on the server. Reload the editor."
+        );
+        send(
+            self.http
+                .delete(self.url(&["Videos", id, "Subtitles", &selected.index.to_string()]))
+                .header(reqwest::header::AUTHORIZATION, &self.authorization),
+        )?;
+        Ok(())
     }
 
     pub fn episode_metadata(&self, id: &str) -> Result<EpisodeMetadata> {

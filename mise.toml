@@ -112,3 +112,15 @@ run = "uv run --script qa/visual/android.py"
 description = "Verify and publish a signed Android release and update the private tickets"
 tools.java = "17"
 run = "python3 control/ship.py"
+
+[tasks."visual:writable"]
+description = "Run the isolated writable Jellyfin admin fixture or verify its mutations"
+run = "python3 qa/visual/writable.py"
+
+[tasks."visual:writable-desktop"]
+description = "Test desktop library and admin interactions on disposable writable media"
+tools.uv = "0.11.28"
+run = [
+  "cargo build --locked --release --bin jellyfin-rs --features flow-qa",
+  "uv run --script qa/visual/writable_desktop.py",
+]

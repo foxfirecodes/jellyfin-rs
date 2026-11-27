@@ -36,7 +36,7 @@ impl Play {
     }
 
     pub fn items(self, client: &Client, item: Item) -> Result<Selection> {
-        let mut items = if self == Self::InstantMix {
+        let items = if self == Self::InstantMix {
             client.instant_mix(&item)?
         } else if item.playable() {
             let following = if self.queues_following_episodes(&item)
@@ -61,16 +61,24 @@ impl Play {
             "No playable items are available in {}",
             item.name
         );
-        let mut index = 0;
+        let mut selection = self.selection(items);
+        if self == Self::Resume
+            && matches!(item.kind, ItemKind::Series | ItemKind::Season)
+            && let Some(next) = selection
+                .items
+                .iter()
+                .position(|candidate| !candidate.played())
+        {
+            selection.index = next;
+        }
+        Ok(selection)
+    }
+
+    pub fn selection(self, mut items: Vec<Item>) -> Selection {
         if self == Self::Shuffle {
             items.shuffle(&mut rand::rng());
-        } else if self == Self::Resume
-            && matches!(item.kind, ItemKind::Series | ItemKind::Season)
-            && let Some(next) = items.iter().position(|candidate| !candidate.played())
-        {
-            index = next;
         }
-        Ok(Selection { items, index })
+        items.into()
     }
 }
 

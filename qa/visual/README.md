@@ -12,6 +12,21 @@ mise run visual:fixture up
 
 The task starts a disposable Jellyfin Server and Web 12.4 container on `http://127.0.0.1:18097` and seeds its media and account. Sign in as `visual-qa` with password `visual-qa-fixture`. Home contains Movies and Shows, a partially watched movie named Signal, and the Departure episode of Night Shift in Next Up. Favorites contains Signal and the Arrival episode. Re-run `up` to reseed the fixture. Run `mise run visual:fixture down` to stop and remove its container. Captures and generated media live under `target/visual`.
 
+### Writable media and admin tests
+
+```sh
+mise run visual:writable -- up
+mise run visual:writable -- down
+mise run visual:writable -- check
+mise run visual:writable-desktop
+```
+
+The writable fixture runs separately on `http://127.0.0.1:18103`. Each start generates a new writable library under `target/visual/writable`. Admin uses the visual fixture account. The harness prints credentials for the standard viewer account. **Admin Test Episode** in Night Shift Season 1 is the sacrificial item with SRT and styled ASS sidecars. **Signal** and **Vector** let you check sorting and Favorites filtering in Movies.
+
+`check` starts its own fixture and tests denial for the viewer, metadata editing, image upload and removal, subtitle upload and removal, and deletion of the sacrificial episode. It verifies that the server removed the episode from the database and the filesystem and that a neighboring episode remains. The command stops its container and prints a JSON evidence path. Remote provider searches still need a configured test provider.
+
+`visual:writable-desktop` builds the Rust desktop app with its flow probe and drives it in X11. It checks viewer and admin controls, library ordering and queues, the rendered styled subtitle, and asset and episode removal. Screenshots and control inventories are saved next to that run's generated media. Both checks require the writable fixture to be stopped before starting. Start it manually with `up` for Android or official-client testing.
+
 Use the official [Desktop 2.1.0-pre2 release](https://github.com/jellyfin/jellyfin-desktop/releases/tag/v2.1.0-pre2) and [Android 2.7.3 libre release](https://github.com/jellyfin/jellyfin-android/releases/tag/v2.7.3) for these baselines. Use the Web app served by the fixture container. Record the exact client build and Web version in the reference receipt.
 
 | Release asset | SHA-256 |

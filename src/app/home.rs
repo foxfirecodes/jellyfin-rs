@@ -5,7 +5,7 @@ use crate::{
         Client, Item, ItemKind, ItemPage, PAGE_SIZE,
         home::{
             FAVORITES, Favorite, HomeInfo, LiveView, NextUpOptions, Preferences, Section,
-            library::{self, Landing},
+            library::{self, BrowseOptions, Landing},
             lists::ListKind,
         },
     },
@@ -54,7 +54,7 @@ impl Catalog {
         }
     }
 
-    pub fn load(&self, client: &Client, start: usize) -> Result<ItemPage> {
+    pub fn load(&self, client: &Client, start: usize, options: BrowseOptions) -> Result<ItemPage> {
         match self {
             Self::NextUp(options) => client.next_up(*options, start, PAGE_SIZE),
             Self::Latest(view) => Ok(ItemPage {
@@ -63,7 +63,7 @@ impl Catalog {
             }),
             Self::Favorites(favorite) => client.favorites(*favorite, start, PAGE_SIZE),
             Self::Live(view) => client.live_items(*view, start, PAGE_SIZE),
-            Self::Library(view, landing) => client.library_landing(view, *landing, start),
+            Self::Library(view, landing) => client.library_landing(view, *landing, start, options),
         }
     }
 }
@@ -358,7 +358,11 @@ impl Home {
     ) -> Option<Action> {
         let style = self.details_style();
         super::action_menu::show(popup, ui, |ui| {
-            if item.kind == ItemKind::Episode && item.can_download == Some(true) {
+            let video = matches!(
+                item.kind,
+                ItemKind::Episode | ItemKind::Movie | ItemKind::Video
+            );
+            if video && item.can_download == Some(true) {
                 if action_menu::row(ui, action_menu::Icon::Download, "Download") {
                     return Some(Action::EpisodeDialog(
                         item.clone(),
@@ -372,26 +376,40 @@ impl Home {
                     ));
                 }
             }
-            if matches!(item.kind, ItemKind::Episode)
-                && action_menu::row(ui, action_menu::Icon::Info, "Media Info")
-            {
+            if video && action_menu::row(ui, action_menu::Icon::Info, "Media Info") {
                 return Some(Action::EpisodeDialog(
                     item.clone(),
                     super::episodes::DialogKind::MediaInfo,
                 ));
             }
-            if self.info.as_ref().is_some_and(|info| info.administrator)
-                && matches!(
-                    item.kind,
-                    ItemKind::Series | ItemKind::Season | ItemKind::Episode
-                )
+            if video
+                && item.can_delete == Some(true)
+                && action_menu::row(ui, action_menu::Icon::Delete, "Delete media")
             {
-                if item.kind == ItemKind::Episode
-                    && action_menu::row(ui, action_menu::Icon::Edit, "Edit metadata")
-                {
+                return Some(Action::EpisodeDialog(
+                    item.clone(),
+                    super::episodes::DialogKind::Delete,
+                ));
+            }
+            if self.info.as_ref().is_some_and(|info| info.administrator)
+                && (video || matches!(item.kind, ItemKind::Series | ItemKind::Season))
+            {
+                if video && action_menu::row(ui, action_menu::Icon::Edit, "Edit metadata") {
                     return Some(Action::EpisodeDialog(
                         item.clone(),
                         super::episodes::DialogKind::EditMetadata,
+                    ));
+                }
+                if action_menu::row(ui, action_menu::Icon::Edit, "Edit images") {
+                    return Some(Action::EpisodeDialog(
+                        item.clone(),
+                        super::episodes::DialogKind::EditImages,
+                    ));
+                }
+                if video && action_menu::row(ui, action_menu::Icon::Edit, "Edit subtitles") {
+                    return Some(Action::EpisodeDialog(
+                        item.clone(),
+                        super::episodes::DialogKind::EditSubtitles,
                     ));
                 }
                 if action_menu::row(ui, action_menu::Icon::Refresh, "Refresh metadata") {

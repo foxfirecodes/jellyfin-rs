@@ -12,6 +12,8 @@ use crate::{
 };
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Rect, Sense, pos2, vec2};
 
+mod assets;
+
 const GROUP: &str = "Episodes";
 
 pub(super) enum DialogKind {
@@ -20,6 +22,14 @@ pub(super) enum DialogKind {
     Download,
     CopyStreamUrl,
     EditMetadata,
+    EditImages,
+    EditSubtitles,
+    Delete,
+}
+
+pub(super) enum ItemMutation {
+    Updated,
+    Deleted(String),
 }
 
 pub(super) struct Dialog {
@@ -51,6 +61,10 @@ enum DialogContents {
     },
     MetadataSaving(Job<()>),
     MetadataSaved(anyhow::Result<()>),
+    Assets(assets::Editor),
+    DeleteConfirm,
+    Deleting(Job<()>),
+    DeleteFailed(anyhow::Error),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,6 +75,14 @@ enum RefreshMode {
 }
 
 impl Dialog {
+    pub(super) fn dismissible(&self) -> bool {
+        match &self.contents {
+            DialogContents::Deleting(_) => false,
+            DialogContents::Assets(editor) => !editor.busy(),
+            _ => true,
+        }
+    }
+
     pub(super) fn new(ctx: &egui::Context, client: &Client, item: Item, kind: DialogKind) -> Self {
         let contents = match kind {
             DialogKind::MediaInfo => {
@@ -82,6 +104,14 @@ impl Dialog {
                     client.episode_metadata(&id)
                 }))
             }
+            DialogKind::Delete => DialogContents::DeleteConfirm,
+            DialogKind::EditImages | DialogKind::EditSubtitles => {
+                let asset = match kind {
+                    DialogKind::EditImages => assets::Kind::Images,
+                    _ => assets::Kind::Subtitles,
+                };
+                DialogContents::Assets(assets::Editor::new(ctx, client, &item.id, asset))
+            }
         };
         Self { item, contents }
     }
@@ -91,8 +121,8 @@ impl Dialog {
         ctx: &egui::Context,
         client: &Client,
         _host: &Host,
-    ) -> (bool, bool) {
-        let mut updated = false;
+    ) -> (bool, Option<ItemMutation>) {
+        let mut updated = None;
         match &self.contents {
             DialogContents::Info(job) if let Some(result) = job.take() => {
                 self.contents = DialogContents::InfoReady(result.map(Box::new));
@@ -110,9 +140,13 @@ impl Dialog {
                 };
             }
             DialogContents::MetadataSaving(job) if let Some(result) = job.take() => {
-                updated = result.is_ok();
+                updated = result.is_ok().then_some(ItemMutation::Updated);
                 self.contents = DialogContents::MetadataSaved(result);
             }
+            DialogContents::Deleting(job) if let Some(result) = job.take() => match result {
+                Ok(()) => return (true, Some(ItemMutation::Deleted(self.item.id.clone()))),
+                Err(error) => self.contents = DialogContents::DeleteFailed(error),
+            },
             #[cfg(not(target_os = "android"))]
             DialogContents::Downloading(job) if let Some(result) = job.take() => {
                 self.contents = DialogContents::Downloaded(result);
@@ -125,15 +159,17 @@ impl Dialog {
             ui.heading(match &self.contents {
                 DialogContents::Info(_) | DialogContents::InfoReady(_) => "Media Info",
                 DialogContents::CopyStreamUrl | DialogContents::Copied(_) => "Copy Stream URL",
-                DialogContents::Download => "Download episode",
+                DialogContents::Download => "Download",
                 DialogContents::MetadataLoading(_)
                 | DialogContents::MetadataForm { .. }
                 | DialogContents::MetadataSaving(_)
                 | DialogContents::MetadataSaved(_) => "Edit metadata",
+                DialogContents::Assets(editor) => editor.label(),
+                DialogContents::DeleteConfirm
+                | DialogContents::Deleting(_)
+                | DialogContents::DeleteFailed(_) => "Delete media?",
                 #[cfg(not(target_os = "android"))]
-                DialogContents::Downloading(_) | DialogContents::Downloaded(_) => {
-                    "Download episode"
-                }
+                DialogContents::Downloading(_) | DialogContents::Downloaded(_) => "Download",
                 _ => "Refresh metadata",
             });
             ui.label(self.item.title());
@@ -141,7 +177,8 @@ impl Dialog {
                 DialogContents::Info(_)
                 | DialogContents::Refreshing(_)
                 | DialogContents::MetadataLoading(_)
-                | DialogContents::MetadataSaving(_) => {
+                | DialogContents::MetadataSaving(_)
+                | DialogContents::Deleting(_) => {
                     ui.spinner();
                 }
                 DialogContents::InfoReady(Ok(item)) => {
@@ -246,6 +283,24 @@ impl Dialog {
                 DialogContents::MetadataSaved(Err(error)) => {
                     super::error_label(ui, &format!("{error:#}"));
                 }
+                DialogContents::DeleteConfirm => {
+                    ui.label("This permanently deletes the media file from your Jellyfin server.");
+                    if flow_qa::button(ui, "Delete").clicked() {
+                        let id = self.item.id.clone();
+                        let client = client.clone();
+                        self.contents = DialogContents::Deleting(Job::start(ctx, move || {
+                            client.delete_item(&id)
+                        }));
+                    }
+                }
+                DialogContents::DeleteFailed(error) => {
+                    super::error_label(ui, &format!("{error:#}"));
+                }
+                DialogContents::Assets(editor) => {
+                    if editor.draw(ui, client, &self.item.id) {
+                        updated = Some(ItemMutation::Updated);
+                    }
+                }
                 DialogContents::MetadataForm { original, draft } => {
                     ui.label("Title");
                     ui.text_edit_singleline(&mut draft.title);
@@ -296,9 +351,15 @@ impl Dialog {
                     }
                 }
             }
-            flow_qa::button(ui, "Close").clicked()
+            let label = if matches!(&self.contents, DialogContents::DeleteConfirm) {
+                "Cancel"
+            } else {
+                "Close"
+            };
+            self.dismissible() && flow_qa::button(ui, label).clicked()
         });
-        (modal.inner || modal.should_close(), updated)
+        let close = self.dismissible() && (modal.inner || modal.should_close());
+        (close, updated)
     }
 }
 
@@ -330,7 +391,12 @@ fn download_name(item: &Item) -> String {
             .map(|value| if value == "matroska" { "mkv" } else { value })
             .unwrap_or("video")
     };
-    format!("Episode - {}.{extension}", title.trim_matches([' ', '.']))
+    let prefix = if item.kind == ItemKind::Episode {
+        "Episode - "
+    } else {
+        ""
+    };
+    format!("{prefix}{}.{extension}", title.trim_matches([' ', '.']))
 }
 
 pub(super) fn details(
@@ -483,7 +549,11 @@ fn details_actions(ui: &mut egui::Ui, home: &Home, item: &Item) -> Option<Action
     action
 }
 
-fn track_choices(ui: &mut egui::Ui, item: &Item, choices: &mut PlaybackOptions) -> PlaybackOptions {
+pub(super) fn track_choices(
+    ui: &mut egui::Ui,
+    item: &Item,
+    choices: &mut PlaybackOptions,
+) -> PlaybackOptions {
     let sources = item.media_sources.as_deref().unwrap_or_default();
     let previously_selected = choices.source.clone();
     if sources.len() > 1 {

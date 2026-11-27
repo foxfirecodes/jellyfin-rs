@@ -10,6 +10,11 @@ const TEXTURE_LIMIT: usize = 144;
 type Image = (ImageRef, Option<image::RgbaImage>);
 pub(super) type CachedImage = (ImageRef, image::RgbaImage);
 
+pub(super) enum GridAction {
+    Open(Item),
+    Play(Item),
+}
+
 pub struct Artwork {
     request: mpsc::SyncSender<ImageRef>,
     result: mpsc::Receiver<Image>,
@@ -104,7 +109,7 @@ impl Artwork {
         }
     }
 
-    pub fn grid(&mut self, ui: &mut egui::Ui, items: &[Item]) -> Option<Item> {
+    pub fn grid(&mut self, ui: &mut egui::Ui, items: &[Item]) -> Option<GridAction> {
         let mut clicked = None;
         let width = ui.available_width();
         let spacing = ui.spacing().item_spacing.x;
@@ -121,8 +126,8 @@ impl Artwork {
                     if !ui.is_rect_visible(rect) {
                         continue;
                     }
-                    if self.card(ui, rect, response, item) {
-                        clicked = Some(item.clone());
+                    if let Some(action) = self.card(ui, rect, response, item) {
+                        clicked = Some(action);
                     }
                 }
             });
@@ -130,7 +135,13 @@ impl Artwork {
         clicked
     }
 
-    fn card(&mut self, ui: &egui::Ui, rect: Rect, response: egui::Response, item: &Item) -> bool {
+    fn card(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        response: egui::Response,
+        item: &Item,
+    ) -> Option<GridAction> {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), item.title())
         });
@@ -174,6 +185,36 @@ impl Artwork {
                 StrokeKind::Inside,
             );
         }
+        let play = if matches!(
+            item.kind,
+            crate::jellyfin::ItemKind::Movie | crate::jellyfin::ItemKind::Video
+        ) {
+            let center = poster.right_bottom() - Vec2::splat(21.0);
+            let rect = Rect::from_center_size(center, Vec2::splat(36.0));
+            let play = ui.interact(rect, response.id.with("play"), egui::Sense::click());
+            let label = format!("Play {}", item.title());
+            let play = super::flow_qa::control(play, &label, "button", "Items");
+            play.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
+            });
+            painter.circle_filled(
+                center,
+                18.0,
+                Color32::from_black_alpha(if play.hovered() { 240 } else { 180 }),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + Vec2::new(-4.0, -7.0),
+                    center + Vec2::new(7.0, 0.0),
+                    center + Vec2::new(-4.0, 7.0),
+                ],
+                Color32::WHITE,
+                Stroke::NONE,
+            ));
+            play.clicked()
+        } else {
+            false
+        };
         let subtitle = item.subtitle();
         for (text, size, offset, color) in [
             (item.title(), 16.0, 7.0, ui.visuals().text_color()),
@@ -203,7 +244,11 @@ impl Artwork {
         }
         let clicked = response.clicked();
         response.on_hover_text(item.title());
-        clicked
+        if play {
+            Some(GridAction::Play(item.clone()))
+        } else {
+            clicked.then(|| GridAction::Open(item.clone()))
+        }
     }
 
     pub fn paint(

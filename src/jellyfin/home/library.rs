@@ -1,5 +1,48 @@
 use super::{Client, Item, ItemKind, ItemPage, LiveView, PAGE_SIZE, read};
-use anyhow::Result;
+use anyhow::{Result, ensure};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct BrowseOptions {
+    pub sort: LibrarySort,
+    pub descending: bool,
+    pub played: Option<bool>,
+    pub favorites: bool,
+    pub alphabet: Option<char>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum LibrarySort {
+    #[default]
+    Name,
+    DateAdded,
+    ReleaseDate,
+    Rating,
+    Runtime,
+}
+
+impl LibrarySort {
+    pub const CHOICES: &[(Self, &'static str)] = &[
+        (Self::Name, "Name"),
+        (Self::DateAdded, "Date added"),
+        (Self::ReleaseDate, "Release date"),
+        (Self::Rating, "Community rating"),
+        (Self::Runtime, "Runtime"),
+    ];
+
+    fn field(self) -> &'static str {
+        match self {
+            Self::Name => "SortName",
+            Self::DateAdded => "DateCreated",
+            Self::ReleaseDate => "PremiereDate",
+            Self::Rating => "CommunityRating",
+            Self::Runtime => "Runtime",
+        }
+    }
+}
+
+pub fn is_video_library(view: &Item) -> bool {
+    matches!(view.collection_type.as_deref(), Some("movies" | "tvshows"))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Landing {
@@ -114,7 +157,13 @@ impl Client {
         )
     }
 
-    pub fn library_landing(&self, view: &Item, landing: Landing, start: usize) -> Result<ItemPage> {
+    pub fn library_landing(
+        &self,
+        view: &Item,
+        landing: Landing,
+        start: usize,
+        options: BrowseOptions,
+    ) -> Result<ItemPage> {
         if view.collection_type.as_deref() == Some("livetv") {
             let context = match landing.key {
                 "guide" => LiveView::Guide,
@@ -127,7 +176,7 @@ impl Client {
             return self.live_items(context, start, PAGE_SIZE);
         }
         if landing.key.is_empty() {
-            return self.children(&view.id, start);
+            return self.library_children(&view.id, start, options);
         }
         if landing.key == "suggestions" {
             return Ok(ItemPage {
@@ -164,5 +213,57 @@ impl Client {
             request = request.query(&[("sortBy", "SortName"), ("recursive", "true")]);
         }
         self.items(request.query(&[("parentId", &view.id)]), start)
+    }
+
+    pub fn library_children(
+        &self,
+        id: &str,
+        start: usize,
+        options: BrowseOptions,
+    ) -> Result<ItemPage> {
+        let order = if options.descending {
+            "Descending"
+        } else {
+            "Ascending"
+        };
+        let mut request = self.get(&["Items"]).query(&[
+            ("parentId", id),
+            ("sortBy", options.sort.field()),
+            ("sortOrder", order),
+        ]);
+        if let Some(played) = options.played {
+            request = request.query(&[("isPlayed", played)]);
+        }
+        if options.favorites {
+            request = request.query(&[("isFavorite", true)]);
+        }
+        request = match options.alphabet {
+            Some('#') => request.query(&[("nameLessThan", "A")]),
+            Some(letter) => request.query(&[("nameStartsWith", letter.to_string())]),
+            None => request,
+        };
+        self.items(request, start)
+    }
+
+    pub fn library_queue(&self, id: &str, options: BrowseOptions) -> Result<Vec<Item>> {
+        let mut queue = Vec::new();
+        let mut start = 0;
+        loop {
+            let page = self.library_children(id, start, options)?;
+            for item in page.items {
+                if item.playable() {
+                    queue.push(item);
+                } else if item.folder() {
+                    queue.extend(self.playable_children(&item)?);
+                }
+            }
+            match page.next {
+                Some(next) => start = next,
+                None => {
+                    ensure!(!queue.is_empty(), "No playable items in this library view");
+                    return Ok(queue);
+                }
+            }
+        }
     }
 }

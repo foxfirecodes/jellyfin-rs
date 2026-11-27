@@ -50,6 +50,7 @@ pub struct Item {
     pub playback_options: PlaybackOptions,
     pub container: Option<String>,
     pub can_download: Option<bool>,
+    pub can_delete: Option<bool>,
     pub album: Option<String>,
     pub artists: Option<Vec<String>>,
     pub is_folder: Option<bool>,
@@ -76,6 +77,10 @@ pub struct MediaStream {
     pub codec: Option<String>,
     pub display_title: Option<String>,
     pub index: i32,
+    pub language: Option<String>,
+    pub is_external: Option<bool>,
+    #[serde(skip_serializing)]
+    pub path: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -570,7 +575,7 @@ impl Client {
     pub fn episodes(&self, series: &str, season: Option<&str>, start: usize) -> Result<ItemPage> {
         let mut request = self
             .episode_request(series)
-            .query(&[("fields", "Overview")]);
+            .query(&[("fields", "Overview,CanDelete")]);
         if let Some(season) = season {
             request = request.query(&[("seasonId", season)]);
         }
