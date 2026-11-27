@@ -46,6 +46,10 @@ description = "Build, sign, and publish a numbered Android release"
 tools.java = "17"
 run = "python3 control/release.py publish"
 
+[tasks."android:auto-ship"]
+description = "Enable, disable, or retry publishing verified Android fix commits"
+run = "python3 control/auto_ship.py"
+
 [tasks."control:serve"]
 description = "Serve the private tracker and Android release feed"
 run = "python3 control/server.py"

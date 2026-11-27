@@ -1,0 +1,2 @@
+#!/bin/sh
+exec python3 control/auto_ship.py

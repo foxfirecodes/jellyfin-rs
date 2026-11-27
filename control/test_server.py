@@ -2,8 +2,10 @@ import base64
 import json
 from pathlib import Path
 import sqlite3
+from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
 from threading import Thread
+from types import SimpleNamespace
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -11,6 +13,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from server import ControlServer
+from ship import record_failure, ticket_revisions
 from store import Store
 from tickets import inbox
 
@@ -190,6 +193,30 @@ class ControlServerTest(unittest.TestCase):
         self.json(f"/api/tickets/{fixed}/reply", {**reply, "submission": str(uuid4()), "reopen": True})
         self.assertEqual(self.json("/api/tickets/record-release", body), result)
         self.assertEqual(self.json(f"/api/tickets/{fixed}")["status"], "new")
+
+    def test_automatic_release_keeps_other_eligible_fixes_when_a_ticket_is_blocked_or_missing(self):
+        fixed, blocked, closed = self.report(), self.report(), self.report()
+        self.json(f"/api/tickets/{blocked}", {"status": "blocked"})
+        self.json(f"/api/tickets/{closed}", {"status": "closed"})
+        args = SimpleNamespace(url=self.url, from_commit="123456789abc", ticket=[blocked, 999, fixed, closed])
+        self.assertEqual(ticket_revisions(args), [
+            {"id": fixed, "revision": self.json(f"/api/tickets/{fixed}")["revision"]},
+        ])
+
+    def test_automatic_release_failure_records_the_check_once_without_closing_the_ticket(self):
+        fixed, blocked = self.report(), self.report()
+        self.json(f"/api/tickets/{fixed}", {"status": "triaged"})
+        self.json(f"/api/tickets/{blocked}", {"status": "blocked"})
+        args = SimpleNamespace(url=self.url, from_commit="123456789abc")
+        failure = CalledProcessError(1, ["mise", "run", "check"])
+        record_failure(args, [fixed, blocked], failure)
+        record_failure(args, [fixed, blocked], failure)
+        ticket = self.json(f"/api/tickets/{fixed}")
+        self.assertEqual(ticket["status"], "triaged")
+        self.assertIsNone(ticket["shipped_in"])
+        self.assertEqual(len(ticket["notes"]), 1)
+        self.assertIn("`check` exited with code 1", ticket["notes"][0]["body"])
+        self.assertEqual(self.json(f"/api/tickets/{blocked}")["notes"], [])
 
     def test_other_origins_and_unknown_hosts_cannot_submit_or_read(self):
         with self.assertRaises(HTTPError) as error:

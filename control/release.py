@@ -117,7 +117,7 @@ def increment_version(current):
     return f"{major}.{minor}.{patch + 1}"
 
 
-def publish(args, *, staged=None, finished=None):
+def publish(args, *, staged=None, finished=None, expected_revision=None):
     keys = args.keys.resolve()
     data = args.data.resolve()
     if keys.is_relative_to(data) or data.is_relative_to(keys):
@@ -132,10 +132,18 @@ def publish(args, *, staged=None, finished=None):
     revision = build_revision()
     if staged is not None and revision.endswith("-dirty"):
         raise ValueError("Commit the source changes before batching a release")
+    if expected_revision is not None and revision != expected_revision:
+        raise ValueError("The checkout moved after the Android release was selected")
     releases = data / "android"
     with lock(releases):
         latest = releases / "latest.json"
         current = verified_feed(latest.read_bytes(), key) if latest.is_file() else None
+        if expected_revision is not None and current and current["revision"] == revision:
+            receipt_path = releases / f"{current['version_code']}.ship.json"
+            print(f"Revision {revision} is already published as build {current['version_code']}", flush=True)
+            if finished is not None and receipt_path.is_file():
+                finished(json.loads(receipt_path.read_text()))
+            return
         code = args.code if args.code is not None else (current["version_code"] if current else 0) + 1
         version = args.version if args.version is not None else increment_version(current)
         if not 0 < code <= 2_100_000_000:

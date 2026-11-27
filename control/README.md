@@ -55,6 +55,20 @@ The signing directory defaults to `$XDG_STATE_HOME/jellyfin-rs-signing`, with `~
 
 ### Ship a batch of fixes
 
+On the private release machine, install the local Git hook once with `mise run android:auto-ship -- enable`. Add an `Android-Release` trailer to the commit on `main` when the batch is ready to ship.
+
+```sh
+git commit -m "Fix playback after returning to the app" -m "Android-Release: 42, 43"
+```
+
+The commit waits for the release checks. A successful build goes to the private updater and the selected tickets receive the build number. Missing, blocked, and closed tickets are skipped. Use `Android-Release: no-tickets` for an app update without a ticket. Commits without the trailer and commits on other branches skip publishing. Put only ticket numbers in the trailer and keep private report details in the tracker.
+
+The hook runs the standard Rust and tracker checks. Native Android player and shared playback changes run the Android lifecycle replays. Queue changes run the episode handoff replay. Add an `Android-QA: pip-dismiss-resume` trailer in the same paragraph as `Android-Release` to request an additional replay. The valid names are `background-wake`, `pip-dismiss-resume`, `episode-handoff`, and `all`.
+
+A failed build or check leaves the previous update available and adds the failing step to the selected open tickets. Retry the current commit with `mise run android:auto-ship`. If the updater already serves that revision, the retry reuses its build. To remove the local hook, run `mise run android:auto-ship -- disable`.
+
+#### Manual publishing and recovery
+
 Commit the fixes and use the same private data volume as the running control server.
 
 ```sh

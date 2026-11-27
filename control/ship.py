@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, mkdtemp
+from urllib.error import HTTPError
 
 from common import data_dir, origin, signing_dir
 from release import ROOT, lock, publish, verified_feed
@@ -24,7 +25,17 @@ def tracker(server, path, body=None):
 def ticket_revisions(args):
     revisions = []
     for ticket_id in dict.fromkeys(args.ticket):
-        ticket = tracker(args.url, f"/api/tickets/{ticket_id}")
+        try:
+            ticket = tracker(args.url, f"/api/tickets/{ticket_id}")
+        except HTTPError as error:
+            if not args.from_commit or error.code != 404:
+                raise
+            error.close()
+            print(f"Ticket #{ticket_id} no longer exists", file=sys.stderr)
+            continue
+        if args.from_commit and ticket["status"] in ("blocked", "closed"):
+            print(f"Ticket #{ticket_id} is {ticket['status']}. Leaving it out of this build.", file=sys.stderr)
+            continue
         if ticket["status"] == "closed":
             raise ValueError(f"Ticket #{ticket_id} is closed")
         revisions.append({"id": ticket_id, "revision": ticket["revision"]})
@@ -52,8 +63,16 @@ def run_checks(args, apk, release, signer, previous, revisions):
             if previous is None:
                 raise ValueError("No previously published APK is available for comparison")
             command.extend(("--baseline", str(args.data.resolve() / "android" / f"{previous['version_code']}.apk")))
-        subprocess.run(command, cwd=ROOT, check=True)
-        android = [result["flow"] for result in json.loads((output / "results.json").read_text())
+        replay = subprocess.run(command, cwd=ROOT)
+        results_path = output / "results.json"
+        results = json.loads(results_path.read_text()) if results_path.is_file() else []
+        if replay.returncode and args.from_commit:
+            failed = [f"{result['flow']}: {result['error']}" for result in results
+                      if result["role"] == "candidate" and result["status"] == "failed"]
+            if failed:
+                raise ValueError("Android replay failed. " + " ".join(failed))
+        replay.check_returncode()
+        android = [result["flow"] for result in results
                    if result["role"] == "candidate" and result["status"] == "passed"]
         if android != list(flows):
             raise ValueError("Evidence is missing a passing result for one or more selected Android flows")
@@ -108,8 +127,34 @@ def finish(args, receipt):
     if result["recorded"]:
         print("Recorded release on " + ", ".join(f"#{ticket}" for ticket in result["recorded"]))
     if result["conflicts"]:
-        raise ValueError("Tickets changed while the APK was being verified and remain available for triage: "
-                         + ", ".join(f"#{ticket}" for ticket in result["conflicts"]))
+        message = "Tickets changed while the APK was being verified and remain available for triage: " + ", ".join(
+            f"#{ticket}" for ticket in result["conflicts"]
+        )
+        if not args.from_commit:
+            raise ValueError(message)
+        print(message, file=sys.stderr)
+
+
+def record_failure(args, ticket_ids, error):
+    if isinstance(error, subprocess.CalledProcessError):
+        command = error.cmd
+        step = command[2] if len(command) >= 3 and command[:2] == ["mise", "run"] else Path(command[0]).name
+        detail = f"`{step}` exited with code {error.returncode}. See the release command output for the failing check."
+    elif isinstance(error, ValueError):
+        detail = str(error)
+    else:
+        detail = type(error).__name__ + ". See the release command output for details."
+    note = f"Android auto-publish for {args.from_commit} stopped before publication. {detail}"
+    for ticket_id in ticket_ids:
+        path = f"/api/tickets/{ticket_id}"
+        try:
+            ticket = tracker(args.url, path)
+            if ticket["status"] not in ("closed", "blocked") and not any(
+                entry["body"] == note for entry in ticket["notes"]
+            ):
+                tracker(args.url, path, {"note": note})
+        except (OSError, ValueError, KeyError) as note_error:
+            print(f"Could not record the auto-publish failure on ticket #{ticket_id}: {note_error}", file=sys.stderr)
 
 
 def main():
@@ -121,6 +166,7 @@ def main():
     parser.add_argument("--ticket", type=int, action="append")
     parser.add_argument("--no-tickets", action="store_true", help="Publish an update without changing tickets")
     parser.add_argument("--resume", type=int, metavar="CODE", help="Retry delivery verification and tracker updates")
+    parser.add_argument("--from-commit", help=argparse.SUPPRESS)
     parser.add_argument("--version")
     parser.add_argument("--code", type=int)
     parser.add_argument("--abi", action="append", choices=("arm64-v8a", "x86_64"), default=[])
@@ -139,8 +185,12 @@ def main():
         parser.error("Provide 1 to 100 positive --ticket IDs, --no-tickets, or --resume CODE")
     if args.compare_previous and not args.android_flow:
         parser.error("--compare-previous needs at least one --android-flow")
+    if args.from_commit is not None and (args.resume is not None or not 12 <= len(args.from_commit) <= 64
+                                         or any(c not in "0123456789abcdef" for c in args.from_commit)):
+        parser.error("Automatic releases require an abbreviated Git revision")
     os.umask(0o077)
     published = args.resume
+    revisions = []
 
     def verify(apk, release, signer, previous):
         return run_checks(args, apk, release, signer, previous, revisions)
@@ -159,11 +209,16 @@ def main():
             # Confirm the server is reachable and speaks the cursor API before staging a release.
             tracker(args.url, "/api/inbox?since=0")
             revisions = [] if args.no_tickets else ticket_revisions(args)
-            publish(args, staged=verify, finished=complete)
+            if args.from_commit and args.ticket and not revisions:
+                print("No eligible tickets in the Android fix commit")
+                return 0
+            publish(args, staged=verify, finished=complete, expected_revision=args.from_commit)
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Android ship: {error}", file=sys.stderr)
         if published is not None:
             print(f"Delivery can be retried with the same settings and --resume {published}.", file=sys.stderr)
+        elif args.from_commit:
+            record_failure(args, [ticket["id"] for ticket in revisions] or args.ticket or [], error)
         return 1
     return 0
 
