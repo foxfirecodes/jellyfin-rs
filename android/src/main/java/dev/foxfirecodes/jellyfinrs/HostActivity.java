@@ -808,6 +808,12 @@ public final class HostActivity extends NativeActivity {
         checkpoint();
     }
 
+    private void pauseHiddenVideo() {
+        if (!started && !pip && !isInPictureInPictureMode() && !audioOnly && playWhenReady) {
+            backgroundPlay(false);
+        }
+    }
+
     void backgroundSeek(long seekMs) {
         if (!hasBackgroundPlayback() || !prepared || syncPlaying || backgroundDuration() <= 0) return;
         seek((int) Math.max(0, Math.min(seekMs, backgroundDuration())));
@@ -1017,6 +1023,7 @@ public final class HostActivity extends NativeActivity {
 
     @Override public void onPictureInPictureModeChanged(boolean inPip, Configuration config) {
         super.onPictureInPictureModeChanged(inPip, config);
+        boolean wasPip = pip;
         pip = inPip;
         if (video == null) return;
         if (inPip) {
@@ -1028,6 +1035,7 @@ public final class HostActivity extends NativeActivity {
             requestPlayerOrientation();
             keepControlsVisible();
         }
+        if (wasPip && !inPip) pauseHiddenVideo();
         updateSurface();
     }
 
@@ -1062,6 +1070,7 @@ public final class HostActivity extends NativeActivity {
 
     @Override protected void onStop() {
         started = false;
+        pauseHiddenVideo();
         updateSurface();
         requestPlayerOrientation();
         super.onStop();
