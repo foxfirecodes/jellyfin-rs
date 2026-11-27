@@ -203,6 +203,18 @@ impl Queue {
         self.replacement.is_none() && !self.previous.is_empty()
     }
 
+    #[cfg(not(target_os = "android"))]
+    pub fn pending(&self, playback: &Playback) -> Option<(&Item, i64)> {
+        let entry = self.replacement.as_ref().or_else(|| {
+            if playback.saving_completed_item() {
+                self.upcoming.front()
+            } else {
+                None
+            }
+        })?;
+        Some((&entry.item, entry.start_ms))
+    }
+
     pub fn has_next(&self) -> bool {
         !self.upcoming.is_empty()
     }

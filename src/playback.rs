@@ -1,9 +1,11 @@
+#[cfg(not(target_os = "android"))]
+use crate::platform::PlayerPreferences;
 #[cfg(target_os = "android")]
-use crate::cache::Cache;
+use crate::{cache::Cache, platform::Host};
 use crate::{
     jellyfin::{Client, Item, PlayMethod, PlaybackPosition, ReportKind, Stream},
     job::Job,
-    platform::{Host, Player, PlayerStatus},
+    platform::{Player, PlayerStatus},
 };
 use anyhow::Result;
 use eframe::egui;
@@ -75,6 +77,23 @@ pub struct PlayerView<'a> {
     pub started: bool,
     pub audio_only: bool,
     pub sync: bool,
+}
+
+#[cfg(not(target_os = "android"))]
+impl<'a> PlayerView<'a> {
+    pub fn loading(item: &'a Item, start_ms: i64, sync: bool) -> Self {
+        Self {
+            item,
+            player: None,
+            position: PlaybackPosition {
+                millis: start_ms,
+                paused: sync,
+            },
+            started: false,
+            audio_only: item.kind.audio(),
+            sync,
+        }
+    }
 }
 
 pub enum Update {
@@ -184,6 +203,11 @@ impl Playback {
         !matches!(self, Self::Idle)
     }
 
+    #[cfg(not(target_os = "android"))]
+    pub fn saving_completed_item(&self) -> bool {
+        matches!(self, Self::Saving { ended, .. } if ended.completed && !ended.sync)
+    }
+
     pub fn stop(&mut self) {
         match self {
             Self::Opening(_opening) => {
@@ -207,6 +231,11 @@ impl Playback {
         let (item, started) = match self {
             Self::Opening(opening) => (&opening.item, false),
             Self::Active(active) => (&active.item, active.started),
+            #[cfg(not(target_os = "android"))]
+            Self::Saving {
+                retry: Some((item, ..)),
+                ..
+            } => (item, false),
             _ => return None,
         };
         let title = if item.kind == crate::jellyfin::ItemKind::Episode {
@@ -226,19 +255,13 @@ impl Playback {
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn view(&mut self) -> Option<PlayerView<'_>> {
+    pub fn view<'a>(&'a mut self, pending: Option<(&'a Item, i64)>) -> Option<PlayerView<'a>> {
         match self {
-            Self::Opening(opening) => Some(PlayerView {
-                item: &opening.item,
-                player: None,
-                position: PlaybackPosition {
-                    millis: opening.start_ms,
-                    paused: opening.sync,
-                },
-                started: false,
-                audio_only: opening.item.kind.audio(),
-                sync: opening.sync,
-            }),
+            Self::Opening(opening) => Some(PlayerView::loading(
+                &opening.item,
+                opening.start_ms,
+                opening.sync,
+            )),
             Self::Active(active) => Some(PlayerView {
                 item: &active.item,
                 player: Some(&mut active.player),
@@ -247,7 +270,11 @@ impl Playback {
                 audio_only: active.item.kind.audio(),
                 sync: active.sync,
             }),
-            _ => None,
+            Self::Saving {
+                retry: Some((item, start_ms, sync)),
+                ..
+            } => Some(PlayerView::loading(item, *start_ms, *sync)),
+            _ => pending.map(|(item, start_ms)| PlayerView::loading(item, start_ms, false)),
         }
     }
 
@@ -268,11 +295,10 @@ impl Playback {
         &mut self,
         ctx: &egui::Context,
         client: &Client,
-        host: &Host,
+        #[cfg(target_os = "android")] host: &Host,
         #[cfg(target_os = "android")] cache: Option<&Arc<Cache>>,
+        #[cfg(not(target_os = "android"))] preferences: PlayerPreferences,
     ) -> Update {
-        #[cfg(not(target_os = "android"))]
-        let _ = host;
         match self {
             Self::Idle => {}
             Self::Opening(opening) => {
@@ -313,7 +339,13 @@ impl Playback {
                         opening.player.take().unwrap()
                     };
                     #[cfg(not(target_os = "android"))]
-                    let player = Player::open(ctx, &stream, opening.start_ms, opening.sync)?;
+                    let player = Player::open(
+                        ctx,
+                        &stream,
+                        opening.start_ms,
+                        opening.sync,
+                        preferences.for_playback(opening.sync),
+                    )?;
                     let can_retry =
                         !opening.force_transcode && stream.source.method != PlayMethod::Transcode;
                     Ok((player, stream, can_retry))
@@ -353,6 +385,10 @@ impl Playback {
                 }
             }
             Self::Active(active) => {
+                #[cfg(not(target_os = "android"))]
+                active
+                    .player
+                    .set_preferences(preferences.for_playback(active.sync));
                 ctx.request_repaint_after(Duration::from_millis(200));
                 match active.player.status() {
                     PlayerStatus::Loading => active.buffering = true,

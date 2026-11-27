@@ -6,7 +6,9 @@ mod desktop;
 #[cfg(target_os = "android")]
 pub use android::{Host, Player};
 #[cfg(not(target_os = "android"))]
-pub use desktop::{Command as PlayerCommand, Controls as PlayerControls, Track};
+pub use desktop::{
+    Command as PlayerCommand, Controls as PlayerControls, Preferences as PlayerPreferences, Track,
+};
 #[cfg(not(target_os = "android"))]
 pub use desktop::{Host, Player};
 

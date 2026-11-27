@@ -1,6 +1,8 @@
 use super::{flow_qa, timestamp};
 use crate::{
-    platform::{PlaybackIntent, Player, PlayerCommand as Command, PlayerControls, Track},
+    platform::{
+        PlaybackIntent, Player, PlayerCommand as Command, PlayerControls, PlayerPreferences, Track,
+    },
     playback::PlayerView,
 };
 use eframe::egui::{
@@ -45,21 +47,22 @@ impl Overlay {
         &mut self,
         ctx: &egui::Context,
         view: PlayerView<'_>,
+        preferences: &mut PlayerPreferences,
         favorite_enabled: bool,
         tracks: (bool, bool),
         group_intent: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
-        let now = ctx.input(|input| input.time);
-        if self.item.as_deref() != Some(&view.item.id) {
-            self.item = Some(view.item.id.clone());
-            self.last_activity = now;
-            self.pending_click = None;
-            self.has_frame = false;
-        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK))
             .show(ctx, |ui| {
-                self.draw_video(ui, view, favorite_enabled, tracks, now, group_intent)
+                self.draw_video(
+                    ui,
+                    view,
+                    preferences,
+                    favorite_enabled,
+                    tracks,
+                    group_intent,
+                )
             })
             .inner
     }
@@ -68,13 +71,20 @@ impl Overlay {
         &mut self,
         ui: &mut Ui,
         mut view: PlayerView<'_>,
+        preferences: &mut PlayerPreferences,
         favorite_enabled: bool,
         tracks: (bool, bool),
-        now: f64,
         group_intent: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
+        let now = ctx.input(|input| input.time);
+        if self.item.as_deref() != Some(&view.item.id) {
+            self.item = Some(view.item.id.clone());
+            self.last_activity = now;
+            self.pending_click = None;
+            self.has_frame = false;
+        }
         let has_frame = view
             .player
             .as_mut()
@@ -83,10 +93,14 @@ impl Overlay {
             self.last_activity = now;
         }
         self.has_frame = has_frame;
-        let controls = view
-            .player
-            .as_ref()
-            .map_or_else(PlayerControls::default, |player| player.controls());
+        let controls = view.player.as_ref().map_or_else(
+            || PlayerControls {
+                preferences: preferences.for_playback(view.sync),
+                ..PlayerControls::default()
+            },
+            |player| player.controls(),
+        );
+        let current = controls.preferences;
         let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
         let toggle_fullscreen = |overlay: &mut Self| {
             overlay.fullscreen = !fullscreen;
@@ -213,7 +227,7 @@ impl Overlay {
                 jump(FORWARD_MS);
             }
             if key(Key::M) {
-                command(Command::Mute(!controls.muted));
+                preferences.muted = !preferences.muted;
             }
         }
         if !visible {
@@ -369,8 +383,8 @@ impl Overlay {
             && let Some(duration) = duration
         {
             let remaining = (duration - position).max(0);
-            let finish = jiff::Timestamp::now().as_millisecond()
-                + (remaining as f64 / controls.speed) as i64;
+            let finish =
+                jiff::Timestamp::now().as_millisecond() + (remaining as f64 / current.speed) as i64;
             if let Ok(finish) = jiff::Timestamp::from_millisecond(finish) {
                 let finish = finish.to_zoned(jiff::tz::TimeZone::system());
                 let time = finish.strftime("%-I:%M %p");
@@ -397,9 +411,9 @@ impl Overlay {
         let settings = transport(ui, settings_x, Icon::Settings, "Settings", view.started);
         let settings = egui::Popup::menu(&settings);
         let mut menu_open = settings.is_open();
-        if let Some(player) = player {
+        if view.started {
             settings.show(|ui| {
-                settings_menu(ui, player, &controls, view.audio_only, view.sync);
+                settings_menu(ui, preferences, view.audio_only, view.sync);
             });
         }
 
@@ -407,10 +421,10 @@ impl Overlay {
         if rect.width() >= 660.0 {
             let volume_right = settings_x - 49.0;
             let volume_left = volume_right - 118.0;
-            let level = if controls.muted {
+            let level = if current.muted {
                 0.0
             } else {
-                (controls.volume / 100.0) as f32
+                (current.volume / 100.0) as f32
             };
             if let Some(value) = slider(
                 ui,
@@ -422,19 +436,17 @@ impl Overlay {
                 view.started,
                 [0.05, 0.05],
             ) {
-                command(Command::Volume(value as f64 * 100.0));
-                if controls.muted {
-                    command(Command::Mute(false));
-                }
+                preferences.volume = value as f64 * 100.0;
+                preferences.muted = false;
             }
             right = volume_left - 33.0;
-            let (glyph, name) = if controls.muted {
+            let (glyph, name) = if current.muted {
                 (Icon::Muted, "Unmute")
             } else {
                 (Icon::Volume, "Mute")
             };
             if transport(ui, right, glyph, name, view.started).clicked() {
-                command(Command::Mute(!controls.muted));
+                preferences.muted = !preferences.muted;
             }
             right -= 54.3;
         }
@@ -610,18 +622,15 @@ fn slider(
     None
 }
 
-fn settings_menu(
-    ui: &mut Ui,
-    player: &Player,
-    controls: &PlayerControls,
-    audio_only: bool,
-    sync: bool,
-) {
+fn settings_menu(ui: &mut Ui, preferences: &mut PlayerPreferences, audio_only: bool, sync: bool) {
     if !audio_only {
         ui.menu_button("Aspect Ratio", |ui| {
             for (fill, name) in [(false, "Auto"), (true, "Zoom")] {
-                if ui.selectable_label(controls.fill == fill, name).clicked() {
-                    player.command(Command::Fill(fill));
+                if ui
+                    .selectable_label(preferences.fill == fill, name)
+                    .clicked()
+                {
+                    preferences.fill = fill;
                     ui.close();
                 }
             }
@@ -631,10 +640,10 @@ fn settings_menu(
         ui.menu_button("Playback Speed", |ui| {
             for speed in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0] {
                 if ui
-                    .selectable_label(controls.speed == speed, format!("{speed}×"))
+                    .selectable_label(preferences.speed == speed, format!("{speed}×"))
                     .clicked()
                 {
-                    player.command(Command::Speed(speed));
+                    preferences.speed = speed;
                     ui.close();
                 }
             }

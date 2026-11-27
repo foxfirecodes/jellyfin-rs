@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "android"))]
+use crate::platform::PlayerPreferences;
 use crate::{
     APP_NAME,
     jellyfin::{
@@ -79,6 +81,9 @@ struct Settings {
     #[cfg(not(target_os = "android"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     control_server: Option<String>,
+    #[cfg(not(target_os = "android"))]
+    #[serde(default)]
+    player: PlayerPreferences,
     #[serde(default)]
     next_up: HashMap<String, NextUpOptions>,
 }
@@ -94,6 +99,8 @@ impl Settings {
                 access_token: None,
                 #[cfg(not(target_os = "android"))]
                 control_server: None,
+                #[cfg(not(target_os = "android"))]
+                player: PlayerPreferences::default(),
                 next_up: HashMap::new(),
             })
     }
@@ -635,9 +642,12 @@ impl eframe::App for App {
             if let Update::Ended(ended) = session.playback.poll(
                 ctx,
                 &session.client,
+                #[cfg(target_os = "android")]
                 &self.host,
                 #[cfg(target_os = "android")]
                 session.home.artwork_cache(),
+                #[cfg(not(target_os = "android"))]
+                self.settings.player,
             ) {
                 self.message.clone_from(&ended.error);
                 session.home.invalidate(None);
@@ -663,21 +673,37 @@ impl eframe::App for App {
             session
                 .syncplay
                 .tick(ctx, &session.client, &mut session.playback);
-            let action = session.draw(ctx, &self.host, safe, &mut self.message);
+            #[cfg(not(target_os = "android"))]
+            let previous_player = self.settings.player;
+            let action = session.draw(
+                ctx,
+                &self.host,
+                safe,
+                &mut self.message,
+                #[cfg(not(target_os = "android"))]
+                &mut self.settings.player,
+            );
+            #[cfg(not(target_os = "android"))]
+            let player_changed = self.settings.player != previous_player;
+            #[cfg(target_os = "android")]
+            let player_changed = false;
             session.syncplay.draw_notice(ctx, &self.host);
             let account = session.client.account_key();
-            if self
+            let next_up_changed = self
                 .settings
                 .next_up
                 .get(&account)
                 .copied()
                 .unwrap_or_default()
-                != session.home.next_up
-            {
+                != session.home.next_up;
+            if next_up_changed {
                 self.settings.next_up.insert(account, session.home.next_up);
-                if let Some(path) = &self.settings_path {
-                    let _ = self.settings.save(path);
-                }
+            }
+            if (next_up_changed || player_changed)
+                && let Some(path) = &self.settings_path
+                && let Err(error) = self.settings.save(path)
+            {
+                eprintln!("Could not save settings: {error:#}");
             }
             match action {
                 Some(SessionAction::SignOut) => {
@@ -719,9 +745,7 @@ impl eframe::App for App {
                 ),
                 None => ("login", String::new(), self.sign_in.is_none()),
                 Some(session) if session.starting_home => ("starting", String::new(), false),
-                Some(session) if let Some((title, started)) = session.playback.label() => {
-                    #[cfg(not(target_os = "android"))]
-                    let started = started && session.player_overlay.has_frame;
+                Some(session) if let Some((title, started)) = session.playback_label() => {
                     ("playback", title, started)
                 }
                 Some(session) => {
@@ -759,6 +783,23 @@ impl eframe::App for App {
 }
 
 impl Session {
+    #[cfg(all(feature = "flow-qa", not(target_os = "android")))]
+    fn playback_label(&self) -> Option<(String, bool)> {
+        self.playback
+            .label()
+            .map(|(title, started)| (title, started && self.player_overlay.has_frame))
+            .or_else(|| {
+                self.queue
+                    .pending(&self.playback)
+                    .map(|(item, _)| (item.playback_title(), false))
+            })
+    }
+
+    #[cfg(all(feature = "flow-qa", target_os = "android"))]
+    fn playback_label(&self) -> Option<(String, bool)> {
+        self.playback.label()
+    }
+
     fn new(
         ctx: &egui::Context,
         client: Client,
@@ -1117,6 +1158,7 @@ impl Session {
         _host: &Host,
         safe: egui::Margin,
         message: &mut Option<String>,
+        #[cfg(not(target_os = "android"))] preferences: &mut PlayerPreferences,
     ) -> Option<SessionAction> {
         self.poll_page();
         self.advance_home_action(ctx, message);
@@ -1128,19 +1170,22 @@ impl Session {
         }
         #[cfg(not(target_os = "android"))]
         {
-            if let Some(view) = self.playback.view() {
+            let pending = self.queue.pending(&self.playback);
+            if let Some(view) = self.playback.view(pending) {
                 let intent = std::cell::Cell::new(None);
+                let favorite_enabled = view.started && self.changing.is_none();
                 let action = self.player_overlay.draw(
                     ctx,
                     view,
-                    self.changing.is_none(),
+                    preferences,
+                    favorite_enabled,
                     tracks,
                     &|command| intent.set(Some(command)),
                 );
                 match action {
                     Some(player::Action::Stop) => self.stop_playback(),
                     Some(player::Action::Favorite) => {
-                        if let Some(view) = self.playback.view() {
+                        if let Some(view) = self.playback.view(None) {
                             let item = view.item.clone();
                             let change = Change::Favorite(!item.favorite());
                             self.home_action(ctx, HomeAction::Change(item, change), message);

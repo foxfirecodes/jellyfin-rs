@@ -3,6 +3,7 @@ use crate::jellyfin::{PlaybackPosition, Stream};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use libloading::Library;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, CString, c_char, c_double, c_int, c_void},
     ptr::{self, NonNull},
@@ -26,6 +27,7 @@ pub struct Player {
     state: Arc<Mutex<State>>,
     frames: FrameSlot,
     commands: mpsc::Sender<Command>,
+    preferences: Preferences,
     surface: Option<egui::TextureHandle>,
     size: [usize; 2],
 }
@@ -38,33 +40,42 @@ struct State {
     controls: Controls,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Controls {
     pub duration_ms: Option<i64>,
     pub seekable: bool,
-    pub volume: f64,
-    pub muted: bool,
-    pub speed: f64,
-    pub fill: bool,
+    pub preferences: Preferences,
     pub audio: Arc<[Track]>,
     pub subtitles: Arc<[Track]>,
     pub audio_id: Option<i64>,
     pub subtitle_id: Option<i64>,
 }
 
-impl Default for Controls {
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub fill: bool,
+}
+
+impl Default for Preferences {
     fn default() -> Self {
         Self {
-            duration_ms: None,
-            seekable: false,
             volume: 100.0,
             muted: false,
             speed: 1.0,
             fill: false,
-            audio: Arc::default(),
-            subtitles: Arc::default(),
-            audio_id: None,
-            subtitle_id: None,
+        }
+    }
+}
+
+impl Preferences {
+    pub fn for_playback(self, sync: bool) -> Self {
+        Self {
+            speed: if sync { 1.0 } else { self.speed },
+            ..self
         }
     }
 }
@@ -79,19 +90,25 @@ pub enum Command {
     Resize([usize; 2]),
     Pause(bool),
     Seek(i64),
-    Volume(f64),
-    Mute(bool),
-    Speed(f64),
-    Fill(bool),
+    Preferences(Preferences),
     Audio(i64),
     Subtitle(Option<i64>),
 }
 
 impl Player {
-    pub fn open(ctx: &egui::Context, stream: &Stream, start_ms: i64, paused: bool) -> Result<Self> {
+    pub fn open(
+        ctx: &egui::Context,
+        stream: &Stream,
+        start_ms: i64,
+        paused: bool,
+        preferences: Preferences,
+    ) -> Result<Self> {
         let state = Arc::new(Mutex::new(State {
             status: PlayerStatus::Loading,
-            controls: Controls::default(),
+            controls: Controls {
+                preferences,
+                ..Controls::default()
+            },
         }));
         let frames = FrameSlot::default();
         let (commands, receiver) = mpsc::channel();
@@ -131,6 +148,7 @@ impl Player {
             state,
             frames,
             commands,
+            preferences,
             surface: None,
             size: [0, 0],
         })
@@ -146,6 +164,13 @@ impl Player {
 
     pub fn command(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    pub fn set_preferences(&mut self, preferences: Preferences) {
+        if self.preferences != preferences {
+            self.command(Command::Preferences(preferences));
+            self.preferences = preferences;
+        }
     }
 
     pub fn sync_control(&self, paused: Option<bool>, position: Option<i64>) {
@@ -235,6 +260,8 @@ fn play(
         unsafe { (mpv.api.initialize)(mpv.handle.as_ptr()) } >= 0,
         "Could not initialize libmpv"
     );
+    let mut controls = state.lock().unwrap().controls.clone();
+    mpv.apply(Command::Preferences(controls.preferences))?;
     let mut video = (!audio_only).then(|| Video::new(&mpv)).transpose()?;
     let url = CString::new(url)?;
     mpv.command([c"loadfile", &url])
@@ -242,7 +269,6 @@ fn play(
 
     let mut loaded = false;
     let mut last_sample = Instant::now();
-    let mut controls = Controls::default();
     loop {
         let mut sample = false;
         loop {
@@ -258,7 +284,7 @@ fn play(
                         video.resize(size);
                     }
                 }
-                Ok(command) if loaded => {
+                Ok(command) if loaded || matches!(command, Command::Preferences(_)) => {
                     if let Err(error) = mpv.apply(command) {
                         eprintln!("Playback control: {error}");
                     }
@@ -297,13 +323,15 @@ fn play(
                 .property::<f64>(c"duration", MPV_FORMAT_DOUBLE)
                 .map(|seconds| (seconds * 1000.0).round() as i64);
             controls.seekable = mpv.flag(c"seekable");
-            controls.volume = mpv.property(c"volume", MPV_FORMAT_DOUBLE).unwrap_or(100.0);
-            controls.muted = mpv.flag(c"mute");
-            controls.speed = mpv.property(c"speed", MPV_FORMAT_DOUBLE).unwrap_or(1.0);
-            controls.fill = mpv
-                .property::<f64>(c"panscan", MPV_FORMAT_DOUBLE)
-                .unwrap_or(0.0)
-                > 0.0;
+            controls.preferences = Preferences {
+                volume: mpv.property(c"volume", MPV_FORMAT_DOUBLE).unwrap_or(100.0),
+                muted: mpv.flag(c"mute"),
+                speed: mpv.property(c"speed", MPV_FORMAT_DOUBLE).unwrap_or(1.0),
+                fill: mpv
+                    .property::<f64>(c"panscan", MPV_FORMAT_DOUBLE)
+                    .unwrap_or(0.0)
+                    > 0.0,
+            };
             controls.audio_id = mpv.property(c"aid", MPV_FORMAT_INT64);
             controls.subtitle_id = mpv.property(c"sid", MPV_FORMAT_INT64);
             *state.lock().unwrap() = State {
@@ -402,17 +430,18 @@ impl Mpv {
                 &CString::new(format!("{:.3}", millis as f64 / 1000.0))?,
                 c"absolute+exact",
             ]),
-            Command::Volume(volume) => {
-                self.command([c"set", c"volume", &CString::new(volume.to_string())?])
-            }
-            Command::Mute(muted) => {
-                self.command([c"set", c"mute", if muted { c"yes" } else { c"no" }])
-            }
-            Command::Speed(speed) => {
-                self.command([c"set", c"speed", &CString::new(speed.to_string())?])
-            }
-            Command::Fill(fill) => {
-                self.command([c"set", c"panscan", if fill { c"1" } else { c"0" }])
+            Command::Preferences(preferences) => {
+                let volume = CString::new(preferences.volume.clamp(0.0, 100.0).to_string())?;
+                let speed = CString::new(preferences.speed.clamp(0.5, 2.0).to_string())?;
+                for (name, value) in [
+                    (c"volume", volume.as_c_str()),
+                    (c"mute", if preferences.muted { c"yes" } else { c"no" }),
+                    (c"speed", speed.as_c_str()),
+                    (c"panscan", if preferences.fill { c"1" } else { c"0" }),
+                ] {
+                    self.command([c"set", name, value])?;
+                }
+                Ok(())
             }
             Command::Audio(id) => self.command([c"set", c"aid", &CString::new(id.to_string())?]),
             Command::Subtitle(id) => match id {
