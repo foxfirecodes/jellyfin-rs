@@ -217,9 +217,19 @@ class Device:
         self.shell("wm", "user-rotation", "lock", 0)
         until("Android launcher did not reset to portrait", lambda: not self.landscape())
 
+    def launch_portrait(self):
+        # Android can reuse the last fullscreen rotation when it launches a new task.
+        # Fix the display during fixture setup, then give orientation control back to the app.
+        self.shell("wm", "fixed-to-user-rotation", "enabled")
+        try:
+            self.resume()
+            until("Android did not launch the app in portrait", lambda: not self.landscape())
+        finally:
+            self.shell("wm", "fixed-to-user-rotation", "default")
+        until("Android did not keep the browse screen in portrait", lambda: not self.landscape())
+
     def login(self, port):
-        self.resume()
-        until("Login did not open in portrait", lambda: not self.landscape())
+        self.launch_portrait()
         time.sleep(1.2)
         self.tap(432, 733)
         for label, value in [("Server address", f"http://127.0.0.1:{port}"),
@@ -235,8 +245,7 @@ class Device:
     def open(self, title):
         self.shell("am", "force-stop", PACKAGE)
         self.shell("wm", "user-rotation", "lock", 0)
-        self.resume()
-        until("Browse did not return to portrait", lambda: not self.landscape())
+        self.launch_portrait()
         time.sleep(2.5)
         self.tap(518, 125)
         self.click(self.control("Movies, shows, episodes"))
@@ -252,11 +261,16 @@ class Device:
             self.tap(98, 961)
         until(f"{title} did not begin playing", lambda: self.playing(title), 18)
 
-    def fullscreen(self):
-        if self.find("Full screen") is None:
+    def show_player_control(self, name):
+        control = self.find(name)
+        if control is None:
             width, height = self.size()
             self.tap(width // 3, height // 2)
-        self.click(self.control("Full screen"))
+            control = self.control(name)
+        return control
+
+    def fullscreen(self):
+        self.click(self.show_player_control("Full screen"))
         until("Fullscreen did not rotate", self.landscape)
         confirmation = self.find("Got it", package="com.android.systemui")
         if confirmation is not None:
@@ -421,6 +435,10 @@ def pip_dismiss_resume(device, _idle, _delayed):
     until("Returning from PiP did not restore fullscreen", device.landscape)
     require(device.playing(MOVIE), "Fullscreen playback stopped after PiP dismissal")
     device.capture("returned-fullscreen")
+    device.dispatch("pause")
+    device.click(device.show_player_control("Exit full screen"))
+    until("Exiting fullscreen did not restore portrait", lambda: not device.landscape())
+    device.capture("returned-portrait")
     return {"restored_fullscreen": True}
 
 
