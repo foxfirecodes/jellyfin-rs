@@ -181,7 +181,9 @@ class Handler(BaseHTTPRequestHandler):
                 if api:
                     self.send(200, trace)
                 else:
-                    self.document(pages.trace_view(ticket_id, json.loads(trace)))
+                    query = parse_qs(target.query, max_num_fields=8)
+                    build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
+                    self.document(pages.trace_view(ticket_id, json.loads(trace), build))
             elif action == "reply" and post and api:
                 self.json(store.reply(ticket_id, self.json_body()))
             elif action == "reply" and post:

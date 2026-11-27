@@ -98,6 +98,7 @@ def emulator(run):
             device.shell("wm", "size", "864x1776")
             device.shell("wm", "density", "420")
             device.shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
+            device.shell("settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
             device.shell("settings", "put", "system", "screen_off_timeout", "900000")
             device.shell("input", "keyevent", "KEYCODE_WAKEUP")
             device.shell("wm", "dismiss-keyguard")
@@ -159,16 +160,16 @@ class Device:
     def bounds(node):
         return tuple(map(int, re.findall(r"\d+", node.get("bounds"))))
 
-    def control(self, name, *, widget=None, package=None):
-        def match():
-            return next((node for node in self.nodes()
-                         if name.casefold() in ((node.get("text") or "").casefold(),
-                                                (node.get("content-desc") or "").casefold())
-                         and node.get("enabled") == "true"
-                         and (widget is None or widget == node.get("class"))
-                         and (package is None or package == node.get("package"))), None)
+    def find(self, name, *, widget=None, package=None):
+        return next((node for node in self.nodes()
+                     if name.casefold() in ((node.get("text") or "").casefold(),
+                                            (node.get("content-desc") or "").casefold())
+                     and node.get("enabled") == "true"
+                     and (widget is None or widget == node.get("class"))
+                     and (package is None or package == node.get("package"))), None)
 
-        return until(f"Control missing: {name}", match)
+    def control(self, name, **scope):
+        return until(f"Control missing: {name}", lambda: self.find(name, **scope))
 
     def click(self, node):
         x0, y0, x1, y1 = self.bounds(node)
@@ -242,21 +243,24 @@ class Device:
         until(f"{title} did not begin playing", lambda: self.playing(title), 18)
 
     def fullscreen(self):
-        if not any(n.get("content-desc") == "Full screen" for n in self.nodes()):
+        if self.find("Full screen") is None:
             width, height = self.size()
             self.tap(width // 3, height // 2)
         self.click(self.control("Full screen"))
         until("Fullscreen did not rotate", self.landscape)
+        confirmation = self.find("Got it", package="com.android.systemui")
+        if confirmation is not None:
+            self.click(confirmation)
 
 
 @contextmanager
 def fixture_server(port, movie):
-    fixture.CONTAINER += "-android"
-    fixture.MEDIA = WORK / "media"
-    if fixture.container_info():
-        fixture.execute("docker", "stop", fixture.CONTAINER, stdout=subprocess.DEVNULL)
+    container = fixture.CONTAINER + "-android"
+    media = WORK / "media"
+    if fixture.container_info(container):
+        fixture.execute("docker", "stop", container, stdout=subprocess.DEVNULL)
     if movie:
-        film = fixture.MEDIA / "Movies/Playback Lifecycle (2024)"
+        film = media / "Movies/Playback Lifecycle (2024)"
         film.mkdir(parents=True, exist_ok=True)
         (film / "movie.nfo").write_text("<movie><title>Playback Lifecycle</title><year>2024</year></movie>")
         video = film / "Playback Lifecycle (2024).mp4"
@@ -269,14 +273,14 @@ def fixture_server(port, movie):
             temporary.replace(video)
     server = fixture.Server(port)
     try:
-        fixture.start(port)
+        fixture.start(port, container=container, media=media)
         server.sign_in()
         if movie:
             until("Fixture did not index playback lifecycle video", lambda: movie_item(server), 45)
         yield server
     finally:
-        if fixture.container_info():
-            fixture.execute("docker", "stop", fixture.CONTAINER, stdout=subprocess.DEVNULL)
+        if fixture.container_info(container):
+            fixture.execute("docker", "stop", container, stdout=subprocess.DEVNULL)
 
 
 def movie_item(server):

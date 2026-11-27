@@ -105,7 +105,7 @@ def details(ticket, saved=False, *, build="", reply=None, warning=""):
         screenshot = f'<p><a href="{path}"><img src="{path}" alt="Attached screenshot"></a></p>'
     result = '<p role="status">Saved.</p>' if saved else ""
     error = f'<p class="error" role="alert">{escape(warning)}</p>' if warning else ""
-    trace = f'<p><a href="{ticket["trace_path"]}">Playback trace</a></p>' if ticket["has_trace"] else ""
+    trace = f'<p><a href="{link(ticket["trace_path"], build)}">Playback trace</a></p>' if ticket["has_trace"] else ""
     reopen = ('<button name="reopen" value="1">Still happens</button>'
               if ticket["status"] == "closed" and ticket["shipped_in"] else "")
     reply = reply or {}
@@ -131,7 +131,7 @@ def details(ticket, saved=False, *, build="", reply=None, warning=""):
 """, build)
 
 
-def trace_view(ticket_id, trace):
+def trace_view(ticket_id, trace, build=""):
     formatted = escape(json.dumps(trace, indent=2))
     return layout("Playback trace", f"""<h1>Playback trace</h1>
-<p><a href="/tickets/{ticket_id}">Ticket #{ticket_id}</a></p><pre>{formatted}</pre>""")
+<p><a href="{link(f'/tickets/{ticket_id}', build)}">Ticket #{ticket_id}</a></p><pre>{formatted}</pre>""", build)

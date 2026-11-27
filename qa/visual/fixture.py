@@ -29,8 +29,8 @@ def execute(*argv, **options):
     return subprocess.run(argv, check=True, text=True, **options)
 
 
-def container_info():
-    inspection = subprocess.run(["docker", "inspect", "--type", "container", CONTAINER],
+def container_info(container=CONTAINER):
+    inspection = subprocess.run(["docker", "inspect", "--type", "container", container],
                                 capture_output=True, text=True)
     if inspection.returncode:
         if "No such" in inspection.stderr:
@@ -38,7 +38,7 @@ def container_info():
         raise RuntimeError(inspection.stderr.strip())
     info, = json.loads(inspection.stdout)
     if info["Config"]["Labels"].get(LABEL) != str(ROOT):
-        raise RuntimeError(f"Container {CONTAINER} belongs to a different environment")
+        raise RuntimeError(f"Container {container} belongs to a different environment")
     return info
 
 
@@ -55,9 +55,9 @@ def artwork(directory, stem, color, size):
            "-frames:v", "1", "-update", "1", "-threads", "1", str(directory / f"{stem}.png"))
 
 
-def make_assets():
-    movie = MEDIA / "Movies" / "Signal (2024)"
-    show = MEDIA / "Shows" / "Night Shift"
+def make_assets(media=MEDIA):
+    movie = media / "Movies" / "Signal (2024)"
+    show = media / "Shows" / "Night Shift"
     season = show / "Season 01"
     for directory in (movie, season):
         directory.mkdir(parents=True, exist_ok=True)
@@ -83,8 +83,8 @@ def make_assets():
     for directory, color in [(movie, "0x25304d"), (show, "0x275651")]:
         artwork(directory, "poster", color, (320, 480))
         artwork(directory, "backdrop", color, (512, 288))
-    artwork(MEDIA / "Movies", "folder", "0x25304d", (512, 288))
-    artwork(MEDIA / "Shows", "folder", "0x275651", (512, 288))
+    artwork(media / "Movies", "folder", "0x25304d", (512, 288))
+    artwork(media / "Shows", "folder", "0x275651", (512, 288))
 
 
 class Server:
@@ -199,13 +199,13 @@ class Server:
         print(f"{self.origin} · {USER} / {PASSWORD}")
 
 
-def start(port):
-    info = container_info()
+def start(port, *, container=CONTAINER, media=MEDIA):
+    info = container_info(container)
     if info is None:
-        make_assets()
-        execute("docker", "run", "--detach", "--rm", "--name", CONTAINER,
+        make_assets(media)
+        execute("docker", "run", "--detach", "--rm", "--name", container,
                 "--label", f"{LABEL}={ROOT}", "--hostname", "visual-qa", "--publish", f"127.0.0.1:{port}:8096",
-                "--mount", f"type=bind,src={MEDIA},dst=/media,readonly", IMAGE,
+                "--mount", f"type=bind,src={media},dst=/media,readonly", IMAGE,
                 stdout=subprocess.DEVNULL)
     else:
         binding, = info["NetworkSettings"]["Ports"].get("8096/tcp") or [{}]

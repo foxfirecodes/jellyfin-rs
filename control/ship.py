@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, mkdtemp
@@ -84,12 +83,6 @@ def serve_verified_apk(args, receipt):
                     output.write(block)
                 if output.tell() != release["size"] or digest.hexdigest() != release["sha256"]:
                     raise ValueError("Served APK bytes differ from the signed feed")
-        temporary.replace(args.dist / f"jellyfin-rs-{code}.apk")
-        temporary = None
-        with NamedTemporaryFile(dir=args.dist, delete=False) as output:
-            temporary = Path(output.name)
-            with (args.dist / f"jellyfin-rs-{code}.apk").open("rb") as source:
-                shutil.copyfileobj(source, output)
         temporary.replace(args.dist / "jellyfin-rs-android.apk")
     finally:
         if temporary is not None:
