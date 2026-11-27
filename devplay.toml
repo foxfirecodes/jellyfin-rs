@@ -1,0 +1,2 @@
+files = ["target/release/jellyfin-rs"]
+command = ["target/release/jellyfin-rs"]
