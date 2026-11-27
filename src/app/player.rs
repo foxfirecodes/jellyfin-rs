@@ -310,21 +310,6 @@ impl Overlay {
                     (duration as f64 * value as f64).round() as i64
                 ));
             }
-            if rect.width() >= 1_120.0 {
-                let finish = jiff::Timestamp::now().as_millisecond()
-                    + (remaining as f64 / controls.speed) as i64;
-                if let Ok(finish) = jiff::Timestamp::from_millisecond(finish) {
-                    let finish = finish.to_zoned(jiff::tz::TimeZone::system());
-                    let time = finish.strftime("%-I:%M %p");
-                    text(
-                        ui,
-                        pos2(rect.left() + 200.0, rect.bottom() - 46.7),
-                        Align2::LEFT_CENTER,
-                        format!("Ends at {time}"),
-                        14.0,
-                    );
-                }
-            }
         }
 
         let y = rect.bottom() - 46.7;
@@ -370,16 +355,33 @@ impl Overlay {
         {
             jump(FORWARD_MS);
         }
-        if transport(
+        let next_button = transport(
             ui,
             pause_x + if wide { 107.8 } else { 53.9 },
             Icon::Next,
             "Skip to next",
             view.started && next,
-        )
-        .clicked()
-        {
+        );
+        if next_button.clicked() {
             return Some(Action::Skip(PlaybackIntent::Next));
+        }
+        if rect.width() >= 1_120.0
+            && let Some(duration) = duration
+        {
+            let remaining = (duration - position).max(0);
+            let finish = jiff::Timestamp::now().as_millisecond()
+                + (remaining as f64 / controls.speed) as i64;
+            if let Ok(finish) = jiff::Timestamp::from_millisecond(finish) {
+                let finish = finish.to_zoned(jiff::tz::TimeZone::system());
+                let time = finish.strftime("%-I:%M %p");
+                text(
+                    ui,
+                    pos2(next_button.rect.right() + 34.0, y),
+                    Align2::LEFT_CENTER,
+                    format!("Ends at {time}"),
+                    14.0,
+                );
+            }
         }
         if !view.audio_only {
             let (glyph, name) = if fullscreen {
