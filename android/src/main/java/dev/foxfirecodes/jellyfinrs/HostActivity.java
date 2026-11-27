@@ -92,10 +92,11 @@ public final class HostActivity extends NativeActivity {
     private boolean audioOnly;
     private boolean needsFrame;
     private boolean primingFrame;
-    private boolean renderedFrame;
+    private boolean renderedFirstFrame;
     private AudioFocusRequest audioFocus;
     private boolean focusHeld;
     private boolean focusAllowed;
+    private boolean ducked;
     private String mediaTitle;
     private String mediaSubtitle;
     private Bitmap mediaArt;
@@ -361,7 +362,8 @@ public final class HostActivity extends NativeActivity {
         fullscreen = !audioOnly && orientation == Configuration.ORIENTATION_LANDSCAPE;
         needsFrame = false;
         primingFrame = false;
-        renderedFrame = false;
+        renderedFirstFrame = false;
+        ducked = false;
         speed = 1f;
         pendingSeek = -1;
         inFlightSeek = -1;
@@ -541,12 +543,15 @@ public final class HostActivity extends NativeActivity {
             .setContentType(audioOnly ? AudioAttributes.CONTENT_TYPE_MUSIC : AudioAttributes.CONTENT_TYPE_MOVIE).build();
         media.setAudioAttributes(attributes);
         audioFocus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(attributes)
-            .setWillPauseWhenDucked(true).setOnAudioFocusChangeListener(change -> {
+            .setOnAudioFocusChangeListener(change -> {
                 if (mediaPlayer != media) return;
                 focusHeld = change != AudioManager.AUDIOFOCUS_LOSS;
-                focusAllowed = change == AudioManager.AUDIOFOCUS_GAIN;
+                // Android usually ducks media itself. Keep playing if it delegates ducking to us.
+                ducked = change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK;
+                focusAllowed = change == AudioManager.AUDIOFOCUS_GAIN || ducked;
                 if (!focusHeld && !syncPlaying) playWhenReady = false;
                 applyPlayIntent();
+                applyPlayerVolume();
                 updatePlayer();
             }, handler).build();
         media.setOnVideoSizeChangedListener((player, width, height) -> {
@@ -587,14 +592,15 @@ public final class HostActivity extends NativeActivity {
         media.setOnInfoListener((player, info, extra) -> {
             if (player != mediaPlayer) return false;
             if (info == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                renderedFrame = true;
+                renderedFirstFrame = true;
                 revealVideo();
+                if (pendingSeek < 0) finishFrame.run();
             } else if (info == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
                 buffering = true;
                 loading.setVisibility(View.VISIBLE);
             } else if (info == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
                 buffering = false;
-                if (renderedFrame || audioOnly || syncPlaying) loading.setVisibility(View.GONE);
+                if (renderedFirstFrame || audioOnly || syncPlaying) loading.setVisibility(View.GONE);
             }
             updatePlayer();
             return false;
@@ -616,11 +622,10 @@ public final class HostActivity extends NativeActivity {
     }
 
     private void revealVideo() {
-        if (!renderedFrame || pendingSeek >= 0) return;
+        if (!renderedFirstFrame || pendingSeek >= 0) return;
         loadingArtwork.setImageDrawable(null);
         loadingArtwork.setVisibility(View.GONE);
         if (!buffering) loading.setVisibility(View.GONE);
-        finishFrame.run();
     }
 
     private void applyPlayIntent() {
@@ -633,11 +638,12 @@ public final class HostActivity extends NativeActivity {
         }
         if (playing && focusAllowed) {
             if (primingFrame) finishFrame.run();
+            needsFrame = false;
             if (!mediaPlayer.isPlaying()) mediaPlayer.start();
-        } else if (foreground && needsFrame && !renderedFrame && !primingFrame) {
+        } else if (foreground && needsFrame && !primingFrame) {
             // Starting the decoder briefly paints the replacement surface even when paused.
             primingFrame = true;
-            mediaPlayer.setVolume(0, 0);
+            applyPlayerVolume();
             handler.postDelayed(finishFrame, 250);
             mediaPlayer.start();
         } else if (!primingFrame) {
@@ -651,8 +657,13 @@ public final class HostActivity extends NativeActivity {
         primingFrame = false;
         needsFrame = false;
         if ((!foreground && !background) || !playWhenReady || !focusAllowed) mediaPlayer.pause();
-        mediaPlayer.setVolume(1, 1);
+        applyPlayerVolume();
     };
+
+    private void applyPlayerVolume() {
+        float volume = primingFrame ? 0f : ducked ? 0.2f : 1f;
+        mediaPlayer.setVolume(volume, volume);
+    }
 
     private void seek(int target) {
         position = target;
@@ -728,7 +739,8 @@ public final class HostActivity extends NativeActivity {
     private void releaseFullscreen() {
         if (playbackOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
             // Android can keep the last landscape rotation after an orientation override.
-            playbackOrientation = enteredFromPortrait && orientation == Configuration.ORIENTATION_LANDSCAPE
+            playbackOrientation = started && !pip && enteredFromPortrait
+                && orientation == Configuration.ORIENTATION_LANDSCAPE
                 ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
         }
         enteredFromPortrait = false;
@@ -736,7 +748,7 @@ public final class HostActivity extends NativeActivity {
     }
 
     private void requestPlayerOrientation() {
-        int requested = pip ? ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED : playbackOrientation;
+        int requested = !started || pip ? ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED : playbackOrientation;
         if (getRequestedOrientation() != requested) setRequestedOrientation(requested);
     }
 
@@ -772,8 +784,8 @@ public final class HostActivity extends NativeActivity {
         displayedSurface = surface;
         mediaPlayer.setSurface(surface);
         if (surface != null && prepared && !backgroundPlaying()) {
+            // The first-frame notification is for this player, not each attached surface.
             needsFrame = true;
-            renderedFrame = false;
             seek(position);
             applyPlayIntent();
         }
@@ -1051,6 +1063,7 @@ public final class HostActivity extends NativeActivity {
     @Override protected void onStop() {
         started = false;
         updateSurface();
+        requestPlayerOrientation();
         super.onStop();
     }
 
