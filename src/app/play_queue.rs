@@ -163,7 +163,7 @@ impl Queue {
         {
             self.remember_current();
             self.replacement = Some(entry);
-            playback.stop();
+            playback.stop_for_transition();
         }
     }
 
@@ -178,7 +178,7 @@ impl Queue {
                 });
             }
             self.replacement = Some(Entry { item, start_ms: 0 });
-            playback.stop();
+            playback.stop_for_transition();
         }
     }
 

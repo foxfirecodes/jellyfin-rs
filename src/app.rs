@@ -579,7 +579,9 @@ impl App {
                 session.syncplay.create(name);
             }
             while let Ok(Some(intent)) = self.host.take_playback_intent() {
-                if matches!(intent, PlaybackIntent::Next | PlaybackIntent::Previous) {
+                if matches!(intent, PlaybackIntent::Stop) {
+                    session.stop_playback();
+                } else if matches!(intent, PlaybackIntent::Next | PlaybackIntent::Previous) {
                     session.skip_playback(intent);
                 } else if session.playback.in_sync() {
                     session.syncplay.intent(intent, &mut session.playback);
@@ -668,6 +670,10 @@ impl eframe::App for App {
                         &session.client,
                         ended.completed,
                     );
+                }
+                #[cfg(target_os = "android")]
+                if !session.playback.busy() {
+                    self.host.dismiss_player_transition();
                 }
             }
             session

@@ -161,6 +161,13 @@ final class VideoControls extends FrameLayout {
         });
     }
 
+    void waitingForMedia() {
+        toggle.setEnabled(false);
+        timeline.setEnabled(false);
+        speed.setEnabled(false);
+        trackAvailability(false, false);
+    }
+
     void ready(int total, boolean hasSubtitles, boolean sync) {
         toggle.setEnabled(true);
         syncStatus(sync, true);

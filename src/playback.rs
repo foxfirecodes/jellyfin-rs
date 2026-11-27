@@ -209,6 +209,14 @@ impl Playback {
     }
 
     pub fn stop(&mut self) {
+        self.stop_playback(false);
+    }
+
+    pub fn stop_for_transition(&mut self) {
+        self.stop_playback(true);
+    }
+
+    fn stop_playback(&mut self, _transition: bool) {
         match self {
             Self::Opening(_opening) => {
                 #[cfg(target_os = "android")]
@@ -219,6 +227,9 @@ impl Playback {
             }
             Self::Active(active) => {
                 active.can_retry = false;
+                #[cfg(target_os = "android")]
+                active.player.stop_with_transition(_transition);
+                #[cfg(not(target_os = "android"))]
                 active.player.stop();
             }
             Self::Saving { retry, .. } => *retry = None,

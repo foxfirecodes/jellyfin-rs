@@ -243,6 +243,18 @@ impl Host {
         });
     }
 
+    pub fn dismiss_player_transition(&self) {
+        let _ = self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("dismissPlayerTransition"),
+                jni_sig!(() -> ()),
+                &[],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn take_sync_group_name(&self) -> Result<Option<String>> {
         self.take_text(jni_str!("takeSyncGroupName"))
     }
@@ -337,6 +349,7 @@ impl Host {
                 [2, position] => Some(PlaybackIntent::Seek(position)),
                 [3, _] => Some(PlaybackIntent::Next),
                 [4, _] => Some(PlaybackIntent::Previous),
+                [5, _] => Some(PlaybackIntent::Stop),
                 _ => None,
             })
         })
@@ -607,12 +620,16 @@ impl Player {
     }
 
     pub fn stop(&self) {
+        self.stop_with_transition(false);
+    }
+
+    pub fn stop_with_transition(&self, transition: bool) {
         let _ = self.0.with(|env, activity| {
             env.call_method(
                 activity,
                 jni_str!("closePlayer"),
-                jni_sig!((i64) -> ()),
-                &[JValue::Long(self.1)],
+                jni_sig!((i64, bool) -> ()),
+                &[JValue::Long(self.1), JValue::Bool(transition)],
             )?;
             Ok(())
         });
