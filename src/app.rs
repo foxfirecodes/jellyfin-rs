@@ -69,6 +69,10 @@ struct SignIn {
 
 enum SessionAction {
     SignOut,
+    SaveLibraryView {
+        id: String,
+        view: LibraryView,
+    },
     #[cfg(not(target_os = "android"))]
     Feedback,
 }
@@ -95,6 +99,22 @@ struct Settings {
     player: PlayerPreferences,
     #[serde(default)]
     next_up: HashMap<String, NextUpOptions>,
+    #[serde(default)]
+    library_views: HashMap<String, HashMap<String, LibraryView>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+struct LibraryView {
+    browse: BrowseOptions,
+    layout: LibraryLayout,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+enum LibraryLayout {
+    #[default]
+    Grid,
+    List,
 }
 
 impl Settings {
@@ -111,6 +131,7 @@ impl Settings {
                 #[cfg(not(target_os = "android"))]
                 player: PlayerPreferences::default(),
                 next_up: HashMap::new(),
+                library_views: HashMap::new(),
             })
     }
 
@@ -121,6 +142,7 @@ impl Settings {
 
 struct Session {
     client: Client,
+    library_views: HashMap<String, LibraryView>,
     destination: Destination,
     history: Vec<(Destination, Page)>,
     page: Page,
@@ -422,13 +444,20 @@ impl App {
                         .save_settings()
                         .err()
                         .map(|error| format!("Could not save your Jellyfin settings: {error}"));
+                    let account = client.account_key();
                     let next_up = self
                         .settings
                         .next_up
-                        .get(&client.account_key())
+                        .get(&account)
                         .copied()
                         .unwrap_or_default();
-                    self.session = Some(Session::new(ctx, client, next_up, startup));
+                    let library_views = self
+                        .settings
+                        .library_views
+                        .get(&account)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.session = Some(Session::new(ctx, client, next_up, library_views, startup));
                     #[cfg(target_os = "android")]
                     self.host.startup(StartupCheckpoint::SessionReady);
                 }
@@ -665,7 +694,7 @@ impl App {
                     return;
                 } else if !session.home.close_editor()
                     && session.selected.take().is_none()
-                    && !session.back()
+                    && !session.back(ctx)
                 {
                     self.host.finish();
                 }
@@ -768,9 +797,22 @@ impl eframe::App for App {
                 .unwrap_or_default()
                 != session.home.next_up;
             if next_up_changed {
-                self.settings.next_up.insert(account, session.home.next_up);
+                self.settings
+                    .next_up
+                    .insert(account.clone(), session.home.next_up);
             }
-            if (next_up_changed || player_changed)
+            let library_changed = match &action {
+                Some(SessionAction::SaveLibraryView { id, view }) => {
+                    self.settings
+                        .library_views
+                        .entry(account)
+                        .or_default()
+                        .insert(id.clone(), *view);
+                    true
+                }
+                _ => false,
+            };
+            if (next_up_changed || player_changed || library_changed)
                 && let Some(path) = &self.settings_path
                 && let Err(error) = self.settings.save(path)
             {
@@ -793,7 +835,7 @@ impl eframe::App for App {
                 }
                 #[cfg(not(target_os = "android"))]
                 Some(SessionAction::Feedback) => self.open_feedback(),
-                None => {}
+                Some(SessionAction::SaveLibraryView { .. }) | None => {}
             }
         } else if self.settings.access_token.is_some() && !self.show_credentials {
             self.saved_session_screen(ctx, safe);
@@ -879,6 +921,7 @@ impl Session {
         ctx: &egui::Context,
         client: Client,
         next_up: NextUpOptions,
+        library_views: HashMap<String, LibraryView>,
         mut startup: home::Startup,
     ) -> Self {
         let starting_home = !startup.has_home();
@@ -893,6 +936,7 @@ impl Session {
             home: Home::new(ctx, &client, next_up, startup),
             starting_home,
             client,
+            library_views,
             destination: Destination::Home,
             history: vec![],
             page: Page::new(0),
@@ -959,7 +1003,16 @@ impl Session {
     fn fetch(&mut self, ctx: &egui::Context, offset: usize) {
         let client = self.client.clone();
         let destination = self.destination().clone();
-        let options = self.page.library_options;
+        let options = destination
+            .video_library()
+            .map_or_else(BrowseOptions::default, |library| {
+                self.library_view(&library.id).browse
+            });
+        if options != self.page.library_options {
+            self.page.contents.items.clear();
+            self.page.contents.next = None;
+            self.page.library_options = options;
+        }
         self.page.error = None;
         self.page.offset = offset;
         self.page.request = Some(Job::start(ctx, move || {
@@ -1007,10 +1060,23 @@ impl Session {
         self.fetch(ctx, 0);
     }
 
-    fn back(&mut self) -> bool {
+    fn library_view(&self, id: &str) -> LibraryView {
+        self.library_views.get(id).copied().unwrap_or_default()
+    }
+
+    fn back(&mut self, ctx: &egui::Context) -> bool {
         if let Some((destination, page)) = self.history.pop() {
             self.destination = destination;
             self.page = page;
+            if let Some(library) = self.destination().video_library() {
+                let options = self.library_view(&library.id).browse;
+                if self.page.library_options != options
+                    || options.played.is_some()
+                    || options.favorites
+                {
+                    self.fetch(ctx, 0);
+                }
+            }
         } else if self.home.is_favorites() {
             self.home.open_tab(Tab::Home);
         } else {
@@ -1026,7 +1092,7 @@ impl Session {
         }
         self.search = term.to_owned();
         if matches!(self.destination(), Destination::Search(_)) {
-            self.back();
+            self.back(ctx);
         }
         self.navigate(ctx, Destination::Search(term.to_owned()));
     }
@@ -1627,7 +1693,7 @@ impl Session {
                     && flow_qa::control(ui.button("‹  Back"), "Back", "navigation", "header")
                         .clicked()
                 {
-                    self.back();
+                    self.back(ctx);
                     *message = None;
                 }
                 if let Some(text) = message.as_deref() {
@@ -1659,24 +1725,32 @@ impl Session {
                 if let Destination::Search(term) = self.destination() {
                     ui.label(term);
                 }
+                let mut layout = LibraryLayout::Grid;
                 if let Some(library) = self.destination().video_library() {
                     let library = library.id.clone();
-                    let previous = self.page.library_options;
+                    let previous = self.library_view(&library);
+                    let mut view = previous;
                     let ready = self.page.request.is_none() && !self.page.contents.items.is_empty();
                     let play = library_controls(
                         ui,
-                        &mut self.page.library_options,
+                        &mut view,
                         ready,
                         self.page.contents.items.len() > 1 || self.page.contents.next.is_some(),
                     );
-                    if self.page.library_options != previous {
-                        self.page.contents.items.clear();
-                        self.page.contents.next = None;
+                    layout = view.layout;
+                    if view != previous {
+                        self.library_views.insert(library.clone(), view);
+                        session_action = Some(SessionAction::SaveLibraryView {
+                            id: library.clone(),
+                            view,
+                        });
+                    }
+                    if view.browse != previous.browse {
                         self.fetch(ctx, 0);
                     }
                     if let Some(play) = play {
                         let client = self.client.clone();
-                        let options = self.page.library_options;
+                        let options = view.browse;
                         self.preparing = Some(Job::start(ctx, move || {
                             let items = client.library_queue(&library, options)?;
                             Ok((play.selection(items), play))
@@ -1756,6 +1830,8 @@ impl Session {
                             {
                                 action = Some(selected);
                             }
+                        } else if layout == LibraryLayout::List {
+                            clicked = self.artwork.list(ui, &self.page.contents.items);
                         } else {
                             clicked = self.artwork.grid(ui, &self.page.contents.items);
                         }
@@ -1793,13 +1869,13 @@ impl Session {
         if let Some(picked) = clicked {
             *message = None;
             match picked {
-                artwork::GridAction::Open(item)
+                artwork::BrowseAction::Open(item)
                     if matches!(self.destination(), Destination::HomeList(_)) =>
                 {
                     self.home_action(ctx, HomeAction::Open(item), message);
                 }
-                artwork::GridAction::Open(item) => self.open_item(ctx, item),
-                artwork::GridAction::Play(item) => self.play_home_item(ctx, item, Play::Resume),
+                artwork::BrowseAction::Open(item) => self.open_item(ctx, item),
+                artwork::BrowseAction::Play(item) => self.play_home_item(ctx, item, Play::Resume),
             }
         }
         if let Some(item) = browse {
@@ -1827,7 +1903,7 @@ impl Session {
                         page.episode_rail.retain(|item| item.id != id);
                     }
                     if matches!(self.destination(), Destination::Details(item) if item.id == id)
-                        && !self.back()
+                        && !self.back(ctx)
                     {
                         self.destination = Destination::Home;
                         self.page = Page::new(self.next_page_id);
@@ -2013,11 +2089,12 @@ fn header_icon(ui: &mut egui::Ui, icon: HeaderIcon) -> egui::Response {
 
 fn library_controls(
     ui: &mut egui::Ui,
-    options: &mut BrowseOptions,
+    view: &mut LibraryView,
     ready: bool,
     can_shuffle: bool,
 ) -> Option<Play> {
     let mut play = None;
+    let options = &mut view.browse;
     ui.horizontal_wrapped(|ui| {
         for (label, choice, enabled) in [
             ("Play All", Play::Beginning, ready),
@@ -2080,6 +2157,20 @@ fn library_controls(
                     "Filter",
                 );
             });
+        let settings = flow_qa::button(ui, "View settings");
+        egui::Popup::menu(&settings).show(|ui| {
+            for (layout, label) in [
+                (LibraryLayout::Grid, "Grid view"),
+                (LibraryLayout::List, "List view"),
+            ] {
+                flow_qa::control(
+                    ui.radio_value(&mut view.layout, layout, label),
+                    label,
+                    "option",
+                    "View settings",
+                );
+            }
+        });
         let alphabet = egui::ComboBox::from_id_salt("library-alphabet")
             .selected_text(
                 options

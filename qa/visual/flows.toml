@@ -155,7 +155,7 @@ gesture = "click"
 target = { name = "Movies", role = "navigation", group = "header" }
 screen = "browse"
 title = "Movies"
-present = [{ name = "Play All" }, { name = "Sort" }, { name = "Filter" }, { name = "Signal" }]
+present = [{ name = "Play All" }, { name = "Sort" }, { name = "Filter" }, { name = "View settings" }, { name = "Signal" }]
 
 [[flow.desktop-library.step]]
 id = "movie-details"

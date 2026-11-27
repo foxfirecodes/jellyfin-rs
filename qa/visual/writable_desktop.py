@@ -136,10 +136,14 @@ def check_admin(binary, run, origin, admin, media):
         return [track for track in admin.call(route + "?Fields=MediaStreams")["MediaStreams"]
                 if track["Type"] == "Subtitle"]
 
+    profile = run.parent / "profile"
     with ExitStack() as stack:
-        client = Candidate(stack, binary, run, (1280, 900), origin)
+        client = Candidate(stack, binary, run, (1280, 900), origin, profile=profile)
         page(client, "home")
         check_library(client, run)
+        tap(client, "View settings")
+        tap(client, "List view", group="View settings")
+        save(client, run, "library-list")
         search(client, "Vector")
         tap(client, "More")
         control(client, name="Media Info")
@@ -191,6 +195,21 @@ def check_admin(binary, run, origin, admin, media):
         if not video.with_name("Night Shift S01E01.mp4").is_file():
             raise QAError("Deletion affected a neighboring fixture episode")
         save(client, run, "episode-deleted")
+
+    restarted = run / "restarted"
+    restarted.mkdir()
+    with ExitStack() as stack:
+        client = Candidate(stack, binary, restarted, (1280, 900), origin, profile=profile)
+        page(client, "home")
+        tap(client, "Movies", group="header")
+        cards(client, ["Signal"])
+        signal = control(client, name="Signal", role="card")
+        if signal["bounds"][2] < 600:
+            raise QAError("The library did not restore the list layout")
+        tap(client, "Filter")
+        tap(client, "Favorites", group="Filter")
+        cards(client, ["Vector", "Signal"])
+        save(client, restarted, "library-settings-restored")
 
 
 def main():

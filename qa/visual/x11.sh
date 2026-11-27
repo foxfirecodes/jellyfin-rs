@@ -25,7 +25,8 @@ fi
 mkdir -m 700 "$session/runtime"
 export XDG_RUNTIME_DIR="$session/runtime"
 export DISPLAY=":$(cat "$session/display")"
-export XDG_CONFIG_HOME="$session/config" XDG_CACHE_HOME="$session/cache" XDG_DATA_HOME="$session/data"
+export XDG_CONFIG_HOME="${JELLYFIN_QA_CONFIG_HOME:-$session/config}"
+export XDG_CACHE_HOME="$session/cache" XDG_DATA_HOME="$session/data"
 export LIBGL_ALWAYS_SOFTWARE=1 GDK_SCALE=1 QT_SCALE_FACTOR=1 WINIT_X11_SCALE_FACTOR=1
 unset WAYLAND_DISPLAY
 printf 'Display %s · session %s\n' "$DISPLAY" "$session"

@@ -1,7 +1,9 @@
 use super::{Client, Item, ItemKind, ItemPage, LiveView, PAGE_SIZE, read};
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct BrowseOptions {
     pub sort: LibrarySort,
     pub descending: bool,
@@ -10,7 +12,7 @@ pub struct BrowseOptions {
     pub alphabet: Option<char>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum LibrarySort {
     #[default]
     Name,

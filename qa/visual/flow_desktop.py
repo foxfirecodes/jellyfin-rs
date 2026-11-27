@@ -246,12 +246,18 @@ class Official(Desktop):
 
 
 class Candidate(Desktop):
-    def __init__(self, stack, path, run, size, origin, *, username=USER, password=PASSWORD):
+    def __init__(self, stack, path, run, size, origin, *, username=USER, password=PASSWORD, profile=None):
         self.probe = run / "candidate-state.json"
+        env = {"JELLYFIN_QA_SNAPSHOT": str(self.probe)}
+        if profile is not None:
+            env["JELLYFIN_QA_CONFIG_HOME"] = str(profile.resolve())
         self.window = X11(stack, [path], run / "candidate.log", "^Jellyfin Rust$", size,
-                          {"JELLYFIN_QA_SNAPSHOT": str(self.probe)})
-        login = wait_for(self.snapshot, lambda s: s["screen"] == "login" and s["ready"] and len(s["controls"]) >= 4,
+                          env)
+        login = wait_for(self.snapshot, lambda s: s["ready"] and (
+            s["screen"] == "home" or s["screen"] == "login" and len(s["controls"]) >= 4),
                          "Rust login inventory")
+        if login["screen"] == "home":
+            return
         for label, value in (("Server address", origin), ("Username", username), ("Password", password)):
             self.window.type_into(next(c for c in login["controls"] if c["name"] == label), value)
         self.window.act("click", next(c for c in login["controls"] if c["name"] == "Connect"))

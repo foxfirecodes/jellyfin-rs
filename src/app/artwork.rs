@@ -10,7 +10,7 @@ const TEXTURE_LIMIT: usize = 144;
 type Image = (ImageRef, Option<image::RgbaImage>);
 pub(super) type CachedImage = (ImageRef, image::RgbaImage);
 
-pub(super) enum GridAction {
+pub(super) enum BrowseAction {
     Open(Item),
     Play(Item),
 }
@@ -109,7 +109,7 @@ impl Artwork {
         }
     }
 
-    pub fn grid(&mut self, ui: &mut egui::Ui, items: &[Item]) -> Option<GridAction> {
+    pub fn grid(&mut self, ui: &mut egui::Ui, items: &[Item]) -> Option<BrowseAction> {
         let mut clicked = None;
         let width = ui.available_width();
         let spacing = ui.spacing().item_spacing.x;
@@ -141,7 +141,7 @@ impl Artwork {
         rect: Rect,
         response: egui::Response,
         item: &Item,
-    ) -> Option<GridAction> {
+    ) -> Option<BrowseAction> {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), item.title())
         });
@@ -185,11 +185,121 @@ impl Artwork {
                 StrokeKind::Inside,
             );
         }
-        let play = if matches!(
+        let play = Self::play_button(
+            ui,
+            poster.right_bottom() - Vec2::splat(21.0),
+            &response,
+            item,
+        );
+        let subtitle = item.subtitle();
+        for (text, size, offset, color) in [
+            (item.title(), 16.0, 7.0, ui.visuals().text_color()),
+            (
+                subtitle.as_str(),
+                13.0,
+                28.0,
+                Color32::from_rgb(174, 187, 211),
+            ),
+        ] {
+            if text.is_empty() {
+                continue;
+            }
+            Self::text(
+                ui,
+                Pos2::new(rect.left(), poster.bottom() + offset),
+                rect.width(),
+                text,
+                size,
+                color,
+            );
+        }
+        let clicked = response.clicked();
+        response.on_hover_text(item.title());
+        if play {
+            Some(BrowseAction::Play(item.clone()))
+        } else {
+            clicked.then(|| BrowseAction::Open(item.clone()))
+        }
+    }
+
+    pub fn list(&mut self, ui: &mut egui::Ui, items: &[Item]) -> Option<BrowseAction> {
+        let mut picked = None;
+        for item in items {
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), egui::Sense::click());
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let response = super::flow_qa::control(response, item.title(), "card", "Items");
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), item.title())
+            });
+            let visual = ui.style().interact(&response);
+            if response.hovered() || response.has_focus() {
+                ui.painter()
+                    .rect_filled(rect, visual.corner_radius, visual.bg_fill);
+            }
+            let poster = Rect::from_min_size(rect.min + Vec2::new(6.0, 4.0), Vec2::new(38.0, 56.0));
+            ui.painter()
+                .rect_filled(poster, 3, Color32::from_rgb(35, 44, 63));
+            self.paint(ui, poster, item.image(false, false), true);
+            let left = poster.right() + 12.0;
+            let width = (rect.right() - left - 48.0).max(0.0);
+            Self::text(
+                ui,
+                Pos2::new(left, rect.top() + 10.0),
+                width,
+                item.title(),
+                16.0,
+                ui.visuals().text_color(),
+            );
+            Self::text(
+                ui,
+                Pos2::new(left, rect.top() + 34.0),
+                width,
+                &item.subtitle(),
+                13.0,
+                ui.visuals().weak_text_color(),
+            );
+            ui.painter().hline(
+                rect.x_range(),
+                rect.bottom(),
+                ui.visuals().widgets.noninteractive.bg_stroke,
+            );
+            if Self::play_button(
+                ui,
+                Pos2::new(rect.right() - 23.0, rect.center().y),
+                &response,
+                item,
+            ) {
+                picked = Some(BrowseAction::Play(item.clone()));
+            } else if response.clicked() {
+                picked = Some(BrowseAction::Open(item.clone()));
+            }
+            response.on_hover_text(item.title());
+        }
+        picked
+    }
+
+    fn text(ui: &egui::Ui, position: Pos2, width: f32, text: &str, size: f32, color: Color32) {
+        let painter = ui.painter();
+        let mut layout = egui::text::LayoutJob::simple_singleline(
+            text.to_owned(),
+            egui::FontId::proportional(size),
+            color,
+        );
+        layout.wrap.max_width = width;
+        layout.wrap.max_rows = 1;
+        layout.wrap.break_anywhere = true;
+        painter.galley(position, painter.layout_job(layout), color);
+    }
+
+    fn play_button(ui: &egui::Ui, center: Pos2, response: &egui::Response, item: &Item) -> bool {
+        let painter = ui.painter();
+        if matches!(
             item.kind,
             crate::jellyfin::ItemKind::Movie | crate::jellyfin::ItemKind::Video
         ) {
-            let center = poster.right_bottom() - Vec2::splat(21.0);
             let rect = Rect::from_center_size(center, Vec2::splat(36.0));
             let play = ui.interact(rect, response.id.with("play"), egui::Sense::click());
             let label = format!("Play {}", item.title());
@@ -214,40 +324,6 @@ impl Artwork {
             play.clicked()
         } else {
             false
-        };
-        let subtitle = item.subtitle();
-        for (text, size, offset, color) in [
-            (item.title(), 16.0, 7.0, ui.visuals().text_color()),
-            (
-                subtitle.as_str(),
-                13.0,
-                28.0,
-                Color32::from_rgb(174, 187, 211),
-            ),
-        ] {
-            if text.is_empty() {
-                continue;
-            }
-            let mut layout = egui::text::LayoutJob::simple_singleline(
-                text.to_owned(),
-                egui::FontId::proportional(size),
-                color,
-            );
-            layout.wrap.max_width = rect.width();
-            layout.wrap.max_rows = 1;
-            layout.wrap.break_anywhere = true;
-            painter.galley(
-                Pos2::new(rect.left(), poster.bottom() + offset),
-                painter.layout_job(layout),
-                color,
-            );
-        }
-        let clicked = response.clicked();
-        response.on_hover_text(item.title());
-        if play {
-            Some(GridAction::Play(item.clone()))
-        } else {
-            clicked.then(|| GridAction::Open(item.clone()))
         }
     }
 
