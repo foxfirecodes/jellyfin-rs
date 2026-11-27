@@ -5,6 +5,8 @@ import android.app.DownloadManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -76,21 +78,21 @@ final class ControlPanel {
             .setItems(actions, (dialog, choice) -> {
                 if (choice == 0) withServer(() -> check(true));
                 if (choice == 1) report(screen, activity.getWindow());
-                if (choice == 2) withServer(() -> browse("/"));
+                if (choice == 2) withServer(() -> browse(ticketLink("/")));
                 if (choice == 3) configure(() -> show(screen));
             }).setNegativeButton("Close", null).show();
     }
 
     void report(String screen, Window source) {
-        report(screen, source, null);
+        report(screen, source, null, activity.playbackTrace());
     }
 
-    void report(String screen, Window source, SurfaceView video) {
+    void report(String screen, Window source, SurfaceView video, JSONObject trace) {
         View decor = source.getDecorView();
         int width = decor.getWidth();
         int height = decor.getHeight();
         if (width <= 0 || height <= 0) {
-            report(screen, (Bitmap) null);
+            report(screen, null, trace);
             return;
         }
         float scale = Math.min(1f, 1440f / Math.max(width, height));
@@ -100,13 +102,13 @@ final class ControlPanel {
             PixelCopy.request(source, frame, result -> {
                 if (!alive()) return;
                 if (result == PixelCopy.SUCCESS && video != null) {
-                    withVideo(frame, video, scale, shot -> report(screen, shot));
+                    withVideo(frame, video, scale, shot -> report(screen, shot, trace));
                 } else {
-                    report(screen, result == PixelCopy.SUCCESS ? frame : null);
+                    report(screen, result == PixelCopy.SUCCESS ? frame : null, trace);
                 }
             }, main);
         } catch (IllegalArgumentException error) {
-            report(screen, (Bitmap) null);
+            report(screen, null, trace);
         }
     }
 
@@ -140,8 +142,21 @@ final class ControlPanel {
         }
     }
 
-    private void report(String screen, Bitmap screenshot) {
-        withServer(() -> new ReportForm(screen, screenshot).open());
+    private void report(String screen, Bitmap screenshot, JSONObject trace) {
+        withServer(() -> new ReportForm(screen, screenshot, trace).open());
+    }
+
+    private String installedBuild() throws PackageManager.NameNotFoundException {
+        PackageInfo installed = ReleaseUpdate.installed(activity, 0);
+        return installed.versionName + " (" + ReleaseUpdate.versionCode(installed) + ") · " + BuildInfo.REVISION;
+    }
+
+    private String ticketLink(String path) {
+        try {
+            return Uri.parse(path).buildUpon().appendQueryParameter("client_build", installedBuild()).build().toString();
+        } catch (PackageManager.NameNotFoundException error) {
+            return path;
+        }
     }
 
     private String server() {
@@ -304,14 +319,17 @@ final class ControlPanel {
         final String screen;
         final String submission = UUID.randomUUID().toString();
         final CheckBox attach = new CheckBox(activity);
+        final CheckBox attachTrace = new CheckBox(activity);
+        final JSONObject trace;
         final ImageView preview = new ImageView(activity);
         final TextView status = new TextView(activity);
         AlertDialog dialog;
         Bitmap screenshot;
 
-        ReportForm(String screen, Bitmap screenshot) {
+        ReportForm(String screen, Bitmap screenshot, JSONObject trace) {
             this.screen = screen;
             this.screenshot = screenshot;
+            this.trace = trace;
         }
 
         void open() {
@@ -326,6 +344,15 @@ final class ControlPanel {
             EditText description = field("What happened or what's missing?", "", 8000, false);
             fields.addView(title);
             fields.addView(description);
+            if (trace != null) {
+                attachTrace.setText("Attach playback trace");
+                fields.addView(attachTrace);
+                Button inspect = new Button(activity);
+                inspect.setText("Preview trace");
+                inspect.setOnClickListener(v -> new AlertDialog.Builder(activity).setTitle("Playback trace")
+                    .setMessage(tracePreview(trace)).setPositiveButton("Done", null).show());
+                fields.addView(inspect);
+            }
             attach.setText("Attach screenshot");
             fields.addView(attach);
             preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -358,7 +385,7 @@ final class ControlPanel {
                     return;
                 }
                 send(KINDS[kind.getSelectedItemPosition()], subject, text(description),
-                    attach.isChecked() ? screenshot : null);
+                    attach.isChecked() ? screenshot : null, attachTrace.isChecked() ? trace : null);
             });
         }
 
@@ -370,7 +397,7 @@ final class ControlPanel {
             preview.setImageBitmap(image);
         }
 
-        void send(String kind, String title, String description, Bitmap evidence) {
+        void send(String kind, String title, String description, Bitmap evidence, JSONObject diagnostics) {
             Button button = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
             Button cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
             button.setEnabled(false);
@@ -380,28 +407,35 @@ final class ControlPanel {
             String origin = server();
             background(() -> {
                 JSONObject report = new JSONObject();
-                android.content.pm.PackageInfo installed = ReleaseUpdate.installed(activity, 0);
                 report.put("submission", submission);
                 report.put("kind", kind);
                 report.put("title", title);
                 report.put("description", description);
-                report.put("client_build", installed.versionName + " (" + ReleaseUpdate.versionCode(installed)
-                    + ") · " + BuildInfo.REVISION);
+                report.put("client_build", installedBuild());
                 report.put("device", Build.MODEL + " · Android " + Build.VERSION.RELEASE);
                 report.put("screen", screen);
                 if (evidence != null) report.put("screenshot", encode(evidence));
+                if (diagnostics != null) report.put("trace", diagnostics);
                 return HostActivity.sendFeedback(origin, report.toString());
             }, id -> {
                 dialog.dismiss();
                 new AlertDialog.Builder(activity).setTitle("Report #" + id + " sent")
                     .setNegativeButton("Done", null)
-                    .setPositiveButton("Open ticket", (d, which) -> browse("/tickets/" + id)).show();
+                    .setPositiveButton("Open ticket", (d, which) -> browse(ticketLink("/tickets/" + id))).show();
             }, error -> {
                 status.setText(message(error));
                 button.setEnabled(true);
                 cancel.setEnabled(true);
                 dialog.setCancelable(true);
             });
+        }
+    }
+
+    private static String tracePreview(JSONObject trace) {
+        try {
+            return trace.toString(2);
+        } catch (org.json.JSONException error) {
+            return trace.toString();
         }
     }
 

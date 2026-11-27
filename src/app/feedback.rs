@@ -43,6 +43,7 @@ impl Dialog {
                 device: std::env::consts::OS.into(),
                 screen: screen.into(),
                 screenshot: None,
+                trace: None,
             },
             sending: None,
         }

@@ -10,11 +10,11 @@ import os
 from pathlib import Path
 import re
 import shutil
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from common import MAX_SCREENSHOT, data_dir, origin
 import pages
-from store import Invalid, Missing, Store, positive_id
+from store import Invalid, Missing, Store, event_cursor, field, positive_id
 
 
 MAX_BODY = (MAX_SCREENSHOT + 2) // 3 * 4 + 65536
@@ -112,7 +112,7 @@ class Handler(BaseHTTPRequestHandler):
             name = part.get_param("name", header="content-disposition")
             if name == "screenshot":
                 screenshot = part.get_payload(decode=True)
-            elif name in ("submission", "kind", "title", "description"):
+            elif name in ("submission", "kind", "title", "description", "client_build"):
                 fields[name] = part.get_payload(decode=True).decode("utf-8", errors="replace")
         return fields, screenshot
 
@@ -134,20 +134,28 @@ class Handler(BaseHTTPRequestHandler):
                           "text/plain; charset=utf-8")
                 return
         store = self.server.store
-        if path in ("/", "/api/tickets") and not post:
+        if path == "/api/inbox" and not post:
+            query = parse_qs(target.query, max_num_fields=8)
+            since = query.get("since", [None])[-1]
+            after = query.get("after", ["0"])[-1]
+            self.json(store.inbox(event_cursor(since) if since is not None else None, event_cursor(after)))
+        elif path in ("/", "/api/tickets") and not post:
             query = parse_qs(target.query, max_num_fields=8)
             status = query.get("status", [None])[-1]
             before = query.get("before", [None])[-1]
             tickets = store.list(status, positive_id(before) if before is not None else None)
             if path == "/":
-                self.document(pages.inbox(tickets, status))
+                build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
+                self.document(pages.inbox(tickets, status, build))
             else:
                 self.json(tickets)
         elif path == "/style.css" and not post:
             self.send(200, pages.CSS, "text/css; charset=utf-8")
         elif path == "/new":
             if not post:
-                self.document(pages.new_report())
+                query = parse_qs(target.query, max_num_fields=8)
+                build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
+                self.document(pages.new_report({"client_build": build}))
                 return
             fields, screenshot = self.form()
             try:
@@ -155,28 +163,52 @@ class Handler(BaseHTTPRequestHandler):
             except Invalid as error:
                 self.document(pages.new_report(fields, str(error)), 400)
             else:
-                self.redirect(f"/tickets/{ticket_id}")
+                build = field(fields, "client_build", 120)
+                self.redirect(f"/tickets/{ticket_id}" + ("?" + urlencode({"client_build": build}) if build else ""))
         elif path == "/api/reports" and post:
             ticket_id = store.create(self.json_body())
             self.json({"id": ticket_id, "path": f"/tickets/{ticket_id}"}, 201)
-        elif match := re.fullmatch(r"(/api)?/tickets/([1-9]\d{0,17})(/screenshot)?", path, re.ASCII):
-            api, identifier, screenshot = match.groups()
+        elif path == "/api/tickets/record-release" and post:
+            self.json(store.record_release(self.json_body()))
+        elif match := re.fullmatch(r"(/api)?/tickets/([1-9]\d{0,17})(?:/(screenshot|trace|reply))?", path, re.ASCII):
+            api, identifier, action = match.groups()
             ticket_id = int(identifier)
-            if screenshot and not post:
+            if action == "screenshot" and not post:
                 data, mime = store.screenshot(ticket_id)
                 self.send(200, data, mime)
-            elif screenshot:
+            elif action == "trace" and not post:
+                trace = store.trace(ticket_id)
+                if api:
+                    self.send(200, trace)
+                else:
+                    self.document(pages.trace_view(ticket_id, json.loads(trace)))
+            elif action == "reply" and post and api:
+                self.json(store.reply(ticket_id, self.json_body()))
+            elif action == "reply" and post:
+                data, _ = self.form()
+                build = field(data, "client_build", 120)
+                data["reopen"] = data.get("reopen") == "1"
+                try:
+                    store.reply(ticket_id, data)
+                except Invalid as error:
+                    self.document(pages.details(store.get(ticket_id), build=build, reply=data, warning=str(error)), 400)
+                else:
+                    self.redirect(f"/tickets/{ticket_id}?" + urlencode({"saved": 1, "client_build": build}))
+            elif action:
                 raise Missing("Unknown endpoint")
             elif post and api:
                 self.json(store.update(ticket_id, self.json_body()))
             elif post:
                 data, _ = self.form()
+                build = field(data, "client_build", 120)
                 store.update(ticket_id, data)
-                self.redirect(f"/tickets/{ticket_id}?saved=1")
+                self.redirect(f"/tickets/{ticket_id}?" + urlencode({"saved": 1, "client_build": build}))
             elif api:
                 self.json(store.get(ticket_id))
             else:
-                self.document(pages.details(store.get(ticket_id), target.query == "saved=1"))
+                query = parse_qs(target.query, max_num_fields=8)
+                build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
+                self.document(pages.details(store.get(ticket_id), query.get("saved") == ["1"], build=build))
         elif path == "/api/releases/android" and not post:
             try:
                 manifest = (self.server.releases / "latest.json").read_bytes()

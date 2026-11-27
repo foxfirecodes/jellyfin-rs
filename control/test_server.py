@@ -6,11 +6,13 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from server import ControlServer
 from store import Store
+from tickets import inbox
 
 
 PNG = base64.b64decode(
@@ -83,6 +85,92 @@ class ControlServerTest(unittest.TestCase):
         self.assertEqual(self.json("/api/tickets/1")["status"], "closed")
         self.assertFalse(self.json("/api/tickets?status=blocked")["tickets"])
 
+    def report(self, **fields):
+        return self.json("/api/reports", {"submission": str(uuid4()), "kind": "bug",
+                                         "title": "Playback freezes", **fields})["id"]
+
+    def test_phone_trace_is_optional_and_rejects_fields_outside_the_allowlist(self):
+        plain = self.report()
+        trace = {"version": 1, "current": {"surface": 1, "playing": 0}, "last_background_ms": 160_000,
+                 "events": [{"event": "foreground", "ago_ms": 450, "value": 160_000},
+                            {"event": "loading", "ago_ms": 42, "value": 0}]}
+        ticket = self.report(trace=trace)
+        self.assertFalse(self.json(f"/api/tickets/{plain}")["has_trace"])
+        self.assertTrue(self.json(f"/api/tickets/{ticket}")["has_trace"])
+        with self.open(f"/api/tickets/{ticket}/trace") as attachment:
+            self.assertEqual(json.load(attachment), trace)
+            self.assertEqual(attachment.headers["Cache-Control"], "no-store")
+        with self.open(f"/tickets/{ticket}/trace") as page:
+            self.assertIn(b"foreground", page.read())
+        for invalid in (dict(trace, server="https://private.example"),
+                        dict(trace, current={"title": "Example"}),
+                        dict(trace, events=trace["events"][::-1]),
+                        dict(trace, events=[{"event": "loading", "ago_ms": 1, "value": 0}] * 65)):
+            with self.assertRaises(HTTPError) as error:
+                self.report(trace=invalid)
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+        self.assertEqual(len(self.json("/api/tickets")["tickets"]), 2)
+
+    def test_browser_still_happens_reopens_existing_ticket_with_current_build(self):
+        ticket = self.report(client_build="0.3.10 (22)")
+        url = f"/tickets/{ticket}"
+        self.json("/api" + url, {"status": "closed", "shipped_in": "0.3.12 (24)"})
+        cursor = inbox(self.url, None)["cursor"]
+        build = "0.3.12 (24) · d4e5f6"
+        with self.open(url + "?" + urlencode({"client_build": build})) as response:
+            page = response.read().decode()
+            self.assertIn(f'value="{build}"', page)
+            self.assertIn("Still happens", page)
+        form = urlencode({"submission": str(uuid4()), "client_build": build,
+                          "reopen": 1, "note": "Only after deep idle"}).encode()
+        for _ in range(2):
+            with self.open(url + "/reply", form, **{"Origin": self.url,
+                           "Content-Type": "application/x-www-form-urlencoded"}) as response:
+                self.assertIn(b"Only after deep idle", response.read())
+        reopened = self.json("/api" + url)
+        self.assertEqual(reopened["status"], "new")
+        self.assertEqual(reopened["shipped_in"], "0.3.12 (24)")
+        self.assertEqual(len(reopened["notes"]), 1)
+        self.assertEqual(reopened["notes"][0]["client_build"], build)
+        self.json("/api" + url, {"status": "triaged", "note": "Investigating"})
+        (change,) = inbox(self.url, cursor)["tickets"]
+        self.assertEqual(change["note"], "Only after deep idle")
+        self.assertEqual(inbox(self.url, change["revision"])["tickets"], [])
+
+    def test_inbox_pages_by_activity_and_includes_replies_on_closed_tickets(self):
+        first = self.report()
+        self.json(f"/api/tickets/{first}", {"status": "closed"})
+        cursor = inbox(self.url, None)["cursor"]
+        for _ in range(51):
+            self.report()
+        self.json(f"/api/tickets/{first}/reply", {"submission": str(uuid4()), "note": "Confirmed fixed"})
+        changed = inbox(self.url, cursor)
+        self.assertEqual(len(changed["tickets"]), 52)
+        self.assertEqual(changed["tickets"][-1]["id"], first)
+        self.assertEqual(changed["tickets"][-1]["activity"], "reply")
+        self.assertEqual(changed["tickets"][-1]["status"], "closed")
+        self.assertEqual(inbox(self.url, changed["cursor"])["tickets"], [])
+
+    def test_recording_release_skips_concurrent_replies_and_is_safe_to_retry(self):
+        fixed, changed = self.report(), self.report()
+        revisions = [{"id": ticket, "revision": self.json(f"/api/tickets/{ticket}")["revision"]}
+                     for ticket in (fixed, changed)]
+        reply = {"submission": str(uuid4()), "client_build": "0.3.12 (24)", "note": "More details"}
+        self.json(f"/api/tickets/{changed}/reply", reply)
+        body = {"tickets": revisions, "version": "0.3.13 (25)", "note": "Passed the Android deep idle replay."}
+        result = {"recorded": [fixed], "conflicts": [changed]}
+        self.assertEqual(self.json("/api/tickets/record-release", body), result)
+        self.assertEqual(self.json("/api/tickets/record-release", body), result)
+        shipped = self.json(f"/api/tickets/{fixed}")
+        self.assertEqual(shipped["status"], "closed")
+        self.assertEqual(shipped["shipped_in"], "0.3.13 (25)")
+        self.assertEqual([note["kind"] for note in shipped["notes"]], ["release"])
+        self.assertEqual(self.json(f"/api/tickets/{changed}")["status"], "new")
+        self.json(f"/api/tickets/{fixed}/reply", {**reply, "submission": str(uuid4()), "reopen": True})
+        self.assertEqual(self.json("/api/tickets/record-release", body), result)
+        self.assertEqual(self.json(f"/api/tickets/{fixed}")["status"], "new")
+
     def test_other_origins_and_unknown_hosts_cannot_submit_or_read(self):
         with self.assertRaises(HTTPError) as error:
             self.open("/api/reports", b"{}", Origin="http://outside.test",
@@ -141,6 +229,7 @@ class TicketMigrationTest(unittest.TestCase):
             self.assertEqual(ticket["status"], "triaged")
             self.assertEqual(ticket["created"], "2026-01-01 00:00:00")
             self.assertEqual(ticket["notes"][0]["body"], "Existing note")
+            self.assertEqual(store.inbox()["tickets"][0]["note"], "Existing note")
             self.assertEqual(store.screenshot(42), (PNG, "image/png"))
             self.assertEqual(store.update(42, {"status": "blocked"})["status"], "blocked")
 

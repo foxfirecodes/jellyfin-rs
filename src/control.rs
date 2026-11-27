@@ -23,6 +23,25 @@ pub struct Report {
     pub screen: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<PlaybackTrace>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaybackTrace {
+    version: u8,
+    events: Vec<PlaybackEvent>,
+    current: std::collections::BTreeMap<String, u8>,
+    last_background_ms: u32,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybackEvent {
+    event: String,
+    ago_ms: u32,
+    value: i32,
 }
 
 pub fn origin(address: &str) -> Result<Url> {

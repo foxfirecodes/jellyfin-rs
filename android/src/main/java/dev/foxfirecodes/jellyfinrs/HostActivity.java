@@ -1,5 +1,7 @@
 package dev.foxfirecodes.jellyfinrs;
 
+import static dev.foxfirecodes.jellyfinrs.PlaybackTrace.Event.*;
+
 import android.app.AlertDialog;
 import android.app.Dialog;
 import android.app.NativeActivity;
@@ -64,6 +66,7 @@ public final class HostActivity extends NativeActivity {
     private final java.util.concurrent.ArrayBlockingQueue<long[]> transport =
         new java.util.concurrent.ArrayBlockingQueue<>(32);
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final PlaybackTrace trace = new PlaybackTrace();
     private ControlPanel control;
     private volatile long[] playback = {STOPPED, 0, 0, 0};
     private volatile int[] safeInsets = new int[4];
@@ -132,6 +135,7 @@ public final class HostActivity extends NativeActivity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         orientation = getResources().getConfiguration().orientation;
+        trace.add(ORIENTATION, orientation);
         pipSupported = getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
         if (Build.VERSION.SDK_INT >= 33) {
             OnBackInvokedDispatcher backDispatcher = getOnBackInvokedDispatcher();
@@ -305,6 +309,7 @@ public final class HostActivity extends NativeActivity {
     public long[] playbackStatus(long key) {
         return playbackKey == key ? playback : new long[] {LOADING, 0, 0, 0};
     }
+    org.json.JSONObject playbackTrace() { return trace.capture(); }
     public long[] takePlaybackIntent() { return transport.poll(); }
 
     public void detachSyncPlayer(long key) {
@@ -367,6 +372,7 @@ public final class HostActivity extends NativeActivity {
     private void showPlayer(String title, int start, boolean audioOnly, long key, boolean sync) {
         if (waitingForNext() && this.audioOnly != audioOnly) finishPlayer(STOPPED, 0);
         boolean continuing = waitingForNext();
+        trace.opening();
         position = start;
         playback = new long[] {LOADING, start, 0, 0};
         playbackKey = key;
@@ -444,12 +450,13 @@ public final class HostActivity extends NativeActivity {
             @Override public void syncPlay() { syncMenuAction.set("open"); }
             @Override public void report() {
                 if (playerDialog != null) {
+                    org.json.JSONObject recent = playbackTrace();
                     if (prepared && !syncPlaying) {
                         playWhenReady = false;
                         applyPlayIntent();
                         updatePlayer();
                     }
-                    control.report("playback", playerDialog.getWindow(), video);
+                    control.report("playback", playerDialog.getWindow(), video, recent);
                 }
             }
         }, audioOnly, sync);
@@ -566,6 +573,7 @@ public final class HostActivity extends NativeActivity {
         audioFocus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(attributes)
             .setOnAudioFocusChangeListener(change -> {
                 if (mediaPlayer != media) return;
+                trace.add(AUDIO_FOCUS, change);
                 focusHeld = change != AudioManager.AUDIOFOCUS_LOSS;
                 // Android usually ducks media itself. Keep playing if it delegates ducking to us.
                 ducked = change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK;
@@ -584,6 +592,7 @@ public final class HostActivity extends NativeActivity {
         media.setOnPreparedListener(player -> {
             if (player != mediaPlayer) return;
             prepared = true;
+            trace.add(PLAYER, 2);
             player.setOnSeekCompleteListener(p -> {
                 if (p != mediaPlayer) return;
                 if (pendingSeek != inFlightSeek) {
@@ -596,7 +605,7 @@ public final class HostActivity extends NativeActivity {
                     if (background && !foreground) checkpoint();
                 }
             });
-            if (audioOnly || syncPlaying) loading.setVisibility(View.GONE);
+            if (audioOnly || syncPlaying) setLoading(false);
             controls.ready(player.getDuration(), hasTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE), syncPlaying);
             controls.trackAvailability(previousAvailable, nextAvailable);
             if (position > 0) seek(position);
@@ -614,14 +623,17 @@ public final class HostActivity extends NativeActivity {
             if (player != mediaPlayer) return false;
             if (info == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
                 renderedFirstFrame = true;
+                trace.add(FIRST_FRAME, 0);
                 revealVideo();
                 if (pendingSeek < 0) finishFrame.run();
             } else if (info == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
                 buffering = true;
-                loading.setVisibility(View.VISIBLE);
+                trace.state(BUFFERING, true);
+                setLoading(true);
             } else if (info == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
                 buffering = false;
-                if (renderedFirstFrame || audioOnly || syncPlaying) loading.setVisibility(View.GONE);
+                trace.state(BUFFERING, false);
+                if (renderedFirstFrame || audioOnly || syncPlaying) setLoading(false);
             }
             updatePlayer();
             return false;
@@ -646,7 +658,12 @@ public final class HostActivity extends NativeActivity {
         if (!renderedFirstFrame || pendingSeek >= 0) return;
         loadingArtwork.setImageDrawable(null);
         loadingArtwork.setVisibility(View.GONE);
-        if (!buffering) loading.setVisibility(View.GONE);
+        if (!buffering) setLoading(false);
+    }
+
+    private void setLoading(boolean visible) {
+        loading.setVisibility(visible ? View.VISIBLE : View.GONE);
+        trace.state(PlaybackTrace.Event.LOADING, visible);
     }
 
     private void applyPlayIntent() {
@@ -687,6 +704,7 @@ public final class HostActivity extends NativeActivity {
     }
 
     private void seek(int target) {
+        trace.add(SEEK, 0);
         position = target;
         pendingSeek = target;
         subtitles.setText("");
@@ -703,6 +721,7 @@ public final class HostActivity extends NativeActivity {
         @Override public void run() {
             if (video == null || !prepared || (!foreground && !background)) return;
             updatePlayer();
+            trace.playhead(position, backgroundPlaying() && pendingSeek < 0);
             if (!foreground && SystemClock.elapsedRealtime() - lastCheckpoint >= 4000) checkpoint();
             handler.postDelayed(this, 250);
         }
@@ -718,6 +737,7 @@ public final class HostActivity extends NativeActivity {
         if (!prepared || video == null) return;
         samplePosition();
         boolean playing = backgroundPlaying();
+        trace.state(PlaybackTrace.Event.PLAYING, playing);
         playback = new long[] {PLAYING, position, playing ? 0 : 1, buffering || pendingSeek >= 0 ? 1 : 0};
         controls.update(position, playing);
         controls.buffered(buffered);
@@ -740,6 +760,7 @@ public final class HostActivity extends NativeActivity {
     private void setPlayerFullscreen(boolean enabled) {
         if (playerDialog == null) return;
         fullscreen = enabled && !audioOnly;
+        trace.state(FULLSCREEN, fullscreen);
         applyPlayerInsets();
         controls.fullscreen(fullscreen);
         keepControlsVisible();
@@ -803,6 +824,7 @@ public final class HostActivity extends NativeActivity {
         Surface surface = started || pip || isInPictureInPictureMode() ? mainSurface : null;
         if (displayedSurface == surface) return;
         displayedSurface = surface;
+        trace.state(SURFACE, surface != null);
         mediaPlayer.setSurface(surface);
         if (surface != null && prepared && !backgroundPlaying()) {
             // The first-frame notification is for this player, not each attached surface.
@@ -882,6 +904,7 @@ public final class HostActivity extends NativeActivity {
         super.onConfigurationChanged(config);
         if (config.orientation != orientation) {
             orientation = config.orientation;
+            trace.add(ORIENTATION, orientation);
             if (playbackOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 && orientation == Configuration.ORIENTATION_PORTRAIT) {
                 playbackOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
@@ -1006,6 +1029,11 @@ public final class HostActivity extends NativeActivity {
         if (reason == COMPLETE && mediaPlayer.getDuration() > 0) position = mediaPlayer.getDuration();
         else if (reason != ERROR) samplePosition();
         playback = new long[] {reason, position, 0, error};
+        trace.add(PLAYER, reason);
+        trace.state(PlaybackTrace.Event.PLAYING, false);
+        trace.state(BUFFERING, false);
+        trace.state(SURFACE, false);
+        trace.playhead(position, false);
         if (background) {
             checkpointPlayback(playbackKey, position, true);
             PlaybackService.stop(this);
@@ -1026,13 +1054,14 @@ public final class HostActivity extends NativeActivity {
             video.setVisibility(View.INVISIBLE);
             loadingArtwork.setImageDrawable(null);
             loadingArtwork.setVisibility(View.GONE);
-            loading.setVisibility(View.VISIBLE);
+            setLoading(true);
             controls.waitingForMedia();
             keepControlsVisible();
             updatePip();
             return;
         }
         video = null;
+        trace.state(PlaybackTrace.Event.LOADING, false);
         loadingArtwork = null;
         releaseFullscreen();
         Dialog dialog = playerDialog;
@@ -1060,6 +1089,7 @@ public final class HostActivity extends NativeActivity {
         super.onPictureInPictureModeChanged(inPip, config);
         boolean wasPip = pip;
         pip = inPip;
+        trace.state(PIP, inPip);
         if (video == null) return;
         if (inPip) {
             closePlayerSyncMenu();
@@ -1082,6 +1112,7 @@ public final class HostActivity extends NativeActivity {
     }
 
     @Override protected void onPause() {
+        trace.background();
         foreground = false;
         if (video != null) {
             if (!background) playWhenReady = false;
@@ -1100,11 +1131,13 @@ public final class HostActivity extends NativeActivity {
     @Override protected void onStart() {
         super.onStart();
         started = true;
+        trace.state(VISIBLE, true);
         updateSurface();
     }
 
     @Override protected void onStop() {
         started = false;
+        trace.state(VISIBLE, false);
         pauseHiddenVideo();
         updateSurface();
         requestPlayerOrientation();
@@ -1114,6 +1147,7 @@ public final class HostActivity extends NativeActivity {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        trace.foreground();
         if (video != null) {
             requestPlayerOrientation();
             applyPlayerInsets();
