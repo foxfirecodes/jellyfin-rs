@@ -139,3 +139,36 @@ gesture = "click"
 target = { name = "Back", group = "header" }
 screen = "details"
 title = "Arrival"
+
+[flow.desktop-library]
+title = "Home → Movies → Signal → More"
+size = [1280, 900]
+
+[[flow.desktop-library.step]]
+id = "home"
+screen = "home"
+present = [{ name = "Movies", role = "navigation", group = "header" }]
+
+[[flow.desktop-library.step]]
+id = "movies"
+gesture = "click"
+target = { name = "Movies", role = "navigation", group = "header" }
+screen = "browse"
+title = "Movies"
+present = [{ name = "Play All" }, { name = "Sort" }, { name = "Filter" }, { name = "Signal" }]
+
+[[flow.desktop-library.step]]
+id = "movie-details"
+gesture = "click"
+target = { name = "Signal" }
+screen = "details"
+title = "Signal"
+present = [{ name = "More", role = "button" }]
+
+[[flow.desktop-library.step]]
+id = "movie-more"
+gesture = "click"
+target = { name = "More", role = "button" }
+screen = "details"
+title = "Signal"
+present = [{ name = "Media Info" }, { name = "Edit images" }, { name = "Edit subtitles" }]

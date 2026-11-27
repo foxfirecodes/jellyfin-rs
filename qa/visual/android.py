@@ -237,8 +237,6 @@ class Device:
             self.click(self.control(label))
             time.sleep(0.35)
             self.text(value)
-            if "mInputShown=true" in self.shell("dumpsys", "input_method"):
-                self.key(4)
         self.click(self.control("Connect", widget="android.widget.Button"))
         time.sleep(2.5)
 
@@ -254,11 +252,14 @@ class Device:
         self.click(self.control("Search", widget="android.widget.Button"))
         time.sleep(0.8)
         self.capture("search-result")
-        self.tap(247, 904)
         if title == "Arrival":
+            self.tap(247, 904)
             time.sleep(0.8)
             self.capture("episode-details")
             self.tap(98, 961)
+        else:
+            # The movie's Play overlay is inside the poster hit area used by older builds.
+            self.tap(551, 1250)
         until(f"{title} did not begin playing", lambda: self.playing(title), 18)
 
     def show_player_control(self, name):
