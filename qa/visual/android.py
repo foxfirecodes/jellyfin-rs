@@ -1,0 +1,556 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["Pillow==13.0.0"]
+# ///
+"""Replay real Android playback lifecycle flows against a disposable Jellyfin server."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import sys
+from tempfile import mkdtemp
+from threading import Event, Thread
+import time
+from urllib.parse import urlsplit
+from xml.etree.ElementTree import ParseError, fromstring
+from zipfile import ZipFile
+
+from PIL import Image, ImageChops
+
+import fixture
+
+ROOT = fixture.ROOT
+WORK = ROOT / "target/visual/android"
+PACKAGE = "dev.foxfirecodes.jellyfinrs"
+COMPONENT = f"{PACKAGE}/.HostActivity"
+SDK = Path(os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
+           or Path.home() / "Android/sdk")
+IMAGE = "system-images/android-37.0/google_apis_playstore_ps16k/x86_64"
+PORT = 5580
+SERIAL = f"emulator-{PORT}"
+ADB = [SDK / "platform-tools/adb", "-s", SERIAL]
+HANDOFF_DELAY = 2.5
+MOVIE = "Playback Lifecycle"
+
+
+def until(message, read, timeout=12):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = read()
+        if value is not None and value is not False:
+            return value
+        time.sleep(0.2)
+    raise AssertionError(message)
+
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+@contextmanager
+def emulator(run):
+    if not (SDK / IMAGE / "system.img").is_file():
+        raise RuntimeError(f"Install the Android SDK image {IMAGE.replace('/', ';')}")
+    for port in (PORT, PORT + 1):
+        with socket.socket() as probe:
+            probe.settimeout(0.5)
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                raise RuntimeError(f"Emulator port {port} is in use")
+    avds = WORK / "avds"
+    avd = avds / "JellyfinLifecycle.avd"
+    avd.mkdir(parents=True, exist_ok=True)
+    (avds / "JellyfinLifecycle.ini").write_text(
+        f"avd.ini.encoding=UTF-8\npath={avd}\ntarget=android-37.0\n")
+    (avd / "config.ini").write_text(
+        f"AvdId=JellyfinLifecycle\nimage.sysdir.1={IMAGE}/\n"
+        "abi.type=x86_64\nhw.cpu.arch=x86_64\nhw.cpu.ncore=4\n"
+        "tag.id=google_apis_playstore_ps16k\nPlayStore.enabled=true\n"
+        "hw.lcd.width=1080\nhw.lcd.height=2424\nhw.lcd.density=420\n"
+        "hw.keyboard=yes\nhw.mainKeys=no\nhw.accelerometer=yes\nhw.gyroscope=yes\n"
+        "hw.gpu.enabled=yes\nvm.heapSize=228\ndisk.dataPartition.size=6442450944\n")
+    with (run / "emulator.log").open("wb") as log:
+        process = subprocess.Popen([
+            SDK / "emulator/emulator", "-avd", "JellyfinLifecycle", "-port", str(PORT),
+            "-memory", "4096", "-no-window", "-gpu", "swiftshader", "-no-audio",
+            "-no-boot-anim", "-no-snapshot", "-camera-back", "none", "-camera-front", "none",
+        ], stdout=log, stderr=subprocess.STDOUT,
+           env={**os.environ, "ANDROID_AVD_HOME": str(avds), "ANDROID_SDK_ROOT": str(SDK)})
+        device = Device(run)
+        try:
+            def booted():
+                if process.poll() is not None:
+                    raise RuntimeError(f"Emulator exited. See {run / 'emulator.log'}")
+                return device.shell("getprop", "sys.boot_completed", check=False).strip() == "1"
+
+            until("Android did not finish booting", booted, 150)
+            require(device.adb("emu", "avd", "name").splitlines()[0] == b"JellyfinLifecycle",
+                    "Device on the QA port is not the disposable emulator")
+            device.shell("wm", "size", "864x1776")
+            device.shell("wm", "density", "420")
+            device.shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
+            device.shell("settings", "put", "system", "screen_off_timeout", "900000")
+            device.shell("input", "keyevent", "KEYCODE_WAKEUP")
+            device.shell("wm", "dismiss-keyguard")
+            device.shell("input", "keyevent", "82")
+            yield device
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+class Device:
+    def __init__(self, path):
+        self.path = path
+
+    def adb(self, *args, check=True):
+        return subprocess.run([*ADB, *map(str, args)], check=check, timeout=60, capture_output=True).stdout
+
+    def shell(self, *args, check=True):
+        return self.adb("shell", *args, check=check).decode(errors="replace")
+
+    def tap(self, x, y):
+        self.shell("input", "tap", x, y)
+
+    def key(self, code):
+        self.shell("input", "keyevent", code)
+
+    def text(self, value):
+        self.shell("input", "text", value.replace(" ", "%s"))
+
+    def image(self):
+        return self.adb("exec-out", "screencap", "-p")
+
+    def capture(self, name):
+        path = self.path / f"{name}.png"
+        path.write_bytes(self.image())
+        return path
+
+    def size(self):
+        return struct.unpack(">II", self.image()[16:24])
+
+    def landscape(self):
+        width, height = self.size()
+        return width > height
+
+    def nodes(self):
+        path = "/data/local/tmp/jellyfin-qa.xml"
+        self.shell("rm", "-f", path)
+        self.shell("uiautomator", "dump", path, check=False)
+        try:
+            return list(fromstring(self.adb("exec-out", "cat", path, check=False)).iter("node"))
+        except ParseError:
+            return []
+
+    @staticmethod
+    def bounds(node):
+        return tuple(map(int, re.findall(r"\d+", node.get("bounds"))))
+
+    def control(self, name, *, widget=None, package=None):
+        def match():
+            return next((node for node in self.nodes()
+                         if name.casefold() in ((node.get("text") or "").casefold(),
+                                                (node.get("content-desc") or "").casefold())
+                         and node.get("enabled") == "true"
+                         and (widget is None or widget == node.get("class"))
+                         and (package is None or package == node.get("package"))), None)
+
+        return until(f"Control missing: {name}", match)
+
+    def click(self, node):
+        x0, y0, x1, y1 = self.bounds(node)
+        self.tap((x0 + x1) // 2, (y0 + y1) // 2)
+
+    def activities(self):
+        return self.shell("dumpsys", "activity", "-a", "activities")
+
+    def pinned(self):
+        return "mode=pinned" in self.activities()
+
+    def player_dialog(self):
+        windows = self.shell("dumpsys", "window", "windows")
+        return any(PACKAGE in part.splitlines()[0] and "ty=APPLICATION " in part
+                   and "isOnScreen=true" in part
+                   for part in re.split(r"^  Window #\d+ ", windows, flags=re.M)[1:])
+
+    def media(self):
+        dump = self.shell("dumpsys", "media_session")
+        if PACKAGE not in dump:
+            return None, -1, ""
+        session = dump.partition(f"package={PACKAGE}")[2] or dump
+        state = re.search(r"state=PlaybackState \{state=(\w+)\(\d+\), position=(\d+)", session)
+        title = re.search(r"description=([^,\n]+)", session)
+        return state[1] if state else None, int(state[2]) if state else -1, title[1] if title else ""
+
+    def playing(self, title):
+        state, _, actual = self.media()
+        return state == "PLAYING" and title == actual
+
+    def dispatch(self, action):
+        self.shell("cmd", "media_session", "dispatch", action)
+        expected = "PLAYING" if action == "play" else "PAUSED"
+        until(f"Media session did not become {expected}", lambda: self.media()[0] == expected)
+
+    def resume(self):
+        self.shell("am", "start", "-W", "-n", COMPONENT)
+
+    def login(self, port):
+        self.resume()
+        time.sleep(1.2)
+        self.tap(432, 733)
+        for label, value in [("Server address", f"http://127.0.0.1:{port}"),
+                             ("Username", fixture.USER), ("Password", fixture.PASSWORD)]:
+            self.click(self.control(label))
+            time.sleep(0.35)
+            self.text(value)
+            if "mInputShown=true" in self.shell("dumpsys", "input_method"):
+                self.key(4)
+        self.click(self.control("Connect", widget="android.widget.Button"))
+        time.sleep(2.5)
+
+    def open(self, title):
+        self.shell("am", "force-stop", PACKAGE)
+        self.shell("wm", "user-rotation", "lock", 0)
+        self.resume()
+        until("Browse did not return to portrait", lambda: not self.landscape())
+        time.sleep(2.5)
+        self.tap(518, 125)
+        self.click(self.control("Movies, shows, episodes"))
+        time.sleep(0.35)
+        self.text(title)
+        self.click(self.control("Search", widget="android.widget.Button"))
+        time.sleep(0.8)
+        self.capture("search-result")
+        self.tap(247, 904)
+        if title == "Arrival":
+            time.sleep(0.8)
+            self.capture("episode-details")
+            self.tap(98, 961)
+        until(f"{title} did not begin playing", lambda: self.playing(title), 18)
+
+    def fullscreen(self):
+        if not any(n.get("content-desc") == "Full screen" for n in self.nodes()):
+            width, height = self.size()
+            self.tap(width // 3, height // 2)
+        self.click(self.control("Full screen"))
+        until("Fullscreen did not rotate", self.landscape)
+
+
+@contextmanager
+def fixture_server(port, movie):
+    fixture.CONTAINER += "-android"
+    fixture.MEDIA = WORK / "media"
+    if fixture.container_info():
+        fixture.execute("docker", "stop", fixture.CONTAINER, stdout=subprocess.DEVNULL)
+    if movie:
+        film = fixture.MEDIA / "Movies/Playback Lifecycle (2024)"
+        film.mkdir(parents=True, exist_ok=True)
+        (film / "movie.nfo").write_text("<movie><title>Playback Lifecycle</title><year>2024</year></movie>")
+        video = film / "Playback Lifecycle (2024).mp4"
+        if not video.exists():
+            temporary = film / "rendering.mp4"
+            fixture.render("-f", "lavfi", "-i", "testsrc2=s=320x180:r=15",
+                           "-f", "lavfi", "-i", "sine=frequency=220", "-t", "180",
+                           "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                           "-movflags", "+faststart", str(temporary))
+            temporary.replace(video)
+    server = fixture.Server(port)
+    try:
+        fixture.start(port)
+        server.sign_in()
+        if movie:
+            until("Fixture did not index playback lifecycle video", lambda: movie_item(server), 45)
+        yield server
+    finally:
+        if fixture.container_info():
+            fixture.execute("docker", "stop", fixture.CONTAINER, stdout=subprocess.DEVNULL)
+
+
+def movie_item(server):
+    return next((item for item in server.call(
+        "/Items?recursive=true&includeItemTypes=Movie&searchTerm=Playback%20Lifecycle")["Items"]
+        if item["Name"] == MOVIE), None)
+
+
+@contextmanager
+def proxy(fixture_port):
+    delayed = Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def relay(self):
+            if urlsplit(self.path).path == "/Sessions/Playing/Stopped":
+                delayed.set()
+                time.sleep(HANDOFF_DELAY)
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            upstream = HTTPConnection("127.0.0.1", fixture_port, timeout=12)
+            excluded = {"connection", "transfer-encoding", "server", "date"}
+            try:
+                upstream.request(self.command, self.path, body, {
+                    key: value for key, value in self.headers.items()
+                    if key.lower() not in excluded | {"host"}
+                })
+                with upstream.getresponse() as response:
+                    self.send_response(response.status)
+                    for key, value in response.getheaders():
+                        if key.lower() not in excluded:
+                            self.send_header(key, value)
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        while data := response.read(65536):
+                            self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                upstream.close()
+
+        do_GET = do_POST = do_HEAD = relay
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server.server_port, delayed
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def background_wake(device, idle_seconds, _):
+    device.open(MOVIE)
+    device.dispatch("pause")
+    position = device.media()[1]
+    pid = device.shell("pidof", PACKAGE)
+    device.shell("cmd", "appops", "set", PACKAGE, "PICTURE_IN_PICTURE", "ignore")
+    try:
+        device.shell("am", "start", "-W", "-a", "android.settings.SETTINGS")
+        require(not device.pinned(), "Android unexpectedly entered PiP")
+        device.shell("dumpsys", "battery", "unplug")
+        device.key("KEYCODE_SLEEP")
+        device.shell("dumpsys", "deviceidle", "force-idle")
+        is_idle = lambda: device.shell("dumpsys", "deviceidle", "get", "deep").strip() == "IDLE"
+        until("Android did not enter deep idle", is_idle)
+        time.sleep(idle_seconds)
+        require(is_idle(), "Android left deep idle during the hold")
+        device.shell("dumpsys", "deviceidle", "unforce")
+        device.key("KEYCODE_WAKEUP")
+        device.shell("wm", "dismiss-keyguard")
+        device.resume()
+        state, resumed, _ = device.media()
+        require(device.shell("pidof", PACKAGE) == pid, "Player process restarted on wake")
+        require(state == "PAUSED" and abs(resumed - position) < 1200, "Paused position changed on wake")
+        device.capture("returned-paused")
+        device.dispatch("play")
+        until("Loading spinner stayed visible on wake",
+              lambda: (nodes := device.nodes()) and not any(n.get("content-desc") == "Loading" for n in nodes))
+        frames = []
+        for index in range(3):
+            require(device.playing(MOVIE), "Media session stopped playing")
+            with Image.open(device.capture(f"resumed-{index + 1}")) as frame:
+                frames.append(frame.convert("L").crop((20, 680, 345, 835)))
+            time.sleep(0.45)
+        for before, after in zip(frames, frames[1:]):
+            changed = sum(ImageChops.difference(before, after).histogram()[18:])
+            require(changed / (before.width * before.height) > .05, "Decoded video frames did not advance")
+        return {"idle_seconds": idle_seconds, "resumed_position_ms": resumed}
+    finally:
+        device.shell("dumpsys", "deviceidle", "unforce")
+        device.shell("dumpsys", "battery", "reset")
+        device.key("KEYCODE_WAKEUP")
+        device.shell("cmd", "appops", "set", PACKAGE, "PICTURE_IN_PICTURE", "allow")
+
+
+def pip_dismiss_resume(device, _idle, _delayed):
+    device.open(MOVIE)
+    device.dispatch("pause")
+    device.fullscreen()
+    device.dispatch("play")
+    device.key("KEYCODE_HOME")
+    until("Fullscreen playback did not continue in PiP", lambda: device.pinned() and device.playing(MOVIE))
+    until("PiP did not settle into portrait", lambda: not device.landscape())
+    time.sleep(0.6)
+    device.capture("floating-playing")
+    bounds = re.search(r"mode=pinned.*?taskBounds=Rect\((\d+), (\d+) - (\d+), (\d+)\)",
+                       device.activities(), re.S)
+    require(bounds is not None, "Unable to locate floating player")
+    x0, y0, x1, y1 = map(int, bounds.groups())
+    device.tap((x0 + x1) // 2, (y0 + y1) // 2)
+    time.sleep(0.4)
+    device.capture("floating-controls")
+    device.tap(x1 - 63, y0 + 60)
+    until("Dismissed PiP did not pause playback",
+          lambda: not device.pinned() and device.media()[0] == "PAUSED")
+    device.shell("cmd", "statusbar", "expand-notifications")
+    try:
+        device.capture("media-notification")
+        device.click(device.control("Play", package="com.android.systemui"))
+        until("Notification Play did not resume the video", lambda: device.playing(MOVIE))
+        require(not device.pinned(), "Notification Play reopened the floating window")
+    finally:
+        device.shell("cmd", "statusbar", "collapse")
+    device.resume()
+    until("Returning from PiP did not restore fullscreen", device.landscape)
+    require(device.playing(MOVIE), "Fullscreen playback stopped after PiP dismissal")
+    device.capture("returned-fullscreen")
+    return {"restored_fullscreen": True}
+
+
+def episode_handoff(device, _idle, delayed):
+    device.open("Arrival")
+    device.dispatch("pause")
+    device.fullscreen()
+
+    def handoff(step, action, destination=None):
+        delayed.clear()
+        action()
+        require(delayed.wait(8), "The expected playback stop report did not reach the delay proxy")
+        if destination:
+            require(device.landscape() and device.player_dialog(),
+                    f"Fullscreen player disappeared during {step} handoff")
+            device.capture(f"{step}-waiting")
+            until(f"{destination} did not start playing", lambda: device.playing(destination))
+            device.dispatch("pause")
+            require(device.landscape(), f"Fullscreen orientation changed after {step} handoff")
+        else:
+            device.key(4)
+            time.sleep(HANDOFF_DELAY + 0.5)
+            require(not device.landscape() and not device.player_dialog(),
+                    "Back during handoff did not cancel playback and restore portrait browsing")
+        device.capture(f"{step}-settled")
+
+    handoff("next", lambda: device.click(device.control("Next track")), "Departure")
+    handoff("previous", lambda: device.click(device.control("Previous track")), "Arrival")
+    _, y0, x1, y1 = device.bounds(device.control("Seek"))
+    device.tap(x1 - 35, (y0 + y1) // 2)
+    handoff("natural-end", lambda: device.dispatch("play"), "Departure")
+    handoff("back", lambda: device.click(device.control("Next track")))
+    return {"stop_report_delay_seconds": HANDOFF_DELAY, "transitions": 4}
+
+
+FLOWS = {
+    "background-wake": background_wake,
+    "pip-dismiss-resume": pip_dismiss_resume,
+    "episode-handoff": episode_handoff,
+}
+
+
+def apk_build(apk):
+    tools = Path(os.environ.get("ANDROID_BUILD_TOOLS", SDK / "build-tools/36.1.0"))
+    with ZipFile(apk) as archive:
+        if "lib/x86_64/libjellyfin_rs.so" not in archive.namelist():
+            raise ValueError(f"{apk} does not contain an x86_64 build")
+    output = subprocess.check_output([tools / "aapt2", "dump", "badging", apk], text=True)
+    package = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", output)
+    if not package or package[1] != PACKAGE:
+        raise ValueError(f"{apk} is not a {PACKAGE} APK")
+    return f"{package[3]} ({package[2]})"
+
+
+def archived(code):
+    base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    data = Path(os.environ.get("JELLYFIN_CONTROL_DATA") or base / "jellyfin-rs-control")
+    return data / "android" / f"{code}.apk"
+
+
+def run_suite(args, run):
+    selected = list(dict.fromkeys(args.flow or FLOWS))
+    candidate = args.apk or (archived(args.build) if args.build else None)
+    if candidate is None:
+        candidate = run / "candidate.apk"
+        subprocess.run([ROOT / "scripts/build-android.sh", "x86_64"], cwd=ROOT,
+                       env={**os.environ, "JELLYFIN_APK_OUTPUT": str(candidate)}, check=True)
+    baseline = args.baseline or (archived(args.baseline_build) if args.baseline_build else None)
+    apks = {"candidate": candidate}
+    if baseline is not None:
+        apks = {"baseline": baseline, **apks}
+    builds = {role: apk_build(apk) for role, apk in apks.items()}
+    needs_movie = any(name != "episode-handoff" for name in selected)
+    results = []
+    with fixture_server(args.fixture_port, needs_movie) as server, proxy(args.fixture_port) as (port, delayed):
+        with emulator(run) as device:
+            device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
+            for role, apk in apks.items():
+                for flow in selected:
+                    path = run / role / flow
+                    path.mkdir(parents=True)
+                    device.path = path
+                    start = time.monotonic()
+                    result = {"flow": flow, "role": role, "build": builds[role], "status": "failed"}
+                    try:
+                        device.adb("uninstall", PACKAGE, check=False)
+                        device.adb("install", apk.resolve())
+                        device.shell("wm", "user-rotation", "lock", 0)
+                        if flow == "episode-handoff":
+                            server.reset_episode_progress()
+                        else:
+                            item = movie_item(server)
+                            server.call(f"/UserItems/{item['Id']}/UserData",
+                                        {"PlaybackPositionTicks": 0, "Played": False, "PlayCount": 0})
+                        device.login(port)
+                        result.update(FLOWS[flow](device, args.idle_seconds, delayed))
+                        result["status"] = "passed"
+                    except (AssertionError, OSError, subprocess.SubprocessError) as error:
+                        detail = getattr(error, "stderr", None)
+                        result["error"] = (detail.decode(errors="replace").strip() if detail else str(error))[-500:]
+                        try:
+                            device.capture("failure")
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    result["seconds"] = round(time.monotonic() - start, 1)
+                    result["screenshots"] = [str(p.relative_to(run)) for p in sorted(path.glob("*.png"))]
+                    results.append(result)
+                    (run / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+                    print(f"{role} {builds[role]} · {flow} · {result['status']}"
+                          + (f" · {result['error']}" if "error" in result else ""), flush=True)
+    return any(row["status"] == "failed" and row["role"] == "candidate" for row in results)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--flow", action="append", choices=FLOWS)
+    candidate = parser.add_mutually_exclusive_group()
+    candidate.add_argument("--apk", type=Path)
+    candidate.add_argument("--build", type=int)
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--baseline", type=Path)
+    baseline.add_argument("--baseline-build", type=int)
+    parser.add_argument("--idle-seconds", type=int, default=60)
+    parser.add_argument("--fixture-port", type=int, default=18098)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.idle_seconds < 1:
+        parser.error("--idle-seconds must be positive")
+    WORK.mkdir(parents=True, exist_ok=True)
+    with (WORK / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("An Android lifecycle replay is already using the disposable emulator")
+        run = args.output or Path(mkdtemp(prefix="run-", dir=WORK))
+        if args.output:
+            run.mkdir(parents=True)
+        print(f"Android QA evidence: {run}", flush=True)
+        try:
+            return run_suite(args, run)
+        except (AssertionError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Android QA: {error}", file=sys.stderr)
+            return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

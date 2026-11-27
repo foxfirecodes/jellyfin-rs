@@ -101,3 +101,14 @@ run = [
   "cargo build --locked --release --bin jellyfin-rs --features flow-qa",
   "uv run --script qa/visual/syncplay.py",
 ]
+
+[tasks."visual:android"]
+description = "Replay Android playback lifecycle on a disposable emulator"
+tools.java = "17"
+tools.uv = "0.11.28"
+run = "uv run --script qa/visual/android.py"
+
+[tasks.ship]
+description = "Verify and publish a signed Android release and update the private tickets"
+tools.java = "17"
+run = "python3 control/ship.py"

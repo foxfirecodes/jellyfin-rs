@@ -73,6 +73,22 @@ For Favorites, open it from the header or drawer in each app and use the corresp
 
 For `android-player-paused`, play Signal from Continue Watching in portrait. Use the official app's native player, pause with the center button, and tap the midpoint of the timeline. Wait for the video frame at 00:09 with the controls visible. Capture each build in the same emulator using `mise run visual:capture -- android-player-paused SIDE --android SERIAL --build BUILD --run RUN`. An `adb shell uiautomator dump` beside each capture records the Android control bounds and enabled states. Try the gestures on the visible controls in each build and record the outcomes alongside the captures.
 
+### Android playback lifecycle replays
+
+Use the Linux Android SDK emulator with KVM, Android 37 Google Play 16 KB x86_64 image (`system-images;android-37.0;google_apis_playstore_ps16k;x86_64`), Docker and ffmpeg. The runner manages a disposable AVD at emulator port 5580 and a separate loopback Jellyfin fixture at port 18098. It reinstalls the APK and resets watch progress before each flow.
+
+```sh
+mise run visual:android -- --baseline-build 24
+mise run visual:android -- --apk dist/jellyfin-rs-android.apk --flow background-wake
+mise run visual:android -- --build 24 --flow pip-dismiss-resume --flow episode-handoff
+```
+
+- `background-wake` holds the paused player in Android deep idle for 60 seconds, checks that wake restored its process and paused position, and verifies that playback resumes with changing video frames and clears the spinner.
+- `pip-dismiss-resume` leaves fullscreen playback for PiP, dismisses the floating window with its system control, resumes from the media notification, and checks that reopening the app restores fullscreen playback.
+- `episode-handoff` delays the outgoing Jellyfin stop report while exercising Next, Previous, natural advance, and Back. It checks that the player stays open in landscape during handoff and returns to portrait browsing when canceled.
+
+With no candidate specified, the task builds an x86_64 debug APK. Use `--apk` or an archived `--build` for an exact candidate. Use `--baseline PATH` or `--baseline-build CODE` to replay the reported build in the same run. Build codes resolve under the private control data directory. The printed run directory contains `results.json` with the actual APK versions, assertions, and checkpoint or failure screenshots. The exit status follows the candidate results. These flows exercise Jellyfin Rust builds. The official-app scenarios above cover visual parity.
+
 ## Review and enforce parity
 
 ### SyncPlay interoperability

@@ -175,7 +175,7 @@ class Server:
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             items = self.call("/Items?recursive=true&includeItemTypes=Movie,Episode")["Items"]
-            movie = next((item for item in items if item["Type"] == "Movie"), None)
+            movie = next((item for item in items if item["Type"] == "Movie" and item["Name"] == "Signal"), None)
             episodes = {item.get("IndexNumber"): item for item in items if item["Type"] == "Episode"}
             if movie and {1, 2, 3}.issubset(episodes):
                 break

@@ -9,7 +9,7 @@ Read the [runbook](../../../qa/visual/README.md) for dependencies, pinned releas
 
 ## Reproduce a difference
 
-- For paired replay, choose a named flow from [flows.toml](../../../qa/visual/flows.toml). The paired runner currently supports Linux/X11. Use the runbook's standalone screenshot scenarios for Android, Windows, or Web.
+- For paired replay, choose a named flow from [flows.toml](../../../qa/visual/flows.toml). Use the paired official-client runner on Linux/X11. For Android lifecycle regressions, run `mise run visual:android` with the reported APK and the candidate. Its `results.json` records outcomes and screenshots for background wake, PiP dismissal, and delayed episode handoff. Use the standalone screenshot scenarios for pixel comparisons.
 - Use separate artifact directories for before and after runs. Record the official build and identify the candidate commit and any local edits. If you started the fixture for the run, stop it afterward with `mise run visual:fixture down`.
 - Start with the browsing flow to verify the setup. Pass the pinned official AppImage or its extracted `AppRun`.
 

@@ -18,18 +18,23 @@ The default data directory is `$XDG_DATA_HOME/jellyfin-rs-control`, with `~/.loc
 
 ## File and triage reports
 
-Pick **Report a problem** in the Android menu or use the report button in the player. The form collects the report type, title, and description. It includes the installed build, Android version and model, and a screen name. The preview shows the app window and adds the video frame when Android can capture the player surface. Check **Attach screenshot**, leave it unchecked, or choose a screenshot from the device. The browser **New report** form accepts a PNG or JPEG up to 5 MB and works if the app cannot open. The app shows a ticket number after the private server saves the report.
+Pick **Report a problem** in the Android menu or use the report button in the player. The form collects the report type, title, and description. It includes the installed build, Android version and model, and a screen name. The preview shows the app window and adds the video frame when Android can capture the player surface. Choose **Attach screenshot** or pick an image from the device. The browser **New report** form accepts a PNG or JPEG up to 5 MB and works if the app cannot open. The app shows a ticket number after the private server saves the report.
 
-Change a ticket's status, append a private note, or record the shipped version from its browser page. The same operations are available in the workspace.
+After using the Android player, **Preview trace** shows the recent playback state and lifecycle events. Choose **Attach playback trace** to send it. The app snapshots the trace before the report button pauses playback. It retains up to 64 events from the previous two minutes in memory, along with current player state and the last background duration. Events use relative times and fixed state codes. The trace excludes titles, library IDs, media positions, URLs, credentials, and freeform log messages.
+
+Use **Reply** on an existing ticket to add details. Choose **Still happens** on a closed, shipped ticket to reopen it with the build you tested. **Open tickets** and **Open ticket** in the Android app fill in the installed build. The browser also accepts a build entered directly.
+
+Start triage with the compact inbox. Keep its cursor in the private handoff and pass it on the next sweep to see changed tickets, including replies on closed ones. The inbox preview includes the latest relevant note and build. Open the ticket for the full history, original report, and attachment links.
 
 ```sh
 export JELLYFIN_CONTROL_URL=http://your-tailnet-host:8787
-mise run tickets -- list --status new
+mise run tickets -- inbox
+mise run tickets -- inbox --since 128
 mise run tickets -- show 42
+mise run tickets -- trace 42
 mise run tickets -- screenshot 42 /tmp/jellyfin-ticket-42.png
 mise run tickets -- update 42 --status triaged --note-file /tmp/jellyfin-triage.txt
 mise run tickets -- update 42 --status blocked --note "Waiting for a reproduction on the affected device"
-mise run tickets -- update 42 --status closed --shipped-in 0.2.1
 ```
 
 Keep report data and screenshots on the private service. Use the disposable Jellyfin fixture for test artifacts and scrub private setup details from commits, PRs, and release notes.
@@ -45,6 +50,19 @@ mise run android:release -- 2 0.2.1 --notes-file /tmp/release-notes.txt
 ```
 
 The signing directory defaults to `$XDG_STATE_HOME/jellyfin-rs-signing`, with `~/.local/state` used when `XDG_STATE_HOME` is unset. Override it with `JELLYFIN_SIGNING_DIR` or `--keys`. Back up the APK keystore, password file, and release feed key together. For a separate control host or service account, give it access to the published data volume and keep the signing directory accessible only to the release builder. The release task embeds the feed public key, signs the APK, and publishes its exact hash and version in the signed feed after the APK is ready.
+
+### Ship a batch of fixes
+
+Commit the fixes and use the same private data volume as the running control server.
+
+```sh
+mise run ship -- --ticket 42 --ticket 43 --android-flow all --notes "Improved playback recovery"
+mise run ship -- --quick --ticket 44 --android-flow episode-handoff --notes "Fixed episode transitions"
+```
+
+The batch chooses the next version code and patch version by default. Use `--version` to choose a different version name or `--no-tickets` for a release without ticket changes. The default runs Rust lint and tests and the tracker tests. `--quick` runs the tracker tests and any additional checks you select. Use repeatable `--android-flow` to test the signed candidate on the emulator, and `--compare-previous` to capture the previous release in the same run. The [Android replay runbook](../qa/visual/README.md#android-playback-lifecycle-replays) lists cases and prerequisites.
+
+The task verifies the signer and the signed feed before publishing. It then reads back the feed and APK from the configured server, verifies the exact APK hash, updates `dist/jellyfin-rs-android.apk`, and records the version and checks on the selected private tickets. A ticket with new activity during the batch stays available for triage. If delivery verification was interrupted, use `mise run ship -- --resume CODE` with the same server and directories while that build is current.
 
 Install the first release from **Android APK** in the portal. The application ID is `dev.foxfirecodes.jellyfinrs`. Android treats pre-release prototypes with the former `org.jellyfin.rust` ID as separate apps, so configure the new installation once. Jellyfin retains server-side library and playback data. Android requires a matching signer for in-place updates to the same application ID.
 
