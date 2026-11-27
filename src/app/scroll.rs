@@ -2,7 +2,17 @@ use eframe::egui;
 use std::hash::Hash;
 
 #[cfg(target_os = "linux")]
-pub(super) fn scale_pixel_scroll(events: &mut [egui::Event], zoom_modifier: egui::Modifiers) {
+pub(super) const LINUX_SCROLL_MULTIPLIER: f32 = 3.0;
+
+#[cfg(all(target_os = "linux", feature = "flow-qa"))]
+pub(super) mod calibration;
+
+#[cfg(target_os = "linux")]
+pub(super) fn scale_pixel_scroll(
+    events: &mut [egui::Event],
+    zoom_modifier: egui::Modifiers,
+    multiplier: f32,
+) {
     for event in events {
         if let egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
@@ -12,7 +22,7 @@ pub(super) fn scale_pixel_scroll(events: &mut [egui::Event], zoom_modifier: egui
             && !modifiers.matches_any(zoom_modifier)
         {
             // Wayland touchpad deltas otherwise move only one UI point per input unit.
-            *delta *= 3.0;
+            *delta *= multiplier;
         }
     }
 }
@@ -93,7 +103,11 @@ mod linux_tests {
                     ..Default::default()
                 };
                 if scale {
-                    scale_pixel_scroll(&mut input.events, Modifiers::COMMAND);
+                    scale_pixel_scroll(
+                        &mut input.events,
+                        Modifiers::COMMAND,
+                        LINUX_SCROLL_MULTIPLIER,
+                    );
                 }
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
@@ -129,7 +143,7 @@ mod linux_tests {
             },
         ];
         let before = events.clone();
-        scale_pixel_scroll(&mut events, Modifiers::COMMAND);
+        scale_pixel_scroll(&mut events, Modifiers::COMMAND, LINUX_SCROLL_MULTIPLIER);
         assert_eq!(events, before);
     }
 }

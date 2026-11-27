@@ -35,6 +35,8 @@ mod play_queue;
 #[cfg(not(target_os = "android"))]
 mod player;
 mod scroll;
+#[cfg(all(target_os = "linux", feature = "flow-qa"))]
+pub(crate) use scroll::calibration::run as run_scroll_calibration;
 mod syncplay;
 use artwork::Artwork;
 use home::{Action as HomeAction, Catalog, Change, Home, Tab};
@@ -689,6 +691,7 @@ impl eframe::App for App {
         scroll::scale_pixel_scroll(
             &mut input.events,
             ctx.options(|options| options.input_options.zoom_modifier),
+            scroll::LINUX_SCROLL_MULTIPLIER,
         );
     }
 

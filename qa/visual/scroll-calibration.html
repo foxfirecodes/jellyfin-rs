@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser Scroll Calibration</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.45 system-ui, sans-serif; }
+    body { margin: 0; }
+    main { max-width: 32rem; margin: 24px auto; padding: 0 16px; }
+    h1 { font-size: 1.4rem; margin: 0; }
+    p { margin: 8px 0 12px; }
+    #ruler {
+      height: min(400px, 55vh);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      border: 1px solid GrayText;
+      border-radius: 6px;
+    }
+    #ruler div {
+      box-sizing: border-box;
+      height: 100px;
+      border-top: 1px solid GrayText;
+      padding: 8px;
+      font-family: monospace;
+    }
+    .controls { display: flex; align-items: center; gap: 8px; margin: 12px 0; }
+    label { display: block; margin-top: 12px; }
+    textarea { box-sizing: border-box; font: inherit; width: 100%; min-height: 3.5em; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Browser scroll calibration</h1>
+    <p>Swipe over the ruler with two fingers. Save it after scrolling settles.</p>
+    <div class="controls">
+      <output id="distance" aria-label="Swipe distance">0 px</output>
+      <button type="button" id="save" disabled>Save swipe</button>
+      <button type="button" id="reset">Reset</button>
+    </div>
+    <div id="ruler" tabindex="0" role="region" aria-label="Scroll ruler"></div>
+    <label for="results">Results</label>
+    <textarea id="results" readonly placeholder="Save a swipe to measure it."></textarea>
+  </main>
+  <script>
+    const ruler = document.getElementById("ruler");
+    const distance = document.getElementById("distance");
+    const save = document.getElementById("save");
+    const results = document.getElementById("results");
+    const start = 3000;
+    const samples = [];
+
+    for (let row = 0; row < 64; row++) {
+      const tick = document.createElement("div");
+      tick.textContent = `${row * 100} px`;
+      ruler.append(tick);
+    }
+
+    function travel() {
+      return Math.abs(ruler.scrollTop - start);
+    }
+
+    function updateDistance() {
+      const pixels = travel();
+      distance.value = `${Math.round(pixels)} px`;
+      save.disabled = pixels < 1;
+    }
+
+    function resetRuler() {
+      ruler.scrollTop = start;
+      updateDistance();
+    }
+
+    ruler.addEventListener("scroll", updateDistance, { passive: true });
+    save.addEventListener("click", () => {
+      const pixels = travel();
+      if (pixels < 1) return;
+      samples.push(pixels);
+      const sorted = [...samples].sort((a, b) => a - b);
+      const middle = Math.floor(sorted.length / 2);
+      const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+      results.value = `Browser · median ${Math.round(median)} px · swipes ${samples.map(Math.round).join(", ")} px`;
+      resetRuler();
+    });
+    document.getElementById("reset").addEventListener("click", () => {
+      samples.length = 0;
+      results.value = "";
+      resetRuler();
+    });
+    results.addEventListener("click", () => results.select());
+    resetRuler();
+  </script>
+</body>
+</html>

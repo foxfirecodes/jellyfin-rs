@@ -11,6 +11,14 @@ const APP_NAME: &str = "Jellyfin Rust";
 
 #[cfg(not(target_os = "android"))]
 pub fn run_desktop() -> eframe::Result {
+    #[cfg(all(target_os = "linux", feature = "flow-qa"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--scroll-calibration")
+    {
+        return app::run_scroll_calibration();
+    }
+
     let dirs = directories::ProjectDirs::from("org", "Jellyfin Rust", "Jellyfin Rust");
     let settings = dirs
         .as_ref()
