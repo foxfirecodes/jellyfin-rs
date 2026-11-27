@@ -684,6 +684,14 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(target_os = "linux")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        scroll::scale_pixel_scroll(
+            &mut input.events,
+            ctx.options(|options| options.input_options.zoom_modifier),
+        );
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(target_os = "android")]
         let first_update = std::mem::take(&mut self.first_update);

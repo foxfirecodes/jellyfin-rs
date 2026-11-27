@@ -1,6 +1,22 @@
 use eframe::egui;
 use std::hash::Hash;
 
+#[cfg(target_os = "linux")]
+pub(super) fn scale_pixel_scroll(events: &mut [egui::Event], zoom_modifier: egui::Modifiers) {
+    for event in events {
+        if let egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers,
+        } = event
+            && !modifiers.matches_any(zoom_modifier)
+        {
+            // Wayland touchpad deltas otherwise move only one UI point per input unit.
+            *delta *= 3.0;
+        }
+    }
+}
+
 pub fn vertical<R>(
     ui: &mut egui::Ui,
     id: impl Hash,
@@ -48,6 +64,75 @@ pub fn horizontal<R>(
 
 #[cfg(target_os = "android")]
 pub use touch::update;
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use egui::{Event, Modifiers, MouseWheelUnit, RawInput, vec2};
+
+    #[test]
+    fn small_touchpad_movements_scroll_a_page_three_times_farther() {
+        fn distance(scale: bool) -> f32 {
+            let ctx = egui::Context::default();
+            let mut offset = 0.0;
+            for frame in 0..12 {
+                let mut input = RawInput {
+                    time: Some(f64::from(frame) / 60.0),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(480.0, 360.0),
+                    )),
+                    events: vec![
+                        Event::PointerMoved(egui::pos2(50.0, 100.0)),
+                        Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: vec2(0.0, -2.0),
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                if scale {
+                    scale_pixel_scroll(&mut input.events, Modifiers::COMMAND);
+                }
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        offset = egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| ui.allocate_space(vec2(100.0, 2000.0)))
+                            .state
+                            .offset
+                            .y;
+                    });
+                });
+            }
+            offset
+        }
+
+        let baseline = distance(false);
+        assert!(baseline > 0.0);
+        assert_eq!(distance(true), baseline * 3.0);
+    }
+
+    #[test]
+    fn discrete_wheel_steps_and_scroll_zoom_keep_their_sensitivity() {
+        let mut events = [
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0.0, -1.0),
+                modifiers: Modifiers::NONE,
+            },
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0.0, -3.0),
+                modifiers: Modifiers::COMMAND,
+            },
+        ];
+        let before = events.clone();
+        scale_pixel_scroll(&mut events, Modifiers::COMMAND);
+        assert_eq!(events, before);
+    }
+}
 
 #[cfg(any(target_os = "android", test))]
 mod velocity {
