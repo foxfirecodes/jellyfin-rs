@@ -1,12 +1,14 @@
 package dev.foxfirecodes.jellyfinrs;
 
 import android.content.Context;
+import android.graphics.Rect;
 import android.os.Build;
 import android.view.SurfaceView;
 
 final class PlaybackSurface extends SurfaceView {
     private int videoWidth;
     private int videoHeight;
+    private final int[] windowLocation = new int[2];
 
     PlaybackSurface(Context context) {
         super(context);
@@ -20,6 +22,14 @@ final class PlaybackSurface extends SurfaceView {
         // Scale the existing video buffer as the window changes size.
         getHolder().setFixedSize(width, height);
         requestLayout();
+    }
+
+    boolean visibleBoundsOnScreen(Rect bounds) {
+        if (!isAttachedToWindow() || !getGlobalVisibleRect(bounds)) return false;
+        // The source hint belongs to the activity task, while this view lives in a dialog.
+        getRootView().getLocationOnScreen(windowLocation);
+        bounds.offset(windowLocation[0], windowLocation[1]);
+        return true;
     }
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {

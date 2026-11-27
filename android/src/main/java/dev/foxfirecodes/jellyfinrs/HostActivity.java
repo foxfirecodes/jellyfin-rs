@@ -516,7 +516,19 @@ public final class HostActivity extends NativeActivity {
             controls.setPadding(left, top, right, Math.max(bottom, fullscreen ? dp(8) : 0));
             return view.onApplyWindowInsets(insets);
         });
-        opening.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> updatePip());
+        if (pipSupported && Build.VERSION.SDK_INT >= 31) {
+            Rect lastSource = new Rect();
+            Rect source = new Rect();
+            opening.getViewTreeObserver().addOnPreDrawListener(() -> {
+                // Insets can move the dialog without changing the video's layout bounds.
+                if (opening == video && !pip && canEnterPip()
+                        && opening.visibleBoundsOnScreen(source) && !lastSource.equals(source)) {
+                    lastSource.set(source);
+                    updatePip();
+                }
+                return true;
+            });
+        }
         playerDialog.show();
         setPlayerFullscreen(fullscreen);
     }
@@ -811,7 +823,7 @@ public final class HostActivity extends NativeActivity {
                 if (ratio >= 1f / 2.39f && ratio <= 2.39f) builder.setAspectRatio(new Rational(width, height));
             }
             Rect source = new Rect();
-            if (video.getGlobalVisibleRect(source)) builder.setSourceRectHint(source);
+            if (video.visibleBoundsOnScreen(source)) builder.setSourceRectHint(source);
         }
         return builder.build();
     }
