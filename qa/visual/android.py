@@ -390,7 +390,8 @@ def background_wake(device, idle_seconds, _):
         for index in range(3):
             require(device.playing(MOVIE), "Media session stopped playing")
             with Image.open(device.capture(f"resumed-{index + 1}")) as frame:
-                frames.append(frame.convert("L").crop((20, 680, 345, 835)))
+                # Sample across the fixture video, away from the header and transport.
+                frames.append(frame.convert("L").crop((32, 680, 832, 1020)))
             time.sleep(0.45)
         for before, after in zip(frames, frames[1:]):
             changed = sum(ImageChops.difference(before, after).histogram()[18:])
