@@ -14,12 +14,35 @@ use winit::platform::android::activity::AndroidApp;
 #[derive(Clone)]
 pub struct Host(AndroidApp, Option<crate::playback::Journal>);
 
+#[repr(i32)]
+pub enum StartupCheckpoint {
+    NativeHostOpening = 4,
+    NativeHostReady = 5,
+    SettingsReading = 6,
+    SettingsRead = 7,
+    NoSavedSession = 8,
+    RestoreRequest = 9,
+    RestoreAccepted = 10,
+    RestoreRejected = 11,
+    RestoreFailed = 12,
+    PlaybackRecovery = 13,
+    PlaybackRecovered = 14,
+    HomeCacheReading = 15,
+    HomeCacheRead = 16,
+    FirstUpdate = 17,
+    FirstFrameBuilt = 18,
+    SessionCreating = 19,
+    SessionReady = 20,
+}
+
 impl Host {
     pub fn new(app: AndroidApp) -> Result<Self> {
-        let journal = app
+        let mut host = Self(app, None);
+        host.startup(StartupCheckpoint::NativeHostOpening);
+        host.1 = host
+            .0
             .internal_data_path()
             .map(|path| crate::playback::Journal::open(path.join("playback-checkpoints.json")));
-        let host = Self(app, journal);
         host.with(|env, activity| {
             let class = env.get_object_class(activity)?;
             // SAFETY: The static HostActivity methods match the registered JNI signatures.
@@ -46,7 +69,20 @@ impl Host {
                 )
             }
         })?;
+        host.startup(StartupCheckpoint::NativeHostReady);
         Ok(host)
+    }
+
+    pub fn startup(&self, checkpoint: StartupCheckpoint) {
+        let _ = self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("traceStartup"),
+                jni_sig!((i32) -> ()),
+                &[JValue::Int(checkpoint as i32)],
+            )
+            .map(|_| ())
+        });
     }
 
     pub fn journal(&self) -> Option<&crate::playback::Journal> {

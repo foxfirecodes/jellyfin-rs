@@ -66,7 +66,7 @@ public final class HostActivity extends NativeActivity {
     private final java.util.concurrent.ArrayBlockingQueue<long[]> transport =
         new java.util.concurrent.ArrayBlockingQueue<>(32);
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final PlaybackTrace trace = new PlaybackTrace();
+    private volatile PlaybackTrace trace;
     private ControlPanel control;
     private volatile long[] playback = {STOPPED, 0, 0, 0};
     private volatile int[] safeInsets = new int[4];
@@ -133,6 +133,8 @@ public final class HostActivity extends NativeActivity {
     public int scrollFlingPosition() { return scrollMotion().position(); }
 
     @Override public void onCreate(Bundle state) {
+        trace = ((JellyfinApplication) getApplication()).trace;
+        trace.add(STARTUP, 2);
         super.onCreate(state);
         orientation = getResources().getConfiguration().orientation;
         trace.add(ORIENTATION, orientation);
@@ -155,7 +157,10 @@ public final class HostActivity extends NativeActivity {
             return view.onApplyWindowInsets(insets);
         });
         decor.requestApplyInsets();
+        trace.add(STARTUP, 3);
     }
+
+    public void traceStartup(int checkpoint) { trace.add(STARTUP, checkpoint); }
 
     public int[] safeInsets() { return safeInsets; }
 
@@ -1166,6 +1171,7 @@ public final class HostActivity extends NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        trace.add(ACTIVITY_DESTROYED, 0);
         finishPlayer(STOPPED, 0);
         if (unregisterBack != null) unregisterBack.run();
         control.close();

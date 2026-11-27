@@ -112,6 +112,26 @@ class ControlServerTest(unittest.TestCase):
             error.exception.close()
         self.assertEqual(len(self.json("/api/tickets")["tickets"]), 2)
 
+    def test_restart_trace_accepts_prior_checkpoints_and_rejects_private_fields(self):
+        prior = {"checkpoint_ago_ms": 8600, "events": [], "current": {}, "last_background_ms": 0,
+                 "startup": [{"phase": 1, "elapsed_ms": 0}, {"phase": 9, "elapsed_ms": 435}]}
+        trace = {"version": 2, "events": [], "current": {"visible": 1}, "last_background_ms": 0,
+                 "startup": [{"phase": 1, "elapsed_ms": 0}, {"phase": 18, "elapsed_ms": 664}],
+                 "previous_sessions": [prior]}
+        ticket = self.report(trace=trace)
+        self.assertEqual(self.json(f"/api/tickets/{ticket}/trace"), trace)
+        invalid_traces = (
+            dict(trace, previous_sessions=[prior] * 4),
+            dict(trace, previous_sessions=[dict(prior, checkpoint_ago_ms=86_400_001)]),
+            dict(trace, previous_sessions=[dict(prior, server="https://private.example")]),
+            dict(trace, previous_sessions=[dict(prior, startup=[{"phase": "token", "elapsed_ms": 0}])]),
+        )
+        for invalid in invalid_traces:
+            with self.assertRaises(HTTPError) as error:
+                self.report(trace=invalid)
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+
     def test_browser_still_happens_reopens_existing_ticket_with_current_build(self):
         ticket = self.report(client_build="0.3.10 (22)")
         url = f"/tickets/{ticket}"

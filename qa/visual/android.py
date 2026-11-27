@@ -90,7 +90,10 @@ def emulator(run):
             def booted():
                 if process.poll() is not None:
                     raise RuntimeError(f"Emulator exited. See {run / 'emulator.log'}")
-                return device.shell("getprop", "sys.boot_completed", check=False).strip() == "1"
+                try:
+                    return device.shell("getprop", "sys.boot_completed", check=False, timeout=4).strip() == "1"
+                except subprocess.TimeoutExpired:
+                    return False
 
             until("Android did not finish booting", booted, 150)
             require(device.adb("emu", "avd", "name").splitlines()[0] == b"JellyfinLifecycle",
@@ -117,11 +120,11 @@ class Device:
     def __init__(self, path):
         self.path = path
 
-    def adb(self, *args, check=True):
-        return subprocess.run([*ADB, *map(str, args)], check=check, timeout=60, capture_output=True).stdout
+    def adb(self, *args, check=True, timeout=60):
+        return subprocess.run([*ADB, *map(str, args)], check=check, timeout=timeout, capture_output=True).stdout
 
-    def shell(self, *args, check=True):
-        return self.adb("shell", *args, check=check).decode(errors="replace")
+    def shell(self, *args, **options):
+        return self.adb("shell", *args, **options).decode(errors="replace")
 
     def tap(self, x, y):
         self.shell("input", "tap", x, y)
@@ -208,8 +211,15 @@ class Device:
     def resume(self):
         self.shell("am", "start", "-W", "-n", COMPONENT)
 
+    def reset_portrait(self):
+        self.shell("am", "force-stop", PACKAGE)
+        self.key("KEYCODE_HOME")
+        self.shell("wm", "user-rotation", "lock", 0)
+        until("Android launcher did not reset to portrait", lambda: not self.landscape())
+
     def login(self, port):
         self.resume()
+        until("Login did not open in portrait", lambda: not self.landscape())
         time.sleep(1.2)
         self.tap(432, 733)
         for label, value in [("Server address", f"http://127.0.0.1:{port}"),
@@ -496,9 +506,9 @@ def run_suite(args, run):
                     start = time.monotonic()
                     result = {"flow": flow, "role": role, "build": builds[role], "status": "failed"}
                     try:
+                        device.reset_portrait()
                         device.adb("uninstall", PACKAGE, check=False)
                         device.adb("install", apk.resolve())
-                        device.shell("wm", "user-rotation", "lock", 0)
                         if flow == "episode-handoff":
                             server.reset_episode_progress()
                         else:

@@ -1,5 +1,7 @@
 #[cfg(not(target_os = "android"))]
 use crate::platform::PlayerPreferences;
+#[cfg(target_os = "android")]
+use crate::platform::StartupCheckpoint;
 use crate::{
     APP_NAME,
     jellyfin::{
@@ -44,6 +46,8 @@ pub struct App {
     login: LoginFields,
     #[cfg(not(target_os = "android"))]
     feedback: Option<feedback::Dialog>,
+    #[cfg(target_os = "android")]
+    first_update: bool,
     sign_in: Option<Job<Option<SignIn>>>,
     show_credentials: bool,
     session: Option<Session>,
@@ -258,7 +262,11 @@ impl App {
                 .text_styles
                 .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
         });
+        #[cfg(target_os = "android")]
+        host.startup(StartupCheckpoint::SettingsReading);
         let settings = Settings::load(settings_path.as_deref());
+        #[cfg(target_os = "android")]
+        host.startup(StartupCheckpoint::SettingsRead);
         let mut app = Self {
             host,
             settings_path,
@@ -271,6 +279,8 @@ impl App {
             },
             #[cfg(not(target_os = "android"))]
             feedback: None,
+            #[cfg(target_os = "android")]
+            first_update: true,
             sign_in: None,
             show_credentials: false,
             settings,
@@ -312,6 +322,8 @@ impl App {
 
     fn restore(&mut self, ctx: &egui::Context) {
         let Some(token) = self.settings.access_token.clone() else {
+            #[cfg(target_os = "android")]
+            self.host.startup(StartupCheckpoint::NoSavedSession);
             return;
         };
         let server = self.settings.server.clone();
@@ -319,18 +331,33 @@ impl App {
         let id = self.settings.device_id;
         let cache_root = self.cache_root.clone();
         #[cfg(target_os = "android")]
-        let journal = self.host.journal().cloned();
+        let host = self.host.clone();
         self.message = None;
         self.show_credentials = false;
         self.sign_in = Some(Job::start(ctx, move || {
-            let Some(client) = Client::restore(&server, token, id)? else {
+            #[cfg(target_os = "android")]
+            host.startup(StartupCheckpoint::RestoreRequest);
+            let restored = Client::restore(&server, token, id);
+            #[cfg(target_os = "android")]
+            host.startup(match &restored {
+                Ok(Some(_)) => StartupCheckpoint::RestoreAccepted,
+                Ok(None) => StartupCheckpoint::RestoreRejected,
+                Err(_) => StartupCheckpoint::RestoreFailed,
+            });
+            let Some(client) = restored? else {
                 return Ok(None);
             };
             #[cfg(target_os = "android")]
-            if let Some(journal) = journal {
+            if let Some(journal) = host.journal() {
+                host.startup(StartupCheckpoint::PlaybackRecovery);
                 journal.recover(&client);
+                host.startup(StartupCheckpoint::PlaybackRecovered);
             }
+            #[cfg(target_os = "android")]
+            host.startup(StartupCheckpoint::HomeCacheReading);
             let startup = home::Startup::load(cache_root.as_deref(), &client);
+            #[cfg(target_os = "android")]
+            host.startup(StartupCheckpoint::HomeCacheRead);
             Ok(Some(SignIn {
                 client,
                 username,
@@ -358,6 +385,8 @@ impl App {
                     username,
                     startup,
                 })) => {
+                    #[cfg(target_os = "android")]
+                    self.host.startup(StartupCheckpoint::SessionCreating);
                     self.settings.server = client.server().as_str().to_owned();
                     self.settings.username = username;
                     self.settings.access_token = Some(client.access_token().to_owned());
@@ -378,6 +407,8 @@ impl App {
                         .copied()
                         .unwrap_or_default();
                     self.session = Some(Session::new(ctx, client, next_up, startup));
+                    #[cfg(target_os = "android")]
+                    self.host.startup(StartupCheckpoint::SessionReady);
                 }
                 Ok(None) => {
                     self.settings.access_token = None;
@@ -630,6 +661,12 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(target_os = "android")]
+        let first_update = std::mem::take(&mut self.first_update);
+        #[cfg(target_os = "android")]
+        if first_update {
+            self.host.startup(StartupCheckpoint::FirstUpdate);
+        }
         #[cfg(feature = "flow-qa")]
         if let Some(probe) = &self.probe {
             probe.begin();
@@ -771,6 +808,10 @@ impl eframe::App for App {
                 .as_ref()
                 .and_then(|session| session.playback.position());
             probe.finish(ctx, screen, &title, ready, playback);
+        }
+        #[cfg(target_os = "android")]
+        if first_update {
+            self.host.startup(StartupCheckpoint::FirstFrameBuilt);
         }
     }
 

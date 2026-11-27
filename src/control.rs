@@ -34,6 +34,27 @@ pub struct PlaybackTrace {
     events: Vec<PlaybackEvent>,
     current: std::collections::BTreeMap<String, u8>,
     last_background_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup: Option<Vec<StartupTraceEvent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_sessions: Option<Vec<PreviousPlaybackTrace>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PreviousPlaybackTrace {
+    checkpoint_ago_ms: u32,
+    events: Vec<PlaybackEvent>,
+    current: std::collections::BTreeMap<String, u8>,
+    last_background_ms: u32,
+    startup: Vec<StartupTraceEvent>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StartupTraceEvent {
+    phase: u8,
+    elapsed_ms: u32,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
