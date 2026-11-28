@@ -59,10 +59,23 @@ class Network:
         upstream = None
 
         async def pump(source, destination):
-            while data := await source.read(65536):
-                await asyncio.sleep(self.delay)
-                destination.write(data)
-                await destination.drain()
+            # Keep successive chunks in flight instead of charging a new RTT for each read.
+            chunks = asyncio.Queue(maxsize=32)
+
+            async def receive():
+                while data := await source.read(65536):
+                    await chunks.put((self.loop.time() + self.delay, data))
+                await chunks.put((0, b""))
+
+            async with asyncio.TaskGroup() as stream:
+                stream.create_task(receive())
+                while True:
+                    delivery, data = await chunks.get()
+                    if not data:
+                        break
+                    await asyncio.sleep(max(0, delivery - self.loop.time()))
+                    destination.write(data)
+                    await destination.drain()
 
         try:
             upstream_reader, upstream = await asyncio.open_connection("127.0.0.1", self.upstream_port)
