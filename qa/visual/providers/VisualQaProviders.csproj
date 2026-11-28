@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RestoreSources>$(JellyfinAssemblies)</RestoreSources>
+    <EnableTargetingPackDownload>false</EnableTargetingPackDownload>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="$(JellyfinAssemblies)/MediaBrowser.Common.dll" Private="false" />
+    <Reference Include="$(JellyfinAssemblies)/MediaBrowser.Controller.dll" Private="false" />
+    <Reference Include="$(JellyfinAssemblies)/MediaBrowser.Model.dll" Private="false" />
+    <Reference Include="$(JellyfinAssemblies)/Jellyfin.Data.dll" Private="false" />
+    <Reference Include="$(JellyfinAssemblies)/Microsoft.Extensions.DependencyInjection.Abstractions.dll" Private="false" />
+  </ItemGroup>
+</Project>

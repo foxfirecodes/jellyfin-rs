@@ -7,10 +7,13 @@ import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
+import shutil
 import subprocess
+import tarfile
 from tempfile import mkdtemp
 import time
 from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
 
 import fixture
 
@@ -48,12 +51,12 @@ def inspect():
     info = fixture.container_info(CONTAINER)
     if info is None:
         return None
-    mounts = [mount for mount in info["Mounts"] if mount["Type"] == "bind"]
+    mounts = [mount for mount in info["Mounts"] if mount["Destination"] == "/media"]
     if len(mounts) != 1:
         raise RuntimeError("Expected one generated media bind mount on the writable fixture")
     mount = mounts[0]
     media = Path(mount["Source"])
-    if (mount["Destination"] != "/media" or not mount["RW"] or media.name != "media"
+    if (mount["Type"] != "bind" or not mount["RW"] or media.name != "media"
             or media.parent.parent != ROOT or not media.parent.name.startswith("run-")):
         raise RuntimeError("Refusing to use a writable mount outside generated fixture data")
     return info, media
@@ -80,7 +83,51 @@ def prepare(media):
     (movie / "Vector (2025).ja.ass").write_bytes(ASS)
 
 
-def new_fixture(port):
+def prepare_providers(run, port):
+    if not shutil.which("dotnet"):
+        raise RuntimeError("Install the .NET 10 SDK to build the Jellyfin test providers")
+    build = run / "provider-build"
+    refs = build / "refs"
+    refs.mkdir(parents=True)
+    assemblies = ("MediaBrowser.Common.dll", "MediaBrowser.Controller.dll", "MediaBrowser.Model.dll",
+                  "Jellyfin.Data.dll", "Microsoft.Extensions.DependencyInjection.Abstractions.dll")
+    # Compile against the exact server image that will load the plugin.
+    archive = build / "refs.tar"
+    with archive.open("wb") as output:
+        subprocess.run(["docker", "run", "--rm", "--entrypoint", "/bin/tar", fixture.IMAGE,
+                        "-C", "/jellyfin", "-cf", "-", *assemblies], stdout=output, check=True)
+    with tarfile.open(archive) as package:
+        for name in assemblies:
+            with package.extractfile(name) as source, (refs / name).open("wb") as target:
+                shutil.copyfileobj(source, target)
+    archive.unlink()
+    project = Path(__file__).resolve().parent / "providers/VisualQaProviders.csproj"
+    fixture.execute("dotnet", "build", str(project), "--configuration", "Release",
+                    "--artifacts-path", str(build / "artifacts"), "--output", str(build / "output"),
+                    f"-p:JellyfinAssemblies={refs}",
+                    env={**os.environ, "DOTNET_CLI_HOME": str(build), "DOTNET_NOLOGO": "1",
+                         "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false", "DOTNET_CLI_TELEMETRY_OPTOUT": "1"})
+    config = run / "config"
+    plugin = config / "plugins/VisualQaProviders"
+    plugin.mkdir(parents=True)
+    shutil.copyfile(build / "output/VisualQaProviders.dll", plugin / "VisualQaProviders.dll")
+    (config / "config").mkdir()
+    # The same loopback image URL must work inside the container and in the QA clients.
+    (config / "config/network.xml").write_text(
+        f"<NetworkConfiguration><InternalHttpPort>{port}</InternalHttpPort>"
+        f"<PublicHttpPort>{port}</PublicHttpPort><AutoDiscovery>false</AutoDiscovery></NetworkConfiguration>\n"
+    )
+    fixture.artwork(run, "visual-qa-artwork", "0x7146a8", (320, 180))
+    return (
+        "--env", f"VISUAL_QA_ARTWORK_PORT={port}",
+        "--env", f"HEALTHCHECK_URL=http://localhost:{port}/health",
+        "--mount", f"type=bind,src={config},dst=/config",
+        "--mount", f"type=bind,src={run / 'visual-qa-artwork.png'},"
+        "dst=/jellyfin/jellyfin-web/visual-qa-artwork.png,readonly",
+    )
+
+
+def new_fixture(port, *, providers=False):
     if inspect():
         raise RuntimeError("Writable fixture is already up. Use down to stop it before making a fresh copy.")
     run = Path(mkdtemp(prefix="run-", dir=ROOT))
@@ -88,7 +135,9 @@ def new_fixture(port):
     run.chmod(0o755)
     media = run / "media"
     prepare(media)
-    fixture.start(port, container=CONTAINER, media=media, readonly=False)
+    options = prepare_providers(run, port) if providers else ()
+    fixture.start(port, container=CONTAINER, media=media, readonly=False,
+                  server_port=port if providers else 8096, options=options)
     _, mounted = inspect()
     if mounted != media:
         raise RuntimeError("Unexpected writable fixture media directory")
@@ -98,7 +147,8 @@ def new_fixture(port):
           lambda rows: any(row["Name"] == "Vector" for row in rows), "the second sortable movie")
     viewer = admin.call("/Users/New", {"Name": VIEWER, "Password": VIEWER_PASSWORD})
     policy = viewer["Policy"]
-    policy.update(IsAdministrator=False, EnableContentDeletion=False, EnableContentDeletionFromFolders=[])
+    policy.update(IsAdministrator=False, EnableContentDeletion=False, EnableContentDeletionFromFolders=[],
+                  EnableSubtitleManagement=False)
     admin.call(f"/Users/{viewer['Id']}/Policy", policy)
     return admin, media
 
@@ -140,7 +190,54 @@ def test_episode(admin, media):
     return item, video
 
 
-def exercise(admin, media, port):
+def exercise_providers(admin, viewer, item_id, streams):
+    route = f"/Items/{item_id}"
+    artwork_provider = "Visual QA Artwork"
+    providers = admin.call(route + "/RemoteImages/Providers")
+    if not any(provider["Name"] == artwork_provider for provider in providers):
+        raise RuntimeError("Jellyfin did not advertise the fixture artwork provider")
+    query = urlencode({"type": "Primary", "providerName": artwork_provider})
+    images = admin.call(route + "/RemoteImages?" + query)["Images"]
+    if len(images) != 1 or images[0]["ProviderName"] != artwork_provider:
+        raise RuntimeError("Jellyfin did not return the fixture artwork match")
+    image_url = images[0]["Url"]
+    if image_url != admin.origin + "/web/visual-qa-artwork.png":
+        raise RuntimeError("Fixture artwork URL must be reachable at the QA server origin")
+    preview = admin.call("/web/visual-qa-artwork.png")
+    if not preview.startswith(b"\x89PNG"):
+        raise RuntimeError("Jellyfin did not serve the fixture artwork preview")
+    download = route + "/RemoteImages/Download?" + urlencode({"type": "Primary", "imageUrl": image_url})
+    denied(lambda: viewer.call(download, {}))
+    admin.call(download, {})
+    if admin.call(route + "/Images/Primary") != preview:
+        raise RuntimeError("Jellyfin did not save the artwork returned by the test provider")
+
+    search = route + "/RemoteSearch/Subtitles"
+    denied(lambda: viewer.call(search + "/spa"))
+    results = admin.call(search + "/spa?isPerfectMatch=true")
+    if len(results) != 1 or results[0]["ProviderName"] != "Visual QA Subtitles":
+        raise RuntimeError("Jellyfin did not return the fixture subtitle match")
+    if admin.call(search + "/jpn"):
+        raise RuntimeError("The fixture subtitle matched an unsupported language")
+    subtitle_id = quote(results[0]["Id"], safe="")
+    subtitle = admin.call(f"/Providers/Subtitles/Subtitles/{subtitle_id}")
+    cue = b"Spanish subtitle from the Visual QA provider."
+    if cue not in subtitle:
+        raise RuntimeError("Jellyfin did not return the test provider's subtitle file")
+    denied(lambda: viewer.call(f"{search}/{subtitle_id}", {}))
+    admin.call(f"{search}/{subtitle_id}", {})
+
+    def spanish_track():
+        return next((row for row in streams() if row["Type"] == "Subtitle"
+                     and row.get("Language") == "spa" and row["IsExternal"]), None)
+
+    index = until(spanish_track, bool, "the downloaded Spanish subtitle")["Index"]
+    if cue not in admin.call(f"/Videos/{item_id}/{item_id}/Subtitles/{index}/Stream.srt"):
+        raise RuntimeError("Jellyfin did not save the subtitle returned by the test provider")
+    return {"remote_artwork": "passed", "remote_subtitles": "passed"}
+
+
+def exercise(admin, media, port, *, providers=False):
     item, video = test_episode(admin, media)
     route = f"/Items/{item['Id']}"
     viewer = fixture.Server(port)
@@ -179,6 +276,7 @@ def exercise(admin, media, port):
     uploaded = next(filter(french_subtitle, tracks))
     admin.call(f"{uploads}/{uploaded['Index']}", method="DELETE")
     until(streams, lambda rows: not any(map(french_subtitle, rows)), "the removed external subtitle")
+    provider_results = exercise_providers(admin, viewer, item["Id"], streams) if providers else {}
     admin.call(route, method="DELETE")
     until(video.exists, lambda exists: not exists, "Jellyfin to remove the generated file")
     def removed():
@@ -194,7 +292,7 @@ def exercise(admin, media, port):
         raise RuntimeError("Deletion affected a neighboring fixture episode")
     receipt = {"server": "12.4.0", "role_denial": "passed", "metadata": "passed",
                "image_upload_delete": "passed", "subtitle_upload_delete": "passed",
-               "episode_delete": "passed", "fixture_subtitle_codecs": sorted(codecs)}
+               "episode_delete": "passed", "fixture_subtitle_codecs": sorted(codecs), **provider_results}
     output = media.parent / "results.json"
     output.write_text(json.dumps(receipt, indent=2) + "\n")
     print(f"Writable fixture checks passed. Evidence: {output}")
@@ -204,21 +302,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("up", "down", "check"))
     parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--providers", action="store_true", help="install the synthetic artwork and subtitle providers")
     args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
     os.umask(0o022)
     try:
         with locked():
             if args.action == "down":
                 stop()
             elif args.action == "up":
-                _, media = new_fixture(args.port)
+                _, media = new_fixture(args.port, providers=args.providers)
                 print(f"Generated media: {media}\nStandard user: {VIEWER} / {VIEWER_PASSWORD}")
             else:
                 if inspect():
                     raise RuntimeError("Stop the writable fixture before starting a fresh destructive check")
                 try:
-                    admin, media = new_fixture(args.port)
-                    exercise(admin, media, args.port)
+                    admin, media = new_fixture(args.port, providers=args.providers)
+                    exercise(admin, media, args.port, providers=args.providers)
                 finally:
                     # The lock prevents another harness invocation from taking ownership.
                     stop()

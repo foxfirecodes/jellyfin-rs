@@ -43,7 +43,7 @@ The November 27 walkthrough covers the main browsing, search, account, and media
 
 ## Episode audit follow-up
 
-- **#24, episode admin tools.** Rust supports administrator-gated title and overview editing, image and external subtitle removal, and confirmed deletion when Jellyfin allows it. The writable harness exercises these server routes with a disposable episode, SRT and ASS sidecars, and a standard viewer account. Rust still needs local file upload controls. Remote artwork and subtitle searches need a disposable server with configured test providers.
+- **#24, episode admin tools.** Rust supports administrator-gated title and overview editing, image and external subtitle removal, and confirmed deletion when Jellyfin allows it. The writable harness exercises these server routes with a disposable episode, SRT and ASS sidecars, and a standard viewer account. Rust still needs local file upload and remote search controls. The writable fixture can load synthetic artwork and subtitle providers for testing searches and downloads.
 - **#26, device picker and remote playback.** The episode route still needs device selection and remote transport. The fixture needs a second client and a supported Cast receiver on the same network.
 
 ## Writable fixture and client verification
@@ -74,7 +74,7 @@ The November 27 walkthrough covers the main browsing, search, account, and media
 
 ## Limits
 
-- **External providers:** artwork search and subtitle download need configured test providers and accounts. Local upload and removal can be exercised in the writable fixture now.
+- **External providers:** `mise run visual:writable -- check --providers` exercises remote artwork and subtitle search and download through Jellyfin with deterministic local providers. Third-party account and service behavior has its own test requirements.
 - **Remote playback:** Cast requires a supported receiver that can fetch the generated media on the test network. Jellyfin session control can be exercised separately with a second client.
 - **Platform coverage:** Windows needs a reference launch on Windows because the pinned portable build crashed under Wine. macOS needs a runner with both desktop builds.
 - **Fixture coverage:** more seeded media is needed for multiple versions, alternate audio, embedded subtitle fonts and image subtitles, advanced library filters, playlists, collections, parental controls, and Live TV. Error and reconnect scenarios need deliberate fault injection.

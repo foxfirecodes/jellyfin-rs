@@ -199,17 +199,18 @@ class Server:
         print(f"{self.origin} · {USER} / {PASSWORD}")
 
 
-def start(port, *, container=CONTAINER, media=MEDIA, readonly=True):
+def start(port, *, container=CONTAINER, media=MEDIA, readonly=True, server_port=8096, options=()):
     info = container_info(container)
     if info is None:
         make_assets(media)
         mount = f"type=bind,src={media},dst=/media" + (",readonly" if readonly else "")
         execute("docker", "run", "--detach", "--rm", "--name", container,
-                "--label", f"{LABEL}={ROOT}", "--hostname", "visual-qa", "--publish", f"127.0.0.1:{port}:8096",
-                "--mount", mount, IMAGE,
+                "--label", f"{LABEL}={ROOT}", "--hostname", "visual-qa",
+                "--publish", f"127.0.0.1:{port}:{server_port}",
+                "--mount", mount, *options, IMAGE,
                 stdout=subprocess.DEVNULL)
     else:
-        binding, = info["NetworkSettings"]["Ports"].get("8096/tcp") or [{}]
+        binding, = info["NetworkSettings"]["Ports"].get(f"{server_port}/tcp") or [{}]
         if binding.get("HostIp") != "127.0.0.1" or binding.get("HostPort") != str(port):
             raise RuntimeError("Fixture is running on another port. Run the down command first.")
     Server(port).seed()

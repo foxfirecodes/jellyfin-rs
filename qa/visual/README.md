@@ -23,7 +23,17 @@ mise run visual:writable-desktop
 
 The writable fixture runs separately on `http://127.0.0.1:18103`. Each start generates a new writable library under `target/visual/writable`. Admin uses the visual fixture account. The harness prints credentials for the standard viewer account. **Admin Test Episode** in Night Shift Season 1 is the sacrificial item with SRT and styled ASS sidecars. **Signal** and **Vector** let you check sorting and Favorites filtering in Movies.
 
-`check` starts its own fixture and tests denial for the viewer, metadata editing, image upload and removal, subtitle upload and removal, and deletion of the sacrificial episode. It verifies that the server removed the episode from the database and the filesystem and that a neighboring episode remains. The command stops its container and prints a JSON evidence path. Remote provider searches still need a configured test provider.
+`check` starts its own fixture and tests denial for the viewer, metadata editing, image upload and removal, subtitle upload and removal, and deletion of the sacrificial episode. It verifies that the server removed the episode from the database and the filesystem and that a neighboring episode remains. The command stops its container and prints a JSON evidence path.
+
+Install the .NET 10 SDK to add the synthetic remote providers to this fixture. The harness builds the plugin against the pinned Jellyfin Docker image and generates the artwork locally. No provider accounts or keys are needed.
+
+```sh
+mise run visual:writable -- up --providers
+mise run visual:writable -- down
+mise run visual:writable -- check --providers
+```
+
+Sign in as the fixture admin and open **Admin Test Episode**. In **Edit images**, search for a **Primary** image with **Visual QA Artwork**. In **Edit subtitles**, search **Spanish** with **Perfect match** to see **Visual QA Subtitles**. Search Japanese to exercise an empty result. With `--providers`, the automated check also verifies the artwork preview, both downloads, the saved subtitle stream, and mutation denials for the viewer.
 
 `visual:writable-desktop` builds the Rust desktop app with its flow probe and drives it in X11. It checks viewer and admin controls, library ordering and queues, the rendered styled subtitle, and asset and episode removal. It also restarts with the same isolated app profile and verifies that the Movies layout, sort order, and Favorites filter were restored. Screenshots and control inventories are saved next to that run's generated media. Both checks require the writable fixture to be stopped before starting. Start it manually with `up` for Android or official-client testing.
 
