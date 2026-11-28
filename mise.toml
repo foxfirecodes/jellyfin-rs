@@ -83,7 +83,7 @@ run = "python3 qa/visual/fixture.py"
 
 [tasks."visual:x11"]
 description = "Launch an app in an isolated X11 session for visual QA"
-run = "./qa/visual/x11.sh"
+run = "python3 qa/visual/x11.py"
 
 [tasks."visual:test"]
 description = "Run the visual QA tooling regression tests"

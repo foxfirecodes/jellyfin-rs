@@ -1,11 +1,10 @@
 """Desktop observers and X11 input for the two clients."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import json
 import os
 from pathlib import Path
 import re
-import signal
 import socket
 import subprocess
 import time
@@ -15,6 +14,7 @@ import websocket
 
 from fixture import PASSWORD, SERVER_NAME, USER
 from visual import HERE, QAError, checked_output, read_png
+from x11 import x11_session
 
 
 DISPLAY_SIZE = (1440, 1000)
@@ -43,13 +43,12 @@ def wait_for(observe, expected, label, *, timeout=10, settle=True):
 class X11:
     def __init__(self, stack: ExitStack, command, log, title, size, extra_env=None):
         with log.open("wb") as output:
-            self.process = subprocess.Popen(
-                [str(HERE / "x11.sh"), *map(str, command)], stdout=output, stderr=subprocess.STDOUT,
-                env={**os.environ, **(extra_env or {})}, start_new_session=True,
-            )
+            self.process = stack.enter_context(x11_session(
+                command, stdout=output, stderr=subprocess.STDOUT, env={**os.environ, **(extra_env or {})},
+            ))
         self.window = None
         self.env = os.environ.copy()
-        stack.callback(self.close)
+        stack.callback(self.close_window)
         self.env["DISPLAY"] = wait_for(
             lambda: self.display_in(log), bool, f"X11 display in {log}", timeout=10, settle=False,
         )
@@ -152,17 +151,13 @@ class X11:
             })
         return sorted(windows, key=lambda item: item["id"])
 
-    def close(self):
-        if self.process.poll() is not None:
-            return
-        if self.window:
-            subprocess.run(["xdotool", "windowclose", self.window], env=self.env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
-        try:
-            self.process.wait(timeout=4)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.process.pid, signal.SIGTERM)
-            self.process.wait(timeout=4)
+    def close_window(self):
+        if self.window and self.process.poll() is None:
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(["xdotool", "windowactivate", "--sync", self.window, "key", "alt+F4"],
+                               env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=3, check=True)
+                self.process.wait(timeout=4)
 
 
 class DevTools:

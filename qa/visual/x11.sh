@@ -11,7 +11,7 @@ session=$(mktemp -d -t jellyfin-visual.XXXXXXXX)
 Xvfb -displayfd 3 -screen 0 1440x1000x24 -dpi 96 -nolisten tcp \
   3>"$session/display" >"$session/xvfb.log" 2>&1 &
 xvfb=$!
-trap 'kill "$xvfb" 2>/dev/null || true' EXIT
+trap 'kill "$xvfb" 2>/dev/null || true; wait "$xvfb" 2>/dev/null || true' EXIT
 
 for _ in {1..80}; do
   [[ -s "$session/display" ]] && break

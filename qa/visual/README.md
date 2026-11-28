@@ -43,7 +43,7 @@ Use `--run` to keep captures for a comparison together. The default directory is
 
 ### Desktop
 
-On Linux, capture a particular X11 client window with ImageMagick. `mise run visual:x11 -- /path/to/executable` can launch it in a private display if Xvfb, xfwm4 and D-Bus are installed. The Desktop reference uses its desktop layout. You can use the official AppImage directly or run `AppRun` from its extracted directory. Resize the **client area** with `DISPLAY=:N xdotool windowsize WINDOW_ID 1280 900`.
+On Linux, capture a particular X11 client window with ImageMagick. `mise run visual:x11 -- /path/to/executable` can launch it in a private display if Xvfb, xfwm4 and D-Bus are installed. Close the client or press Ctrl+C in the launcher terminal to shut down the private session. The Desktop reference uses its desktop layout. You can use the official AppImage directly or run `AppRun` from its extracted directory. Resize the **client area** with `DISPLAY=:N xdotool windowsize WINDOW_ID 1280 900`.
 
 ```sh
 mise run visual:capture -- linux-home reference --window REFERENCE_ID --display :N \
