@@ -127,6 +127,12 @@ The runner uses separate accounts, starts a group, and verifies that both player
 
 For Android interoperability, sign in to the fixture on an emulator with a separate account. Open SyncPlay on Android and desktop, join the same group, and play the same fixture clip. Exercise pause, resume, and a seek from both sides. Repeat with official Jellyfin Android and Rust desktop, and with official Jellyfin Desktop and Rust Android. For rotation, pause in landscape, rotate to reverse landscape, resume, and check that the desktop player resumes at the same position.
 
+Record whether the official Android app uses **Integrated player** or **Web player** and which client starts playback. In the November 27 run, a remote start stalled on both modes. With Web player selected, starting the movie on official Android let both clients play, seek, and recover after a Rust Desktop disconnect. Keep these start directions as separate test cases.
+
+### Android subtitles
+
+Use **Vector** from the writable fixture and **Integrated player** in official Android. The SRT and ASS sidecars each have a cue from 00:01 to 00:08. Choose English SRT and Japanese ASS from the movie details in separate runs. Capture between 00:02 and 00:06 in portrait. Check the cue's placement, color, background, and legibility. While paused inside that interval, open the player's subtitle menu, switch tracks, and check that the previous cue disappears. Capture the selector and playback results with the same display scale in both apps.
+
 ### Screenshot comparison
 
 ```sh
