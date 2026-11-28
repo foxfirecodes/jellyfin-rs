@@ -7,6 +7,7 @@ mod gst_android;
 mod android;
 #[cfg(not(target_os = "android"))]
 mod desktop;
+pub mod file_picker;
 
 #[cfg(target_os = "android")]
 pub use android::{Host, Player, StartupCheckpoint};

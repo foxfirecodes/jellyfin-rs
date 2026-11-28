@@ -4,7 +4,7 @@ use crate::jellyfin::{Client, Item, ItemKind, PlaybackPosition, Stream};
 use anyhow::{Context, Result};
 use jni::{
     Env, EnvUnowned, JValue, JavaVM, NativeMethod, errors, jni_sig, jni_str,
-    objects::{JClass, JIntArray, JLongArray, JObject, JObjectArray, JString},
+    objects::{JByteArray, JClass, JIntArray, JLongArray, JObject, JObjectArray, JString},
     refs::Global,
     strings::JNIString,
 };
@@ -355,6 +355,55 @@ impl Host {
             )?;
             Ok(())
         })
+    }
+
+    pub fn pick_asset(&self, image: bool) -> Result<()> {
+        self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("pickAsset"),
+                jni_sig!((bool, i32) -> ()),
+                &[
+                    JValue::Bool(image),
+                    JValue::Int(crate::jellyfin::assets::MAX_ASSET_BYTES as i32),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn take_asset(&self) -> Result<Option<Option<super::file_picker::SelectedFile>>> {
+        self.with(|env, activity| {
+            let result = env
+                .call_method(
+                    activity,
+                    jni_str!("takeAsset"),
+                    jni_sig!(() -> [JObject]),
+                    &[],
+                )?
+                .l()?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let row = env.cast_local::<JObjectArray<JObject>>(result)?;
+            let error = row.get_element(env, 2)?;
+            if !error.is_null() {
+                let error = env.cast_local::<JString>(error)?;
+                return Ok(Some(Err(anyhow::anyhow!("{}", error.try_to_string(env)?))));
+            }
+            let name = row.get_element(env, 0)?;
+            if name.is_null() {
+                return Ok(Some(Ok(None)));
+            }
+            let name = env.cast_local::<JString>(name)?.try_to_string(env)?;
+            let data = row.get_element(env, 1)?;
+            let bytes = env.convert_byte_array(&env.cast_local::<JByteArray>(data)?)?;
+            Ok(Some(Ok(Some(super::file_picker::SelectedFile {
+                name,
+                bytes,
+            }))))
+        })?
+        .transpose()
     }
 
     pub fn save_media(&self, url: &str, authorization: &str, filename: &str) -> Result<()> {

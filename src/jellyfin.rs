@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, io::Read, time::Duration};
 use uuid::Uuid;
 
+pub mod assets;
 pub mod home;
 pub mod syncplay;
 

@@ -56,6 +56,7 @@ public final class HostActivity extends NativeActivity {
     private static final int LOADING = 1, PLAYING = 2, STOPPED = 3, COMPLETE = 4, ERROR = 5;
     private static final long CANCEL_TRANSITION = 5;
     private final MediaExports mediaExports = new MediaExports(this);
+    private final AssetPicker assetPicker = new AssetPicker(this);
     private final AtomicReference<String[]> credentials = new AtomicReference<>();
     private final AtomicReference<String> search = new AtomicReference<>();
     private final AtomicReference<String> syncGroupName = new AtomicReference<>();
@@ -255,6 +256,8 @@ public final class HostActivity extends NativeActivity {
     }
     public void finishHost() { runOnUiThread(this::finish); }
     public void copyMediaLink(String url) { mediaExports.copyLink(url); }
+    public void pickAsset(boolean image, int maxBytes) { assetPicker.open(image, maxBytes); }
+    public Object[] takeAsset() { return assetPicker.take(); }
     public void saveMedia(String url, String authorization, String filename) {
         mediaExports.save(url, authorization, filename);
     }
@@ -1176,6 +1179,7 @@ public final class HostActivity extends NativeActivity {
         super.onActivityResult(request, result, data);
         control.activityResult(request, result, data);
         mediaExports.activityResult(request, result, data);
+        assetPicker.activityResult(request, result, data);
     }
 
     @Override protected void onDestroy() {

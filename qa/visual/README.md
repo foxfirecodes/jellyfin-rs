@@ -37,6 +37,8 @@ Sign in as the fixture admin and open **Admin Test Episode**. In **Edit images**
 
 `visual:writable-desktop` builds the Rust desktop app with its flow probe and drives it in X11. It checks viewer and admin controls, library ordering and queues, the rendered styled subtitle, and asset and episode removal. It also restarts with the same isolated app profile and verifies that the Movies layout, sort order, and Favorites filter were restored. Screenshots and control inventories are saved next to that run's generated media. Both checks require the writable fixture to be stopped before starting. Start it manually with `up` for Android or official-client testing.
 
+`mise run visual:writable-desktop -- --providers` runs the focused episode administration replay with both test providers. It exercises metadata saves, provider downloads, backdrop ordering, and local uploads through the desktop file chooser. Linux needs the desktop file portal or Zenity.
+
 Use the official [Desktop 2.1.0-pre2 release](https://github.com/jellyfin/jellyfin-desktop/releases/tag/v2.1.0-pre2) and [Android 2.7.3 libre release](https://github.com/jellyfin/jellyfin-android/releases/tag/v2.7.3) for these baselines. Use the Web app served by the fixture container. Record the exact client build and Web version in the reference receipt.
 
 | Release asset | SHA-256 |

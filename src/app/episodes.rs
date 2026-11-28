@@ -297,26 +297,30 @@ impl Dialog {
                     super::error_label(ui, &format!("{error:#}"));
                 }
                 DialogContents::Assets(editor) => {
-                    if editor.draw(ui, client, &self.item.id) {
+                    if editor.draw(ui, client, &self.item.id, _host) {
                         updated = Some(ItemMutation::Updated);
                     }
                 }
                 DialogContents::MetadataForm { original, draft } => {
                     ui.label("Title");
-                    ui.text_edit_singleline(&mut draft.title);
+                    flow_qa::control(
+                        ui.text_edit_singleline(&mut draft.title),
+                        "Title",
+                        "text",
+                        "",
+                    );
                     ui.label("Overview");
-                    ui.add(
+                    let overview = ui.add(
                         egui::TextEdit::multiline(&mut draft.overview)
                             .desired_width(width)
                             .desired_rows(3),
                     );
-                    if ui
-                        .add_enabled(
-                            original != draft && !draft.title.trim().is_empty(),
-                            egui::Button::new("Save"),
-                        )
-                        .clicked()
-                    {
+                    flow_qa::control(overview, "Overview", "text", "");
+                    let save = ui.add_enabled(
+                        original != draft && !draft.title.trim().is_empty(),
+                        egui::Button::new("Save"),
+                    );
+                    if flow_qa::control(save, "Save", "button", "").clicked() {
                         let id = self.item.id.clone();
                         let client = client.clone();
                         let (original, draft) = (original.clone(), draft.clone());
@@ -495,7 +499,7 @@ fn details_actions(ui: &mut egui::Ui, home: &Home, item: &Item) -> Option<Action
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
         });
-        flow_qa::control(response, label, "button", "").on_hover_text(label)
+        flow_qa::control(response, label, "button", "Details actions").on_hover_text(label)
     };
     ui.horizontal_wrapped(|ui| {
         let resume = item.resume_ms() > 0;
