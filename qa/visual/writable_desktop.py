@@ -238,7 +238,7 @@ def check_admin(binary, run, origin, admin, media, *, providers=False):
             tap(client, "List view", group="View settings")
             save(client, run, "library-list")
             search(client, "Vector")
-            tap(client, "More", group="Details actions")
+            tap(client, "More")
             control(client, name="Media Info")
             save(client, run, "movie-menu")
             client.window.xdo("key", "Escape")
