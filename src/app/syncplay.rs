@@ -55,7 +55,7 @@ pub(super) struct SyncPlay {
     playback_options: Option<(String, crate::jellyfin::PlaybackOptions)>,
     command: Option<Command>,
     last_command: Option<jiff::Timestamp>,
-    anchor: Option<Command>,
+    anchor: Option<PlaybackAnchor>,
     next_correction: Option<Instant>,
 }
 
@@ -63,6 +63,12 @@ pub(super) struct SyncPlay {
 struct Handshake {
     deadline: Instant,
     creating: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PlaybackAnchor {
+    position_ms: i64,
+    when: jiff::Timestamp,
 }
 
 #[derive(Clone, Copy)]
@@ -1078,7 +1084,8 @@ impl SyncPlay {
             return;
         };
         let Some(clock) = self.clock else { return };
-        let server_now = clock.server_now().as_millisecond();
+        let server_time = clock.server_now();
+        let server_now = server_time.as_millisecond();
         if let Some(command) = self.command {
             let remaining = command.when.as_millisecond().saturating_sub(server_now);
             if remaining <= 0 || remaining > 30_000 {
@@ -1104,7 +1111,10 @@ impl SyncPlay {
                     }
                     Transport::Unpause => {
                         media.pause_aligned = false;
-                        self.anchor = Some(command);
+                        self.anchor = Some(PlaybackAnchor {
+                            position_ms: target.unwrap_or_default(),
+                            when: command.when,
+                        });
                         self.next_correction = Some(now + Duration::from_secs(2));
                         let target =
                             target.map(|ms| ms.saturating_add((-remaining).clamp(0, 30_000)));
@@ -1156,6 +1166,15 @@ impl SyncPlay {
             }
             Readiness::Buffering(_) if !buffering => {
                 media.ready = Readiness::Ready;
+                // Jellyfin can schedule the other players from our Ready position
+                // without sending us another Unpause.
+                if self.anchor.is_some() && !position.paused {
+                    self.anchor = Some(PlaybackAnchor {
+                        position_ms: position.millis,
+                        when: server_time,
+                    });
+                    self.next_correction = Some(now + Duration::from_secs(2));
+                }
                 Some("Ready")
             }
             Readiness::Buffering(since) if now - since >= PLAYER_TIMEOUT => {
@@ -1168,7 +1187,7 @@ impl SyncPlay {
         };
         if let Some(route) = notification {
             let id = media.id;
-            self.notify_player(route, id, clock, position);
+            self.notify_player(route, id, server_time, position);
             return;
         }
         if let Some(anchor) = self.anchor
@@ -1177,7 +1196,7 @@ impl SyncPlay {
             && matches!(media.ready, Readiness::Ready)
             && self.next_correction.is_some_and(|when| now >= when)
         {
-            let target = millis(anchor.position_ticks.unwrap_or_default()).saturating_add(
+            let target = anchor.position_ms.saturating_add(
                 server_now
                     .saturating_sub(anchor.when.as_millisecond())
                     .max(0),
@@ -1200,14 +1219,14 @@ impl SyncPlay {
         &mut self,
         route: &'static str,
         id: Uuid,
-        clock: Clock,
+        when: jiff::Timestamp,
         position: PlaybackPosition,
     ) {
         self.send(
             route,
             json!({
                 "PlaylistItemId": id,
-                "When": clock.server_now().to_string(),
+                "When": when.to_string(),
                 "PositionTicks": ticks(position.millis),
                 "IsPlaying": !position.paused,
             }),
