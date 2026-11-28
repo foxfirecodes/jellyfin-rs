@@ -14,7 +14,7 @@ from common import data_dir, origin, signing_dir
 from release import ROOT, lock, publish, verified_feed
 from tickets import request
 
-FLOW_NAMES = ("background-wake", "pip-dismiss-resume", "episode-handoff")
+FLOW_NAMES = ("background-wake", "pip-dismiss-resume", "episode-handoff", "background-refresh")
 
 
 def tracker(server, path, body=None):

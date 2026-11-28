@@ -332,6 +332,18 @@ impl Host {
         })
     }
 
+    pub fn take_page_refresh(&self) -> Result<bool> {
+        self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("takePageRefresh"),
+                jni_sig!(() -> bool),
+                &[],
+            )?
+            .z()
+        })
+    }
+
     pub fn copy_media_link(&self, text: &str) -> Result<()> {
         self.with(|env, activity| {
             let text = env.new_string(text)?;

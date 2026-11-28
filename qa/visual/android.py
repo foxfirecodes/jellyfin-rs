@@ -328,12 +328,15 @@ def movie_item(server):
 
 
 @contextmanager
-def proxy(fixture_port):
+def proxy(fixture_port, *, resume_requested=None):
     delayed = Event()
 
     class Handler(BaseHTTPRequestHandler):
         def relay(self):
-            if urlsplit(self.path).path == "/Sessions/Playing/Stopped":
+            path = urlsplit(self.path).path
+            if resume_requested is not None and self.command == "GET" and path == "/UserItems/Resume":
+                resume_requested.set()
+            if path == "/Sessions/Playing/Stopped":
                 delayed.set()
                 time.sleep(HANDOFF_DELAY)
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -371,6 +374,37 @@ def proxy(fixture_port):
         finally:
             server.shutdown()
             thread.join()
+
+
+def background_refresh(device, server, resume_requested):
+    require(resume_requested.wait(12), "Home did not load Continue Watching")
+    time.sleep(1)
+    before = device.capture("before-background")
+    pid = device.shell("pidof", PACKAGE)
+    resume_requested.clear()
+    device.key("KEYCODE_HOME")
+    time.sleep(2)
+    device.resume()
+    require(not resume_requested.wait(2), "A brief background visit refreshed Home")
+
+    device.key("KEYCODE_HOME")
+    item = next(item for item in server.call("/Items?recursive=true&includeItemTypes=Movie&searchTerm=Signal")["Items"]
+                if item["Name"] == "Signal")
+    server.call(f"/UserItems/{item['Id']}/UserData",
+                {"PlaybackPositionTicks": 0, "Played": False, "PlayCount": 0})
+    time.sleep(62)
+    device.resume()
+    require(device.shell("pidof", PACKAGE) == pid, "The app restarted during the background hold")
+    require(resume_requested.wait(12), "Home did not request fresh Continue Watching after the background hold")
+    time.sleep(1)
+    after = device.capture("refreshed-home")
+    with Image.open(before) as a, Image.open(after) as b:
+        width, height = a.size
+        region = (0, height // 7, width, (height * 6) // 7)
+        diff = ImageChops.difference(a.convert("L").crop(region), b.convert("L").crop(region))
+        changed = sum(diff.histogram()[18:]) / (diff.width * diff.height)
+    require(changed > 0.05, "Home still looked stale after clearing the fixture's watch progress")
+    return {"background_seconds": 62, "changed_fraction": round(changed, 3)}
 
 
 def background_wake(device, idle_seconds, _):
@@ -493,6 +527,7 @@ FLOWS = {
     "background-wake": background_wake,
     "pip-dismiss-resume": pip_dismiss_resume,
     "episode-handoff": episode_handoff,
+    "background-refresh": background_refresh,
 }
 
 
@@ -526,11 +561,12 @@ def run_suite(args, run):
     if baseline is not None:
         apks = {"baseline": baseline, **apks}
     builds = {role: apk_build(apk) for role, apk in apks.items()}
-    needs_movie = any(name != "episode-handoff" for name in selected)
+    needs_movie = any(name in ("background-wake", "pip-dismiss-resume") for name in selected)
     results = []
+    resume_requested = Event()
     with (
         fixture_server(args.fixture_port, needs_movie, episodes="episode-handoff" in selected) as server,
-        proxy(args.fixture_port) as (port, delayed),
+        proxy(args.fixture_port, resume_requested=resume_requested) as (port, delayed),
     ):
         with emulator(run) as device:
             device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
@@ -547,12 +583,18 @@ def run_suite(args, run):
                         device.adb("install", apk.resolve())
                         if flow == "episode-handoff":
                             server.reset_episode_progress()
+                        elif flow == "background-refresh":
+                            server.reset_signal_progress()
+                            resume_requested.clear()
                         else:
                             item = movie_item(server)
                             server.call(f"/UserItems/{item['Id']}/UserData",
                                         {"PlaybackPositionTicks": 0, "Played": False, "PlayCount": 0})
                         device.login(port)
-                        result.update(FLOWS[flow](device, args.idle_seconds, delayed))
+                        if flow == "background-refresh":
+                            result.update(background_refresh(device, server, resume_requested))
+                        else:
+                            result.update(FLOWS[flow](device, args.idle_seconds, delayed))
                         result["status"] = "passed"
                     except (AssertionError, OSError, subprocess.SubprocessError) as error:
                         detail = getattr(error, "stderr", None)

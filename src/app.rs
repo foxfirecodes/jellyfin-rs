@@ -156,6 +156,8 @@ struct Session {
     selected: Option<Item>,
     playback: Playback,
     playback_refresh_page: Option<u64>,
+    #[cfg(target_os = "android")]
+    refresh_on_return: bool,
     syncplay: syncplay::SyncPlay,
     #[cfg(not(target_os = "android"))]
     player_overlay: player::Overlay,
@@ -648,7 +650,9 @@ impl App {
     #[cfg(target_os = "android")]
     fn android_input(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        let refresh_page = self.host.take_page_refresh().unwrap_or(false);
         if let Some(session) = &mut self.session {
+            session.refresh_on_return |= refresh_page;
             if let Ok(Some(action)) = self.host.take_player_sync_action() {
                 session.syncplay.player_menu_action(
                     ctx,
@@ -947,6 +951,8 @@ impl Session {
             selected: None,
             playback: Playback::Idle,
             playback_refresh_page: None,
+            #[cfg(target_os = "android")]
+            refresh_on_return: false,
             syncplay: syncplay::SyncPlay::default(),
             #[cfg(not(target_os = "android"))]
             player_overlay: player::Overlay::default(),
@@ -1001,6 +1007,10 @@ impl Session {
     }
 
     fn fetch(&mut self, ctx: &egui::Context, offset: usize) {
+        self.fetch_page(ctx, offset, 0);
+    }
+
+    fn fetch_page(&mut self, ctx: &egui::Context, offset: usize, minimum_items: usize) {
         let client = self.client.clone();
         let destination = self.destination().clone();
         let options = destination
@@ -1016,7 +1026,17 @@ impl Session {
         self.page.error = None;
         self.page.offset = offset;
         self.page.request = Some(Job::start(ctx, move || {
-            let contents = destination.load(&client, offset, options)?;
+            let mut contents = destination.load(&client, offset, options)?;
+            // A background refresh keeps enough results for the current scroll position.
+            let mut loaded_offset = offset;
+            while contents.items.len() < minimum_items
+                && let Some(next) = contents.next.filter(|&next| next > loaded_offset)
+            {
+                let more = destination.load(&client, next, options)?;
+                contents.items.extend(more.items);
+                contents.next = more.next;
+                loaded_offset = next;
+            }
             let summary = match &destination {
                 Destination::Season { season: id, .. } | Destination::Series { id, .. }
                     if offset == 0 =>
@@ -1341,6 +1361,20 @@ impl Session {
     ) -> Option<SessionAction> {
         self.poll_page();
         self.advance_home_action(ctx, message);
+        #[cfg(target_os = "android")]
+        if self.refresh_on_return
+            && !self.playback.busy()
+            && self.preparing.is_none()
+            && self.changing.is_none()
+            && self.episode_dialog.is_none()
+        {
+            self.refresh_on_return = false;
+            if self.is_home() {
+                self.home.refresh(ctx, &self.client);
+            } else {
+                self.fetch_page(ctx, 0, self.page.contents.items.len());
+            }
+        }
         let tracks = self.player_tracks();
         #[cfg(target_os = "android")]
         if self.player_tracks != tracks {
@@ -1661,8 +1695,7 @@ impl Session {
             && self.preparing.is_none()
             && ctx.input(|input| input.key_pressed(egui::Key::F5))
         {
-            self.home.invalidate(Some(Change::Favorite(false)));
-            self.home.reload(ctx, &self.client);
+            self.home.refresh(ctx, &self.client);
         }
         let bottom = safe.bottom;
 

@@ -507,6 +507,13 @@ impl Home {
         self.request = Some(Job::start(ctx, move || client.home_info()));
     }
 
+    pub fn refresh(&mut self, ctx: &egui::Context, client: &Client) {
+        for row in &mut self.favorites {
+            row.state = Feed::Pending;
+        }
+        self.reload(ctx, client);
+    }
+
     pub fn invalidate(&mut self, change: Option<Change>) {
         let playback = !matches!(change, Some(Change::Favorite(_)));
         if matches!(change, Some(Change::Recording(_))) {
@@ -873,10 +880,7 @@ impl Home {
             |ui| self.draw_contents(ui, artwork, client),
         );
         if refresh {
-            for row in &mut self.favorites {
-                row.state = Feed::Pending;
-            }
-            self.reload(ui.ctx(), client);
+            self.refresh(ui.ctx(), client);
         }
         action
     }

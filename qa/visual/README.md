@@ -101,6 +101,7 @@ mise run visual:android -- --build 24 --flow pip-dismiss-resume --flow episode-h
 - `background-wake` holds the paused player in Android deep idle for 60 seconds, checks that wake restored its process and paused position, and verifies that playback resumes with changing video frames and clears the spinner.
 - `pip-dismiss-resume` leaves fullscreen playback for PiP, dismisses the floating window with its system control, resumes from the media notification, and checks that reopening the app restores fullscreen playback.
 - `episode-handoff` delays the outgoing Jellyfin stop report while exercising Next, Previous, natural advance, and Back. It checks that the player stays open in landscape during handoff and returns to portrait browsing when canceled.
+- `background-refresh` changes Continue Watching on the fixture server while Android is backgrounded. It checks that a brief visit away leaves Home alone and a longer visit refreshes the visible content in the same app process.
 
 With no candidate specified, the task builds an x86_64 debug APK. Use `--apk` or an archived `--build` for an exact candidate. Use `--baseline PATH` or `--baseline-build CODE` to replay the reported build in the same run. Build codes resolve under the private control data directory. The printed run directory contains `results.json` with the actual APK versions, assertions, and checkpoint or failure screenshots. The exit status follows the candidate results. These flows exercise Jellyfin Rust builds. The official-app scenarios above cover visual parity.
 

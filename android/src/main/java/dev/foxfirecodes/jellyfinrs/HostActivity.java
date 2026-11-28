@@ -61,6 +61,9 @@ public final class HostActivity extends NativeActivity {
     private final AtomicReference<String> syncGroupName = new AtomicReference<>();
     private final AtomicReference<String> syncMenuAction = new AtomicReference<>();
     private final AtomicBoolean back = new AtomicBoolean();
+    private final AtomicBoolean refreshPage = new AtomicBoolean();
+    private static final long STALE_BACKGROUND_MS = 60_000;
+    private long stoppedAt = -1;
     private final java.util.concurrent.ArrayBlockingQueue<long[]> transport =
         new java.util.concurrent.ArrayBlockingQueue<>(32);
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -242,6 +245,7 @@ public final class HostActivity extends NativeActivity {
         keepControlsVisible();
     }
     public boolean takeBack() { return back.getAndSet(false); }
+    public boolean takePageRefresh() { return refreshPage.getAndSet(false); }
     public void setTrackAvailability(boolean hasPrevious, boolean hasNext) {
         runOnUiThread(() -> {
             previousAvailable = hasPrevious;
@@ -1134,12 +1138,17 @@ public final class HostActivity extends NativeActivity {
 
     @Override protected void onStart() {
         super.onStart();
+        if (stoppedAt >= 0 && SystemClock.elapsedRealtime() - stoppedAt >= STALE_BACKGROUND_MS) {
+            refreshPage.set(true);
+        }
+        stoppedAt = -1;
         started = true;
         trace.state(VISIBLE, true);
         updateSurface();
     }
 
     @Override protected void onStop() {
+        stoppedAt = SystemClock.elapsedRealtime();
         started = false;
         trace.state(VISIBLE, false);
         pauseHiddenVideo();
