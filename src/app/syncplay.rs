@@ -22,6 +22,8 @@ use uuid::Uuid;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const PLAYER_TIMEOUT: Duration = Duration::from_secs(35);
+// Leave time to release our wait before Jellyfin's 30-second group deadline.
+const SEEK_READY_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub(super) struct SyncPlay {
@@ -83,11 +85,16 @@ struct Media {
     start_ms: i64,
     load: Load,
     ready: Readiness,
-    opening_deadline: Option<Instant>,
+    ready_deadline: Option<Instant>,
     pause_aligned: bool,
 }
 
 impl Media {
+    fn wait_until_ready(&mut self, now: Instant, settle: Duration) {
+        self.ready = Readiness::Pending(now + settle);
+        self.ready_deadline.get_or_insert(now + SEEK_READY_TIMEOUT);
+    }
+
     fn align_pause(&mut self, position: PlaybackPosition, target: Option<i64>) -> Option<i64> {
         let target = target?;
         // Wait acknowledgments can repeat a Pause while another client loads.
@@ -752,7 +759,7 @@ impl SyncPlay {
                     "New" | "Join" => self.clear_group(playback),
                     "Ready" | "Buffering" => {
                         if let Some(media) = &mut self.media {
-                            media.ready = Readiness::Pending(now + Duration::from_secs(1));
+                            media.wait_until_ready(now, Duration::from_secs(1));
                         }
                     }
                     _ => {}
@@ -938,7 +945,7 @@ impl SyncPlay {
                 start_ms: millis(playlist.start_position_ticks),
                 load: Load::Fetching(Job::start(ctx, move || client.sync_item(&item_id))),
                 ready: Readiness::Pending(Instant::now()),
-                opening_deadline: Some(Instant::now() + PLAYER_TIMEOUT),
+                ready_deadline: Some(Instant::now() + PLAYER_TIMEOUT),
                 pause_aligned: false,
             });
         }
@@ -988,12 +995,9 @@ impl SyncPlay {
             return;
         }
         let Some(media) = &mut self.media else { return };
-        if media
-            .opening_deadline
-            .is_some_and(|deadline| now >= deadline)
-        {
+        if media.ready_deadline.is_some_and(|deadline| now >= deadline) {
             self.halt(playback);
-            self.error = Some("Timed out preparing the SyncPlay item.".into());
+            self.error = Some("This player timed out. The group can continue without it.".into());
             self.menu_open = true;
             return;
         }
@@ -1041,7 +1045,7 @@ impl SyncPlay {
                         self.anchor = None;
                         media.pause_aligned = true;
                         playback.sync_control(Some(true), target);
-                        media.ready = Readiness::Pending(now + Duration::from_millis(250));
+                        media.wait_until_ready(now, Duration::from_millis(250));
                     }
                     Transport::Pause => {
                         self.anchor = None;
@@ -1081,7 +1085,7 @@ impl SyncPlay {
             let drifted = position.millis.abs_diff(target) > 450;
             if drifted || position.paused {
                 playback.sync_control(Some(false), drifted.then_some(target));
-                media.ready = Readiness::Pending(now + Duration::from_millis(550));
+                media.wait_until_ready(now, Duration::from_millis(550));
                 self.next_correction = Some(now + Duration::from_secs(3));
                 return;
             }
@@ -1090,7 +1094,7 @@ impl SyncPlay {
         let notification = match media.ready {
             Readiness::Pending(when) if now >= when && !buffering => {
                 media.ready = Readiness::Ready;
-                media.opening_deadline = None;
+                media.ready_deadline = None;
                 Some("Ready")
             }
             Readiness::Ready if buffering && self.anchor.is_some() => {
@@ -1147,13 +1151,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rescheduling_readiness_preserves_the_deadline() {
+        let start = Instant::now();
+        let mut media = Media {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            load: Load::Opened,
+            ready: Readiness::Ready,
+            ready_deadline: None,
+            pause_aligned: false,
+        };
+
+        media.wait_until_ready(start, Duration::from_millis(250));
+        let retry = start + Duration::from_secs(2);
+        media.wait_until_ready(retry, Duration::from_secs(1));
+
+        assert_eq!(media.ready_deadline, Some(start + SEEK_READY_TIMEOUT));
+        assert!(
+            matches!(media.ready, Readiness::Pending(when) if when == retry + Duration::from_secs(1))
+        );
+    }
+
+    #[test]
     fn a_pause_waits_on_the_same_frame_after_alignment() {
         let mut media = Media {
             id: Uuid::new_v4(),
             start_ms: 0,
             load: Load::Opened,
             ready: Readiness::Ready,
-            opening_deadline: None,
+            ready_deadline: None,
             pause_aligned: false,
         };
         let playing = PlaybackPosition {
@@ -1186,7 +1212,7 @@ mod tests {
                 start_ms: 0,
                 load: Load::Opened,
                 ready: Readiness::Ready,
-                opening_deadline: None,
+                ready_deadline: None,
                 pause_aligned: false,
             }),
             ..SyncPlay::default()

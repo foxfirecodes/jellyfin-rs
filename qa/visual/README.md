@@ -123,11 +123,13 @@ mise run visual:fixture up
 mise run visual:syncplay -- --official target/visual/official/linux/squashfs-root/AppRun --rtt-ms 250
 ```
 
-The runner uses separate accounts, starts a group, and verifies that both players respond to pause, resume, and seek. It adds round-trip delay to the Rust client, interrupts its connection during playback, and checks that it rejoins the same group and recovers the shared position. The run directory contains the observed positions, paused states, and screenshots.
+The runner uses separate accounts, starts a group, and verifies that both players respond to pause, resume, and seek. It adds round-trip delay to the Rust client while keeping successive media chunks in flight. It interrupts the connection during playback and checks that Rust rejoins the same group and recovers the shared position. The run directory contains the observed positions, paused states, and screenshots.
 
 For Android interoperability, sign in to the fixture on an emulator with a separate account. Open SyncPlay on Android and desktop, join the same group, and play the same fixture clip. Exercise pause, resume, and a seek from both sides. Repeat with official Jellyfin Android and Rust desktop, and with official Jellyfin Desktop and Rust Android. For rotation, pause in landscape, rotate to reverse landscape, resume, and check that the desktop player resumes at the same position.
 
-Record whether the official Android app uses **Integrated player** or **Web player** and which client starts playback. In the November 27 run, a remote start stalled on both modes. With Web player selected, starting the movie on official Android let both clients play, seek, and recover after a Rust Desktop disconnect. Keep these start directions as separate test cases.
+Record the selected player setting in official Android and which client starts playback. The app uses the web player for SyncPlay according to a Jellyfin maintainer. In the November 27 run, a remote start stalled with either setting. With Web player selected, starting the movie on official Android let both clients play, seek, and recover after a Rust Desktop disconnect. Keep these start directions as separate test cases. [Maintainer clarification](https://github.com/jellyfin/jellyfin-android/issues/2201)
+
+For a stalled-seek check, have the group play a clip long enough to seek beyond the Rust client's cached media. Interrupt only its media transfer while keeping SyncPlay connected. Verify that a seek enters Waiting, then that Rust stops local playback and releases its wait after 20 seconds. Check that the other player can continue and that the Rust client stays in the group.
 
 ### Android subtitles
 
