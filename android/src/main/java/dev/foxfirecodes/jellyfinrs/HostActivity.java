@@ -819,7 +819,8 @@ public final class HostActivity extends NativeActivity {
     }
 
     private void requestPlayerOrientation() {
-        int requested = !started || pip ? ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED : playbackOrientation;
+        // Keep fullscreen orientation available to Android before a task-switch animation starts.
+        int requested = pip ? ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED : playbackOrientation;
         if (getRequestedOrientation() != requested) setRequestedOrientation(requested);
     }
 
@@ -1165,7 +1166,6 @@ public final class HostActivity extends NativeActivity {
         trace.state(VISIBLE, false);
         pauseHiddenVideo();
         updateSurface();
-        requestPlayerOrientation();
         super.onStop();
     }
 
