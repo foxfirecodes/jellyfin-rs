@@ -279,9 +279,9 @@ class Device:
 
 
 @contextmanager
-def fixture_server(port, movie):
+def fixture_server(port, movie, episodes=False):
     container = fixture.CONTAINER + "-android"
-    media = WORK / "media"
+    media = WORK / ("media-audio-episodes" if episodes else "media")
     if fixture.container_info(container):
         fixture.execute("docker", "stop", container, stdout=subprocess.DEVNULL)
     if movie:
@@ -296,6 +296,19 @@ def fixture_server(port, movie):
                            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
                            "-movflags", "+faststart", str(temporary))
             temporary.replace(video)
+    if episodes:
+        season = media / "Shows/Night Shift/Season 01"
+        season.mkdir(parents=True, exist_ok=True)
+        # Give Android an active audio track for routing the media keys in this flow.
+        for number, color in enumerate(("0x275651", "0x43594b", "0x534d67"), 1):
+            video = season / f"Night Shift S01E{number:02d}.mp4"
+            if not video.exists():
+                temporary = video.with_suffix(".rendering.mp4")
+                fixture.render("-f", "lavfi", "-i", f"color=c={color}:s=320x180:r=24",
+                               "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000",
+                               "-t", "18", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                               "-movflags", "+faststart", str(temporary))
+                temporary.replace(video)
     server = fixture.Server(port)
     try:
         fixture.start(port, container=container, media=media)
@@ -515,7 +528,10 @@ def run_suite(args, run):
     builds = {role: apk_build(apk) for role, apk in apks.items()}
     needs_movie = any(name != "episode-handoff" for name in selected)
     results = []
-    with fixture_server(args.fixture_port, needs_movie) as server, proxy(args.fixture_port) as (port, delayed):
+    with (
+        fixture_server(args.fixture_port, needs_movie, episodes="episode-handoff" in selected) as server,
+        proxy(args.fixture_port) as (port, delayed),
+    ):
         with emulator(run) as device:
             device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
             for role, apk in apks.items():
