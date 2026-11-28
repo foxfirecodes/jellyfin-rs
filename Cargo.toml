@@ -8,10 +8,15 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 flow-qa = []
+gstreamer-player = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-play", "dep:gstreamer-video"]
 
 [dependencies]
 anyhow = "1"
 eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "android-native-activity"] }
+gstreamer = { version = "0.25", optional = true, features = ["v1_24"] }
+gstreamer-app = { version = "0.25", optional = true, features = ["v1_24"] }
+gstreamer-play = { version = "0.25", optional = true, features = ["v1_24"] }
+gstreamer-video = { version = "0.25", optional = true, features = ["v1_24"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jiff = { version = "0.2", features = ["serde"] }
 rand = "0.10"

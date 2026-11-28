@@ -110,6 +110,14 @@ With no candidate specified, the task builds an x86_64 debug APK. Use `--apk` or
 
 Run `mise run visual:audio-switch` on a Linux host with PipeWire, WirePlumber, and the X11 and fixture dependencies above. The replay removes a synthetic output, starts playback during the device gap, and checks that the app sends audio to a replacement and keeps advancing. It starts its own Jellyfin fixture and audio graph. Captures and the result are under `target/visual/audio-switch`.
 
+### Experimental GStreamer player
+
+On Linux, install the GStreamer 1.24+ development libraries, base and good plugins, and the bad and libav plugins for HLS, ASS and extra codecs. Build with `mise run gstreamer:desktop` and pass `--native target/release/jellyfin-rs` to the desktop flow and SyncPlay runners or `--bin target/release/jellyfin-rs` to the writable and audio-output runners.
+
+For Android, extract the official Android SDK and run `GSTREAMER_ROOT_ANDROID=/path/to/sdk mise run gstreamer:android -- x86_64` for the emulator or `-- arm64-v8a` for a phone. The task writes `dist/jellyfin-rs-gstreamer-debug.apk`. Pass that path to `mise run visual:android -- --apk`. The build consolidates the selected plugins into one native library for each ABI. [GStreamer SDK download](https://gstreamer.freedesktop.org/download/#android)
+
+The desktop experiment renders into an 8-bit egui texture. Measure 10-bit HEVC decode and HDR metadata separately from HDR display output. Measure E-AC-3 decode to six-channel PCM separately from HDMI bitstream passthrough. Test HDR10 output, Dolby Vision profiles, and passthrough on real displays and Android TV hardware with a compatible audio receiver. On TV, also exercise remote focus, D-pad navigation, and pause/seek across audio route changes.
+
 ### Linux trackpad calibration
 
 Run `mise run visual:scroll-calibration` and click **Open browser test**, or open [the local page](scroll-calibration.html) in your usual browser. Keep both windows on the same display and the browser at 100% zoom. In each window, make five similar two-finger swipes. Click **Save swipe** after each swipe settles and compare the two medians. Changing the native sensitivity starts a fresh set of samples. At 1×, dividing the browser median by the native median gives a starting sensitivity to try.

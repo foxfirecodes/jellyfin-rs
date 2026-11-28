@@ -667,15 +667,22 @@ fn track_menu(
     subtitles: bool,
     player: &Player,
 ) {
-    if subtitles && ui.selectable_label(selected.is_none(), "Off").clicked() {
-        player.command(Command::Subtitle(None));
-        ui.close();
+    let group = if subtitles { "Subtitles" } else { "Audio" };
+    if subtitles {
+        let off = flow_qa::control(
+            ui.selectable_label(selected.is_none(), "Off"),
+            "Off",
+            "option",
+            group,
+        );
+        if off.clicked() {
+            player.command(Command::Subtitle(None));
+            ui.close();
+        }
     }
     for track in tracks {
-        if ui
-            .selectable_label(selected == Some(track.id), &track.label)
-            .clicked()
-        {
+        let response = ui.selectable_label(selected == Some(track.id), &track.label);
+        if flow_qa::control(response, &track.label, "option", group).clicked() {
             player.command(if subtitles {
                 Command::Subtitle(Some(track.id))
             } else {

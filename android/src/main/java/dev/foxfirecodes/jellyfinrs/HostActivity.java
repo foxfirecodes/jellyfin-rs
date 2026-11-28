@@ -18,8 +18,6 @@ import android.graphics.Rect;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
-import android.media.MediaPlayer;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -77,7 +75,7 @@ public final class HostActivity extends NativeActivity {
     private PlaybackSurface video;
     private Surface mainSurface;
     private Surface displayedSurface;
-    private MediaPlayer mediaPlayer;
+    private PlaybackEngine mediaPlayer;
     private ProgressBar loading;
     private ImageView loadingArtwork;
     private TextView subtitles;
@@ -449,8 +447,8 @@ public final class HostActivity extends NativeActivity {
             }
             @Override public void fullscreen() { toggleFullscreen(); }
             @Override public void speed() { if (!syncPlaying) chooseSpeed(); }
-            @Override public void audio() { chooseTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO, "Audio tracks"); }
-            @Override public void subtitles() { chooseTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE, "Subtitles"); }
+            @Override public void audio() { chooseTrack(PlaybackEngine.AUDIO, "Audio tracks"); }
+            @Override public void subtitles() { chooseTrack(PlaybackEngine.SUBTITLE, "Subtitles"); }
             @Override public void info() { showPlaybackInfo(); }
             @Override public void syncPlay() { syncMenuAction.set("open"); }
             @Override public void report() {
@@ -570,11 +568,84 @@ public final class HostActivity extends NativeActivity {
 
     private void preparePlayer(String url) {
         PlaybackSurface opening = video;
-        MediaPlayer media = new MediaPlayer();
-        mediaPlayer = media;
         AudioAttributes attributes = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(audioOnly ? AudioAttributes.CONTENT_TYPE_MUSIC : AudioAttributes.CONTENT_TYPE_MOVIE).build();
-        media.setAudioAttributes(attributes);
+        PlaybackEngine media;
+        try {
+            media = new PlaybackEngine(this, url, audioOnly, attributes, handler, new PlaybackEngine.Listener() {
+                private boolean current() { return video == opening && mediaPlayer != null; }
+                @Override public void size(int width, int height) {
+                    if (current()) opening.aspectRatio(width, height);
+                }
+                @Override public void text(String text) {
+                    if (current()) subtitles.setText(text);
+                }
+                @Override public void ready() {
+                    if (!current()) return;
+                    prepared = true;
+                    trace.add(PLAYER, 2);
+                    if (audioOnly || syncPlaying) setLoading(false);
+                    controls.ready(mediaPlayer.getDuration(), hasTrack(PlaybackEngine.SUBTITLE), syncPlaying);
+                    controls.trackAvailability(previousAvailable, nextAvailable);
+                    if (position > 0) seek(position);
+                    applyPlayIntent();
+                    keepControlsVisible();
+                    startMediaSession();
+                    updatePip();
+                    handler.removeCallbacks(tick);
+                    tick.run();
+                }
+                @Override public void seekDone() {
+                    if (!current()) return;
+                    if (pendingSeek != inFlightSeek) {
+                        sendSeek();
+                    } else {
+                        pendingSeek = -1;
+                        inFlightSeek = -1;
+                        revealVideo();
+                        updatePlayer();
+                        if (background && !foreground) checkpoint();
+                    }
+                }
+                @Override public void mediaChanged() {
+                    if (!current() || !prepared) return;
+                    controls.ready(mediaPlayer.getDuration(), hasTrack(PlaybackEngine.SUBTITLE), syncPlaying);
+                    if (background) PlaybackService.updateMetadata(HostActivity.this);
+                }
+                @Override public void buffer(int percent) {
+                    if (current()) buffered = percent;
+                }
+                @Override public void info(int info) {
+                    if (!current()) return;
+                    if (info == PlaybackEngine.FIRST_FRAME) {
+                        renderedFirstFrame = true;
+                        trace.add(FIRST_FRAME, 0);
+                        revealVideo();
+                        if (pendingSeek < 0) finishFrame.run();
+                    } else if (info == PlaybackEngine.BUFFERING_START) {
+                        buffering = true;
+                        trace.state(BUFFERING, true);
+                        setLoading(true);
+                    } else if (info == PlaybackEngine.BUFFERING_END) {
+                        buffering = false;
+                        trace.state(BUFFERING, false);
+                        if (renderedFirstFrame || audioOnly || syncPlaying) setLoading(false);
+                    }
+                    updatePlayer();
+                }
+                @Override public void ended() {
+                    if (current()) finishPlayer(COMPLETE, 0, !syncPlaying && nextAvailable);
+                }
+                @Override public void error(int code) {
+                    if (current()) finishPlayer(ERROR, code);
+                }
+            });
+        } catch (IOException | IllegalArgumentException | IllegalStateException error) {
+            android.util.Log.w("JellyfinPlayer", "Could not open the player", error);
+            finishPlayer(ERROR, PlaybackEngine.UNKNOWN_ERROR);
+            return;
+        }
+        mediaPlayer = media;
         audioFocus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(attributes)
             .setOnAudioFocusChangeListener(change -> {
                 if (mediaPlayer != media) return;
@@ -588,74 +659,11 @@ public final class HostActivity extends NativeActivity {
                 applyPlayerVolume();
                 updatePlayer();
             }, handler).build();
-        media.setOnVideoSizeChangedListener((player, width, height) -> {
-            if (player == mediaPlayer) opening.aspectRatio(width, height);
-        });
-        media.setOnTimedTextListener((player, text) -> {
-            if (player == mediaPlayer) subtitles.setText(text == null ? "" : text.getText());
-        });
-        media.setOnPreparedListener(player -> {
-            if (player != mediaPlayer) return;
-            prepared = true;
-            trace.add(PLAYER, 2);
-            player.setOnSeekCompleteListener(p -> {
-                if (p != mediaPlayer) return;
-                if (pendingSeek != inFlightSeek) {
-                    sendSeek();
-                } else {
-                    pendingSeek = -1;
-                    inFlightSeek = -1;
-                    revealVideo();
-                    updatePlayer();
-                    if (background && !foreground) checkpoint();
-                }
-            });
-            if (audioOnly || syncPlaying) setLoading(false);
-            controls.ready(player.getDuration(), hasTrack(MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE), syncPlaying);
-            controls.trackAvailability(previousAvailable, nextAvailable);
-            if (position > 0) seek(position);
-            applyPlayIntent();
-            keepControlsVisible();
-            startMediaSession();
-            updatePip();
-            handler.removeCallbacks(tick);
-            tick.run();
-        });
-        media.setOnBufferingUpdateListener((player, percent) -> {
-            if (player == mediaPlayer) buffered = percent;
-        });
-        media.setOnInfoListener((player, info, extra) -> {
-            if (player != mediaPlayer) return false;
-            if (info == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                renderedFirstFrame = true;
-                trace.add(FIRST_FRAME, 0);
-                revealVideo();
-                if (pendingSeek < 0) finishFrame.run();
-            } else if (info == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
-                buffering = true;
-                trace.state(BUFFERING, true);
-                setLoading(true);
-            } else if (info == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
-                buffering = false;
-                trace.state(BUFFERING, false);
-                if (renderedFirstFrame || audioOnly || syncPlaying) setLoading(false);
-            }
-            updatePlayer();
-            return false;
-        });
-        media.setOnCompletionListener(player -> {
-            if (player == mediaPlayer) finishPlayer(COMPLETE, 0, !syncPlaying && nextAvailable);
-        });
-        media.setOnErrorListener((player, what, extra) -> {
-            if (player == mediaPlayer) finishPlayer(ERROR, extra == 0 ? what : extra);
-            return true;
-        });
         try {
-            media.setDataSource(this, Uri.parse(url));
             updateSurface();
             media.prepareAsync();
-        } catch (IOException | IllegalArgumentException | IllegalStateException error) {
-            finishPlayer(ERROR, MediaPlayer.MEDIA_ERROR_UNKNOWN);
+        } catch (IllegalArgumentException | IllegalStateException error) {
+            finishPlayer(ERROR, PlaybackEngine.UNKNOWN_ERROR);
         }
     }
 
@@ -705,7 +713,7 @@ public final class HostActivity extends NativeActivity {
 
     private void applyPlayerVolume() {
         float volume = primingFrame ? 0f : ducked ? 0.2f : 1f;
-        mediaPlayer.setVolume(volume, volume);
+        mediaPlayer.setVolume(volume);
     }
 
     private void seek(int target) {
@@ -719,7 +727,7 @@ public final class HostActivity extends NativeActivity {
 
     private void sendSeek() {
         inFlightSeek = pendingSeek;
-        mediaPlayer.seekTo(inFlightSeek, MediaPlayer.SEEK_CLOSEST);
+        mediaPlayer.seekTo(inFlightSeek);
     }
 
     private final Runnable tick = new Runnable() {
@@ -921,38 +929,30 @@ public final class HostActivity extends NativeActivity {
     }
 
     private boolean hasTrack(int type) {
-        for (MediaPlayer.TrackInfo track : mediaPlayer.getTrackInfo()) {
-            if (matchesTrack(track, type)) return true;
+        for (PlaybackEngine.Track track : mediaPlayer.getTrackInfo()) {
+            if (track.type == type) return true;
         }
         return false;
     }
 
-    private boolean matchesTrack(MediaPlayer.TrackInfo track, int type) {
-        if (type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) {
-            return track.getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT;
-        }
-        return track.getTrackType() == type;
-    }
-
     private void chooseTrack(int type, String title) {
         if (!prepared) return;
-        MediaPlayer player = mediaPlayer;
+        PlaybackEngine player = mediaPlayer;
         ArrayList<Integer> indices = new ArrayList<>();
         ArrayList<String> labels = new ArrayList<>();
-        if (type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) {
+        if (type == PlaybackEngine.SUBTITLE) {
             indices.add(-1);
             labels.add("Off");
         }
-        MediaPlayer.TrackInfo[] tracks = player.getTrackInfo();
-        for (int i = 0; i < tracks.length; i++) {
-            if (matchesTrack(tracks[i], type)) {
-                indices.add(i);
-                String language = tracks[i].getLanguage();
-                labels.add(language == null || "und".equals(language) ? "Track " + indices.size() : language);
+        for (PlaybackEngine.Track track : player.getTrackInfo()) {
+            if (track.type == type) {
+                indices.add(track.id);
+                String language = track.language;
+                labels.add(language == null || language.isEmpty() || "und".equals(language)
+                    ? "Track " + indices.size() : language);
             }
         }
-        int selected = player.getSelectedTrack(type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE
-            ? MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT : type);
+        int selected = player.getSelectedTrack(type);
         if (labels.isEmpty()) {
             playerMenu(new AlertDialog.Builder(this).setTitle(title).setMessage("No audio tracks")
                 .setPositiveButton("Close", null));
@@ -963,9 +963,8 @@ public final class HostActivity extends NativeActivity {
                 if (mediaPlayer == player) {
                     int index = indices.get(which);
                     try {
-                        if (index >= 0) player.selectTrack(index);
-                        else if (selected >= 0) player.deselectTrack(selected);
-                        if (type == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) subtitles.setText("");
+                        player.selectTrack(type, index, selected);
+                        if (type == PlaybackEngine.SUBTITLE) subtitles.setText("");
                     } catch (IllegalArgumentException | IllegalStateException error) {
                         Toast.makeText(this, "Could not change the track", Toast.LENGTH_SHORT).show();
                     }
@@ -983,13 +982,13 @@ public final class HostActivity extends NativeActivity {
             labels[i] = options[i] + "×";
             if (options[i] == speed) selected = i;
         }
-        MediaPlayer player = mediaPlayer;
+        PlaybackEngine player = mediaPlayer;
         playerMenu(new AlertDialog.Builder(this).setTitle("Playback speed")
             .setSingleChoiceItems(labels, selected, (dialog, which) -> {
                 if (mediaPlayer == player) {
                     boolean playing = player.isPlaying();
                     try {
-                        player.setPlaybackParams(player.getPlaybackParams().setSpeed(options[which]));
+                        player.setSpeed(options[which]);
                         speed = options[which];
                         if (!playing) player.pause();
                         updatePlayer();
