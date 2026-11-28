@@ -632,7 +632,7 @@ public final class HostActivity extends NativeActivity {
                     } else if (info == PlaybackEngine.BUFFERING_START) {
                         buffering = true;
                         trace.state(BUFFERING, true);
-                        setLoading(true);
+                        if (playWhenReady || renderedFirstFrame || audioOnly || syncPlaying) setLoading(true);
                     } else if (info == PlaybackEngine.BUFFERING_END) {
                         buffering = false;
                         trace.state(BUFFERING, false);
@@ -693,11 +693,20 @@ public final class HostActivity extends NativeActivity {
             focusAllowed = getSystemService(AudioManager.class).requestAudioFocus(audioFocus)
                 == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
             focusHeld = focusAllowed;
+            trace.add(AUDIO_FOCUS, focusAllowed ? AudioManager.AUDIOFOCUS_GAIN : 0);
+            if (!focusAllowed && !syncPlaying) {
+                playWhenReady = false;
+                setLoading(false);
+                if (foreground) Toast.makeText(this, "Could not start audio. Tap Play to retry.", Toast.LENGTH_SHORT).show();
+            }
         }
         if (playing && focusAllowed) {
             if (primingFrame) finishFrame.run();
             needsFrame = false;
-            if (!mediaPlayer.isPlaying()) mediaPlayer.start();
+            if (!mediaPlayer.isPlaying()) {
+                if (!audioOnly && !syncPlaying && !renderedFirstFrame) setLoading(true);
+                mediaPlayer.start();
+            }
         } else if (foreground && needsFrame && !primingFrame) {
             // Starting the decoder briefly paints the replacement surface even when paused.
             primingFrame = true;

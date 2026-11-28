@@ -110,6 +110,8 @@ mise run visual:android -- --apk dist/jellyfin-rs-android.apk --flow background-
 mise run visual:android -- --build 24 --flow pip-dismiss-resume --flow episode-handoff
 ```
 
+- `initial-resume` seeds a saved position and opens a direct-play MP4 and an HLS stream. It verifies the requested stream route, the resumed position, the loading spinner clearing, and changing video frames.
+- `audio-focus-start` denies audio focus on the disposable emulator while opening a video, restores focus access, and verifies that the paused player clears the spinner and starts with one tap.
 - `background-wake` holds the paused player in Android deep idle for 60 seconds, checks that wake restored its process and paused position, and verifies that playback resumes with changing video frames and clears the spinner.
 - `pip-dismiss-resume` leaves fullscreen playback for PiP, dismisses the floating window with its system control, resumes from the media notification, and checks that reopening the app restores fullscreen playback.
 - `episode-handoff` delays the outgoing Jellyfin stop report while exercising Next, Previous, natural advance, and Back. It checks that the player stays open in landscape during handoff and returns to portrait browsing when canceled.

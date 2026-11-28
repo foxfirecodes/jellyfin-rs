@@ -20,7 +20,7 @@ import sys
 from tempfile import mkdtemp
 from threading import Event, Thread
 import time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from xml.etree.ElementTree import ParseError, fromstring
 from zipfile import ZipFile
 
@@ -40,6 +40,8 @@ SERIAL = f"emulator-{PORT}"
 ADB = [SDK / "platform-tools/adb", "-s", SERIAL]
 HANDOFF_DELAY = 2.5
 MOVIE = "Playback Lifecycle"
+RESUME_MOVIE = "Playback Resume Stream"
+RESUME_MS = 60_000
 
 
 def until(message, read, timeout=12):
@@ -240,7 +242,7 @@ class Device:
         self.click(self.control("Connect", widget="android.widget.Button"))
         time.sleep(2.5)
 
-    def open(self, title):
+    def open(self, title, *, wait_for_playback=True):
         self.shell("am", "force-stop", PACKAGE)
         self.shell("wm", "user-rotation", "lock", 0)
         self.launch_portrait()
@@ -260,7 +262,8 @@ class Device:
         else:
             # The movie's Play overlay is inside the poster hit area used by older builds.
             self.tap(551, 1250)
-        until(f"{title} did not begin playing", lambda: self.playing(title), 18)
+        if wait_for_playback:
+            until(f"{title} did not begin playing", lambda: self.playing(title), 18)
 
     def show_player_control(self, name):
         control = self.find(name)
@@ -279,7 +282,7 @@ class Device:
 
 
 @contextmanager
-def fixture_server(port, movie, episodes=False):
+def fixture_server(port, movie, episodes=False, resume_stream=False):
     container = fixture.CONTAINER + "-android"
     media = WORK / ("media-audio-episodes" if episodes else "media")
     if fixture.container_info(container):
@@ -296,6 +299,15 @@ def fixture_server(port, movie, episodes=False):
                            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
                            "-movflags", "+faststart", str(temporary))
             temporary.replace(video)
+        if resume_stream:
+            stream = media / "Movies/Playback Resume Stream (2024)"
+            stream.mkdir(parents=True, exist_ok=True)
+            (stream / "movie.nfo").write_text(f"<movie><title>{RESUME_MOVIE}</title><year>2024</year></movie>")
+            mkv = stream / "Playback Resume Stream (2024).mkv"
+            if not mkv.exists():
+                temporary = mkv.with_suffix(".rendering.mkv")
+                fixture.render("-i", str(video), "-map", "0", "-c", "copy", str(temporary))
+                temporary.replace(mkv)
     if episodes:
         season = media / "Shows/Night Shift/Season 01"
         season.mkdir(parents=True, exist_ok=True)
@@ -315,20 +327,22 @@ def fixture_server(port, movie, episodes=False):
         server.sign_in()
         if movie:
             until("Fixture did not index playback lifecycle video", lambda: movie_item(server), 45)
+        if resume_stream:
+            until("Fixture did not index the resume stream", lambda: movie_item(server, RESUME_MOVIE), 45)
         yield server
     finally:
         if fixture.container_info(container):
             fixture.execute("docker", "stop", container, stdout=subprocess.DEVNULL)
 
 
-def movie_item(server):
+def movie_item(server, title=MOVIE):
     return next((item for item in server.call(
-        "/Items?recursive=true&includeItemTypes=Movie&searchTerm=Playback%20Lifecycle")["Items"]
-        if item["Name"] == MOVIE), None)
+        "/Items?recursive=true&includeItemTypes=Movie&searchTerm=" + quote(title))["Items"]
+        if item["Name"] == title), None)
 
 
 @contextmanager
-def proxy(fixture_port, *, resume_requested=None):
+def proxy(fixture_port, *, resume_requested=None, stream_requested=None):
     delayed = Event()
 
     class Handler(BaseHTTPRequestHandler):
@@ -336,6 +350,12 @@ def proxy(fixture_port, *, resume_requested=None):
             path = urlsplit(self.path).path
             if resume_requested is not None and self.command == "GET" and path == "/UserItems/Resume":
                 resume_requested.set()
+            if stream_requested is not None and self.command == "GET":
+                path_lower = path.lower()
+                if path_lower.endswith("/stream"):
+                    stream_requested["direct"].set()
+                elif path_lower.endswith(".m3u8"):
+                    stream_requested["hls"].set()
             if path == "/Sessions/Playing/Stopped":
                 delayed.set()
                 time.sleep(HANDOFF_DELAY)
@@ -452,6 +472,59 @@ def background_wake(device, idle_seconds, _):
         device.shell("cmd", "appops", "set", PACKAGE, "PICTURE_IN_PICTURE", "allow")
 
 
+def initial_resume(device, server, stream_requested):
+    positions = {}
+    for title, route in ((MOVIE, "direct"), (RESUME_MOVIE, "hls")):
+        stream_requested[route].clear()
+        item = movie_item(server, title)
+        server.call(f"/UserItems/{item['Id']}/UserData",
+                    {"PlaybackPositionTicks": RESUME_MS * 10_000, "Played": False, "PlayCount": 0})
+        device.open(title)
+        require(stream_requested[route].is_set(), f"{title} did not request the {route} stream")
+        until("Loading spinner stayed visible after resuming",
+              lambda: (nodes := device.nodes()) and not any(n.get("content-desc") == "Loading" for n in nodes))
+        position = device.media()[1]
+        require(RESUME_MS - 2000 <= position < RESUME_MS + 12_000,
+                f"{title} resumed at {position} ms instead of near {RESUME_MS} ms")
+        require_moving_video(device, title, route)
+        positions[route] = position
+    return {"resumed_positions_ms": positions}
+
+
+def require_moving_video(device, title, label):
+    first = device.capture(f"{label}-first")
+    time.sleep(1)
+    second = device.capture(f"{label}-second")
+    require(device.playing(title), f"{title} stopped playing after resuming")
+    with Image.open(first) as before, Image.open(second) as after:
+        region = (32, 680, 832, 1020)
+        diff = ImageChops.difference(before.convert("L").crop(region), after.convert("L").crop(region))
+        require(sum(diff.histogram()[18:]) / (diff.width * diff.height) > .05,
+                f"{title} did not render changing video frames")
+
+
+def audio_focus_start(device, _idle, _delayed):
+    device.shell("cmd", "appops", "set", PACKAGE, "TAKE_AUDIO_FOCUS", "ignore")
+    try:
+        device.open(MOVIE, wait_for_playback=False)
+        until("The player did not prepare while audio focus was denied", lambda: device.media()[2] == MOVIE)
+        state, position, _ = device.media()
+        require(state == "PAUSED", "The emulator did not deny audio focus")
+        require(abs(position - RESUME_MS) < 2000, "The paused player lost the saved position")
+        device.capture("audio-focus-denied")
+        nodes = until("The paused player could not be inspected", device.nodes)
+        loading = any(node.get("content-desc") == "Loading" for node in nodes)
+    finally:
+        device.shell("cmd", "appops", "set", PACKAGE, "TAKE_AUDIO_FOCUS", "allow")
+    device.click(device.show_player_control("Play"))
+    until("One tap did not start playback after audio focus returned", lambda: device.playing(MOVIE))
+    require(not loading, "The startup spinner stayed visible after audio focus was denied")
+    until("Loading spinner stayed visible after focus returned",
+          lambda: (nodes := device.nodes()) and not any(n.get("content-desc") == "Loading" for n in nodes))
+    require_moving_video(device, MOVIE, "after-focus-denial")
+    return {"started_with_one_tap": True}
+
+
 def pip_dismiss_resume(device, _idle, _delayed):
     device.open(MOVIE)
     device.dispatch("pause")
@@ -524,6 +597,8 @@ def episode_handoff(device, _idle, delayed):
 
 
 FLOWS = {
+    "initial-resume": initial_resume,
+    "audio-focus-start": audio_focus_start,
     "background-wake": background_wake,
     "pip-dismiss-resume": pip_dismiss_resume,
     "episode-handoff": episode_handoff,
@@ -561,12 +636,16 @@ def run_suite(args, run):
     if baseline is not None:
         apks = {"baseline": baseline, **apks}
     builds = {role: apk_build(apk) for role, apk in apks.items()}
-    needs_movie = any(name in ("background-wake", "pip-dismiss-resume") for name in selected)
+    needs_movie = any(name in ("initial-resume", "audio-focus-start", "background-wake", "pip-dismiss-resume")
+                      for name in selected)
     results = []
     resume_requested = Event()
+    stream_requested = {"direct": Event(), "hls": Event()} if "initial-resume" in selected else None
     with (
-        fixture_server(args.fixture_port, needs_movie, episodes="episode-handoff" in selected) as server,
-        proxy(args.fixture_port, resume_requested=resume_requested) as (port, delayed),
+        fixture_server(args.fixture_port, needs_movie, episodes="episode-handoff" in selected,
+                       resume_stream="initial-resume" in selected) as server,
+        proxy(args.fixture_port, resume_requested=resume_requested,
+              stream_requested=stream_requested) as (port, delayed),
     ):
         with emulator(run) as device:
             device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
@@ -586,12 +665,15 @@ def run_suite(args, run):
                         elif flow == "background-refresh":
                             server.reset_signal_progress()
                             resume_requested.clear()
-                        else:
+                        elif flow != "initial-resume":
                             item = movie_item(server)
+                            position = RESUME_MS if flow == "audio-focus-start" else 0
                             server.call(f"/UserItems/{item['Id']}/UserData",
-                                        {"PlaybackPositionTicks": 0, "Played": False, "PlayCount": 0})
+                                        {"PlaybackPositionTicks": position * 10_000, "Played": False, "PlayCount": 0})
                         device.login(port)
-                        if flow == "background-refresh":
+                        if flow == "initial-resume":
+                            result.update(initial_resume(device, server, stream_requested))
+                        elif flow == "background-refresh":
                             result.update(background_refresh(device, server, resume_requested))
                         else:
                             result.update(FLOWS[flow](device, args.idle_seconds, delayed))

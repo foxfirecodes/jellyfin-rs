@@ -24,6 +24,8 @@ In Android reports, **Preview trace** shows startup checkpoints, playback events
 
 In the trace, `startup` uses milliseconds since that process started. Codes 1–5 cover Android application start, Activity create start and finish, and Rust host initialization start and finish. Codes 6–8 cover settings read start and finish and the absence of a saved session. Codes 9–12 cover the session restore request and its accepted, rejected, or failed result. Codes 13–16 cover the start and finish of playback journal recovery and Home cache loading. Codes 17–20 cover the first UI update, first frame construction, and session initialization start and finish. A previous run's `checkpoint_ago_ms` measures time since its last saved checkpoint.
 
+An `audio_focus` event with value `0` means Android denied a playback focus request. Value `1` means focus was granted or restored. Negative values reflect Android's focus-loss callbacks.
+
 Use **Reply** on an existing ticket to add details. Choose **Still happens** on a closed, shipped ticket to reopen it with the build you tested. **Open tickets** and **Open ticket** in the Android app fill in the installed build. The browser also accepts a build entered directly.
 
 Start triage with the compact inbox. Keep its cursor in the private handoff and pass it on the next sweep to see changed tickets, including replies on closed ones. The inbox preview includes the latest relevant note and build. Open the ticket for the full history, original report, and attachment links.
@@ -63,7 +65,7 @@ git commit -m "Fix playback after returning to the app" -m "Android-Release: 42,
 
 The commit waits for the release checks. A successful build goes to the private updater and the selected tickets receive the build number. Missing, blocked, and closed tickets are skipped. Use `Android-Release: no-tickets` for an app update without a ticket. Commits without the trailer and commits on other branches skip publishing. Put only ticket numbers in the trailer and keep private report details in the tracker.
 
-The hook runs the standard Rust and tracker checks. Native Android player and shared playback changes run the Android lifecycle replays. Queue changes run the episode handoff replay. Add an `Android-QA: pip-dismiss-resume` trailer in the same paragraph as `Android-Release` to request an additional replay. The valid names are `background-wake`, `pip-dismiss-resume`, `episode-handoff`, `background-refresh`, and `all`.
+The hook runs the standard Rust and tracker checks. Native Android player and shared playback changes run the Android lifecycle replays. Queue changes run the episode handoff replay. Add an `Android-QA: pip-dismiss-resume` trailer in the same paragraph as `Android-Release` to request an additional replay. The valid names are `initial-resume`, `audio-focus-start`, `background-wake`, `pip-dismiss-resume`, `episode-handoff`, `background-refresh`, and `all`.
 
 A failed build or check leaves the previous update available and adds the failing step to the selected open tickets. Retry the current commit with `mise run android:auto-ship`. If the updater already serves that revision, the retry reuses its build. To remove the local hook, run `mise run android:auto-ship -- disable`.
 
