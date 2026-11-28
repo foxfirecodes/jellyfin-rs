@@ -174,11 +174,20 @@ impl Overlay {
             self.last_activity = now;
         }
 
-        if !view.started || (!self.has_frame && !view.audio_only) {
+        if !view.started || view.buffering || (!self.has_frame && !view.audio_only) {
             ui.put(
                 Rect::from_center_size(rect.center(), vec2(36.0, 36.0)),
                 egui::Spinner::new().size(36.0),
             );
+            if view.buffering && view.started {
+                text(
+                    ui,
+                    rect.center() + vec2(0.0, 28.0),
+                    Align2::CENTER_TOP,
+                    "Buffering…",
+                    16.0,
+                );
+            }
         }
         let player = view.player.as_deref();
         let command = |command| {

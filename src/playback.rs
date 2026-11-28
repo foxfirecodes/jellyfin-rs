@@ -75,6 +75,7 @@ pub struct PlayerView<'a> {
     pub player: Option<&'a mut Player>,
     pub position: PlaybackPosition,
     pub started: bool,
+    pub buffering: bool,
     pub audio_only: bool,
     pub sync: bool,
 }
@@ -90,6 +91,7 @@ impl<'a> PlayerView<'a> {
                 paused: sync,
             },
             started: false,
+            buffering: false,
             audio_only: item.kind.audio(),
             sync,
         }
@@ -123,6 +125,15 @@ impl Playback {
                 Some((active.position, active.buffering))
             }
             _ => None,
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn set_sync_rate(&mut self, rate: f64) {
+        if let Self::Active(active) = self
+            && active.sync
+        {
+            active.player.set_sync_rate(rate);
         }
     }
 
@@ -285,6 +296,7 @@ impl Playback {
                 player: Some(&mut active.player),
                 position: active.position,
                 started: active.started,
+                buffering: active.buffering,
                 audio_only: active.item.kind.audio(),
                 sync: active.sync,
             }),
@@ -404,9 +416,7 @@ impl Playback {
             }
             Self::Active(active) => {
                 #[cfg(not(target_os = "android"))]
-                active
-                    .player
-                    .set_preferences(preferences.for_playback(active.sync));
+                active.player.set_preferences(preferences, active.sync);
                 ctx.request_repaint_after(Duration::from_millis(200));
                 match active.player.status() {
                     PlayerStatus::Loading => active.buffering = true,

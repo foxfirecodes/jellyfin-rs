@@ -1350,7 +1350,8 @@ impl Session {
         #[cfg(not(target_os = "android"))]
         {
             let pending = self.queue.pending(&self.playback);
-            if let Some(view) = self.playback.view(pending) {
+            if let Some(mut view) = self.playback.view(pending) {
+                view.buffering |= self.syncplay.local_buffering();
                 let intent = std::cell::Cell::new(None);
                 let favorite_enabled = view.started && self.changing.is_none();
                 let action = self.player_overlay.draw(

@@ -14,8 +14,6 @@ use std::{
 mod video;
 use video::{RenderApi, Video};
 
-const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-
 #[derive(Clone)]
 pub struct Host;
 
@@ -93,6 +91,7 @@ pub enum Command {
     Pause(bool),
     Seek(i64),
     Preferences(Preferences),
+    SyncRate(f64),
     Audio(i64),
     Subtitle(Option<i64>),
 }
@@ -168,10 +167,20 @@ impl Player {
         let _ = self.commands.send(command);
     }
 
-    pub fn set_preferences(&mut self, preferences: Preferences) {
+    pub fn set_preferences(&mut self, mut preferences: Preferences, sync: bool) {
+        if sync {
+            preferences.speed = self.preferences.speed;
+        }
         if self.preferences != preferences {
             self.command(Command::Preferences(preferences));
             self.preferences = preferences;
+        }
+    }
+
+    pub fn set_sync_rate(&mut self, rate: f64) {
+        if (self.preferences.speed - rate).abs() > 0.001 {
+            self.command(Command::SyncRate(rate));
+            self.preferences.speed = rate;
         }
     }
 
@@ -268,6 +277,7 @@ fn play(
     );
     let mut controls = state.lock().unwrap().controls.clone();
     mpv.apply(Command::Preferences(controls.preferences))?;
+    mpv.observe_audio_devices();
     let mut video = (!audio_only).then(|| Video::new(&mpv)).transpose()?;
     let url = CString::new(url)?;
     mpv.command([c"loadfile", &url])
@@ -275,7 +285,11 @@ fn play(
 
     let mut loaded = false;
     let mut last_sample = Instant::now();
-    let mut next_audio_retry = Some(last_sample + AUDIO_RETRY_INTERVAL);
+    let trace = std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some();
+    let mut last_trace = last_sample;
+    let mut observed_audio_devices = false;
+    let mut audio_devices_changed = false;
+    let mut audio_fallback_retry = None;
     loop {
         let mut sample = false;
         loop {
@@ -311,6 +325,11 @@ fn play(
                 sample = true;
                 (controls.audio, controls.subtitles) = mpv.tracks();
             }
+            MPV_EVENT_PROPERTY_CHANGE if event.userdata == AUDIO_DEVICES => {
+                audio_devices_changed |= observed_audio_devices;
+                observed_audio_devices = true;
+                sample = true;
+            }
             MPV_EVENT_SHUTDOWN => return Ok(false),
             MPV_EVENT_END_FILE => {
                 // SAFETY: END_FILE events always have mpv_event_end_file data.
@@ -326,6 +345,20 @@ fn play(
         }
         if loaded && (sample || last_sample.elapsed() >= Duration::from_millis(100)) {
             mpv.read_position(position);
+            let cache_paused = mpv.flag(c"paused-for-cache");
+            let seeking = mpv.flag(c"seeking");
+            let audio_output = mpv.string(c"current-ao");
+            if trace && last_trace.elapsed() >= Duration::from_secs(1) {
+                eprintln!(
+                    "Playback position_ms={} paused={} cache_paused={cache_paused} seeking={seeking} idle={} cache_secs={:?} audio={}",
+                    position.millis,
+                    position.paused,
+                    mpv.flag(c"core-idle"),
+                    mpv.property::<f64>(c"demuxer-cache-duration", MPV_FORMAT_DOUBLE),
+                    audio_output.as_deref().unwrap_or("none"),
+                );
+                last_trace = Instant::now();
+            }
             controls.duration_ms = mpv
                 .property::<f64>(c"duration", MPV_FORMAT_DOUBLE)
                 .map(|seconds| (seconds * 1000.0).round() as i64);
@@ -341,22 +374,30 @@ fn play(
             };
             controls.audio_id = mpv.property(c"aid", MPV_FORMAT_INT64);
             controls.subtitle_id = mpv.property(c"sid", MPV_FORMAT_INT64);
-            if next_audio_retry.is_some_and(|deadline| deadline <= Instant::now()) {
-                next_audio_retry = Some(Instant::now() + AUDIO_RETRY_INTERVAL);
-                // A device can take a moment to return after the OS changes its output.
-                // Keep the file open on mpv's silent output and try the default device again.
-                if controls.audio_id.is_some_and(|id| id > 0)
-                    && mpv.string(c"current-ao").as_deref() == Some("null")
-                    && let Err(error) = mpv.command([c"ao-reload"])
-                {
-                    eprintln!("Audio output recovery: {error}");
-                    next_audio_retry = None;
+            let devices_changed = std::mem::take(&mut audio_devices_changed);
+            match audio_output.as_deref() {
+                Some("null") if controls.audio_id.is_some_and(|id| id > 0) => {
+                    // The default output can return without a device-list notification.
+                    // Give it one retry during this gap, then wait for a device change.
+                    let (retry_at, retried) = audio_fallback_retry
+                        .get_or_insert_with(|| (Instant::now() + Duration::from_secs(5), false));
+                    if devices_changed || (!*retried && Instant::now() >= *retry_at) {
+                        *retried = true;
+                        if trace {
+                            eprintln!("Playback reopening audio (device_change={devices_changed})");
+                        }
+                        if let Err(error) = mpv.command([c"ao-reload"]) {
+                            eprintln!("Audio output recovery: {error}");
+                        }
+                    }
                 }
+                Some(output) if output != "null" => audio_fallback_retry = None,
+                _ => {}
             }
             *state.lock().unwrap() = State {
                 status: PlayerStatus::Playing {
                     position: *position,
-                    buffering: mpv.flag(c"paused-for-cache") || mpv.flag(c"seeking"),
+                    buffering: cache_paused || seeking,
                 },
                 controls: controls.clone(),
             };
@@ -375,11 +416,14 @@ fn play(
 const MPV_EVENT_SHUTDOWN: c_int = 1;
 const MPV_EVENT_END_FILE: c_int = 7;
 const MPV_EVENT_FILE_LOADED: c_int = 8;
+const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 const MPV_END_FILE_EOF: c_int = 0;
 const MPV_END_FILE_ERROR: c_int = 4;
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_INT64: c_int = 4;
 const MPV_FORMAT_DOUBLE: c_int = 5;
+const MPV_FORMAT_NODE: c_int = 6;
+const AUDIO_DEVICES: u64 = 1;
 
 #[repr(C)]
 struct Event {
@@ -422,6 +466,21 @@ impl Mpv {
         Ok(())
     }
 
+    fn observe_audio_devices(&self) {
+        // SAFETY: The initialized handle and property name are valid for registration.
+        let result = unsafe {
+            (self.api.observe_property)(
+                self.handle.as_ptr(),
+                AUDIO_DEVICES,
+                c"audio-device-list".as_ptr(),
+                MPV_FORMAT_NODE,
+            )
+        };
+        if result < 0 {
+            eprintln!("Watching for audio device changes: libmpv error {result}");
+        }
+    }
+
     fn command<const N: usize>(&self, args: [&CStr; N]) -> Result<()> {
         let pointers: Vec<_> = args
             .into_iter()
@@ -461,6 +520,9 @@ impl Mpv {
                     self.command([c"set", name, value])?;
                 }
                 Ok(())
+            }
+            Command::SyncRate(rate) => {
+                self.command([c"set", c"speed", &CString::new(rate.to_string())?])
             }
             Command::Audio(id) => self.command([c"set", c"aid", &CString::new(id.to_string())?]),
             Command::Subtitle(id) => match id {
@@ -552,6 +614,7 @@ struct Api {
     command: unsafe extern "C" fn(*mut c_void, *const *const c_char) -> c_int,
     get_property: unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int,
     get_property_string: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char,
+    observe_property: unsafe extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int,
     free: unsafe extern "C" fn(*mut c_void),
     wait_event: unsafe extern "C" fn(*mut c_void, c_double) -> *const Event,
     render: RenderApi,
@@ -600,6 +663,7 @@ impl Api {
                 command: *library.get(b"mpv_command\0")?,
                 get_property: *library.get(b"mpv_get_property\0")?,
                 get_property_string: *library.get(b"mpv_get_property_string\0")?,
+                observe_property: *library.get(b"mpv_observe_property\0")?,
                 free: *library.get(b"mpv_free\0")?,
                 wait_event: *library.get(b"mpv_wait_event\0")?,
                 render: RenderApi::load(&library)?,

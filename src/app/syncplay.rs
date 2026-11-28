@@ -24,6 +24,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const PLAYER_TIMEOUT: Duration = Duration::from_secs(35);
 // Leave time to release our wait before Jellyfin's 30-second group deadline.
 const SEEK_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const PLAYHEAD_STALL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(super) struct SyncPlay {
@@ -87,9 +88,29 @@ struct Media {
     ready: Readiness,
     ready_deadline: Option<Instant>,
     pause_aligned: bool,
+    motion: Option<(i64, Instant)>,
 }
 
 impl Media {
+    fn playhead_stalled(
+        &mut self,
+        now: Instant,
+        position: PlaybackPosition,
+        running: bool,
+    ) -> bool {
+        if !running || position.paused {
+            self.motion = None;
+            return false;
+        }
+        if let Some((millis, since)) = self.motion
+            && millis == position.millis
+        {
+            return now - since >= PLAYHEAD_STALL;
+        }
+        self.motion = Some((position.millis, now));
+        false
+    }
+
     fn wait_until_ready(&mut self, now: Instant, settle: Duration) {
         self.ready = Readiness::Pending(now + settle);
         self.ready_deadline.get_or_insert(now + SEEK_READY_TIMEOUT);
@@ -178,6 +199,16 @@ impl Link {
 }
 
 impl SyncPlay {
+    #[cfg(not(target_os = "android"))]
+    pub fn local_buffering(&self) -> bool {
+        self.media.as_ref().is_some_and(|media| {
+            matches!(
+                media.ready,
+                Readiness::StalledSince(_) | Readiness::Buffering(_)
+            )
+        })
+    }
+
     pub fn joined(&self) -> bool {
         self.group.is_some() || self.handshake.is_some()
     }
@@ -665,6 +696,10 @@ impl SyncPlay {
 
     fn send(&mut self, route: &'static str, data: Value) {
         if self.online {
+            #[cfg(not(target_os = "android"))]
+            if std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some() {
+                eprintln!("SyncPlay request {route}");
+            }
             // Scrubbing can supersede seeks which have not reached the server yet.
             if route == "Seek"
                 && self
@@ -947,6 +982,7 @@ impl SyncPlay {
                 ready: Readiness::Pending(Instant::now()),
                 ready_deadline: Some(Instant::now() + PLAYER_TIMEOUT),
                 pause_aligned: false,
+                motion: None,
             });
         }
         self.playlist = Some(playlist);
@@ -978,6 +1014,14 @@ impl SyncPlay {
         }
         self.last_command = Some(command.emitted_at);
         self.command = Some(command);
+        #[cfg(not(target_os = "android"))]
+        if std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some() {
+            eprintln!(
+                "SyncPlay command {:?} position_ms={:?}",
+                command.action,
+                command.position_ticks.map(millis)
+            );
+        }
     }
 
     fn advance_media(
@@ -1039,6 +1083,13 @@ impl SyncPlay {
             let remaining = command.when.as_millisecond().saturating_sub(server_now);
             if remaining <= 0 || remaining > 30_000 {
                 self.command = None;
+                media.motion = None;
+                #[cfg(not(target_os = "android"))]
+                playback.set_sync_rate(1.0);
+                #[cfg(not(target_os = "android"))]
+                if std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some() {
+                    eprintln!("SyncPlay apply {:?} delay_ms={remaining}", command.action);
+                }
                 let target = command.position_ticks.map(millis);
                 match command.action {
                     Transport::Seek => {
@@ -1068,28 +1119,22 @@ impl SyncPlay {
             }
             ctx.request_repaint_after(Duration::from_millis(remaining as u64));
         }
-        if let Some(anchor) = self.anchor
-            && self.command.is_none()
+        let running = self.command.is_none()
+            && self.anchor.is_some()
             && self
                 .group
                 .as_ref()
-                .is_some_and(|group| group.state == GroupState::Playing)
-            && !buffering
-            && self.next_correction.is_some_and(|when| now >= when)
-        {
-            let target = millis(anchor.position_ticks.unwrap_or_default()).saturating_add(
-                server_now
-                    .saturating_sub(anchor.when.as_millisecond())
-                    .max(0),
-            );
-            let drifted = position.millis.abs_diff(target) > 450;
-            if drifted || position.paused {
-                playback.sync_control(Some(false), drifted.then_some(target));
-                media.wait_until_ready(now, Duration::from_millis(550));
-                self.next_correction = Some(now + Duration::from_secs(3));
-                return;
-            }
-            self.next_correction = Some(now + Duration::from_secs(2));
+                .is_some_and(|group| group.state == GroupState::Playing);
+        // The decoder can report unpaused with no frames moving and no cache-pause flag.
+        let stalled = media.playhead_stalled(
+            now,
+            position,
+            self.command.is_none() && self.anchor.is_some(),
+        );
+        let buffering = buffering || stalled;
+        #[cfg(not(target_os = "android"))]
+        if buffering || !running {
+            playback.set_sync_rate(1.0);
         }
         let notification = match media.ready {
             Readiness::Pending(when) if now >= when && !buffering => {
@@ -1124,6 +1169,30 @@ impl SyncPlay {
         if let Some(route) = notification {
             let id = media.id;
             self.notify_player(route, id, clock, position);
+            return;
+        }
+        if let Some(anchor) = self.anchor
+            && running
+            && !buffering
+            && matches!(media.ready, Readiness::Ready)
+            && self.next_correction.is_some_and(|when| now >= when)
+        {
+            let target = millis(anchor.position_ticks.unwrap_or_default()).saturating_add(
+                server_now
+                    .saturating_sub(anchor.when.as_millisecond())
+                    .max(0),
+            );
+            if position.paused {
+                playback.sync_control(Some(false), None);
+            }
+            // A local correction does not need a Ready acknowledgment from Jellyfin.
+            #[cfg(not(target_os = "android"))]
+            playback.set_sync_rate(catch_up_rate(target.saturating_sub(position.millis)));
+            #[cfg(target_os = "android")]
+            if position.millis.abs_diff(target) > 450 {
+                playback.sync_control(None, Some(target));
+            }
+            self.next_correction = Some(now + Duration::from_secs(2));
         }
     }
 
@@ -1146,9 +1215,49 @@ impl SyncPlay {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+fn catch_up_rate(drift_ms: i64) -> f64 {
+    if drift_ms.abs_diff(0) < 200 {
+        1.0
+    } else {
+        1.0 + (drift_ms as f64 / 12_000.0).clamp(-0.04, 0.04)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unpaused_frozen_playhead_stays_stalled_until_it_moves() {
+        let start = Instant::now();
+        let mut media = Media {
+            id: Uuid::new_v4(),
+            start_ms: 0,
+            load: Load::Opened,
+            ready: Readiness::Ready,
+            ready_deadline: None,
+            pause_aligned: false,
+            motion: None,
+        };
+        let position = PlaybackPosition {
+            millis: 2_000,
+            paused: false,
+        };
+        assert!(!media.playhead_stalled(start, position, true));
+        assert!(media.playhead_stalled(start + PLAYHEAD_STALL, position, true));
+        let resumed = PlaybackPosition {
+            millis: 2_040,
+            ..position
+        };
+        assert!(!media.playhead_stalled(start + PLAYHEAD_STALL, resumed, true));
+        let paused = PlaybackPosition {
+            paused: true,
+            ..resumed
+        };
+        assert!(!media.playhead_stalled(start + PLAYHEAD_STALL * 2, paused, true));
+        assert!(!media.playhead_stalled(start + PLAYHEAD_STALL * 3, resumed, true));
+    }
 
     #[test]
     fn rescheduling_readiness_preserves_the_deadline() {
@@ -1160,6 +1269,7 @@ mod tests {
             ready: Readiness::Ready,
             ready_deadline: None,
             pause_aligned: false,
+            motion: None,
         };
 
         media.wait_until_ready(start, Duration::from_millis(250));
@@ -1181,6 +1291,7 @@ mod tests {
             ready: Readiness::Ready,
             ready_deadline: None,
             pause_aligned: false,
+            motion: None,
         };
         let playing = PlaybackPosition {
             millis: 12_000,
@@ -1214,6 +1325,7 @@ mod tests {
                 ready: Readiness::Ready,
                 ready_deadline: None,
                 pause_aligned: false,
+                motion: None,
             }),
             ..SyncPlay::default()
         };

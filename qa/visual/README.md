@@ -125,6 +125,8 @@ mise run visual:syncplay -- --official target/visual/official/linux/squashfs-roo
 
 The runner uses separate accounts, starts a group, and verifies that both players respond to pause, resume, and seek. It adds round-trip delay to the Rust client while keeping successive media chunks in flight. It interrupts the connection during playback and checks that Rust rejoins the same group and recovers the shared position. The run directory contains the observed positions, paused states, and screenshots.
 
+For a desktop SyncPlay freeze, start each Rust client with `JELLYFIN_SYNCPLAY_TRACE=1` and capture stderr. The `SyncPlay` and `Playback` lines record transport commands, playhead motion, cache state, and the audio driver. Ask for those lines from both clients around the freeze.
+
 For Android interoperability, sign in to the fixture on an emulator with a separate account. Open SyncPlay on Android and desktop, join the same group, and play the same fixture clip. Exercise pause, resume, and a seek from both sides. Repeat with official Jellyfin Android and Rust desktop, and with official Jellyfin Desktop and Rust Android. For rotation, pause in landscape, rotate to reverse landscape, resume, and check that the desktop player resumes at the same position.
 
 Record the selected player setting in official Android and which client starts playback. The app uses the web player for SyncPlay according to a Jellyfin maintainer. In the November 27 run, a remote start stalled with either setting. With Web player selected, starting the movie on official Android let both clients play, seek, and recover after a Rust Desktop disconnect. Keep these start directions as separate test cases. [Maintainer clarification](https://github.com/jellyfin/jellyfin-android/issues/2201)
