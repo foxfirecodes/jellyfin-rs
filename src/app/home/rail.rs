@@ -202,6 +202,50 @@ pub(super) fn image_for(item: &Item, style: RailStyle) -> Option<ImageRef> {
     }
 }
 
+pub(in crate::app) fn paint_media_image(
+    ui: &egui::Ui,
+    artwork: &mut Artwork,
+    item: &Item,
+    rect: Rect,
+    style: RailStyle,
+) {
+    ui.painter()
+        .rect_filled(rect, 3, Color32::from_rgb(41, 45, 52));
+    if !artwork.paint(ui, rect, image_for(item, style), true) {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            library_symbol(item),
+            FontId::proportional(36.0),
+            Color32::from_rgb(181, 190, 202),
+        );
+    }
+    if let Some(duration) = item
+        .duration_ms()
+        .filter(|duration| *duration > 0 && item.resume_ms() > 0)
+    {
+        let fraction = (item.resume_ms() as f32 / duration as f32).clamp(0.0, 1.0);
+        let strip = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.bottom() - 4.0),
+            rect.right_bottom(),
+        );
+        ui.painter()
+            .rect_filled(strip, 0, Color32::from_black_alpha(152));
+        ui.painter().rect_filled(
+            Rect::from_min_size(strip.min, egui::vec2(strip.width() * fraction, 4.0)),
+            0,
+            Color32::from_rgb(0, 164, 220),
+        );
+    }
+    if style.count
+        && let Some(count) = item.child_count.filter(|count| *count > 1)
+    {
+        badge(ui, rect, Some(count));
+    } else if !style.library && !style.count {
+        watch_badge(ui, rect, item);
+    }
+}
+
 fn card(
     ui: &mut egui::Ui,
     artwork: &mut Artwork,
@@ -244,41 +288,7 @@ fn card(
         group,
     );
     let mobile = cfg!(target_os = "android");
-    ui.painter()
-        .rect_filled(rect, 3, Color32::from_rgb(41, 45, 52));
-    if !artwork.paint(ui, rect, image_for(item, style), true) {
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            library_symbol(item),
-            FontId::proportional(36.0),
-            Color32::from_rgb(181, 190, 202),
-        );
-    }
-    if let Some(duration) = item
-        .duration_ms()
-        .filter(|duration| *duration > 0 && item.resume_ms() > 0)
-    {
-        let fraction = (item.resume_ms() as f32 / duration as f32).clamp(0.0, 1.0);
-        let strip = Rect::from_min_max(
-            Pos2::new(rect.left(), rect.bottom() - 4.0),
-            rect.right_bottom(),
-        );
-        ui.painter()
-            .rect_filled(strip, 0, Color32::from_black_alpha(152));
-        ui.painter().rect_filled(
-            Rect::from_min_size(strip.min, egui::vec2(strip.width() * fraction, 4.0)),
-            0,
-            Color32::from_rgb(0, 164, 220),
-        );
-    }
-    if style.count
-        && let Some(count) = item.child_count.filter(|count| *count > 1)
-    {
-        badge(ui, rect, Some(count));
-    } else if !style.library && !style.count {
-        watch_badge(ui, rect, item);
-    }
+    paint_media_image(ui, artwork, item, rect, style);
     let mut title_action = None;
     if style.show_title {
         let series = style.series_first && item.kind == ItemKind::Episode;
@@ -639,7 +649,7 @@ fn card_button(
     flow_qa::control(response, label, "button", "").on_hover_text(label)
 }
 
-fn centered_line(
+pub(in crate::app) fn centered_line(
     ui: &egui::Ui,
     text: &str,
     rect: Rect,

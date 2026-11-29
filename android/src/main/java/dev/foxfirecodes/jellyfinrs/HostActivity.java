@@ -869,6 +869,12 @@ public final class HostActivity extends NativeActivity {
         if (!continuing) {
             playerDialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar) {
                 @Override public boolean dispatchKeyEvent(KeyEvent event) {
+                    if (television && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                            onBackPressed();
+                        }
+                        return true;
+                    }
                     if (television && controls != null && controls.remoteKey(event)) {
                         keepControlsVisible();
                         return true;
@@ -878,6 +884,11 @@ public final class HostActivity extends NativeActivity {
                         keepControlsVisible();
                     }
                     return super.dispatchKeyEvent(event);
+                }
+
+                @Override public void onBackPressed() {
+                    if (television) backFromPlayer();
+                    else super.onBackPressed();
                 }
 
                 @Override public void onWindowFocusChanged(boolean focused) {
@@ -1551,8 +1562,19 @@ public final class HostActivity extends NativeActivity {
         if (isInPictureInPictureMode() && !isFinishing()) finish();
     }
 
+    private void backFromPlayer() {
+        if (television && playerInfo != null && playerInfo.isShown()) {
+            playerInfo.setVisibility(View.GONE);
+        } else if (television && controls != null && controls.isShown()) {
+            handler.removeCallbacks(hideControls);
+            controls.setVisibility(View.INVISIBLE);
+        } else {
+            exitPlayer();
+        }
+    }
+
     @Override public void onBackPressed() {
-        if (video != null) exitPlayer();
+        if (video != null) backFromPlayer();
         else back.set(true);
     }
 

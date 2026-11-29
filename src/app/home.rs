@@ -21,7 +21,7 @@ use std::{
 };
 
 mod list_editor;
-mod rail;
+pub(super) mod rail;
 use list_editor::ListEditor;
 mod settings;
 use rail::{RailStyle, Shape};
@@ -367,6 +367,11 @@ impl Home {
                 self.reload(ui.ctx(), client);
             }
         }
+        let defaults = Preferences::default();
+        let prefs = self
+            .info
+            .as_ref()
+            .map_or(&defaults, |info| &info.preferences);
         let rows = if self.tab == Tab::Favorites {
             &mut self.favorites
         } else {
@@ -376,13 +381,13 @@ impl Home {
             let id = egui::Id::new(("home-rail", index));
             let libraries = matches!(row.source, Source::LibraryTiles | Source::LibraryButtons);
             if let Some(items) = row.items.as_deref().filter(|items| !items.is_empty()) {
-                let landscape = libraries
-                    || matches!(
-                        row.source,
-                        Source::Resume(_) | Source::NextUp | Source::LiveTv
-                    );
-                ui.label(RichText::new(row.source.title()).size(23.0).strong());
-                if let Some(item) = super::tv::rail(ui, artwork, focus, id, items, landscape) {
+                let mut style = row.source.style(prefs);
+                if matches!(row.source, Source::Resume(Section::Watching)) {
+                    style.shape = Shape::Portrait;
+                    style.parent_poster = true;
+                }
+                ui.label(RichText::new(row.source.title()).size(23.0));
+                if let Some(item) = super::tv::rail(ui, artwork, focus, id, items, style) {
                     action = Some(if libraries {
                         Action::Library(item)
                     } else {

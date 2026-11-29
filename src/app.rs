@@ -425,6 +425,10 @@ impl App {
         cache_root: Option<PathBuf>,
     ) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
+        #[cfg(target_os = "android")]
+        if host.is_television() {
+            cc.egui_ctx.set_zoom_factor(0.8);
+        }
         action_menu::install_font(&cc.egui_ctx);
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(17, 20, 29);

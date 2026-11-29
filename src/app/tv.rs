@@ -1,13 +1,17 @@
 use super::{APP_NAME, App, Artwork, Destination, HomeAction, Host, Play, Session, SessionAction};
+use super::{
+    action_menu::material_glyph,
+    home::rail::{self as media, RailStyle, Shape},
+};
 use crate::jellyfin::{Item, ItemKind};
 use eframe::egui::{
     self, Color32, FontId, Id, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-const BACKGROUND: Color32 = Color32::from_rgb(16, 20, 31);
-const TILE: Color32 = Color32::from_rgb(34, 43, 61);
-const SECONDARY: Color32 = Color32::from_rgb(168, 182, 203);
-const FOCUS: Color32 = Color32::from_rgb(161, 219, 255);
+const BACKGROUND: Color32 = Color32::from_gray(16);
+const BUTTON: Color32 = Color32::from_gray(43);
+const SECONDARY: Color32 = Color32::from_gray(183);
+const TAB_WIDTH: f32 = 88.0;
 
 // The page owns its focus, so the history restores the actual item when Back
 // returns to a rail, even if the server has reordered the feed in the meantime.
@@ -119,15 +123,39 @@ impl Frame<'_> {
     }
 
     pub(super) fn button(&mut self, ui: &mut Ui, id: Id, label: &str) -> bool {
-        let text =
-            ui.painter()
-                .layout_no_wrap(label.into(), FontId::proportional(19.0), Color32::WHITE);
-        let size = egui::vec2(text.size().x + 38.0, 46.0);
+        self.paint_button(ui, id, RichText::new(label).size(19.0), None, true)
+    }
+
+    fn paint_button(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        text: RichText,
+        width: Option<f32>,
+        filled: bool,
+    ) -> bool {
+        let text = egui::WidgetText::from(text.color(Color32::WHITE)).into_galley(
+            ui,
+            None,
+            f32::INFINITY,
+            egui::TextStyle::Button,
+        );
+        let size = egui::vec2(width.unwrap_or(text.size().x + 38.0), 46.0);
         let (rect, focused, clicked) = self.target(ui, id, size);
-        ui.painter().rect_filled(rect, 7, TILE);
+        if focused || filled {
+            ui.painter().rect_filled(
+                rect,
+                23,
+                if focused {
+                    Color32::from_gray(82)
+                } else {
+                    BUTTON
+                },
+            );
+        }
         ui.painter()
             .galley(rect.center() - text.size() * 0.5, text, Color32::WHITE);
-        outline(ui, rect, focused);
+        outline(ui, rect, 23, focused);
         clicked
     }
 
@@ -150,10 +178,14 @@ impl Frame<'_> {
     }
 }
 
-fn outline(ui: &Ui, rect: Rect, focused: bool) {
+fn outline(ui: &Ui, rect: Rect, radius: u8, focused: bool) {
     if focused {
-        ui.painter()
-            .rect_stroke(rect, 7, Stroke::new(3.0_f32, FOCUS), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(2.0_f32, Color32::WHITE),
+            StrokeKind::Inside,
+        );
     }
 }
 
@@ -238,30 +270,17 @@ impl Session {
         let mut action = None;
         panel(safe).show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(16.0, 12.0);
-            ui.horizontal(|ui| {
-                if summary.is_none() {
-                    let label = if is_home { APP_NAME } else { &title };
-                    ui.add(egui::Label::new(RichText::new(label).size(30.0).strong()).truncate());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    focus.row(false);
-                    if is_home && focus.button(ui, Id::new("sign-out"), "Sign out") {
-                        action = Some(Action::SignOut);
-                    }
-                    let group = self.syncplay.group_name().unwrap_or("SyncPlay");
-                    if focus.button(ui, Id::new("syncplay"), group) {
-                        action = Some(Action::SyncPlay);
-                    }
-                    if focus.button(ui, Id::new("search"), "Search") {
-                        action = Some(Action::Search);
-                    }
-                    if !is_home && focus.button(ui, Id::new("home"), "Home") {
-                        action = Some(Action::Home);
-                    }
-                    // Horizontal focus coordinates follow visual order.
-                    focus.rows.last_mut().expect("header row").reverse();
-                });
-            });
+            let is_search = matches!(self.destination, Destination::Search(_));
+            action = header(
+                ui,
+                &mut focus,
+                is_home,
+                is_search,
+                self.syncplay.group_name(),
+            );
+            if !is_home && summary.is_none() {
+                ui.heading(RichText::new(&title).size(28.0));
+            }
             if let Some(message) = message.as_deref() {
                 super::error_label(ui, message);
             }
@@ -292,7 +311,7 @@ impl Session {
                                 &mut focus,
                                 Id::new("episodes-rail"),
                                 &self.page.episode_rail,
-                                true,
+                                RailStyle::default(),
                             )
                             .map(Action::Open)
                             .or(picked);
@@ -361,6 +380,83 @@ impl Session {
         }
         None
     }
+}
+
+fn header(
+    ui: &mut Ui,
+    focus: &mut Frame<'_>,
+    at_home: bool,
+    at_search: bool,
+    group_name: Option<&str>,
+) -> Option<Action> {
+    let (bounds, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), Sense::hover());
+    let tabs = Rect::from_center_size(
+        bounds.center(),
+        egui::vec2(
+            2.0 * TAB_WIDTH + ui.spacing().item_spacing.x,
+            bounds.height(),
+        ),
+    );
+    focus.row(false);
+    let mut action = None;
+    let mut left = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(bounds)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    if at_home
+        && focus.paint_button(
+            &mut left,
+            Id::new("sign-out"),
+            material_glyph('\u{e9ba}', 24.0),
+            Some(46.0),
+            false,
+        )
+    {
+        action = Some(Action::SignOut);
+    }
+    let mut center = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(tabs)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    if focus.paint_button(
+        &mut center,
+        Id::new("home"),
+        RichText::new("Home").size(18.0),
+        Some(TAB_WIDTH),
+        at_home,
+    ) {
+        action = Some(Action::Home);
+    }
+    if focus.paint_button(
+        &mut center,
+        Id::new("search"),
+        RichText::new("Search").size(18.0),
+        Some(TAB_WIDTH),
+        at_search,
+    ) {
+        action = Some(Action::Search);
+    }
+    let mut right = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(bounds)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    if focus.paint_button(
+        &mut right,
+        Id::new("syncplay"),
+        material_glyph('\u{e7ef}', 24.0),
+        Some(46.0),
+        group_name.is_some(),
+    ) {
+        action = Some(Action::SyncPlay);
+    }
+    if let Some(group) = group_name {
+        right.add(egui::Label::new(RichText::new(group).size(16.0)).truncate());
+    }
+    action
 }
 
 fn detail(
@@ -450,26 +546,19 @@ pub(super) fn rail(
     focus: &mut Frame<'_>,
     id: Id,
     items: &[Item],
-    landscape: bool,
+    style: RailStyle,
 ) -> Option<Item> {
-    let width = if landscape { 208.0 } else { 136.0 };
+    let width = card_width(style.shape);
     focus.row(true);
     egui::ScrollArea::horizontal()
         .id_salt(id)
         .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let mut picked = None;
                 for item in items {
-                    if card(
-                        ui,
-                        artwork,
-                        focus,
-                        id.with(&item.id),
-                        item,
-                        width,
-                        landscape,
-                    ) {
+                    if card(ui, artwork, focus, id.with(&item.id), item, width, style) {
                         picked = Some(item.clone());
                     }
                 }
@@ -480,30 +569,38 @@ pub(super) fn rail(
         .inner
 }
 
+fn card_width(shape: Shape) -> f32 {
+    match shape {
+        Shape::Wide => 208.0,
+        Shape::Portrait | Shape::Square => 136.0,
+    }
+}
+
 fn grid(ui: &mut Ui, artwork: &mut Artwork, focus: &mut Frame<'_>, items: &[Item]) -> Option<Item> {
-    let landscape = items
+    let shape = if items
         .first()
-        .is_some_and(|item| item.kind == ItemKind::Episode);
-    let desired = if landscape { 208.0 } else { 136.0 };
+        .is_some_and(|item| item.kind == ItemKind::Episode)
+    {
+        Shape::Wide
+    } else {
+        Shape::Portrait
+    };
+    let style = RailStyle {
+        shape,
+        second_line: false,
+        ..RailStyle::default()
+    };
+    let desired = card_width(shape);
     let gap = ui.spacing().item_spacing.x;
     let columns = ((ui.available_width() + gap) / (desired + gap))
         .floor()
         .max(1.0) as usize;
-    let width = ((ui.available_width() + gap) / columns as f32 - gap).min(desired + 28.0);
     let mut picked = None;
     for row in items.chunks(columns) {
         focus.row(true);
         ui.horizontal(|ui| {
             for item in row {
-                if card(
-                    ui,
-                    artwork,
-                    focus,
-                    Id::new(&item.id),
-                    item,
-                    width,
-                    landscape,
-                ) {
+                if card(ui, artwork, focus, Id::new(&item.id), item, desired, style) {
                     picked = Some(item.clone());
                 }
             }
@@ -519,49 +616,38 @@ fn card(
     id: Id,
     item: &Item,
     width: f32,
-    landscape: bool,
+    style: RailStyle,
 ) -> bool {
-    let image_height = width * if landscape { 9.0 / 16.0 } else { 1.38 };
-    let (rect, focused, clicked) = focus.target(ui, id, egui::vec2(width, image_height + 36.0));
+    let image_height = width
+        * match style.shape {
+            Shape::Wide => 9.0 / 16.0,
+            Shape::Portrait => 1.5,
+            Shape::Square => 1.0,
+        };
+    let title_height = if !style.show_title {
+        0.0
+    } else if style.second_line {
+        42.0
+    } else {
+        25.0
+    };
+    let (rect, focused, clicked) =
+        focus.target(ui, id, egui::vec2(width, image_height + title_height));
     if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, 7, TILE);
-        let image = Rect::from_min_size(
-            rect.min + egui::vec2(4.0, 4.0),
-            egui::vec2(width - 8.0, image_height - 4.0),
-        );
-        artwork.paint(
-            ui,
-            image,
-            item.image(landscape, false)
-                .or_else(|| item.image(!landscape, false)),
-            true,
-        );
-        if let Some(duration) = item
-            .duration_ms()
-            .filter(|&ms| ms > 0 && item.resume_ms() > 0)
-        {
-            let ratio = (item.resume_ms() as f32 / duration as f32).clamp(0.0, 1.0);
-            let left = image.left_bottom() - egui::vec2(0.0, 4.0);
-            ui.painter().rect_filled(
-                Rect::from_min_size(left, egui::vec2(image.width() * ratio, 4.0)),
-                0,
-                FOCUS,
-            );
+        let image = Rect::from_min_size(rect.min, egui::vec2(width, image_height));
+        media::paint_media_image(ui, artwork, item, image, style);
+        outline(ui, image, 3, focused);
+        if style.show_title {
+            let title = if style.series_first && item.kind == ItemKind::Episode {
+                item.series_name.as_deref().unwrap_or(item.title())
+            } else {
+                item.title()
+            };
+            media::centered_line(ui, title, image, 5.0, 16.0, Color32::WHITE);
+            if style.second_line {
+                media::centered_line(ui, &item.subtitle(), image, 24.0, 13.0, SECONDARY);
+            }
         }
-        let mut text = egui::text::LayoutJob::simple_singleline(
-            item.title().to_owned(),
-            FontId::proportional(16.0),
-            Color32::WHITE,
-        );
-        text.wrap.max_width = width - 18.0;
-        text.wrap.max_rows = 1;
-        let galley = ui.painter().layout_job(text);
-        ui.painter().galley(
-            rect.left_bottom() + egui::vec2(9.0, -26.0),
-            galley,
-            Color32::WHITE,
-        );
-        outline(ui, rect, focused);
     }
     clicked
 }

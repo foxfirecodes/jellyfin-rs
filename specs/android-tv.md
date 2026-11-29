@@ -6,10 +6,11 @@ The Android APK offers a TV launcher entry and uses the TV interface on Leanback
 | --- | --- |
 | Open the installed app from the TV launcher | Show the TV sign-in screen and visibly focus Connect, or restore the saved session and focus the first available Home card. |
 | Select Connect | Open the Android sign-in form. The remote can move between fields, open the system keyboard, and submit the form. |
-| Browse a Home rail, library, or episode grid with the D-pad | Visibly focus one control or card at a time. Scroll the focused item into view. Select a library, series, season, episode, or movie with Center. |
+| Browse a Home rail, library, or episode grid with the D-pad | Use a dark canvas, centered Home and Search shortcuts, the shared media art and progress treatment, and a TV-only 80% UI scale. Visibly focus one control or card at a time, scroll the focused item into view, and select it with Center. |
 | Open an episode or movie | Focus the primary action when details load. Offer Resume at the saved position and Play from beginning when progress exists. |
 | Open playback | Keep video fullscreen. Focus Play/Pause when the player is ready, provide D-pad seek and queue transport, and let the remote open and select audio and subtitle tracks. A remote key reveals hidden controls. |
-| Press Back | Dismiss the open native dialog first. Back from playback returns to the originating page. Back from a child page restores focus to the item that opened it when that item remains available. |
+| Press Back during playback | Dismiss the open track picker or playback information first. With the transport visible, hide it while leaving the video and play state in place. Back with the transport hidden returns to the originating page and restores its focused item. |
+| Press Back while browsing | Return to the parent page and restore focus to the item that opened it when that item remains available. |
 | Open SyncPlay | Open the native remote-operable group menu. Playback in a group uses the shared SyncPlay commands and queue behavior. |
 
 ## Verification

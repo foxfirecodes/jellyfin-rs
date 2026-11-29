@@ -32,6 +32,7 @@ import org.json.JSONException;
 final class VideoControls extends FrameLayout {
     private static final int ACCENT = 0xff00a4dc;
     private static final int CONTROL_SIZE = 42;
+    private static final float TV_SCALE = 0.8f;
     private final boolean television;
     private final Actions actions;
     private final FrameLayout chrome;
@@ -85,7 +86,12 @@ final class VideoControls extends FrameLayout {
         this.local = local;
         this.television = television;
         this.actions = actions;
-        setBackgroundColor(0x60000000);
+        if (television) {
+            setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] {0x90000000, 0x00000000, 0x00000000, 0xe0000000}));
+        } else {
+            setBackgroundColor(0x60000000);
+        }
         FrameLayout visibleControls = new FrameLayout(context);
         chrome = visibleControls;
         addView(visibleControls, new LayoutParams(-1, -1));
@@ -428,7 +434,7 @@ final class VideoControls extends FrameLayout {
 
     private TextView text(int size) {
         TextView text = new TextView(getContext());
-        text.setTextSize(size);
+        text.setTextSize(size * (television ? TV_SCALE : 1f));
         text.setTextColor(Color.WHITE);
         return text;
     }
@@ -449,9 +455,9 @@ final class VideoControls extends FrameLayout {
 
     private StateListDrawable focusBackground() {
         GradientDrawable focused = new GradientDrawable();
-        focused.setColor(0xff284759);
-        focused.setCornerRadius(dp(6));
-        focused.setStroke(dp(2), 0xffa1dbff);
+        focused.setColor(0xff484848);
+        focused.setCornerRadius(dp(28));
+        focused.setStroke(dp(2), Color.WHITE);
         StateListDrawable background = new StateListDrawable();
         background.addState(new int[] {android.R.attr.state_enabled, android.R.attr.state_focused}, focused);
         background.addState(new int[0], new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
@@ -464,7 +470,7 @@ final class VideoControls extends FrameLayout {
     }
 
     private int dp(int units) {
-        return Math.round(units * getResources().getDisplayMetrics().density);
+        return Math.round(units * (television ? TV_SCALE : 1f) * getResources().getDisplayMetrics().density);
     }
 
     static String clock(int millis) {
