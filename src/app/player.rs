@@ -373,10 +373,9 @@ impl Overlay {
                     REWIND_MS as f32 / duration as f32,
                     FORWARD_MS as f32 / duration as f32,
                 ],
+                Some(duration),
             ) {
-                command(Command::Seek(
-                    (duration as f64 * value as f64).round() as i64
-                ));
+                command(Command::Seek(seek_position(duration, value)));
             }
         }
 
@@ -491,6 +490,7 @@ impl Overlay {
                 level,
                 view.started,
                 [0.05, 0.05],
+                None,
             ) {
                 preferences.volume = value as f64 * 100.0;
                 preferences.muted = false;
@@ -625,7 +625,11 @@ fn slider(
     value: f32,
     enabled: bool,
     steps: [f32; 2],
+    preview_duration: Option<i64>,
 ) -> Option<f32> {
+    if left >= right {
+        return None;
+    }
     let response = ui
         .add_enabled_ui(enabled, |ui| {
             let rect = Rect::from_min_max(pos2(left, y - 13.0), pos2(right, y + 13.0));
@@ -637,9 +641,8 @@ fn slider(
         })
         .inner;
     response.widget_info(|| egui::WidgetInfo::slider(enabled, value as f64, label));
-    let pointer = response
-        .interact_pointer_pos()
-        .map(|p| ((p.x - left) / (right - left)).clamp(0.0, 1.0));
+    let fraction = |p: Pos2| ((p.x - left) / (right - left)).clamp(0.0, 1.0);
+    let pointer = response.interact_pointer_pos().map(fraction);
     let current = if response.dragged() {
         pointer.unwrap_or(value)
     } else {
@@ -658,10 +661,9 @@ fn slider(
             .circle_stroke(pos2(knob, y), 12.0, Stroke::new(1.0_f32, Color32::WHITE));
     }
     let response = flow_qa::control(response, label, "slider", "");
-    if response.clicked() || response.drag_stopped() {
-        return pointer;
-    }
-    if response.has_focus() {
+    let change = if response.clicked() || response.drag_stopped() {
+        pointer
+    } else if response.has_focus() {
         let delta = ui.input(|input| {
             if input.key_pressed(Key::ArrowLeft) {
                 -steps[0]
@@ -671,11 +673,42 @@ fn slider(
                 0.0
             }
         });
-        if delta != 0.0 {
-            return Some((value + delta).clamp(0.0, 1.0));
+        (delta != 0.0).then(|| (value + delta).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    if let Some(duration) = preview_duration {
+        let preview = change.or_else(|| {
+            if response.dragged() {
+                pointer
+            } else if response.hovered() {
+                ui.input(|input| input.pointer.hover_pos()).map(fraction)
+            } else {
+                None
+            }
+        });
+        if let Some(preview) = preview {
+            let label = timestamp(seek_position(duration, preview));
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(label, FontId::proportional(14.0), Color32::WHITE);
+            let size = galley.size() + vec2(14.0, 8.0);
+            let bounds = ui.clip_rect().shrink(2.0);
+            let x = egui::lerp(left..=right, preview).clamp(
+                bounds.left() + size.x * 0.5,
+                (bounds.right() - size.x * 0.5).max(bounds.left() + size.x * 0.5),
+            );
+            let rect = Rect::from_center_size(pos2(x, y - 15.0 - size.y * 0.5), size);
+            ui.painter().rect_filled(rect, 4, Color32::from_gray(24));
+            ui.painter()
+                .galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
         }
     }
-    None
+    change
+}
+
+fn seek_position(duration: i64, fraction: f32) -> i64 {
+    (duration as f64 * fraction as f64).round() as i64
 }
 
 fn settings_menu(ui: &mut Ui, preferences: &mut PlayerPreferences, aspect_ratio: bool, sync: bool) {

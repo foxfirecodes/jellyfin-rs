@@ -8,12 +8,14 @@ import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
@@ -25,7 +27,7 @@ import java.util.Locale;
 final class VideoControls extends FrameLayout {
     private static final int ACCENT = 0xff00a4dc;
     private static final int CONTROL_SIZE = 42;
-    private final View chrome;
+    private final FrameLayout chrome;
     private final View bottomBar;
     private final ImageButton syncPlay;
     private final ImageButton lock;
@@ -38,6 +40,8 @@ final class VideoControls extends FrameLayout {
     private final SeekBar timeline;
     private final TextView elapsed;
     private final TextView duration;
+    private final TextView seekPreview;
+    private final Runnable hideSeekPreview;
     private boolean locked;
     private boolean paused;
     private boolean dragging;
@@ -143,27 +147,88 @@ final class VideoControls extends FrameLayout {
         LayoutParams footerLayout = new LayoutParams(-1, -2, Gravity.BOTTOM);
         visibleControls.addView(footer, footerLayout);
 
+        seekPreview = text(13);
+        seekPreview.setPadding(dp(7), dp(4), dp(7), dp(4));
+        GradientDrawable previewBackground = new GradientDrawable();
+        previewBackground.setColor(0xff181818);
+        previewBackground.setCornerRadius(dp(4));
+        seekPreview.setBackground(previewBackground);
+        seekPreview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        hideSeekPreview = () -> seekPreview.setVisibility(INVISIBLE);
+        hideSeekPreview.run();
+        visibleControls.addView(seekPreview, new LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT));
+
         lock = button("Lock controls", Icon.LOCK, 24, this::toggleLock);
         LayoutParams lockLayout = new LayoutParams(dp(CONTROL_SIZE), dp(CONTROL_SIZE), Gravity.BOTTOM | Gravity.START);
         lockLayout.setMargins(dp(8), 0, 0, dp(8));
         addView(lock, lockLayout);
 
         timeline.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onStartTrackingTouch(SeekBar bar) { dragging = true; }
+            @Override public void onStartTrackingTouch(SeekBar bar) {
+                dragging = true;
+                showSeekPreview(bar.getProgress(), false);
+            }
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
                 if (fromUser) {
                     elapsed.setText(clock(value));
+                    showSeekPreview(value, !dragging);
                     if (!dragging) actions.seek(value);
                 }
             }
             @Override public void onStopTrackingTouch(SeekBar bar) {
                 dragging = false;
+                showSeekPreview(bar.getProgress(), true);
                 actions.seek(bar.getProgress());
             }
         });
+        timeline.setOnHoverListener((view, event) -> {
+            if (dragging) return false;
+            if (event.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT) {
+                clearSeekPreview();
+            } else if (timeline.isEnabled() && seekTrackWidth() > 0) {
+                float fraction = (event.getX() - timeline.getPaddingLeft()) / seekTrackWidth();
+                fraction = Math.max(0f, Math.min(1f, fraction));
+                if (timeline.getLayoutDirection() == LAYOUT_DIRECTION_RTL) fraction = 1f - fraction;
+                showSeekPreview(Math.round(timeline.getMax() * fraction), false);
+            }
+            return false;
+        });
+    }
+
+    private int seekTrackWidth() {
+        return timeline.getWidth() - timeline.getPaddingLeft() - timeline.getPaddingRight();
+    }
+
+    private void showSeekPreview(int millis, boolean linger) {
+        if (!timeline.isEnabled() || timeline.getMax() == 0 || seekTrackWidth() <= 0) return;
+        Rect track = new Rect();
+        timeline.getDrawingRect(track);
+        chrome.offsetDescendantRectToMyCoords(timeline, track);
+        float fraction = (float) millis / timeline.getMax();
+        if (timeline.getLayoutDirection() == LAYOUT_DIRECTION_RTL) fraction = 1f - fraction;
+        float targetX = track.left + timeline.getPaddingLeft() + seekTrackWidth() * fraction;
+        seekPreview.setText(clock(millis));
+        seekPreview.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED);
+        seekPreview.setX(Math.max(0, Math.min(chrome.getWidth() - seekPreview.getMeasuredWidth(),
+            targetX - seekPreview.getMeasuredWidth() / 2f)));
+        seekPreview.setY(track.top - seekPreview.getMeasuredHeight() - dp(4));
+        seekPreview.setVisibility(VISIBLE);
+        removeCallbacks(hideSeekPreview);
+        if (linger) postDelayed(hideSeekPreview, 1200);
+    }
+
+    private void clearSeekPreview() {
+        removeCallbacks(hideSeekPreview);
+        hideSeekPreview.run();
+    }
+
+    @Override protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (changedView == this && visibility != VISIBLE && seekPreview != null) clearSeekPreview();
     }
 
     void waitingForMedia() {
+        clearSeekPreview();
         toggle.setEnabled(false);
         timeline.setEnabled(false);
         speed.setEnabled(false);
