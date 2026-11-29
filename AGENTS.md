@@ -5,6 +5,7 @@ Before changing behavior, read the spec for each affected surface. During iterat
 | When touching | Read |
 | --- | --- |
 | Android startup, player window, episode changes, rotation, audio focus, or background playback | [Android playback](specs/android-playback.md) |
+| Android TV launcher, remote navigation, or player controls | [Android TV](specs/android-tv.md) |
 | SyncPlay commands, timing, buffering, or reconnect across clients | [SyncPlay](specs/syncplay.md) |
 | Desktop audio routing or player backend changes | [Desktop audio](specs/desktop-audio.md) |
 | Playback timeline or seek controls | [Playback controls](specs/playback-controls.md) |

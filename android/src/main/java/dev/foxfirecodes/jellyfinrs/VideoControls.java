@@ -14,8 +14,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -30,6 +32,8 @@ import org.json.JSONException;
 final class VideoControls extends FrameLayout {
     private static final int ACCENT = 0xff00a4dc;
     private static final int CONTROL_SIZE = 42;
+    private final boolean television;
+    private final Actions actions;
     private final FrameLayout chrome;
     private final View bottomBar;
     private final ImageButton syncPlay;
@@ -55,6 +59,7 @@ final class VideoControls extends FrameLayout {
     private boolean locked;
     private boolean paused;
     private boolean dragging;
+    private int wakeKey = KeyEvent.KEYCODE_UNKNOWN;
 
     interface Actions {
         void stop();
@@ -75,18 +80,21 @@ final class VideoControls extends FrameLayout {
     }
 
     VideoControls(Context context, String title, Actions actions, boolean audioOnly, boolean synced,
-                  boolean local) {
+                  boolean local, boolean television) {
         super(context);
         this.local = local;
+        this.television = television;
+        this.actions = actions;
         setBackgroundColor(0x60000000);
         FrameLayout visibleControls = new FrameLayout(context);
         chrome = visibleControls;
         addView(visibleControls, new LayoutParams(-1, -1));
         timeline = new ChapterTimeline(context);
         LinearLayout header = row();
+        if (television) header.setPadding(dp(40), dp(18), dp(40), 0);
         ImageButton back = button("Back", Icon.BACK, 24, actions::stop);
         header.addView(back, new LinearLayout.LayoutParams(dp(56), dp(56)));
-        TextView heading = text(20);
+        TextView heading = text(television ? 24 : 20);
         heading.setText(title);
         heading.setPadding(dp(4), 0, 0, 0);
         heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -111,11 +119,12 @@ final class VideoControls extends FrameLayout {
         header.addView(chapters, new LinearLayout.LayoutParams(dp(48), dp(56)));
         header.addView(button("Report playback issue", Icon.FLAG, 24, actions::report),
             new LinearLayout.LayoutParams(dp(48), dp(56)));
-        visibleControls.addView(header, new LayoutParams(-1, dp(56), Gravity.TOP));
+        visibleControls.addView(header, new LayoutParams(-1, dp(television ? 74 : 56), Gravity.TOP));
 
         toggle = button("Pause", Icon.PAUSE, 42, actions::toggle);
+        toggle.setId(View.generateViewId());
         toggle.setEnabled(false);
-        visibleControls.addView(toggle, new LayoutParams(dp(66), dp(66), Gravity.CENTER));
+        visibleControls.addView(toggle, new LayoutParams(dp(television ? 76 : 66), dp(television ? 76 : 66), Gravity.CENTER));
         previous = button("Previous track", Icon.PREVIOUS, 32, actions::previous);
         previous.setVisibility(local ? GONE : VISIBLE);
         LayoutParams previousLayout = new LayoutParams(dp(56), dp(56), Gravity.CENTER);
@@ -131,10 +140,11 @@ final class VideoControls extends FrameLayout {
         bottomBar = footer;
         footer.setOrientation(LinearLayout.VERTICAL);
         LinearLayout progress = row();
-        progress.setPadding(dp(12), 0, dp(12), 0);
+        progress.setPadding(dp(television ? 44 : 12), 0, dp(television ? 44 : 12), 0);
         elapsed = text(14);
         elapsed.setText("00:00");
         progress.addView(elapsed);
+        timeline.setId(View.generateViewId());
         timeline.setContentDescription("Seek");
         timeline.setPadding(dp(11), 0, dp(11), 0);
         timeline.setProgressTintList(ColorStateList.valueOf(ACCENT));
@@ -146,7 +156,7 @@ final class VideoControls extends FrameLayout {
         thumb.setColor(ACCENT);
         timeline.setThumb(thumb);
         timeline.setEnabled(false);
-        LinearLayout.LayoutParams timelineLayout = new LinearLayout.LayoutParams(0, dp(26), 1);
+        LinearLayout.LayoutParams timelineLayout = new LinearLayout.LayoutParams(0, dp(television ? 40 : 26), 1);
         timelineLayout.setMargins(dp(8), 0, dp(8), 0);
         progress.addView(timeline, timelineLayout);
         duration = text(14);
@@ -157,8 +167,9 @@ final class VideoControls extends FrameLayout {
         footer.addView(progress, progressLayout);
 
         LinearLayout tools = row();
-        tools.setPadding(dp(8 + CONTROL_SIZE), 0, dp(8), dp(8));
+        tools.setPadding(dp(television ? 44 : 8 + CONTROL_SIZE), 0, dp(television ? 44 : 8), dp(television ? 20 : 8));
         ImageButton audio = button("Audio tracks", Icon.AUDIO, 24, actions::audio);
+        audio.setId(View.generateViewId());
         subtitles = button("Subtitles", Icon.SUBTITLES, 24, actions::subtitles);
         speed = button("Playback speed", Icon.SPEED, 24, actions::speed);
         speed.setEnabled(false);
@@ -171,7 +182,7 @@ final class VideoControls extends FrameLayout {
         tools.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1));
         tools.addView(button("Playback information", Icon.INFO, 24, actions::info), square());
         fullscreen = button("Full screen", Icon.FULLSCREEN, 26, actions::fullscreen);
-        if (!audioOnly) {
+        if (!audioOnly && !television) {
             LinearLayout.LayoutParams fullscreenLayout = square();
             fullscreenLayout.leftMargin = dp(8);
             tools.addView(fullscreen, fullscreenLayout);
@@ -199,7 +210,23 @@ final class VideoControls extends FrameLayout {
         lock = button("Lock controls", Icon.LOCK, 24, this::toggleLock);
         LayoutParams lockLayout = new LayoutParams(dp(CONTROL_SIZE), dp(CONTROL_SIZE), Gravity.BOTTOM | Gravity.START);
         lockLayout.setMargins(dp(8), 0, 0, dp(8));
-        addView(lock, lockLayout);
+        if (!television) {
+            addView(lock, lockLayout);
+        } else {
+            previous.setId(View.generateViewId());
+            next.setId(View.generateViewId());
+            toggle.setNextFocusLeftId(previous.getId());
+            toggle.setNextFocusRightId(next.getId());
+            previous.setNextFocusRightId(toggle.getId());
+            next.setNextFocusLeftId(toggle.getId());
+            previous.setNextFocusDownId(timeline.getId());
+            next.setNextFocusDownId(timeline.getId());
+            timeline.setFocusable(true);
+            timeline.setBackground(focusBackground());
+            toggle.setNextFocusDownId(timeline.getId());
+            timeline.setNextFocusUpId(toggle.getId());
+            timeline.setNextFocusDownId(audio.getId());
+        }
 
         timeline.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onStartTrackingTouch(SeekBar bar) {
@@ -288,12 +315,42 @@ final class VideoControls extends FrameLayout {
     }
 
     void ready(int total, boolean hasSubtitles, boolean sync) {
+        boolean firstReady = !toggle.isEnabled();
         toggle.setEnabled(true);
         syncStatus(sync, true);
         timeline.setMax(Math.max(0, total));
+        if (television) timeline.setKeyProgressIncrement(10_000);
         timeline.setEnabled(total > 0);
         duration.setText(clock(total));
         subtitles.setVisibility(hasSubtitles ? VISIBLE : GONE);
+        if (television && firstReady) focusTransport();
+    }
+
+    void focusTransport() {
+        if (toggle.isEnabled()) toggle.requestFocus();
+    }
+
+    boolean remoteKey(KeyEvent event) {
+        int key = event.getKeyCode();
+        if (event.getAction() == KeyEvent.ACTION_UP && key == wakeKey) {
+            wakeKey = KeyEvent.KEYCODE_UNKNOWN;
+            return true;
+        }
+        if (key == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || key == KeyEvent.KEYCODE_MEDIA_PLAY
+                || key == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0
+                    && toggle.isEnabled()
+                    && (key == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || (key == KeyEvent.KEYCODE_MEDIA_PLAY) == paused)) {
+                actions.toggle();
+            }
+            return true;
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN && getVisibility() != VISIBLE
+                && (HostActivity.isDirectionalKey(key) || HostActivity.isSelectKey(key))) {
+            wakeKey = key;
+            return true;
+        }
+        return key == wakeKey;
     }
 
     void syncStatus(boolean synced, boolean prepared) {
@@ -381,7 +438,8 @@ final class VideoControls extends FrameLayout {
         GradientDrawable mask = new GradientDrawable();
         mask.setShape(GradientDrawable.OVAL);
         mask.setColor(Color.WHITE);
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x38ffffff), null, mask));
+        button.setBackground(television ? focusBackground()
+            : new RippleDrawable(ColorStateList.valueOf(0x38ffffff), null, mask));
         button.setImageDrawable(new Glyph(icon, dp(glyphSize)));
         button.setScaleType(android.widget.ImageView.ScaleType.CENTER);
         button.setContentDescription(description);
@@ -389,8 +447,20 @@ final class VideoControls extends FrameLayout {
         return button;
     }
 
+    private StateListDrawable focusBackground() {
+        GradientDrawable focused = new GradientDrawable();
+        focused.setColor(0xff284759);
+        focused.setCornerRadius(dp(6));
+        focused.setStroke(dp(2), 0xffa1dbff);
+        StateListDrawable background = new StateListDrawable();
+        background.addState(new int[] {android.R.attr.state_enabled, android.R.attr.state_focused}, focused);
+        background.addState(new int[0], new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        return background;
+    }
+
     private LinearLayout.LayoutParams square() {
-        return new LinearLayout.LayoutParams(dp(CONTROL_SIZE), dp(CONTROL_SIZE));
+        int size = dp(television ? 52 : CONTROL_SIZE);
+        return new LinearLayout.LayoutParams(size, size);
     }
 
     private int dp(int units) {

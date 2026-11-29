@@ -62,18 +62,19 @@ def require(condition, message):
 
 
 @contextmanager
-def emulator(run, *, native_size=(1080, 2424), tv_image=None, verify_pid=False):
+def emulator(run, port=None, *, native_size=(1080, 2424), tv_image=None, verify_pid=False):
+    port = PORT if port is None else port
     image = tv_image.resolve() if tv_image else SDK / IMAGE
     if not (image / "system.img").is_file():
         raise RuntimeError(f"Android SDK image not found at {image}")
     target = image.parent.parent.name
     tag = image.parent.name
     display = (1920, 1080, 320) if tv_image else (*native_size, 420)
-    for port in (PORT, PORT + 1):
+    for reserved in (port, port + 1):
         with socket.socket() as probe:
             probe.settimeout(0.5)
-            if probe.connect_ex(("127.0.0.1", port)) == 0:
-                raise RuntimeError(f"Emulator port {port} is in use")
+            if probe.connect_ex(("127.0.0.1", reserved)) == 0:
+                raise RuntimeError(f"Emulator port {reserved} is in use")
     WORK.mkdir(parents=True, exist_ok=True)
     with (
         TemporaryDirectory(prefix="emulator-", dir=WORK) as scratch,
@@ -92,20 +93,20 @@ def emulator(run, *, native_size=(1080, 2424), tv_image=None, verify_pid=False):
             "hw.keyboard=yes\nhw.mainKeys=no\nhw.accelerometer=yes\nhw.gyroscope=yes\n"
             "hw.gpu.enabled=yes\nvm.heapSize=228\ndisk.dataPartition.size=6442450944\n")
         process = subprocess.Popen([
-            SDK / "emulator/emulator", "-avd", "JellyfinLifecycle", "-port", str(PORT),
+            SDK / "emulator/emulator", "-avd", "JellyfinLifecycle", "-port", str(port),
             "-memory", "4096", "-no-window", "-gpu", "swiftshader", "-no-audio",
             "-no-boot-anim", "-no-snapshot", "-camera-back", "none", "-camera-front", "none",
             "-crash-report-mode", "disabled",
         ], stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
            env={**os.environ, "ANDROID_AVD_HOME": str(avds), "ANDROID_SDK_ROOT": str(SDK),
                 "TMPDIR": scratch, "TMP": scratch, "TEMP": scratch})
-        device = Device(run)
+        device = Device(run, f"emulator-{port}")
         try:
             if verify_pid:
                 def ports_owned():
-                    for port in (PORT, PORT + 1):
+                    for reserved in (port, port + 1):
                         listeners = subprocess.check_output(
-                            ["ss", "-Hltnp", "sport", "=", f":{port}"], text=True)
+                            ["ss", "-Hltnp", "sport", "=", f":{reserved}"], text=True)
                         if f"pid={process.pid}," not in listeners:
                             return False
                     return True
@@ -152,11 +153,13 @@ def emulator(run, *, native_size=(1080, 2424), tv_image=None, verify_pid=False):
 
 
 class Device:
-    def __init__(self, path):
+    def __init__(self, path, serial=None):
         self.path = path
+        self.adb_command = [*ADB[:-1], serial] if serial else ADB
 
     def adb(self, *args, check=True, timeout=60):
-        return subprocess.run([*ADB, *map(str, args)], check=check, timeout=timeout, capture_output=True).stdout
+        return subprocess.run([*self.adb_command, *map(str, args)],
+                              check=check, timeout=timeout, capture_output=True).stdout
 
     def shell(self, *args, **options):
         return self.adb("shell", *args, **options).decode(errors="replace")
@@ -854,7 +857,7 @@ def run_suite(args, run):
         proxy(args.fixture_port, resume_requested=resume_requested,
               stream_requested=stream_requested, direct_failures=direct_failures) as (port, delayed),
     ):
-        with emulator(run) as device:
+        with emulator(run, args.emulator_port) as device:
             device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
             for role, apk in apks.items():
                 for flow in selected:
@@ -914,10 +917,13 @@ def main():
     baseline.add_argument("--baseline-build", type=int)
     parser.add_argument("--idle-seconds", type=int, default=60)
     parser.add_argument("--fixture-port", type=int, default=18098)
+    parser.add_argument("--emulator-port", type=int, default=PORT)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.idle_seconds < 1:
         parser.error("--idle-seconds must be positive")
+    if not 5554 <= args.emulator_port <= 5682 or args.emulator_port % 2:
+        parser.error("--emulator-port must be even and between 5554 and 5682")
     WORK.mkdir(parents=True, exist_ok=True)
     with (WORK / ".lock").open("a") as lock:
         try:

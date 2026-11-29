@@ -7,6 +7,8 @@ import android.app.Dialog;
 import android.app.NativeActivity;
 import android.app.PictureInPictureParams;
 import android.app.PictureInPictureUiState;
+import android.app.UiModeManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
@@ -28,6 +30,7 @@ import android.util.Rational;
 import android.view.DisplayCutout;
 import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -38,6 +41,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.widget.EditText;
@@ -86,6 +90,7 @@ public final class HostActivity extends NativeActivity {
     private boolean qualityPending;
     private boolean qualityReplacing;
     private volatile int[] safeInsets = new int[4];
+    private volatile boolean television;
     private Dialog playerDialog;
     private AlertDialog playerMenu;
     private PlayerSyncMenu playerSyncMenu;
@@ -168,10 +173,14 @@ public final class HostActivity extends NativeActivity {
     @Override public void onCreate(Bundle state) {
         trace = ((JellyfinApplication) getApplication()).trace;
         trace.add(STARTUP, 2);
+        UiModeManager mode = (UiModeManager) getSystemService(Context.UI_MODE_SERVICE);
+        television = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+            || mode.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
+        if (television) getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
         super.onCreate(state);
         orientation = getResources().getConfiguration().orientation;
         trace.add(ORIENTATION, orientation);
-        pipSupported = getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
+        pipSupported = !television && getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
         if (Build.VERSION.SDK_INT >= 33) {
             OnBackInvokedDispatcher backDispatcher = getOnBackInvokedDispatcher();
             OnBackInvokedCallback callback = this::onBackPressed;
@@ -193,6 +202,17 @@ public final class HostActivity extends NativeActivity {
         trace.add(STARTUP, 3);
     }
 
+    public boolean isTelevision() { return television; }
+
+    static boolean isDirectionalKey(int key) {
+        return key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_RIGHT;
+    }
+
+    static boolean isSelectKey(int key) {
+        return key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER
+            || key == KeyEvent.KEYCODE_NUMPAD_ENTER;
+    }
+
     public void traceStartup(int checkpoint) { trace.add(STARTUP, checkpoint); }
 
     public int[] safeInsets() { return safeInsets; }
@@ -212,7 +232,29 @@ public final class HostActivity extends NativeActivity {
                 .setNeutralButton("Use Quick Connect", null)
                 .setPositiveButton("Connect", (view, which) -> credentials.set(new String[] {
                     server.getText().toString(), name.getText().toString(), password.getText().toString()
-                })).show();
+                })).create();
+            if (television) {
+                server.setId(View.generateViewId());
+                name.setId(View.generateViewId());
+                password.setId(View.generateViewId());
+                server.setNextFocusDownId(name.getId());
+                server.setNextFocusForwardId(name.getId());
+                name.setNextFocusUpId(server.getId());
+                name.setNextFocusDownId(password.getId());
+                name.setNextFocusForwardId(password.getId());
+                password.setNextFocusUpId(name.getId());
+                server.setImeOptions(EditorInfo.IME_ACTION_NEXT);
+                name.setImeOptions(EditorInfo.IME_ACTION_NEXT);
+                password.setImeOptions(EditorInfo.IME_ACTION_DONE);
+                server.requestFocus();
+                dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            }
+            dialog.show();
+            if (television) {
+                View connect = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                password.setNextFocusDownId(connect.getId());
+                connect.setNextFocusUpId(password.getId());
+            }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> {
                 String address = server.getText().toString().trim();
                 if (address.isEmpty()) {
@@ -353,7 +395,7 @@ public final class HostActivity extends NativeActivity {
 
     public void showPlayerSyncMenu(String data) {
         runOnUiThread(() -> {
-            if (data.isEmpty() || video == null) {
+            if (data.isEmpty() || (video == null && !television)) {
                 closePlayerSyncMenu();
                 return;
             }
@@ -362,7 +404,7 @@ public final class HostActivity extends NativeActivity {
                 playerSyncMenu = new PlayerSyncMenu(this, syncMenuAction::set);
             }
             playerSyncMenu.update(data);
-            applyPlayerInsets(playerSyncMenu.window());
+            if (video != null) applyPlayerInsets(playerSyncMenu.window());
         });
     }
 
@@ -681,7 +723,7 @@ public final class HostActivity extends NativeActivity {
         buffering = false;
         playWhenReady = !sync && (!continuing || started || pip || isInPictureInPictureMode());
         this.audioOnly = audioOnly;
-        if (!continuing) fullscreen = !audioOnly && orientation == Configuration.ORIENTATION_LANDSCAPE;
+        if (!continuing) fullscreen = !audioOnly && (television || orientation == Configuration.ORIENTATION_LANDSCAPE);
         needsFrame = false;
         primingFrame = false;
         renderedFirstFrame = false;
@@ -751,7 +793,7 @@ public final class HostActivity extends NativeActivity {
                     control.report("playback", playerDialog.getWindow(), opening.surface(), recent);
                 }
             }
-        }, audioOnly, sync, local);
+        }, audioOnly, sync, local, television);
         overlay.addView(controls, new FrameLayout.LayoutParams(-1, -1));
         segmentPrompt = null;
         if (!local && !audioOnly) {
@@ -826,6 +868,18 @@ public final class HostActivity extends NativeActivity {
         // Android can composite the video surface and media controls above it.
         if (!continuing) {
             playerDialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar) {
+                @Override public boolean dispatchKeyEvent(KeyEvent event) {
+                    if (television && controls != null && controls.remoteKey(event)) {
+                        keepControlsVisible();
+                        return true;
+                    }
+                    if (television && controls != null && event.getAction() == KeyEvent.ACTION_DOWN
+                            && (isDirectionalKey(event.getKeyCode()) || isSelectKey(event.getKeyCode()))) {
+                        keepControlsVisible();
+                    }
+                    return super.dispatchKeyEvent(event);
+                }
+
                 @Override public void onWindowFocusChanged(boolean focused) {
                     super.onWindowFocusChanged(focused);
                     if (focused && playerDialog == this) applyPlayerInsets();
@@ -1100,9 +1154,11 @@ public final class HostActivity extends NativeActivity {
 
     private void keepControlsVisible() {
         if (controls == null || pip) return;
+        boolean wasHidden = controls.getVisibility() != View.VISIBLE;
         controls.setVisibility(View.VISIBLE);
+        if (television && wasHidden) controls.focusTransport();
         handler.removeCallbacks(hideControls);
-        handler.postDelayed(hideControls, 2500);
+        handler.postDelayed(hideControls, television ? 6000 : 2500);
     }
 
     private final Runnable hideControls = () -> {
@@ -1421,6 +1477,7 @@ public final class HostActivity extends NativeActivity {
             if (opening == video) keepControlsVisible();
         });
         menu.show();
+        if (television && menu.getListView() != null) menu.getListView().requestFocus();
         applyPlayerInsets(menu.getWindow());
     }
 

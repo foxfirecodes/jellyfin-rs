@@ -68,6 +68,7 @@ pub fn to_physical_key(keycode: Keycode) -> PhysicalKey {
         Keycode::DpadRight => KeyCode::ArrowRight,
         Keycode::DpadUp => KeyCode::ArrowUp,
         Keycode::DpadDown => KeyCode::ArrowDown,
+        Keycode::DpadCenter => KeyCode::Enter,
 
         Keycode::F1 => KeyCode::F1,
         Keycode::F2 => KeyCode::F2,

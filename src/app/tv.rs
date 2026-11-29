@@ -1,0 +1,567 @@
+use super::{APP_NAME, App, Artwork, Destination, HomeAction, Host, Play, Session, SessionAction};
+use crate::jellyfin::{Item, ItemKind};
+use eframe::egui::{
+    self, Color32, FontId, Id, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
+
+const BACKGROUND: Color32 = Color32::from_rgb(16, 20, 31);
+const TILE: Color32 = Color32::from_rgb(34, 43, 61);
+const SECONDARY: Color32 = Color32::from_rgb(168, 182, 203);
+const FOCUS: Color32 = Color32::from_rgb(161, 219, 255);
+
+// The page owns its focus, so the history restores the actual item when Back
+// returns to a rail, even if the server has reordered the feed in the meantime.
+#[derive(Default)]
+pub(super) struct Focus {
+    rows: Vec<Vec<Id>>,
+    selected: Option<Id>,
+}
+
+pub(super) struct Frame<'a> {
+    focus: &'a mut Focus,
+    rows: Vec<Vec<Id>>,
+    activate: bool,
+    scroll: bool,
+    reveal: bool,
+    first_content: Option<Id>,
+    seen: bool,
+}
+
+impl Focus {
+    fn frame(&mut self, ctx: &egui::Context, enabled: bool) -> Frame<'_> {
+        let previous = self.selected;
+        let activate = enabled
+            && ctx.input(|input| {
+                for event in &input.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat,
+                        ..
+                    } = event
+                    {
+                        if *key == Key::Enter && !repeat {
+                            return true;
+                        }
+                        self.move_selection(*key);
+                    }
+                }
+                false
+            });
+        let reveal = self.selected != previous;
+        Frame {
+            focus: self,
+            rows: Vec::new(),
+            activate,
+            scroll: false,
+            reveal,
+            first_content: None,
+            seen: false,
+        }
+    }
+
+    fn move_selection(&mut self, key: Key) {
+        if let Some((row, column)) = self.rows.iter().enumerate().find_map(|(row, ids)| {
+            ids.iter()
+                .position(|id| Some(*id) == self.selected)
+                .map(|column| (row, column))
+        }) {
+            let ids = &self.rows[row];
+            let target = match key {
+                Key::ArrowLeft => column.checked_sub(1).map(|column| ids[column]),
+                Key::ArrowRight => ids.get(column + 1).copied(),
+                Key::ArrowUp => self.rows[..row]
+                    .iter()
+                    .rev()
+                    .find_map(|row| nearest(row, column)),
+                Key::ArrowDown => self.rows[row + 1..]
+                    .iter()
+                    .find_map(|row| nearest(row, column)),
+                _ => None,
+            };
+            self.selected = target.or(self.selected);
+        }
+    }
+}
+
+fn nearest(row: &[Id], column: usize) -> Option<Id> {
+    row.get(column).or_else(|| row.last()).copied()
+}
+
+impl Frame<'_> {
+    pub(super) fn row(&mut self, scroll: bool) {
+        self.rows.push(Vec::new());
+        self.scroll = scroll;
+    }
+
+    fn target(&mut self, ui: &mut Ui, id: Id, size: Vec2) -> (Rect, bool, bool) {
+        self.rows.last_mut().expect("focus row").push(id);
+        if self.scroll {
+            self.first_content.get_or_insert(id);
+            if self.focus.selected.is_none() {
+                self.focus.selected = Some(id);
+                self.reveal = true;
+            }
+        }
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let focused = self.focus.selected == Some(id);
+        if focused {
+            self.seen = true;
+            if self.scroll && self.reveal && !ui.clip_rect().contains_rect(rect.expand(4.0)) {
+                ui.scroll_to_rect(rect.expand(6.0), None);
+            }
+        }
+        (
+            rect,
+            focused,
+            response.clicked_by(egui::PointerButton::Primary) || (focused && self.activate),
+        )
+    }
+
+    pub(super) fn button(&mut self, ui: &mut Ui, id: Id, label: &str) -> bool {
+        let text =
+            ui.painter()
+                .layout_no_wrap(label.into(), FontId::proportional(19.0), Color32::WHITE);
+        let size = egui::vec2(text.size().x + 38.0, 46.0);
+        let (rect, focused, clicked) = self.target(ui, id, size);
+        ui.painter().rect_filled(rect, 7, TILE);
+        ui.painter()
+            .galley(rect.center() - text.size() * 0.5, text, Color32::WHITE);
+        outline(ui, rect, focused);
+        clicked
+    }
+
+    fn finish(self, ctx: &egui::Context, allow_header: bool) {
+        if !self.seen {
+            let fallback = self.first_content.or_else(|| {
+                self.rows
+                    .iter()
+                    .flatten()
+                    .next()
+                    .copied()
+                    .filter(|_| allow_header)
+            });
+            if self.focus.selected != fallback {
+                self.focus.selected = fallback;
+                ctx.request_repaint();
+            }
+        }
+        self.focus.rows = self.rows;
+    }
+}
+
+fn outline(ui: &Ui, rect: Rect, focused: bool) {
+    if focused {
+        ui.painter()
+            .rect_stroke(rect, 7, Stroke::new(3.0_f32, FOCUS), StrokeKind::Inside);
+    }
+}
+
+fn panel(safe: egui::Margin) -> egui::CentralPanel {
+    let margin = egui::Margin::symmetric(44, 26) + safe;
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(BACKGROUND).inner_margin(margin))
+}
+
+impl App {
+    pub(super) fn draw_tv_sign_in(&mut self, ctx: &egui::Context, safe: egui::Margin) {
+        let mut focus = self.tv_login.frame(ctx, self.sign_in.is_none());
+        let mut connect = false;
+        let mut retry = false;
+        panel(safe).show(ctx, |ui| {
+            ui.add_space(ui.available_height() * 0.2);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(APP_NAME).size(52.0).strong());
+                ui.add_space(18.0);
+                if self.sign_in.is_some() {
+                    ui.spinner();
+                    ui.label("Connecting…");
+                    return;
+                }
+                if let Some(message) = &self.message {
+                    super::error_label(ui, message);
+                    ui.add_space(12.0);
+                }
+                if self.has_saved_session() {
+                    focus.row(true);
+                    retry = focus.button(ui, Id::new("retry-session"), "Retry saved session");
+                }
+                focus.row(true);
+                connect = focus.button(ui, Id::new("connect"), "Connect to Jellyfin");
+            });
+        });
+        focus.finish(ctx, false);
+        if retry {
+            self.restore(ctx);
+        }
+        if connect {
+            self.show_credentials = true;
+            if let Err(error) = self
+                .host
+                .show_login(&self.login.server, &self.login.username)
+            {
+                self.message = Some(error.to_string());
+            }
+        }
+    }
+}
+
+enum Action {
+    Home,
+    Search,
+    SyncPlay,
+    SignOut,
+    Open(Item),
+    Item(HomeAction),
+    Fetch(usize),
+}
+
+impl Session {
+    pub(super) fn draw_tv(
+        &mut self,
+        ctx: &egui::Context,
+        host: &Host,
+        safe: egui::Margin,
+        message: &mut Option<String>,
+    ) -> Option<SessionAction> {
+        self.syncplay
+            .draw(ctx, &self.client, &mut self.playback, host);
+        let is_home = self.is_home();
+        let title = self.destination.title();
+        let details = matches!(self.destination, Destination::Details(_));
+        let summary = if details {
+            self.page.contents.items.first()
+        } else {
+            self.page.summary.as_ref()
+        };
+        let enabled = !self.playback.busy() && self.preparing.is_none() && !self.syncplay.menu_open;
+        let mut focus = self.page.tv_focus.frame(ctx, enabled);
+        let mut action = None;
+        panel(safe).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(16.0, 12.0);
+            ui.horizontal(|ui| {
+                if summary.is_none() {
+                    let label = if is_home { APP_NAME } else { &title };
+                    ui.add(egui::Label::new(RichText::new(label).size(30.0).strong()).truncate());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    focus.row(false);
+                    if is_home && focus.button(ui, Id::new("sign-out"), "Sign out") {
+                        action = Some(Action::SignOut);
+                    }
+                    let group = self.syncplay.group_name().unwrap_or("SyncPlay");
+                    if focus.button(ui, Id::new("syncplay"), group) {
+                        action = Some(Action::SyncPlay);
+                    }
+                    if focus.button(ui, Id::new("search"), "Search") {
+                        action = Some(Action::Search);
+                    }
+                    if !is_home && focus.button(ui, Id::new("home"), "Home") {
+                        action = Some(Action::Home);
+                    }
+                    // Horizontal focus coordinates follow visual order.
+                    focus.rows.last_mut().expect("header row").reverse();
+                });
+            });
+            if let Some(message) = message.as_deref() {
+                super::error_label(ui, message);
+            }
+            if self.preparing.is_some() || self.playback.saving_item().is_some() {
+                ui.spinner();
+            }
+            ui.add_space(14.0);
+            egui::ScrollArea::vertical()
+                .id_salt(self.page.id)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let picked = if is_home {
+                        self.home
+                            .draw_tv(ui, &mut self.artwork, &mut focus, &self.client)
+                            .map(Action::Item)
+                    } else {
+                        let mut picked = summary.and_then(|item| {
+                            detail(ui, &mut self.artwork, &mut focus, item).map(Action::Item)
+                        });
+                        if !self.page.episode_rail.is_empty() {
+                            ui.heading(
+                                RichText::new(if details { "More episodes" } else { "Next Up" })
+                                    .size(23.0),
+                            );
+                            picked = rail(
+                                ui,
+                                &mut self.artwork,
+                                &mut focus,
+                                Id::new("episodes-rail"),
+                                &self.page.episode_rail,
+                                true,
+                            )
+                            .map(Action::Open)
+                            .or(picked);
+                        }
+                        if !details {
+                            if summary.is_some() && !self.page.contents.items.is_empty() {
+                                let episodes =
+                                    self.page.contents.items[0].kind == ItemKind::Episode;
+                                ui.heading(
+                                    RichText::new(if episodes { "Episodes" } else { "Seasons" })
+                                        .size(23.0),
+                                );
+                            }
+                            picked =
+                                grid(ui, &mut self.artwork, &mut focus, &self.page.contents.items)
+                                    .map(Action::Open)
+                                    .or(picked);
+                        }
+                        if self.page.request.is_some() {
+                            if self.page.contents.items.is_empty() {
+                                ui.spinner();
+                            }
+                        } else if let Some(error) = &self.page.error {
+                            super::error_label(ui, error);
+                            focus.row(true);
+                            if focus.button(ui, Id::new("retry"), "Retry") {
+                                picked = Some(Action::Fetch(self.page.offset));
+                            }
+                        } else if let Some(next) = self.page.contents.next {
+                            focus.row(true);
+                            if focus.button(ui, Id::new("load-more"), "Load more") {
+                                picked = Some(Action::Fetch(next));
+                            }
+                        } else if self.page.contents.items.is_empty() && summary.is_none() {
+                            ui.label("No items found.");
+                        }
+                        picked
+                    };
+                    action = picked.or(action.take());
+                });
+        });
+        focus.finish(ctx, self.page.request.is_none());
+        match action {
+            Some(Action::Home) => {
+                while !self.is_home() && self.back(ctx) {}
+                *message = None;
+            }
+            Some(Action::Search) => {
+                if let Err(error) = host.show_search(&self.search) {
+                    *message = Some(error.to_string());
+                }
+            }
+            Some(Action::SyncPlay) => self.syncplay.open_android_menu(ctx, &self.client),
+            Some(Action::SignOut) => return Some(SessionAction::SignOut),
+            Some(Action::Open(item)) => {
+                *message = None;
+                if item.playable() {
+                    self.navigate(ctx, Destination::Details(item));
+                } else {
+                    self.browse_item(ctx, item);
+                }
+            }
+            Some(Action::Item(action)) => self.home_action(ctx, action, message),
+            Some(Action::Fetch(offset)) => self.fetch(ctx, offset),
+            None => {}
+        }
+        None
+    }
+}
+
+fn detail(
+    ui: &mut Ui,
+    artwork: &mut Artwork,
+    focus: &mut Frame<'_>,
+    item: &Item,
+) -> Option<HomeAction> {
+    let width = ui.available_width();
+    ui.horizontal_top(|ui| {
+        let action = ui
+            .vertical(|ui| {
+                ui.set_width((width * 0.53).max(350.0));
+                if let Some(series) = &item.series_name {
+                    ui.label(RichText::new(series).size(22.0).color(SECONDARY));
+                }
+                ui.label(RichText::new(item.title()).size(40.0).strong());
+                let mut metadata = Vec::new();
+                if let Some(year) = item.production_year {
+                    metadata.push(year.to_string());
+                }
+                if let Some(ms) = item.duration_ms().filter(|&ms| ms > 0) {
+                    metadata.push(format!("{} min", (ms + 59_999) / 60_000));
+                }
+                if !metadata.is_empty() {
+                    ui.label(
+                        RichText::new(metadata.join("  ·  "))
+                            .size(17.0)
+                            .color(SECONDARY),
+                    );
+                }
+                let mut action = None;
+                if item.playable() || item.folder() {
+                    let resume = item.resume_ms() > 0;
+                    ui.horizontal(|ui| {
+                        focus.row(true);
+                        let label = if resume {
+                            format!("Resume  {}", super::timestamp(item.resume_ms()))
+                        } else {
+                            "Play".into()
+                        };
+                        if focus.button(ui, Id::new("play"), &label) {
+                            action = Some(HomeAction::Play(item.clone(), Play::Resume));
+                        }
+                        if resume && focus.button(ui, Id::new("restart"), "Play from beginning") {
+                            action = Some(HomeAction::Play(item.clone(), Play::Beginning));
+                        }
+                    });
+                }
+                if let Some(overview) = item
+                    .overview
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.add(
+                        egui::Label::new(RichText::new(overview).size(18.0).color(SECONDARY))
+                            .wrap(),
+                    );
+                }
+                action
+            })
+            .inner;
+        let image_width = ui.available_width();
+        if image_width > 80.0 {
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(image_width, image_width * 9.0 / 16.0),
+                Sense::hover(),
+            );
+            if ui.is_rect_visible(rect) {
+                artwork.paint(
+                    ui,
+                    rect,
+                    item.image(true, false).or_else(|| item.image(false, false)),
+                    true,
+                );
+            }
+        }
+        action
+    })
+    .inner
+}
+
+pub(super) fn rail(
+    ui: &mut Ui,
+    artwork: &mut Artwork,
+    focus: &mut Frame<'_>,
+    id: Id,
+    items: &[Item],
+    landscape: bool,
+) -> Option<Item> {
+    let width = if landscape { 208.0 } else { 136.0 };
+    focus.row(true);
+    egui::ScrollArea::horizontal()
+        .id_salt(id)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let mut picked = None;
+                for item in items {
+                    if card(
+                        ui,
+                        artwork,
+                        focus,
+                        id.with(&item.id),
+                        item,
+                        width,
+                        landscape,
+                    ) {
+                        picked = Some(item.clone());
+                    }
+                }
+                picked
+            })
+            .inner
+        })
+        .inner
+}
+
+fn grid(ui: &mut Ui, artwork: &mut Artwork, focus: &mut Frame<'_>, items: &[Item]) -> Option<Item> {
+    let landscape = items
+        .first()
+        .is_some_and(|item| item.kind == ItemKind::Episode);
+    let desired = if landscape { 208.0 } else { 136.0 };
+    let gap = ui.spacing().item_spacing.x;
+    let columns = ((ui.available_width() + gap) / (desired + gap))
+        .floor()
+        .max(1.0) as usize;
+    let width = ((ui.available_width() + gap) / columns as f32 - gap).min(desired + 28.0);
+    let mut picked = None;
+    for row in items.chunks(columns) {
+        focus.row(true);
+        ui.horizontal(|ui| {
+            for item in row {
+                if card(
+                    ui,
+                    artwork,
+                    focus,
+                    Id::new(&item.id),
+                    item,
+                    width,
+                    landscape,
+                ) {
+                    picked = Some(item.clone());
+                }
+            }
+        });
+    }
+    picked
+}
+
+fn card(
+    ui: &mut Ui,
+    artwork: &mut Artwork,
+    focus: &mut Frame<'_>,
+    id: Id,
+    item: &Item,
+    width: f32,
+    landscape: bool,
+) -> bool {
+    let image_height = width * if landscape { 9.0 / 16.0 } else { 1.38 };
+    let (rect, focused, clicked) = focus.target(ui, id, egui::vec2(width, image_height + 36.0));
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, 7, TILE);
+        let image = Rect::from_min_size(
+            rect.min + egui::vec2(4.0, 4.0),
+            egui::vec2(width - 8.0, image_height - 4.0),
+        );
+        artwork.paint(
+            ui,
+            image,
+            item.image(landscape, false)
+                .or_else(|| item.image(!landscape, false)),
+            true,
+        );
+        if let Some(duration) = item
+            .duration_ms()
+            .filter(|&ms| ms > 0 && item.resume_ms() > 0)
+        {
+            let ratio = (item.resume_ms() as f32 / duration as f32).clamp(0.0, 1.0);
+            let left = image.left_bottom() - egui::vec2(0.0, 4.0);
+            ui.painter().rect_filled(
+                Rect::from_min_size(left, egui::vec2(image.width() * ratio, 4.0)),
+                0,
+                FOCUS,
+            );
+        }
+        let mut text = egui::text::LayoutJob::simple_singleline(
+            item.title().to_owned(),
+            FontId::proportional(16.0),
+            Color32::WHITE,
+        );
+        text.wrap.max_width = width - 18.0;
+        text.wrap.max_rows = 1;
+        let galley = ui.painter().layout_job(text);
+        ui.painter().galley(
+            rect.left_bottom() + egui::vec2(9.0, -26.0),
+            galley,
+            Color32::WHITE,
+        );
+        outline(ui, rect, focused);
+    }
+    clicked
+}

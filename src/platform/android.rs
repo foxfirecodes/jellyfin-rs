@@ -12,7 +12,7 @@ use std::sync::Arc;
 use winit::platform::android::activity::AndroidApp;
 
 #[derive(Clone)]
-pub struct Host(AndroidApp, Option<crate::playback::Journal>);
+pub struct Host(AndroidApp, Option<crate::playback::Journal>, bool);
 
 #[repr(i32)]
 pub enum StartupCheckpoint {
@@ -37,13 +37,13 @@ pub enum StartupCheckpoint {
 
 impl Host {
     pub fn new(app: AndroidApp) -> Result<Self> {
-        let mut host = Self(app, None);
+        let mut host = Self(app, None, false);
         host.startup(StartupCheckpoint::NativeHostOpening);
         host.1 = host
             .0
             .internal_data_path()
             .map(|path| crate::playback::Journal::open(path.join("playback-checkpoints.json")));
-        host.with(|env, activity| {
+        host.2 = host.with(|env, activity| {
             let class = env.get_object_class(activity)?;
             // SAFETY: The static HostActivity methods match the registered JNI signatures.
             unsafe {
@@ -67,7 +67,14 @@ impl Host {
                         ),
                     ],
                 )
-            }
+            }?;
+            env.call_method(
+                activity,
+                jni_str!("isTelevision"),
+                jni_sig!(() -> bool),
+                &[],
+            )?
+            .z()
         })?;
         host.startup(StartupCheckpoint::NativeHostReady);
         Ok(host)
@@ -87,6 +94,10 @@ impl Host {
 
     pub fn journal(&self) -> Option<&crate::playback::Journal> {
         self.1.as_ref()
+    }
+
+    pub fn is_television(&self) -> bool {
+        self.2
     }
 
     pub fn scroll_touch_slop(&self) -> f32 {

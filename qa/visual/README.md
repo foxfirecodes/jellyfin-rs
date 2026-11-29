@@ -133,7 +133,17 @@ mise run visual:android -- --apk dist/jellyfin-rs-android.apk --flow background-
 
 With no candidate specified, the task builds an x86_64 debug APK. Use `--apk` or an archived `--build` for an exact candidate. Use `--baseline PATH` or `--baseline-build CODE` to replay the reported build in the same run. Build codes resolve under the private control data directory. The printed run directory contains `results.json` with the actual APK versions, assertions, and checkpoint or failure screenshots. The exit status follows the candidate results. These flows exercise Jellyfin Rust builds. The official-app scenarios above cover visual parity.
 
+Use `--emulator-port` and `--fixture-port` when running a phone replay beside another worktree. Reserve both the even emulator port and the following ADB port.
+
 Omit `--flow` to run all cases after a broad player change. The [Android release hook](../../control/README.md#ship-a-batch-of-fixes) selects replays on the signed release APK once per batch.
+
+### Android TV remote replay
+
+Create a disposable 1920 × 1080 AVD with the Android TV x86_64 system image (`system-images;android-36;android-tv;x86_64`). Reserve an unused emulator console and ADB port pair and an unused loopback fixture port. For example, run the TV AVD at 5582 and start the worktree's fixture with `mise run visual:fixture -- up --port 18102`. Reverse that port on the TV serial and install the debug APK on that serial. The official reference is [Jellyfin Android TV v0.20.0](https://github.com/jellyfin/jellyfin-androidtv/releases/tag/v0.20.0).
+
+Use the TV launcher and a remote or `adb -s SERIAL shell input keyevent KEYCODE_DPAD_…` to exercise the [TV spec](../../specs/android-tv.md). Capture the launcher tile, signed-in Home, Movies library, episode or movie details, paused player, track selection, and the restored focus after Back. Start with Signal for a seeded resume position and Night Shift for the episode queue. For track changes, use a synthetic clip with two AAC languages and timed SRT/ASS sidecars. Confirm the playback method, actual playhead, selected track, and moving frames. Save screenshots and diagnostics under an ignored run directory.
+
+Record the ADB target, Media3 decoder and hardware flag, display HDR modes and actual output, and audio route. Use a shared synthetic HEVC Main 10 HDR10 + E-AC-3 clip and HDR10 brightness steps on Windows and Android TV. Check HDR10 output on a compatible display. Record Dolby Vision profiles individually. For DD+, capture decode to PCM and HDMI passthrough separately. An emulator can verify the stream negotiated for its reported capabilities.
 
 ## Review and enforce parity
 

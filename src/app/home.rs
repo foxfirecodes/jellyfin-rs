@@ -352,6 +352,62 @@ impl Source {
 
 impl Home {
     #[cfg(target_os = "android")]
+    pub(super) fn draw_tv(
+        &mut self,
+        ui: &mut egui::Ui,
+        artwork: &mut Artwork,
+        focus: &mut super::tv::Frame<'_>,
+        client: &Client,
+    ) -> Option<Action> {
+        let mut action = None;
+        if let Some(error) = &self.error {
+            error_label(ui, error);
+            focus.row(true);
+            if focus.button(ui, egui::Id::new("retry-home"), "Retry Home") {
+                self.reload(ui.ctx(), client);
+            }
+        }
+        let rows = if self.tab == Tab::Favorites {
+            &mut self.favorites
+        } else {
+            &mut self.rows
+        };
+        for (index, row) in rows.iter_mut().enumerate() {
+            let id = egui::Id::new(("home-rail", index));
+            let libraries = matches!(row.source, Source::LibraryTiles | Source::LibraryButtons);
+            if let Some(items) = row.items.as_deref().filter(|items| !items.is_empty()) {
+                let landscape = libraries
+                    || matches!(
+                        row.source,
+                        Source::Resume(_) | Source::NextUp | Source::LiveTv
+                    );
+                ui.label(RichText::new(row.source.title()).size(23.0).strong());
+                if let Some(item) = super::tv::rail(ui, artwork, focus, id, items, landscape) {
+                    action = Some(if libraries {
+                        Action::Library(item)
+                    } else {
+                        Action::Open(item)
+                    });
+                }
+                ui.add_space(10.0);
+            }
+            if let Feed::Failed(error) = &row.state {
+                error_label(ui, error);
+                focus.row(true);
+                if focus.button(
+                    ui,
+                    id.with("retry"),
+                    &format!("Retry {}", row.source.title()),
+                ) {
+                    row.state = Feed::Pending;
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        action
+    }
+
+    #[cfg(target_os = "android")]
     pub(super) fn artwork_cache(&self) -> Option<&Arc<Cache>> {
         self.cache.as_ref()
     }

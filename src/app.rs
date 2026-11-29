@@ -53,6 +53,8 @@ mod search;
 #[cfg(all(target_os = "linux", feature = "flow-qa"))]
 pub(crate) use scroll::calibration::run as run_scroll_calibration;
 mod syncplay;
+#[cfg(target_os = "android")]
+mod tv;
 use artwork::Artwork;
 use home::{Action as HomeAction, Catalog, Change, Home, Tab};
 use play_queue::{Play, Queue, Selection};
@@ -67,6 +69,8 @@ pub struct App {
     feedback: Option<feedback::Dialog>,
     #[cfg(target_os = "android")]
     first_update: bool,
+    #[cfg(target_os = "android")]
+    tv_login: tv::Focus,
     #[cfg(target_os = "android")]
     downloads: offline::Downloads,
     sign_in: Option<SignInJob>,
@@ -368,6 +372,8 @@ impl Destination {
 
 struct Page {
     id: u64,
+    #[cfg(target_os = "android")]
+    tv_focus: tv::Focus,
     contents: ItemPage,
     summary: Option<Item>,
     episode_rail: Vec<Item>,
@@ -391,6 +397,8 @@ impl Page {
     fn new(id: u64) -> Self {
         Self {
             id,
+            #[cfg(target_os = "android")]
+            tv_focus: tv::Focus::default(),
             contents: ItemPage {
                 items: vec![],
                 next: None,
@@ -460,6 +468,8 @@ impl App {
             first_update: true,
             #[cfg(target_os = "android")]
             downloads,
+            #[cfg(target_os = "android")]
+            tv_login: tv::Focus::default(),
             sign_in: None,
             handoff: None,
             revoking: None,
@@ -1080,7 +1090,7 @@ impl eframe::App for App {
         } else if self.has_saved_session() && !self.show_credentials {
             self.saved_session_screen(ctx, safe);
         } else {
-            self.login_screen(ctx, safe);
+            self.draw_sign_in(ctx, safe);
         }
         self.draw_accounts(ctx);
         #[cfg(target_os = "linux")]
@@ -1146,6 +1156,21 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         if let Some(session) = &mut self.session {
             session.playback.close();
+        }
+    }
+}
+
+impl App {
+    fn draw_sign_in(&mut self, ctx: &egui::Context, safe: egui::Margin) {
+        #[cfg(target_os = "android")]
+        if self.host.is_television() {
+            self.draw_tv_sign_in(ctx, safe);
+            return;
+        }
+        if self.has_saved_session() && !self.show_credentials {
+            self.saved_session_screen(ctx, safe);
+        } else {
+            self.login_screen(ctx, safe);
         }
     }
 }
@@ -1900,6 +1925,10 @@ impl Session {
             self.starting_home = false;
         }
         self.artwork.receive(ctx);
+        #[cfg(target_os = "android")]
+        if _host.is_television() {
+            return self.draw_tv(ctx, _host, safe, message);
+        }
         let mut session_action = None;
         let mut picked_library = None;
         let mut go_home = false;

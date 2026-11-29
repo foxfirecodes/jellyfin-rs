@@ -114,6 +114,8 @@ media3_jars=()
 resource_flags=(--auto-add-overlay --extra-packages androidx.media3.exoplayer --java "$stage/resource-java")
 if [[ ${JELLYFIN_QA_DEBUGGABLE:-0} == 1 ]]; then resource_flags+=(--debug-mode); fi
 classpath="$platform/android.jar"
+"$build_tools/aapt2" compile --dir android/src/main/res -o "$stage/resources.zip"
+resource_flags+=(-R "$stage/resources.zip")
 gradle --no-daemon --gradle-user-home "$build/media3-gradle" \
     --project-cache-dir "$build/media3-project-cache" --project-dir android/media3 \
     -Pmedia3Output="$stage/dependencies" stageDependencies

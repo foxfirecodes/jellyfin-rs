@@ -407,6 +407,12 @@ impl SyncPlay {
     }
 
     #[cfg(target_os = "android")]
+    pub fn open_android_menu(&mut self, ctx: &egui::Context, client: &Client) {
+        self.player_menu = true;
+        self.open_menu(ctx, client);
+    }
+
+    #[cfg(target_os = "android")]
     pub fn player_menu_action(
         &mut self,
         ctx: &egui::Context,
@@ -416,8 +422,7 @@ impl SyncPlay {
         command: &str,
     ) {
         if command == "open" && playback.busy() {
-            self.player_menu = true;
-            self.open_menu(ctx, client);
+            self.open_android_menu(ctx, client);
             return;
         }
         if !self.player_menu || !self.menu_open {
@@ -513,7 +518,7 @@ impl SyncPlay {
     ) {
         #[cfg(target_os = "android")]
         if self.player_menu {
-            if self.menu_open && playback.busy() {
+            if self.menu_open && (playback.busy() || _host.is_television()) {
                 self.draw_player_menu(playback, _host);
                 return;
             }
