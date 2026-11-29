@@ -40,7 +40,7 @@ SERIAL = f"emulator-{PORT}"
 ADB = [SDK / "platform-tools/adb", "-s", SERIAL]
 HANDOFF_DELAY = 2.5
 MOVIE = "Playback Lifecycle"
-RESUME_MOVIE = "Playback Resume Stream"
+RESUME_MOVIE = "Playback Resume HLS"
 RESUME_MS = 60_000
 
 
@@ -188,9 +188,11 @@ class Device:
 
     def player_dialog(self):
         windows = self.shell("dumpsys", "window", "windows")
-        return any(PACKAGE in part.splitlines()[0] and "ty=APPLICATION " in part
-                   and "isOnScreen=true" in part
-                   for part in re.split(r"^  Window #\d+ ", windows, flags=re.M)[1:])
+        for part in re.split(r"^  Window #\d+ ", windows, flags=re.M)[1:]:
+            header = part.splitlines()[0]
+            if PACKAGE in header and "ty=APPLICATION " in part and "isOnScreen=true" in part:
+                return header
+        return None
 
     def media(self):
         dump = self.shell("dumpsys", "media_session")
@@ -230,17 +232,23 @@ class Device:
             self.shell("wm", "fixed-to-user-rotation", "default")
         until("Android did not keep the browse screen in portrait", lambda: not self.landscape())
 
-    def login(self, port):
-        self.launch_portrait()
-        time.sleep(1.2)
-        self.tap(432, 733)
-        for label, value in [("Server address", f"http://127.0.0.1:{port}"),
-                             ("Username", fixture.USER), ("Password", fixture.PASSWORD)]:
-            self.click(self.control(label))
-            time.sleep(0.35)
-            self.text(value)
-        self.click(self.control("Connect", widget="android.widget.Button"))
-        time.sleep(2.5)
+    def login(self, port, home_requested=None):
+        for _ in range(1 if home_requested is None else 2):
+            self.launch_portrait()
+            time.sleep(1.2)
+            self.tap(432, 733)
+            for label, value in [("Server address", f"http://127.0.0.1:{port}"),
+                                 ("Username", fixture.USER), ("Password", fixture.PASSWORD)]:
+                field = self.control(label, widget="android.widget.EditText")
+                self.click(field)
+                time.sleep(0.35)
+                self.shell("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+                self.text(value)
+            self.click(self.control("Connect", widget="android.widget.Button"))
+            if home_requested is None or home_requested.wait(12):
+                time.sleep(2.5)
+                return
+        raise AssertionError("Sign-in did not load the fixture Home page")
 
     def open(self, title, *, wait_for_playback=True):
         self.shell("am", "force-stop", PACKAGE)
@@ -300,14 +308,15 @@ def fixture_server(port, movie, episodes=False, resume_stream=False):
                            "-movflags", "+faststart", str(temporary))
             temporary.replace(video)
         if resume_stream:
-            stream = media / "Movies/Playback Resume Stream (2024)"
+            stream = media / f"Movies/{RESUME_MOVIE} (2024)"
             stream.mkdir(parents=True, exist_ok=True)
             (stream / "movie.nfo").write_text(f"<movie><title>{RESUME_MOVIE}</title><year>2024</year></movie>")
-            mkv = stream / "Playback Resume Stream (2024).mkv"
-            if not mkv.exists():
-                temporary = mkv.with_suffix(".rendering.mkv")
+            # Media3 can Direct Play MKV. Use AVI to exercise the HLS delivery path.
+            avi = stream / f"{RESUME_MOVIE} (2024).avi"
+            if not avi.exists():
+                temporary = avi.with_suffix(".rendering.avi")
                 fixture.render("-i", str(video), "-map", "0", "-c", "copy", str(temporary))
-                temporary.replace(mkv)
+                temporary.replace(avi)
     if episodes:
         season = media / "Shows/Night Shift/Season 01"
         season.mkdir(parents=True, exist_ok=True)
@@ -566,20 +575,22 @@ def pip_dismiss_resume(device, _idle, _delayed):
 
 def episode_handoff(device, _idle, delayed):
     device.open("Arrival")
-    device.dispatch("pause")
-    device.fullscreen()
 
     def handoff(step, action, destination=None):
+        window = device.player_dialog()
+        landscape = device.landscape()
+        require(window, f"Player window missing before {step}")
         delayed.clear()
         action()
         require(delayed.wait(8), "The expected playback stop report did not reach the delay proxy")
         if destination:
-            require(device.landscape() and device.player_dialog(),
-                    f"Fullscreen player disappeared during {step} handoff")
+            require(device.player_dialog() == window and device.landscape() == landscape,
+                    f"Player window or orientation changed while waiting for {step}")
             device.capture(f"{step}-waiting")
             until(f"{destination} did not start playing", lambda: device.playing(destination))
             device.dispatch("pause")
-            require(device.landscape(), f"Fullscreen orientation changed after {step} handoff")
+            require(device.player_dialog() == window and device.landscape() == landscape,
+                    f"Player window or orientation changed after {step}")
         else:
             device.key(4)
             time.sleep(HANDOFF_DELAY + 0.5)
@@ -587,13 +598,16 @@ def episode_handoff(device, _idle, delayed):
                     "Back during handoff did not cancel playback and restore portrait browsing")
         device.capture(f"{step}-settled")
 
+    handoff("portrait-next", lambda: device.click(device.show_player_control("Next track")), "Departure")
+    handoff("portrait-previous", lambda: device.click(device.control("Previous track")), "Arrival")
+    device.fullscreen()
     handoff("next", lambda: device.click(device.control("Next track")), "Departure")
     handoff("previous", lambda: device.click(device.control("Previous track")), "Arrival")
     _, y0, x1, y1 = device.bounds(device.control("Seek"))
     device.tap(x1 - 35, (y0 + y1) // 2)
     handoff("natural-end", lambda: device.dispatch("play"), "Departure")
     handoff("back", lambda: device.click(device.control("Next track")))
-    return {"stop_report_delay_seconds": HANDOFF_DELAY, "transitions": 4}
+    return {"stop_report_delay_seconds": HANDOFF_DELAY, "transitions": 6}
 
 
 FLOWS = {
@@ -664,13 +678,13 @@ def run_suite(args, run):
                             server.reset_episode_progress()
                         elif flow == "background-refresh":
                             server.reset_signal_progress()
-                            resume_requested.clear()
                         elif flow != "initial-resume":
                             item = movie_item(server)
                             position = RESUME_MS if flow == "audio-focus-start" else 0
                             server.call(f"/UserItems/{item['Id']}/UserData",
                                         {"PlaybackPositionTicks": position * 10_000, "Played": False, "PlayCount": 0})
-                        device.login(port)
+                        resume_requested.clear()
+                        device.login(port, resume_requested)
                         if flow == "initial-resume":
                             result.update(initial_resume(device, server, stream_requested))
                         elif flow == "background-refresh":
