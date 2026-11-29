@@ -143,6 +143,8 @@ Create a disposable 1920 × 1080 AVD with the Android TV x86_64 system image (`s
 
 Use the TV launcher and a remote or `adb -s SERIAL shell input keyevent KEYCODE_DPAD_…` to exercise the [TV spec](../../specs/android-tv.md). Capture the launcher tile, signed-in Home, Movies library, episode or movie details, paused player, track selection, and the restored focus after Back. Start with Signal for a seeded resume position and Night Shift for the episode queue. For track changes, use a synthetic clip with two AAC languages and timed SRT/ASS sidecars. Confirm the playback method, actual playhead, selected track, and moving frames. Save screenshots and diagnostics under an ignored run directory.
 
+Use paused Signal for the player Back regression. With the transport visible, press Back and verify that the same player window stays open at the same position with the controls hidden. Wake the controls with a D-pad direction and confirm Play is focused. Focus Seek, press Right, and capture the target timestamp above the timeline. Check that the playhead lands at that timestamp. With the transport hidden, press Back again and confirm the item details regain focus.
+
 Record the ADB target, Media3 decoder and hardware flag, display HDR modes and actual output, and audio route. Use a shared synthetic HEVC Main 10 HDR10 + E-AC-3 clip and HDR10 brightness steps on Windows and Android TV. Check HDR10 output on a compatible display. Record Dolby Vision profiles individually. For DD+, capture decode to PCM and HDMI passthrough separately. An emulator can verify the stream negotiated for its reported capabilities.
 
 ## Review and enforce parity
@@ -202,7 +204,7 @@ mise run visual:android -- --apk dist/jellyfin-rs-debug.apk \
   --flow episode-handoff --flow background-refresh
 ```
 
-The build includes arm64 and x86-64 in `dist/jellyfin-rs-debug.apk`. Pass `-- arm64-v8a` for a phone-only build or `-- x86_64` for an emulator-only build. The device profile probes decoders, HDR display capabilities, and the active audio route at playback negotiation. Media3 parses ASS/SSA and supported embedded bitmap subtitles locally. If the platform audio decoder fails and FFmpeg supports the format, the app retries the same stream once with software audio. Check the Jellyfin session's playback method, the decoder and selected tracks, and the actual display and audio output when testing format support.
+The build includes 32-bit ARM, ARM64, and x86-64 in `dist/jellyfin-rs-debug.apk`. Pass `-- arm64-v8a` for a phone-only build or `-- x86_64` for an emulator-only build. The device profile probes decoders, HDR display capabilities, and the active audio route at playback negotiation. Media3 parses ASS/SSA and supported embedded bitmap subtitles locally. If the platform audio decoder fails and FFmpeg supports the format, the app retries the same stream once with software audio. Check the Jellyfin session's playback method, the decoder and selected tracks, and the actual display and audio output when testing format support.
 
 The emulator replay resumed 8-bit HEVC MKV Direct Play at 60 seconds, switched AAC to FLAC, and rendered a French SRT sidecar. It also resumed an HEVC Main 10 clip through H.264/AAC HLS because the emulator advertised 8-bit HEVC.
 
