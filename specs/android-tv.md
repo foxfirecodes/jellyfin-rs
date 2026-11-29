@@ -15,7 +15,7 @@ The Android APK offers a TV launcher entry and uses the TV interface on Leanback
 | Press Back while browsing | Return to the parent page and restore focus to the item that opened it when that item remains available. |
 | Open SyncPlay | Open the native remote-operable group menu. Playback in a group uses the shared SyncPlay commands and queue behavior. |
 
-D-pad focus uses a soft surface fill for buttons and the timeline. Focused artwork grows by 5% within its reserved space and its title brightens.
+D-pad focus uses a soft surface fill for buttons and a larger playhead thumb on the timeline. The track stays visible. Focused artwork grows by 5% within its reserved space and its title brightens.
 
 ## Verification
 

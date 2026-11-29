@@ -156,11 +156,7 @@ final class VideoControls extends FrameLayout {
         timeline.setProgressTintList(ColorStateList.valueOf(ACCENT));
         timeline.setProgressBackgroundTintList(ColorStateList.valueOf(0xff333333));
         timeline.setSecondaryProgressTintList(ColorStateList.valueOf(0xffcccccc));
-        GradientDrawable thumb = new GradientDrawable();
-        thumb.setShape(GradientDrawable.OVAL);
-        thumb.setSize(dp(16), dp(16));
-        thumb.setColor(ACCENT);
-        timeline.setThumb(thumb);
+        timeline.setThumb(seekThumb(16));
         timeline.setEnabled(false);
         LinearLayout.LayoutParams timelineLayout = new LinearLayout.LayoutParams(0, dp(television ? 40 : 26), 1);
         timelineLayout.setMargins(dp(8), 0, dp(8), 0);
@@ -228,7 +224,10 @@ final class VideoControls extends FrameLayout {
             previous.setNextFocusDownId(timeline.getId());
             next.setNextFocusDownId(timeline.getId());
             timeline.setFocusable(true);
-            timeline.setBackground(focusBackground());
+            timeline.setBackground(null);
+            timeline.setDefaultFocusHighlightEnabled(false);
+            timeline.setOnFocusChangeListener((view, focused) ->
+                timeline.setThumb(seekThumb(focused ? 20 : 16)));
             toggle.setNextFocusDownId(timeline.getId());
             timeline.setNextFocusUpId(toggle.getId());
             timeline.setNextFocusDownId(audio.getId());
@@ -264,6 +263,14 @@ final class VideoControls extends FrameLayout {
             }
             return false;
         });
+    }
+
+    private GradientDrawable seekThumb(int size) {
+        GradientDrawable thumb = new GradientDrawable();
+        thumb.setShape(GradientDrawable.OVAL);
+        thumb.setSize(dp(size), dp(size));
+        thumb.setColor(ACCENT);
+        return thumb;
     }
 
     private int seekTrackWidth() {
