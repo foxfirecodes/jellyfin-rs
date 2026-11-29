@@ -1,24 +1,32 @@
 """Own the process group of a private X11 test desktop."""
 
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+
+from cleanup import cleanup_on_signal
+
+
+WORK = Path(__file__).resolve().parents[2] / "target/visual"
 
 
 @contextmanager
 def x11_session(command, **options):
-    def interrupted(signum, _frame):
-        raise SystemExit(128 + signum)
-
-    with ExitStack() as stack:
-        for signum in (signal.SIGTERM, signal.SIGHUP):
-            previous = signal.signal(signum, interrupted)
-            stack.callback(signal.signal, signum, previous)
+    WORK.mkdir(parents=True, exist_ok=True)
+    # Keep Unix socket paths short in worktrees with long checkout paths.
+    with (
+        cleanup_on_signal(),
+        TemporaryDirectory(prefix="x11-", dir=WORK) as session,
+        TemporaryDirectory(prefix="jellyfin-visual-runtime.", dir="/tmp") as runtime,
+    ):
         launcher = Path(__file__).with_suffix(".sh")
-        process = subprocess.Popen([str(launcher), *map(str, command)], start_new_session=True, **options)
+        process = subprocess.Popen(
+            [str(launcher), session, runtime, *map(str, command)], start_new_session=True, **options,
+        )
         try:
             yield process
         finally:

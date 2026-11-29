@@ -13,6 +13,7 @@ import sys
 from tempfile import mkdtemp
 
 import fixture
+from cleanup import cleanup_on_signal
 from flow import checkpoint, select
 from flow_desktop import Candidate, wait_for
 from visual import QAError, checked_output
@@ -117,4 +118,5 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with cleanup_on_signal():
+        sys.exit(main())

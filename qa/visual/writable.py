@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 
 import fixture
+from cleanup import cleanup_on_signal
 
 ROOT = fixture.ROOT / "target/visual/writable"
 CONTAINER = fixture.CONTAINER + "-writable"
@@ -328,4 +329,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with cleanup_on_signal():
+        main()

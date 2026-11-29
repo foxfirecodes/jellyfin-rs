@@ -70,7 +70,11 @@ build="$cargo_target/android-apk"
 mkdir -p "$build" "$root/dist"
 stage=$(mktemp -d "$build/package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/classes" "$stage/lib"
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+mkdir -p "$stage/classes" "$stage/lib" "$stage/tmp"
+export TMPDIR="$stage/tmp"
 if [[ $# -eq 0 ]]; then set -- arm64-v8a x86_64; fi
 for abi in "$@"; do
     case "$abi" in

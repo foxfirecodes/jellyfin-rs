@@ -16,6 +16,11 @@ build="$PWD/target/appimage"
 mkdir -p "$build" dist
 stage="$(mktemp -d "$build/build.XXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+mkdir -m 700 "$stage/tmp"
+export TMPDIR="$stage/tmp"
 
 tool="$build/appimagetool-x86_64.AppImage"
 tool_sha256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0

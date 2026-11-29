@@ -11,3 +11,5 @@ Before changing behavior, read the spec for each affected surface. During iterat
 | Desktop header or library sidebar changes | [Desktop navigation](specs/desktop-navigation.md) |
 
 Use the [visual QA runbook](qa/visual/README.md) for fixtures, replays, and results. Use synthetic media and accounts in tracked examples. Keep private reports and attachments in the private tracker. Treat `target/` as disposable and store signing material and irreplaceable evidence outside it.
+
+Keep large test scratch files in disk-backed `target/` and capture evidence outside per-run scratch. Stop processes and services owned by the test and remove its scratch on exit, including on failure and cancellation.

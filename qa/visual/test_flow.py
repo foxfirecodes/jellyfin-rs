@@ -119,22 +119,31 @@ class PlaybackWindowingTest(unittest.TestCase):
 class X11SessionTest(unittest.TestCase):
     def test_shutdown_removes_a_stubborn_helper_after_the_launcher_exits(self):
         with TemporaryDirectory() as temp:
-            launcher = Path(temp) / "x11.sh"
-            launcher.write_text('#!/bin/sh\n"$@" &\nreadiness="$4"\n'
+            root = Path(temp)
+            launcher = root / "x11.sh"
+            launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$1" "$2"\nshift 2\n'
+                                '"$@" &\nreadiness="$4"\n'
                                 'while [ ! -f "$readiness" ]; do sleep .02; done\n')
             launcher.chmod(0o700)
             helper = ("import signal, sys; from pathlib import Path; "
                       "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                       "Path(sys.argv[1]).touch(); signal.pause()")
-            with patch("x11.__file__", str(launcher.with_suffix(".py"))):
-                with x11_session([sys.executable, "-c", helper, str(Path(temp) / "ready")],
+            with (patch("x11.__file__", str(launcher.with_suffix(".py"))),
+                  patch("x11.WORK", root / "scratch")):
+                with x11_session([sys.executable, "-c", helper, root / "ready"],
                                  stdout=subprocess.PIPE) as process:
                     self.addCleanup(self.stop_process_group, process.pid)
                     self.addCleanup(process.stdout.close)
                     self.assertEqual(process.wait(timeout=4), 0)
+                    session, runtime = (Path(os.fsdecode(process.stdout.readline().strip())) for _ in range(2))
+                    self.assertEqual(session.parent, root / "scratch")
+                    for path in (session, runtime):
+                        (path / "leftover").touch()
                 ready, _, _ = io_select.select([process.stdout], [], [], 2)
                 self.assertTrue(ready, "An X11 helper still held the launcher pipe open")
                 self.assertEqual(process.stdout.read(1), b"")
+                self.assertFalse(session.exists())
+                self.assertFalse(runtime.exists())
 
     @staticmethod
     def stop_process_group(pid):

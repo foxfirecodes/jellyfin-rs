@@ -13,6 +13,7 @@ import subprocess
 from tempfile import TemporaryDirectory, mkdtemp
 
 import fixture
+from cleanup import cleanup_on_signal
 from flow import checkpoint, select
 from flow_desktop import Candidate, wait_for
 
@@ -154,4 +155,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with cleanup_on_signal():
+        main()

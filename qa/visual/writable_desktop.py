@@ -14,6 +14,7 @@ import time
 from urllib.error import HTTPError
 
 import fixture
+from cleanup import cleanup_on_signal
 from flow import checkpoint, matches, select
 from flow_desktop import Candidate, wait_for
 from visual import QAError, read_png
@@ -337,4 +338,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with cleanup_on_signal():
+        main()

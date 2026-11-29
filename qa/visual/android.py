@@ -17,7 +17,7 @@ import socket
 import struct
 import subprocess
 import sys
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 from threading import Event, Thread
 import time
 from urllib.parse import quote, urlsplit
@@ -27,6 +27,7 @@ from zipfile import ZipFile
 from PIL import Image, ImageChops
 
 import fixture
+from cleanup import cleanup_on_signal
 
 ROOT = fixture.ROOT
 WORK = ROOT / "target/visual/android"
@@ -80,13 +81,17 @@ def emulator(run):
         "hw.lcd.width=1080\nhw.lcd.height=2424\nhw.lcd.density=420\n"
         "hw.keyboard=yes\nhw.mainKeys=no\nhw.accelerometer=yes\nhw.gyroscope=yes\n"
         "hw.gpu.enabled=yes\nvm.heapSize=228\ndisk.dataPartition.size=6442450944\n")
-    with (run / "emulator.log").open("wb") as log:
+    with (
+        TemporaryDirectory(prefix="emulator-", dir=WORK) as scratch,
+        (run / "emulator.log").open("wb") as log,
+    ):
         process = subprocess.Popen([
             SDK / "emulator/emulator", "-avd", "JellyfinLifecycle", "-port", str(PORT),
             "-memory", "4096", "-no-window", "-gpu", "swiftshader", "-no-audio",
             "-no-boot-anim", "-no-snapshot", "-camera-back", "none", "-camera-front", "none",
         ], stdout=log, stderr=subprocess.STDOUT,
-           env={**os.environ, "ANDROID_AVD_HOME": str(avds), "ANDROID_SDK_ROOT": str(SDK)})
+           env={**os.environ, "ANDROID_AVD_HOME": str(avds), "ANDROID_SDK_ROOT": str(SDK),
+                "TMPDIR": scratch})
         device = Device(run)
         try:
             def booted():
@@ -765,4 +770,5 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    with cleanup_on_signal():
+        sys.exit(main())

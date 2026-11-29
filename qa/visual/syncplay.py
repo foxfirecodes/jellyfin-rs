@@ -14,6 +14,7 @@ from pathlib import Path
 import threading
 from uuid import uuid4
 
+from cleanup import cleanup_on_signal
 from fixture import MEDIA, ROOT, Server, render
 from flow_desktop import Candidate, Official, verify_fixture, wait_for
 from visual import QAError
@@ -260,4 +261,5 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if options.rtt_ms < 0:
         parser.error("--rtt-ms must be at least zero")
-    run(options)
+    with cleanup_on_signal():
+        run(options)
