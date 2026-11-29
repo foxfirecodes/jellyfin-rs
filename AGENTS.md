@@ -7,6 +7,7 @@ Before changing behavior, read the spec for each affected surface. During iterat
 | Android startup, player window, episode changes, rotation, audio focus, or background playback | [Android playback](specs/android-playback.md) |
 | SyncPlay commands, timing, buffering, or reconnect across clients | [SyncPlay](specs/syncplay.md) |
 | Desktop audio routing or player backend changes | [Desktop audio](specs/desktop-audio.md) |
+| Linux media keys or MPRIS | [Desktop media keys](specs/desktop-media-keys.md) |
 | Desktop header or library sidebar changes | [Desktop navigation](specs/desktop-navigation.md) |
 
 Use the [visual QA runbook](qa/visual/README.md) for fixtures, replays, and results. Use synthetic media and accounts in tracked examples. Keep private reports and attachments in the private tracker. Treat `target/` as disposable and store signing material and irreplaceable evidence outside it.

@@ -786,6 +786,8 @@ impl eframe::App for App {
                     self.host.dismiss_player_transition();
                 }
             }
+            #[cfg(target_os = "linux")]
+            session.media_keys(&self.host);
             session
                 .syncplay
                 .tick(ctx, &session.client, &mut session.playback);
@@ -858,6 +860,12 @@ impl eframe::App for App {
         } else {
             self.login_screen(ctx, safe);
         }
+        #[cfg(target_os = "linux")]
+        self.host.media_keys.update(
+            self.session
+                .as_ref()
+                .and_then(|session| session.playback.now_playing(session.player_tracks())),
+        );
         #[cfg(not(target_os = "android"))]
         self.draw_feedback(ctx);
         #[cfg(feature = "flow-qa")]
@@ -1308,6 +1316,53 @@ impl Session {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn desktop_transport(&mut self, intent: PlaybackIntent) {
+        use crate::platform::PlayerCommand;
+
+        let command = match intent {
+            PlaybackIntent::Stop => return self.stop_playback(),
+            PlaybackIntent::Next | PlaybackIntent::Previous => return self.skip_playback(intent),
+            PlaybackIntent::Pause(paused) => PlayerCommand::Pause(paused),
+            PlaybackIntent::Seek(position) => PlayerCommand::Seek(position),
+        };
+        if self.playback.in_sync() {
+            self.syncplay.intent(intent, &mut self.playback);
+        } else if let Some(player) = self.playback.view(None).and_then(|view| view.player) {
+            player.command(command);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn media_keys(&mut self, host: &Host) {
+        use crate::platform::mpris::Action;
+
+        let Ok(first) = host.media_keys.commands.try_recv() else {
+            return;
+        };
+        let mut now = self.playback.now_playing(self.player_tracks());
+        for command in std::iter::once(first).chain(host.media_keys.commands.try_iter()) {
+            let Some(media) = now
+                .as_mut()
+                .filter(|media| command.applies_to(&media.track))
+            else {
+                continue;
+            };
+            let intent = match command.action {
+                Action::Toggle => PlaybackIntent::Pause(!media.paused),
+                Action::Transport(PlaybackIntent::Next) if !media.can_next => continue,
+                Action::Transport(PlaybackIntent::Previous) if !media.can_previous => continue,
+                Action::Transport(intent) => intent,
+            };
+            if let PlaybackIntent::Pause(paused) = intent {
+                media.paused = paused;
+            } else {
+                now = None;
+            }
+            self.desktop_transport(intent);
+        }
+    }
+
     fn home_action(
         &mut self,
         ctx: &egui::Context,
@@ -1400,7 +1455,7 @@ impl Session {
             let pending = self.queue.pending(&self.playback);
             if let Some(mut view) = self.playback.view(pending) {
                 view.buffering |= self.syncplay.local_buffering();
-                let intent = std::cell::Cell::new(None);
+                let intents = std::cell::RefCell::new(Vec::new());
                 let favorite_enabled = view.started && self.changing.is_none();
                 let action = self.player_overlay.draw(
                     ctx,
@@ -1408,10 +1463,13 @@ impl Session {
                     preferences,
                     favorite_enabled,
                     tracks,
-                    &|command| intent.set(Some(command)),
+                    &|command| intents.borrow_mut().push(command),
                 );
+                for intent in intents.into_inner() {
+                    self.desktop_transport(intent);
+                }
                 match action {
-                    Some(player::Action::Stop) => self.stop_playback(),
+                    Some(player::Action::Stop) => self.desktop_transport(PlaybackIntent::Stop),
                     Some(player::Action::Favorite) => {
                         if let Some(view) = self.playback.view(None) {
                             let item = view.item.clone();
@@ -1419,12 +1477,9 @@ impl Session {
                             self.home_action(ctx, HomeAction::Change(item, change), message);
                         }
                     }
-                    Some(player::Action::Skip(intent)) => self.skip_playback(intent),
+                    Some(player::Action::Skip(intent)) => self.desktop_transport(intent),
                     Some(player::Action::SyncPlay) => self.syncplay.open_menu(ctx, &self.client),
                     None => {}
-                }
-                if let Some(intent) = intent.get() {
-                    self.syncplay.intent(intent, &mut self.playback);
                 }
                 self.syncplay
                     .draw(ctx, &self.client, &mut self.playback, _host);

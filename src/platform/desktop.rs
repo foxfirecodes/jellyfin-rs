@@ -7,11 +7,15 @@ use std::sync::{Arc, Mutex, mpsc};
 
 #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
 mod gst;
+#[cfg(target_os = "linux")]
+pub(crate) mod mpris;
 mod mpv;
 #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
 mod wayland;
 
 pub struct Host {
+    #[cfg(target_os = "linux")]
+    pub(crate) media_keys: mpris::MediaKeys,
     #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
     wayland: Option<Arc<wayland::Target>>,
 }
@@ -19,6 +23,8 @@ pub struct Host {
 impl Host {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Result<Self> {
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            media_keys: mpris::MediaKeys::new(&_cc.egui_ctx),
             #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
             wayland: Self::native_video_requested()
                 .then(|| wayland::Target::new(_cc).map(Arc::new))

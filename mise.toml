@@ -128,6 +128,14 @@ run = [
   "dbus-run-session -- uv run --script qa/visual/audio_switch.py",
 ]
 
+[tasks."visual:media-keys"]
+description = "Verify the Linux media controls while Jellyfin is unfocused"
+tools.uv = "0.11.28"
+run = [
+    "cargo build --locked --release --bin jellyfin-rs --features flow-qa",
+    "uv run --script qa/visual/media_keys.py",
+]
+
 [tasks."visual:scroll-calibration"]
 description = "Compare Linux trackpad travel in Jellyfin and your browser"
 run = "cargo run --locked --release --features flow-qa --bin jellyfin-rs -- --scroll-calibration"

@@ -31,10 +31,13 @@ libloading = "0.8"
 rfd = "0.15.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-channel = "2"
+futures-lite = "2"
 gstreamer = { version = "0.25", optional = true, features = ["v1_24"] }
 gstreamer-app = { version = "0.25", optional = true, features = ["v1_24"] }
 gstreamer-play = { version = "0.25", optional = true, features = ["v1_24"] }
 gstreamer-video = { version = "0.25", optional = true, features = ["v1_24"] }
+mpris-server = "0.10"
 raw-window-handle = { version = "0.6", optional = true }
 rustix = { version = "1", optional = true, features = ["fs"] }
 wayland-client = { version = "0.31", optional = true, features = ["system"] }

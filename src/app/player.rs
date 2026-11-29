@@ -51,7 +51,7 @@ impl Overlay {
         preferences: &mut PlayerPreferences,
         favorite_enabled: bool,
         tracks: (bool, bool),
-        group_intent: &dyn Fn(PlaybackIntent),
+        transport: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let native_video = view
             .player
@@ -65,14 +65,7 @@ impl Overlay {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(background))
             .show(ctx, |ui| {
-                self.draw_video(
-                    ui,
-                    view,
-                    preferences,
-                    favorite_enabled,
-                    tracks,
-                    group_intent,
-                )
+                self.draw_video(ui, view, preferences, favorite_enabled, tracks, transport)
             })
             .inner
     }
@@ -84,7 +77,7 @@ impl Overlay {
         preferences: &mut PlayerPreferences,
         favorite_enabled: bool,
         tracks: (bool, bool),
-        group_intent: &dyn Fn(PlaybackIntent),
+        transport: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
@@ -230,16 +223,13 @@ impl Overlay {
             }
         }
         let player = view.player.as_deref();
-        let command = |command| {
-            if view.sync {
-                match command {
-                    Command::Pause(pause) => return group_intent(PlaybackIntent::Pause(pause)),
-                    Command::Seek(position) => return group_intent(PlaybackIntent::Seek(position)),
-                    _ => {}
+        let command = |command| match command {
+            Command::Pause(paused) => transport(PlaybackIntent::Pause(paused)),
+            Command::Seek(position) => transport(PlaybackIntent::Seek(position)),
+            other => {
+                if let Some(player) = player {
+                    player.command(other);
                 }
-            }
-            if let Some(player) = player {
-                player.command(command);
             }
         };
         let position = view.position.millis;

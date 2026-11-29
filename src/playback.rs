@@ -3,6 +3,8 @@ use crate::cache::Cache;
 use crate::platform::Host;
 #[cfg(not(target_os = "android"))]
 use crate::platform::PlayerPreferences;
+#[cfg(target_os = "linux")]
+use crate::platform::mpris;
 use crate::{
     jellyfin::{Client, Item, PlayMethod, PlaybackPosition, ReportKind, Stream},
     job::Job,
@@ -63,6 +65,8 @@ impl Opening {
 
 pub struct Active {
     item: Item,
+    #[cfg(target_os = "linux")]
+    media_track: Arc<mpris::Track>,
     player: Player,
     reporter: Reporter,
     position: PlaybackPosition,
@@ -327,6 +331,28 @@ impl Playback {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn now_playing(
+        &self,
+        (can_previous, can_next): (bool, bool),
+    ) -> Option<mpris::NowPlaying> {
+        let Self::Active(active) = self else {
+            return None;
+        };
+        active.started.then(|| mpris::NowPlaying {
+            track: active.media_track.clone(),
+            position_ms: active.position.millis,
+            duration_ms: active
+                .player
+                .controls()
+                .duration_ms
+                .or_else(|| active.item.duration_ms()),
+            paused: active.position.paused,
+            can_previous,
+            can_next,
+        })
+    }
+
     #[cfg(not(target_os = "android"))]
     pub fn favorite_changed(&mut self, item_id: &str, favorite: bool) {
         if let Self::Active(active) = self
@@ -430,6 +456,8 @@ impl Playback {
                             host.journal(),
                         );
                         *self = Self::Active(Active {
+                            #[cfg(target_os = "linux")]
+                            media_track: mpris::Track::new(item.playback_title()),
                             item,
                             player,
                             reporter,

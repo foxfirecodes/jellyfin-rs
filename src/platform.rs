@@ -9,6 +9,8 @@ pub mod file_picker;
 
 #[cfg(target_os = "android")]
 pub use android::{Host, Player, StartupCheckpoint};
+#[cfg(target_os = "linux")]
+pub(crate) use desktop::mpris;
 #[cfg(not(target_os = "android"))]
 pub use desktop::{
     Command as PlayerCommand, Controls as PlayerControls, Preferences as PlayerPreferences, Track,
