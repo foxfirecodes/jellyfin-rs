@@ -9,6 +9,11 @@ run = "cargo run --locked --release --bin jellyfin-rs"
 description = "Build the desktop release binary"
 run = "cargo build --locked --release --bin jellyfin-rs"
 
+[tasks."linux:appimage"]
+description = "Build a Linux x86-64 AppImage with GStreamer plugins"
+depends = ["build"]
+run = "./scripts/build-linux-appimage.sh"
+
 [tasks.fmt]
 description = "Format Rust code"
 run = "cargo fmt --all"

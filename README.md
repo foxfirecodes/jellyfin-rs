@@ -24,7 +24,7 @@ Install mise, then run `mise trust` and `mise install` from the repo root to set
 
 Install the GStreamer core, base and bad development libraries, Wayland development libraries, and the libass and FFmpeg development libraries (`libavformat`, `libavcodec`, `libavutil`) to build. For native Wayland HDR presentation, use GStreamer 1.28 or newer with `waylandsink`. Install the base, good, bad, and libav runtime plugins for HTTP streaming, demuxing, audio, and decoding. Install the GStreamer VA plugin and a compatible driver for hardware decoding where available.
 
-The local Linux artifact includes selected GStreamer plugins in the `gstreamer-1.0` directory next to the executable. Keep those files together. The executable uses the operating system's shared libraries.
+The local Linux archive includes selected GStreamer plugins in the `gstreamer-1.0` directory next to the executable. Keep those files together. To build a single executable, run `mise run linux:appimage`. This task writes `dist/jellyfin-rs-linux-x86_64.AppImage` and downloads the pinned AppImage tool on first use. It requires `curl` and `pkg-config`. Both packages use the operating system's shared libraries and drivers.
 
 ### Android
 
