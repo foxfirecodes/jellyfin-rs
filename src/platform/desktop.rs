@@ -1,23 +1,43 @@
 use super::PlayerStatus;
-use crate::jellyfin::{PlaybackPosition, Stream};
+use crate::jellyfin::{PlaybackDetails, PlaybackPosition, Stream};
 use anyhow::Result;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, mpsc};
 
-#[cfg(feature = "gstreamer-player")]
+#[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
 mod gst;
-#[cfg(feature = "gstreamer-player")]
-use gst::play;
-#[cfg(not(feature = "gstreamer-player"))]
 mod mpv;
-#[cfg(not(feature = "gstreamer-player"))]
-use mpv::play;
+#[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+mod wayland;
 
-#[derive(Clone)]
-pub struct Host;
+pub struct Host {
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    wayland: Option<Arc<wayland::Target>>,
+}
 
 impl Host {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Result<Self> {
+        Ok(Self {
+            #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+            wayland: Self::native_video_requested()
+                .then(|| wayland::Target::new(_cc).map(Arc::new))
+                .transpose()?,
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    pub(crate) fn native_video_requested() -> bool {
+        ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+            .iter()
+            .any(|key| std::env::var(key).is_ok_and(|value| !value.is_empty()))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    pub fn native_video(&self) -> bool {
+        self.wayland.is_some()
+    }
+
     pub fn safe_area(&self, _: &eframe::egui::Context) -> eframe::egui::Margin {
         eframe::egui::Margin::ZERO
     }
@@ -25,12 +45,16 @@ impl Host {
 
 pub struct Player {
     state: Arc<Mutex<State>>,
+    pub details: PlaybackDetails,
     frames: FrameSlot,
     commands: mpsc::Sender<Command>,
     preferences: Preferences,
     surface: Option<egui::TextureHandle>,
-    #[cfg(not(feature = "gstreamer-player"))]
     size: [usize; 2],
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    native_worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    subtitle_textures: Option<wayland::subtitle_images::Textures>,
 }
 
 type FrameSlot = Arc<Mutex<Option<Arc<egui::ColorImage>>>>;
@@ -50,6 +74,18 @@ pub struct Controls {
     pub subtitles: Arc<[Track]>,
     pub audio_id: Option<i64>,
     pub subtitle_id: Option<i64>,
+    pub details: Arc<[(&'static str, String)]>,
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    caption: Option<wayland::subtitles::Caption>,
+}
+
+impl Controls {
+    pub fn with_preferences(preferences: Preferences) -> Self {
+        Self {
+            preferences,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -88,7 +124,6 @@ pub struct Track {
 
 pub enum Command {
     Stop,
-    #[cfg(not(feature = "gstreamer-player"))]
     Resize([usize; 2]),
     Pause(bool),
     Seek(i64),
@@ -101,6 +136,7 @@ pub enum Command {
 impl Player {
     pub fn open(
         ctx: &egui::Context,
+        _host: &Host,
         stream: &Stream,
         start_ms: i64,
         paused: bool,
@@ -108,34 +144,55 @@ impl Player {
     ) -> Result<Self> {
         let state = Arc::new(Mutex::new(State {
             status: PlayerStatus::Loading,
-            controls: Controls {
-                preferences,
-                ..Controls::default()
-            },
+            controls: Controls::with_preferences(preferences),
         }));
         let frames = FrameSlot::default();
         let (commands, receiver) = mpsc::channel();
         let worker_state = state.clone();
         let worker_frames = frames.clone();
+        #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+        let output = _host.wayland.as_ref().map(|target| gst::Output {
+            target: (!stream.audio_only).then(|| target.clone()),
+            size: wayland::size(ctx, ctx.screen_rect().size()),
+            subtitles: stream.wayland_subtitles.clone(),
+        });
+        #[cfg(not(all(target_os = "linux", feature = "gstreamer-player")))]
+        let output: Option<()> = None;
+        #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+        let native = output
+            .as_ref()
+            .is_some_and(|output| output.target.is_some());
         let ctx = ctx.clone();
         let url = stream.url.as_str().to_owned();
         let audio_only = stream.audio_only;
-        std::thread::Builder::new()
+        let _worker = std::thread::Builder::new()
             .name("playback".into())
             .spawn(move || {
                 let mut position = PlaybackPosition {
                     millis: start_ms,
                     paused,
                 };
-                let result = play(
-                    &url,
-                    audio_only,
-                    &mut position,
-                    &worker_state,
-                    &worker_frames,
-                    receiver,
-                    &ctx,
-                );
+                let result = match output {
+                    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+                    Some(output) => gst::play(
+                        &url,
+                        audio_only,
+                        &mut position,
+                        &worker_state,
+                        output,
+                        receiver,
+                        &ctx,
+                    ),
+                    _ => mpv::play(
+                        &url,
+                        audio_only,
+                        &mut position,
+                        &worker_state,
+                        &worker_frames,
+                        receiver,
+                        &ctx,
+                    ),
+                };
                 let (completed, error) = match result {
                     Ok(completed) => (completed, None),
                     Err(error) => (false, Some(format!("{error:#}"))),
@@ -149,12 +206,16 @@ impl Player {
             })?;
         Ok(Self {
             state,
+            details: stream.details.clone(),
             frames,
             commands,
             preferences,
             surface: None,
-            #[cfg(not(feature = "gstreamer-player"))]
             size: [0, 0],
+            #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+            native_worker: native.then_some(_worker),
+            #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+            subtitle_textures: None,
         })
     }
 
@@ -203,8 +264,48 @@ impl Player {
         self.command(Command::Stop);
     }
 
+    pub fn native_video(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+        return self.native_worker.is_some();
+        #[cfg(not(all(target_os = "linux", feature = "gstreamer-player")))]
+        false
+    }
+
     pub fn paint(&mut self, ui: &egui::Ui, rect: egui::Rect) -> bool {
-        #[cfg(not(feature = "gstreamer-player"))]
+        #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+        if self.native_video() {
+            let size = wayland::size(ui.ctx(), rect.size());
+            if size != self.size {
+                self.size = size;
+                self.command(Command::Resize(size));
+            }
+            let state = self.state.lock().unwrap();
+            let caption = state.controls.caption.clone();
+            let has_frame = matches!(state.status, PlayerStatus::Playing { .. });
+            drop(state);
+            if !has_frame {
+                // The overlay is transparent so the native video surface can show through.
+                // Cover it while GStreamer waits for its first sample.
+                ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
+                return false;
+            }
+            match caption {
+                Some(wayland::subtitles::Caption::Image(frame)) => {
+                    wayland::subtitle_images::Textures::paint(
+                        &mut self.subtitle_textures,
+                        ui,
+                        rect,
+                        frame,
+                    );
+                }
+                Some(wayland::subtitles::Caption::Text(text)) => {
+                    self.subtitle_textures = None;
+                    wayland::subtitles::paint(ui, rect, &text);
+                }
+                None => self.subtitle_textures = None,
+            }
+            return true;
+        }
         {
             let pixels = rect.size() * ui.ctx().pixels_per_point();
             let scale = (1920.0 / pixels.x).min(1080.0 / pixels.y).min(1.0);
@@ -228,21 +329,6 @@ impl Player {
         }
         if let Some(texture) = &self.surface {
             let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-            #[cfg(feature = "gstreamer-player")]
-            let (rect, uv) = {
-                let size = texture.size_vec2();
-                let fit = rect.width() / size.x;
-                let height_fit = rect.height() / size.y;
-                if self.preferences.fill {
-                    let visible = rect.size() / (size * fit.max(height_fit));
-                    (rect, egui::Rect::from_center_size(uv.center(), visible))
-                } else {
-                    (
-                        egui::Rect::from_center_size(rect.center(), size * fit.min(height_fit)),
-                        uv,
-                    )
-                }
-            };
             ui.painter()
                 .image(texture.id(), rect, uv, egui::Color32::WHITE);
         }
@@ -253,5 +339,10 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop();
+        #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+        if let Some(worker) = self.native_worker.take() {
+            // GStreamer must release its subsurfaces before eframe closes the display.
+            let _ = worker.join();
+        }
     }
 }

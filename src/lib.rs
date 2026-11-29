@@ -24,16 +24,22 @@ pub fn run_desktop() -> eframe::Result {
         .as_ref()
         .map(|dirs| dirs.config_dir().join("settings.json"));
     let cache = dirs.as_ref().map(|dirs| dirs.cache_dir().to_owned());
+    let viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1080.0, 740.0])
+        .with_min_inner_size([400.0, 420.0]);
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    let viewport = viewport.with_transparent(platform::Host::native_video_requested());
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 740.0])
-            .with_min_inner_size([400.0, 420.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, platform::Host, settings, cache)))),
+        Box::new(move |cc| {
+            let host = platform::Host::new(cc)?;
+            Ok(Box::new(app::App::new(cc, host, settings, cache)))
+        }),
     )
 }
 

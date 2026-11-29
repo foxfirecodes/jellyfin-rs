@@ -1,7 +1,8 @@
+#[cfg(target_os = "android")]
+use crate::cache::Cache;
+use crate::platform::Host;
 #[cfg(not(target_os = "android"))]
 use crate::platform::PlayerPreferences;
-#[cfg(target_os = "android")]
-use crate::{cache::Cache, platform::Host};
 use crate::{
     jellyfin::{Client, Item, PlayMethod, PlaybackPosition, ReportKind, Stream},
     job::Job,
@@ -27,7 +28,7 @@ pub enum Playback {
     Active(Active),
     Saving {
         done: Job<()>,
-        retry: Option<(Item, i64, bool)>,
+        retry: Option<(Item, i64, bool, String)>,
         ended: Ended,
     },
 }
@@ -35,9 +36,12 @@ pub enum Playback {
 pub struct Opening {
     item: Item,
     start_ms: i64,
-    force_transcode: bool,
+    fallback: Option<String>,
     sync: bool,
+    #[cfg(not(target_os = "android"))]
     stream: Job<Stream>,
+    #[cfg(target_os = "android")]
+    stream: Option<Job<Stream>>,
     #[cfg(target_os = "android")]
     player: Option<Player>,
 }
@@ -112,11 +116,11 @@ pub struct Ended {
 
 impl Playback {
     pub fn start(&mut self, ctx: &egui::Context, client: &Client, item: Item, start_ms: i64) {
-        *self = Self::open(ctx, client, item, start_ms, false, false);
+        *self = Self::open(ctx, client, item, start_ms, None, false);
     }
 
     pub fn start_sync(&mut self, ctx: &egui::Context, client: &Client, item: Item, start_ms: i64) {
-        *self = Self::open(ctx, client, item, start_ms, false, true);
+        *self = Self::open(ctx, client, item, start_ms, None, true);
     }
 
     pub fn sync_sample(&self) -> Option<(PlaybackPosition, bool)> {
@@ -190,21 +194,36 @@ impl Playback {
         client: &Client,
         item: Item,
         start_ms: i64,
-        force_transcode: bool,
+        fallback: Option<String>,
         sync: bool,
     ) -> Self {
-        let client = client.clone();
-        let target = item.clone();
-        let stream = Job::start(ctx, move || {
-            client.stream(&target, start_ms, force_transcode)
-        });
+        #[cfg(not(target_os = "android"))]
+        let stream = {
+            let client = client.clone();
+            let target = item.clone();
+            let force_transcode = fallback.is_some();
+            Job::start(ctx, move || {
+                client.stream(
+                    &target,
+                    start_ms,
+                    force_transcode,
+                    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+                    Host::native_video_requested(),
+                )
+            })
+        };
+        #[cfg(target_os = "android")]
+        let _ = client;
         ctx.request_repaint();
         Self::Opening(Opening {
             item,
             start_ms,
-            force_transcode,
+            fallback,
             sync,
+            #[cfg(not(target_os = "android"))]
             stream,
+            #[cfg(target_os = "android")]
+            stream: None,
             #[cfg(target_os = "android")]
             player: None,
         })
@@ -301,7 +320,7 @@ impl Playback {
                 sync: active.sync,
             }),
             Self::Saving {
-                retry: Some((item, start_ms, sync)),
+                retry: Some((item, start_ms, sync, _)),
                 ..
             } => Some(PlayerView::loading(item, *start_ms, *sync)),
             _ => pending.map(|(item, start_ms)| PlayerView::loading(item, start_ms, false)),
@@ -325,7 +344,7 @@ impl Playback {
         &mut self,
         ctx: &egui::Context,
         client: &Client,
-        #[cfg(target_os = "android")] host: &Host,
+        host: &Host,
         #[cfg(target_os = "android")] cache: Option<&Arc<Cache>>,
         #[cfg(not(target_os = "android"))] preferences: PlayerPreferences,
     ) -> Update {
@@ -359,10 +378,27 @@ impl Playback {
                         return ended;
                     }
                 }
-                let Some(result) = opening.stream.take() else {
+                #[cfg(target_os = "android")]
+                let stream = opening.stream.get_or_insert_with(|| {
+                    let (host, client, item) = (host.clone(), client.clone(), opening.item.clone());
+                    let (start_ms, force_transcode) =
+                        (opening.start_ms, opening.fallback.is_some());
+                    Job::start(ctx, move || {
+                        let profile = host.media3_profile()?;
+                        client.stream(&item, start_ms, force_transcode, profile)
+                    })
+                });
+                #[cfg(not(target_os = "android"))]
+                let stream = &mut opening.stream;
+                let Some(result) = stream.take() else {
                     return Update::None;
                 };
-                match result.and_then(|stream| {
+                match result.and_then(|mut stream| {
+                    if let Some(reason) = &opening.fallback {
+                        stream
+                            .details
+                            .insert(1, ("Playback fallback", reason.clone()));
+                    }
                     #[cfg(target_os = "android")]
                     let player = {
                         opening.player.as_ref().unwrap().load(&stream)?;
@@ -371,13 +407,14 @@ impl Playback {
                     #[cfg(not(target_os = "android"))]
                     let player = Player::open(
                         ctx,
+                        host,
                         &stream,
                         opening.start_ms,
                         opening.sync,
                         preferences.for_playback(opening.sync),
                     )?;
                     let can_retry =
-                        !opening.force_transcode && stream.source.method != PlayMethod::Transcode;
+                        opening.fallback.is_none() && stream.source.method != PlayMethod::Transcode;
                     Ok((player, stream, can_retry))
                 }) {
                     Ok((player, stream, can_retry)) => {
@@ -458,11 +495,17 @@ impl Playback {
                                 .unwrap_or(position.millis)
                                 .max(position.millis);
                         }
-                        let retry = (error.is_some() && active.can_retry)
-                            .then(|| (active.item.clone(), position.millis, active.sync));
+                        let retry = error.as_ref().filter(|_| active.can_retry).map(|error| {
+                            (
+                                active.item.clone(),
+                                position.millis,
+                                active.sync,
+                                error.clone(),
+                            )
+                        });
                         if !active.started && !completed {
-                            if let Some((item, start_ms, sync)) = retry {
-                                *self = Self::open(ctx, client, item, start_ms, true, sync);
+                            if let Some((item, start_ms, sync, reason)) = retry {
+                                *self = Self::open(ctx, client, item, start_ms, Some(reason), sync);
                             } else {
                                 let ended = Ended {
                                     item_id: active.item.id.clone(),
@@ -491,8 +534,8 @@ impl Playback {
             }
             Self::Saving { done, retry, ended } => {
                 if let Some(result) = done.take() {
-                    if let Some((item, start_ms, sync)) = retry.take() {
-                        *self = Self::open(ctx, client, item, start_ms, true, sync);
+                    if let Some((item, start_ms, sync, reason)) = retry.take() {
+                        *self = Self::open(ctx, client, item, start_ms, Some(reason), sync);
                     } else {
                         let error = ended.error.take().or_else(|| {
                             result

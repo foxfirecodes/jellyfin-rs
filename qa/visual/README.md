@@ -125,13 +125,32 @@ With no candidate specified, the task builds an x86_64 debug APK. Use `--apk` or
 
 Run `mise run visual:audio-switch` on a Linux host with PipeWire, WirePlumber, and the X11 and fixture dependencies above. The replay removes a synthetic output, starts playback during the device gap, and checks that the app sends audio to a replacement and keeps advancing. It starts its own Jellyfin fixture and audio graph. Captures and the result are under `target/visual/audio-switch`.
 
-### Experimental GStreamer player
+### Linux Wayland playback
 
-On Linux, install the GStreamer 1.24+ development libraries, base and good plugins, and the bad and libav plugins for HLS, ASS and extra codecs. Build with `mise run gstreamer:desktop` and pass `--native target/release/jellyfin-rs` to the desktop flow and SyncPlay runners or `--bin target/release/jellyfin-rs` to the writable and audio-output runners.
+Build with `cargo build --locked --release --features flow-qa --bin jellyfin-rs` and launch `target/release/jellyfin-rs` inside a Wayland session. The app selects the native GStreamer presenter automatically. X11 replays exercise libmpv. Use the [Linux dependencies](../../README.md#linux) to set up both paths.
 
-For Android, extract the official Android SDK and run `GSTREAMER_ROOT_ANDROID=/path/to/sdk mise run gstreamer:android -- x86_64` for the emulator or `-- arm64-v8a` for a phone. The task writes `dist/jellyfin-rs-gstreamer-debug.apk`. Pass that path to `mise run visual:android -- --apk`. The build consolidates the selected plugins into one native library for each ABI. [GStreamer SDK download](https://gstreamer.freedesktop.org/download/#android)
+Jellyfin playback requires a GStreamer HTTP source and the demuxers and decoders for the selected stream. On Arch, `gst-plugins-good` provides `souphttpsrc`, the MP4 and Matroska demuxers, and `scaletempo`. The `scaletempo` warning concerns pitch at nonstandard playback speeds. The Linux player also loads plugins from a `gstreamer-1.0` directory next to its executable.
 
-The desktop experiment renders into an 8-bit egui texture. Measure 10-bit HEVC decode and HDR metadata separately from HDR display output. Measure E-AC-3 decode to six-channel PCM separately from HDMI bitstream passthrough. Test HDR10 output, Dolby Vision profiles, and passthrough on real displays and Android TV hardware with a compatible audio receiver. On TV, also exercise remote focus, D-pad navigation, and pause/seek across audio route changes.
+Video is composed on a Wayland subsurface beneath the transport controls. The native path uses aspect-ratio fit. An HDR-capable compositor and display are needed to verify HDR output. GStreamer and the compositor negotiate the buffer format and supported HDR metadata. A DMA-BUF at the compositor can also come from a software decoder, so check decoder caps before inferring hardware decode or zero-copy transfer.
+
+The Wayland player layers separately delivered SRT, WebVTT, ASS/SSA, PGS, and VobSub captions over the video. Bitmap delivery depends on the server's extraction and subtitle endpoint support. Playback negotiation requests a clean video stream if Jellyfin offers a transcode with server subtitles.
+
+The isolated KWin replay used VA-API HEVC Main 10 decoding and delivered 3840×2160 P010 DMA-BUF with PQ and HDR10 metadata. The video played beneath the controls and pause and seek worked. The Weston 15.0.1 SDR output rejected the PQ color transform with color management enabled, including in a standalone GStreamer pipeline.
+
+Measure E-AC-3 decode to six-channel PCM separately from HDMI bitstream passthrough. Test HDR10 output, Dolby Vision profiles, and passthrough on real displays and Android TV hardware with a compatible audio receiver. On TV, also exercise remote focus, D-pad navigation, and pause/seek across audio route changes.
+
+### Android Media3 playback
+
+```sh
+mise run android:build
+mise run visual:android -- --apk dist/jellyfin-rs-debug.apk \
+  --flow background-wake --flow pip-dismiss-resume \
+  --flow episode-handoff --flow background-refresh
+```
+
+The build includes arm64 and x86-64 in `dist/jellyfin-rs-debug.apk`. Pass `-- arm64-v8a` for a phone-only build or `-- x86_64` for an emulator-only build. The device profile probes decoders, HDR display capabilities, and the active audio route at playback negotiation. Media3 parses ASS/SSA and supported embedded bitmap subtitles locally. If the platform audio decoder fails and FFmpeg supports the format, the app retries the same stream once with software audio. Check the Jellyfin session's playback method, the decoder and selected tracks, and the actual display and audio output when testing format support.
+
+The emulator replay resumed 8-bit HEVC MKV Direct Play at 60 seconds, switched AAC to FLAC, and rendered a French SRT sidecar. It also resumed an HEVC Main 10 clip through H.264/AAC HLS because the emulator advertised 8-bit HEVC.
 
 ### Linux trackpad calibration
 

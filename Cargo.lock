@@ -1871,6 +1871,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "cc",
  "directories",
  "eframe",
  "gstreamer",
@@ -1881,14 +1882,18 @@ dependencies = [
  "jiff",
  "jni",
  "libloading",
+ "pkg-config",
  "rand 0.10.4",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "ring",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tungstenite",
  "uuid",
+ "wayland-client",
  "winit",
 ]
 
@@ -4434,8 +4439,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "ahash",
  "android-activity",

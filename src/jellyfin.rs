@@ -80,6 +80,12 @@ pub struct MediaStream {
     pub index: i32,
     pub language: Option<String>,
     pub is_external: Option<bool>,
+    pub video_range: Option<String>,
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", feature = "gstreamer-player")
+    ))]
+    supports_external_stream: Option<bool>,
     #[serde(skip_serializing)]
     pub path: Option<String>,
 }
@@ -89,6 +95,8 @@ pub struct MediaStream {
 pub struct ItemMediaSource {
     pub id: String,
     pub name: Option<String>,
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    pub default_subtitle_stream_index: Option<i32>,
     #[serde(default)]
     pub media_streams: Vec<MediaStream>,
 }
@@ -431,14 +439,63 @@ struct PlaybackInfo {
     error_code: Option<String>,
 }
 
+impl PlaybackInfo {
+    fn source(&self, requested: Option<&str>, direct: bool) -> Result<&MediaSource> {
+        if let Some(code) = &self.error_code {
+            bail!("Jellyfin could not play this item ({code})");
+        }
+        let sources = self
+            .media_sources
+            .iter()
+            .filter(|source| requested.is_none_or(|id| id == source.id));
+        sources
+            .clone()
+            .find(|source| direct && source.supports_direct_play)
+            .or_else(|| {
+                sources
+                    .clone()
+                    .find(|source| source.transcoding_url.is_some())
+            })
+            .or_else(|| sources.into_iter().next())
+            .context("The server did not offer a compatible video stream")
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct MediaSource {
     id: String,
+    container: Option<String>,
+    bitrate: Option<u64>,
+    transcode_reasons: Option<Vec<String>>,
     supports_direct_play: bool,
     supports_direct_stream: bool,
     transcoding_url: Option<String>,
     live_stream_id: Option<String>,
+    default_audio_stream_index: Option<i32>,
+    default_subtitle_stream_index: Option<i32>,
+    #[serde(default)]
+    media_streams: Vec<PlaybackMediaStream>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PlaybackMediaStream {
+    #[serde(flatten)]
+    track: MediaStream,
+    video_range_type: Option<String>,
+    color_space: Option<String>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    bit_depth: Option<u32>,
+    bit_rate: Option<u64>,
+    real_frame_rate: Option<f64>,
+    average_frame_rate: Option<f64>,
+    profile: Option<String>,
+    channels: Option<u32>,
+    sample_rate: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -451,10 +508,183 @@ pub enum PlayMethod {
 pub struct Stream {
     pub url: Url,
     pub source: PlaybackSource,
+    pub details: PlaybackDetails,
     #[cfg(not(target_os = "android"))]
     pub audio_only: bool,
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    pub wayland_subtitles: Option<WaylandSubtitles>,
     #[cfg(target_os = "android")]
     pub clock: Option<(i64, std::time::Instant)>,
+    #[cfg(target_os = "android")]
+    pub media3_options: Option<Value>,
+}
+
+pub type PlaybackDetails = Vec<(&'static str, String)>;
+
+impl MediaSource {
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", feature = "gstreamer-player")
+    ))]
+    fn tracks(&self) -> impl Iterator<Item = &MediaStream> {
+        self.media_streams.iter().map(|stream| &stream.track)
+    }
+
+    fn playback_details(
+        &self,
+        url: &Url,
+        method: PlayMethod,
+        audio: Option<i32>,
+    ) -> PlaybackDetails {
+        let mut rows = vec![(
+            "Playback method",
+            match method {
+                PlayMethod::DirectPlay => "Direct Play",
+                PlayMethod::DirectStream => "Direct Stream",
+                PlayMethod::Transcode => "Transcoding",
+            }
+            .into(),
+        )];
+        let query = |name| {
+            url.query_pairs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.into_owned())
+        };
+        if method != PlayMethod::DirectPlay && url.path().ends_with(".m3u8") {
+            let delivery = query("SegmentContainer")
+                .filter(|value| !value.is_empty())
+                .map_or_else(|| "HLS".into(), |container| format!("HLS · {container}"));
+            rows.push(("Delivery", delivery));
+        }
+        if let Some(container) = &self.container {
+            rows.push(("Source container", container.clone()));
+        }
+        if let Some(bitrate) = self.bitrate.filter(|&bitrate| bitrate > 0) {
+            rows.push(("Source bitrate", format_bitrate(bitrate)));
+        }
+        for (kind, label, index) in [
+            ("Video", "Source video", None),
+            (
+                "Audio",
+                "Source audio",
+                audio.or(self.default_audio_stream_index),
+            ),
+        ] {
+            let mut tracks = self
+                .media_streams
+                .iter()
+                .filter(|stream| stream.track.kind == kind);
+            if let Some(track) = tracks
+                .clone()
+                .find(|stream| Some(stream.track.index) == index)
+                .or_else(|| tracks.next())
+            {
+                let mut parts = Vec::new();
+                if let Some(codec) = &track.track.codec {
+                    parts.push(codec.to_uppercase());
+                }
+                if let Some(profile) = &track.profile {
+                    parts.push(profile.clone());
+                }
+                if let (Some(w), Some(h)) = (track.width, track.height) {
+                    parts.push(format!("{w} × {h}"));
+                }
+                if let Some(fps) = track.real_frame_rate.or(track.average_frame_rate) {
+                    parts.push(format!("{fps:.2} fps"));
+                }
+                if let Some(depth) = track.bit_depth {
+                    parts.push(format!("{depth}-bit"));
+                }
+                if let Some(channels) = track.channels {
+                    parts.push(format!("{channels} ch"));
+                }
+                if let Some(rate) = track.sample_rate {
+                    parts.push(format!("{rate} Hz"));
+                }
+                if let Some(bitrate) = track.bit_rate.filter(|&bitrate| bitrate > 0) {
+                    parts.push(format_bitrate(bitrate));
+                }
+                if !parts.is_empty() {
+                    rows.push((label, parts.join(" · ")));
+                }
+                if kind == "Video" {
+                    let color = [
+                        track
+                            .video_range_type
+                            .as_ref()
+                            .or(track.track.video_range.as_ref()),
+                        track.color_primaries.as_ref(),
+                        track.color_transfer.as_ref(),
+                        track.color_space.as_ref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                    if !color.is_empty() {
+                        rows.push(("Source color", color.join(" · ")));
+                    }
+                }
+            }
+        }
+        if method != PlayMethod::DirectPlay {
+            let requested_reasons = query("TranscodeReasons").unwrap_or_default();
+            let reasons = self
+                .transcode_reasons
+                .as_deref()
+                .filter(|reasons| !reasons.is_empty())
+                .map_or_else(
+                    || requested_reasons.split(',').collect(),
+                    |reasons| reasons.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+            let reasons = reasons
+                .iter()
+                .filter(|reason| !reason.is_empty())
+                .map(|reason| {
+                    let mut label = String::new();
+                    for (i, ch) in reason.chars().enumerate() {
+                        if i > 0
+                            && ch.is_ascii_uppercase()
+                            && label.ends_with(|c: char| c.is_ascii_lowercase())
+                        {
+                            label.push(' ');
+                        }
+                        label.push(ch);
+                    }
+                    label
+                })
+                .collect::<Vec<_>>();
+            if !reasons.is_empty() {
+                rows.push(("Transcode reasons", reasons.join(" · ")));
+            }
+        }
+        rows
+    }
+}
+
+fn format_bitrate(bitrate: u64) -> String {
+    if bitrate >= 1_000_000 {
+        format!("{:.2} Mbps", bitrate as f64 / 1_000_000.0)
+    } else {
+        format!("{} kbps", bitrate / 1_000)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+#[derive(Clone)]
+pub struct WaylandSubtitles {
+    pub sidecars: Vec<SidecarSubtitle>,
+    pub selected: Option<i64>,
+}
+
+#[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+#[derive(Clone)]
+pub struct SidecarSubtitle {
+    pub id: i64,
+    pub embedded_index: Option<i32>,
+    pub label: String,
+    pub url: Url,
+    pub extension: &'static str,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -638,7 +868,14 @@ impl Client {
         Ok(bytes)
     }
 
-    pub fn stream(&self, item: &Item, position_ms: i64, force_transcode: bool) -> Result<Stream> {
+    pub fn stream(
+        &self,
+        item: &Item,
+        position_ms: i64,
+        force_transcode: bool,
+        #[cfg(all(target_os = "linux", feature = "gstreamer-player"))] wayland: bool,
+        #[cfg(target_os = "android")] profile: Value,
+    ) -> Result<Stream> {
         let item_id = if item.kind == ItemKind::Program {
             item.channel_id
                 .as_deref()
@@ -648,27 +885,46 @@ impl Client {
         };
         let audio_only = item.kind.audio();
         let choices = &item.playback_options;
-        let customized_tracks = choices.audio.is_some() || choices.subtitle.is_some();
-        let needs_stream_selection = force_transcode || customized_tracks;
-        let response = send(self.post(
-            &["Items", item_id, "PlaybackInfo"],
-            &json!({
-                "UserId": self.user_id,
-                "IsPlayback": true,
-                "StartTimeTicks": position_ms.saturating_mul(TICKS_PER_MS),
-                "AutoOpenLiveStream": item.kind.live(),
-                "MediaSourceId": choices.source,
-                "AudioStreamIndex": choices.audio,
-                "SubtitleStreamIndex": choices.subtitle,
-                "EnableDirectPlay": !needs_stream_selection,
-                "EnableDirectStream": !needs_stream_selection,
-                "EnableTranscoding": true,
-                "AlwaysBurnInSubtitleWhenTranscoding": choices.subtitle.is_some_and(|index| index >= 0),
-                "AllowVideoStreamCopy": !force_transcode,
-                "AllowAudioStreamCopy": !force_transcode,
-                "DeviceProfile": device_profile(),
-            }),
-        ))?;
+        let direct = !force_transcode && (choices.audio.is_none() || cfg!(target_os = "android"));
+        #[cfg(not(target_os = "android"))]
+        let profile = device_profile();
+        #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+        let profile = if wayland && !force_transcode {
+            let mut profile = profile;
+            let subtitles = profile["SubtitleProfiles"]
+                .as_array_mut()
+                .expect("desktop subtitle profiles");
+            for format in [
+                "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "pgs", "pgssub",
+            ] {
+                subtitles.insert(0, json!({"Format": format, "Method": "External"}));
+            }
+            subtitles.insert(
+                0,
+                json!({"Format": "dvdsub", "Method": "External", "Container": "mks"}),
+            );
+            profile
+        } else {
+            profile
+        };
+        let mut request = json!({
+            "UserId": self.user_id,
+            "IsPlayback": true,
+            "StartTimeTicks": position_ms.saturating_mul(TICKS_PER_MS),
+            "AutoOpenLiveStream": item.kind.live(),
+            "MediaSourceId": choices.source,
+            "AudioStreamIndex": choices.audio,
+            "SubtitleStreamIndex": choices.subtitle,
+            "EnableDirectPlay": direct,
+            "EnableDirectStream": direct,
+            "EnableTranscoding": true,
+            "AlwaysBurnInSubtitleWhenTranscoding": false,
+            "AllowVideoStreamCopy": !force_transcode,
+            "AllowAudioStreamCopy": !force_transcode,
+            "DeviceProfile": profile,
+        });
+        let route = ["Items", item_id, "PlaybackInfo"];
+        let response = send(self.post(&route, &request))?;
         #[cfg(target_os = "android")]
         let clock = response
             .headers()
@@ -679,29 +935,29 @@ impl Client {
                     .ok()
             })
             .map(|date| (date.as_millisecond(), std::time::Instant::now()));
-        let info: PlaybackInfo = read_json(response)?;
-        if let Some(code) = info.error_code {
-            bail!("Jellyfin could not play this item ({code})");
+        let mut info: PlaybackInfo = read_json(response)?;
+        let mut source = info.source(choices.source.as_deref(), direct)?;
+        let selected_subtitle = choices.subtitle.or(source.default_subtitle_stream_index);
+        if !audio_only
+            && !(direct && source.supports_direct_play)
+            && (selected_subtitle.is_some_and(|index| index >= 0)
+                || source.transcoding_url.as_deref().is_some_and(|path| {
+                    stream_url(&self.base, path).is_ok_and(|url| has_server_subtitle(&url))
+                }))
+        {
+            // An unsupported track can make Jellyfin offer a burn-in transcode even
+            // with AlwaysBurnInSubtitleWhenTranscoding disabled.
+            let id = source.id.clone();
+            request["MediaSourceId"] = json!(id);
+            request["SubtitleStreamIndex"] = json!(-1);
+            info = read(self.post(&route, &request))?;
+            source = info.source(Some(&id), direct)?;
         }
         let play_session_id = info
             .play_session_id
+            .as_ref()
             .context("The server did not create a playback session")?;
-        let sources = info.media_sources.iter().filter(|source| {
-            choices
-                .source
-                .as_ref()
-                .is_none_or(|requested| requested == &source.id)
-        });
-        let source = sources
-            .clone()
-            .find(|source| !needs_stream_selection && source.supports_direct_play)
-            .or_else(|| {
-                sources
-                    .into_iter()
-                    .find(|source| source.transcoding_url.is_some())
-            })
-            .context("The server did not offer a compatible video stream")?;
-        let (url, method) = if !needs_stream_selection && source.supports_direct_play {
+        let (url, method) = if direct && source.supports_direct_play {
             let mut url = self.url(&[
                 if audio_only { "Audio" } else { "Videos" },
                 item_id,
@@ -711,7 +967,7 @@ impl Client {
                 .append_pair("static", "true")
                 .append_pair("mediaSourceId", &source.id)
                 .append_pair("deviceId", &self.device_id.to_string())
-                .append_pair("playSessionId", &play_session_id)
+                .append_pair("playSessionId", play_session_id)
                 .append_pair("ApiKey", &self.token);
             if let Some(id) = &source.live_stream_id {
                 url.query_pairs_mut().append_pair("LiveStreamId", id);
@@ -723,6 +979,18 @@ impl Client {
                 .as_deref()
                 .context("The server did not offer a transcoded stream")?;
             let mut url = stream_url(&self.base, path)?;
+            ensure!(
+                !has_server_subtitle(&url),
+                "Jellyfin did not offer a video stream with separate subtitles"
+            );
+            if !audio_only
+                && !url.query_pairs().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("SubtitleStreamIndex") && value == "-1"
+                })
+            {
+                url.query_pairs_mut()
+                    .append_pair("SubtitleStreamIndex", "-1");
+            }
             if !url
                 .query_pairs()
                 .any(|(key, _)| key.eq_ignore_ascii_case("ApiKey"))
@@ -736,19 +1004,207 @@ impl Client {
             };
             (url, method)
         };
+        let details = source.playback_details(&url, method, choices.audio);
+        #[cfg(target_os = "android")]
+        let details = {
+            let mut details = details;
+            let hevc_ranges = profile["CodecProfiles"].as_array().and_then(|codecs| {
+                codecs.iter().find(|codec| codec["Codec"] == "hevc")?["Conditions"]
+                    .as_array()?
+                    .iter()
+                    .find(|condition| condition["Property"] == "VideoRangeType")?["Value"]
+                    .as_str()
+            });
+            details.push((
+                "Device HEVC ranges",
+                hevc_ranges
+                    .map_or_else(|| "Unavailable".into(), |ranges| ranges.replace('|', ", ")),
+            ));
+            let dd_plus = profile["DirectPlayProfiles"]
+                .as_array()
+                .is_some_and(|profiles| {
+                    profiles.iter().any(|p| {
+                        p["Type"] == "Video"
+                            && p["Container"] == "mkv"
+                            && p["AudioCodec"].as_str().is_some_and(|codecs| {
+                                codecs.split(',').any(|codec| codec == "eac3")
+                            })
+                    })
+                });
+            details.push((
+                "Device DD+ in MKV",
+                if dd_plus { "Supported" } else { "Unavailable" }.into(),
+            ));
+            details
+        };
         Ok(Stream {
+            details,
             url,
             source: PlaybackSource {
                 media_source_id: source.id.clone(),
-                play_session_id,
+                play_session_id: play_session_id.clone(),
                 method,
                 live_stream_id: source.live_stream_id.clone(),
             },
             #[cfg(not(target_os = "android"))]
             audio_only,
+            #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+            wayland_subtitles: (wayland && !audio_only).then(|| {
+                self.wayland_subtitles(
+                    item_id,
+                    source,
+                    selected_subtitle,
+                    method == PlayMethod::DirectPlay,
+                )
+            }),
             #[cfg(target_os = "android")]
             clock,
+            #[cfg(target_os = "android")]
+            media3_options: (!audio_only).then(|| {
+                self.media3_options(
+                    item_id,
+                    source,
+                    choices,
+                    selected_subtitle,
+                    method == PlayMethod::DirectPlay,
+                )
+            }),
         })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    fn wayland_subtitles(
+        &self,
+        item_id: &str,
+        source: &MediaSource,
+        selected: Option<i32>,
+        embedded: bool,
+    ) -> WaylandSubtitles {
+        // GstPlay track indexes are nonnegative and relative to the track type.
+        let sidecar_id = |index| -1 - i64::from(index);
+        let mut embedded_count = 0;
+        let sidecars = source
+            .tracks()
+            .filter(|stream| stream.kind == "Subtitle")
+            .filter_map(|stream| {
+                let embedded_index = (stream.is_external != Some(true)).then(|| {
+                    let index = embedded_count;
+                    embedded_count += 1;
+                    index
+                });
+                if embedded_index.is_some() && stream.supports_external_stream != Some(true) {
+                    return None;
+                }
+                let extension = wayland_subtitle_extension(stream)?;
+                let format = if extension == "mks" {
+                    "dvdsub"
+                } else {
+                    extension
+                };
+                let mut url = self.url(&[
+                    "Videos",
+                    item_id,
+                    &source.id,
+                    "Subtitles",
+                    &stream.index.to_string(),
+                    &format!("Stream.{format}"),
+                ]);
+                url.query_pairs_mut().append_pair("ApiKey", &self.token);
+                Some(SidecarSubtitle {
+                    id: sidecar_id(stream.index),
+                    embedded_index: embedded_index.filter(|_| embedded),
+                    label: stream
+                        .display_title
+                        .clone()
+                        .or_else(|| stream.language.clone())
+                        .unwrap_or_else(|| format!("Subtitle {}", stream.index + 1)),
+                    url,
+                    extension,
+                })
+            })
+            .collect::<Vec<_>>();
+        let selected = selected.filter(|index| *index >= 0).and_then(|index| {
+            let id = sidecar_id(index);
+            if sidecars.iter().any(|sidecar| sidecar.id == id) {
+                return Some(id);
+            }
+            if !embedded {
+                return None;
+            }
+            source
+                .tracks()
+                .filter(|stream| stream.kind == "Subtitle" && stream.is_external != Some(true))
+                .position(|stream| stream.index == index)
+                .map(|ordinal| ordinal as i64)
+        });
+        WaylandSubtitles { sidecars, selected }
+    }
+
+    #[cfg(target_os = "android")]
+    fn media3_options(
+        &self,
+        item_id: &str,
+        source: &MediaSource,
+        choices: &PlaybackOptions,
+        subtitle_index: Option<i32>,
+        direct: bool,
+    ) -> Value {
+        let audio_index = choices.audio.or(source.default_audio_stream_index);
+        let embedded = |kind: &str, selected: Option<i32>| {
+            source
+                .tracks()
+                .filter(|stream| stream.kind == kind && stream.is_external != Some(true))
+                .position(|stream| Some(stream.index) == selected)
+        };
+        let audio = direct.then(|| embedded("Audio", audio_index)).flatten();
+        let subtitle = if subtitle_index.is_some_and(|index| index < 0) {
+            Some(-1)
+        } else if direct {
+            embedded("Subtitle", subtitle_index).map(|ordinal| ordinal as i32)
+        } else {
+            None
+        };
+        let mut selected_sidecar = "".to_owned();
+        let subtitles: Vec<_> = source
+            .tracks()
+            .filter(|stream| {
+                stream.kind == "Subtitle"
+                    && (stream.is_external == Some(true)
+                        || (!direct && stream.supports_external_stream == Some(true)))
+            })
+            .filter_map(|stream| {
+                let (extension, mime) = match stream.codec.as_deref()?.to_ascii_lowercase().as_str()
+                {
+                    "srt" | "subrip" => ("srt", "application/x-subrip"),
+                    "vtt" | "webvtt" => ("vtt", "text/vtt"),
+                    "ttml" => ("ttml", "application/ttml+xml"),
+                    "ass" => ("ass", "text/x-ssa"),
+                    "ssa" => ("ssa", "text/x-ssa"),
+                    _ => return None,
+                };
+                let id = format!("jellyfin-subtitle-{}", stream.index);
+                if Some(stream.index) == subtitle_index {
+                    selected_sidecar = id.clone();
+                }
+                let mut url = self.url(&[
+                    "Videos",
+                    item_id,
+                    &source.id,
+                    "Subtitles",
+                    &stream.index.to_string(),
+                    &format!("Stream.{extension}"),
+                ]);
+                url.query_pairs_mut().append_pair("ApiKey", &self.token);
+                Some(json!({
+                    "id": id,
+                    "url": url.as_str(),
+                    "mime": mime,
+                    "language": stream.language.as_deref().unwrap_or_default(),
+                    "label": stream.display_title.as_deref().unwrap_or_default(),
+                }))
+            })
+            .collect();
+        json!({"audio": audio, "subtitle": subtitle, "sidecar": selected_sidecar, "subtitles": subtitles})
     }
 
     pub fn report(
@@ -824,6 +1280,23 @@ impl Client {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+pub(crate) fn wayland_subtitle_extension(stream: &MediaStream) -> Option<&'static str> {
+    if stream.kind != "Subtitle" || stream.index < 0 {
+        return None;
+    }
+    match stream.codec.as_deref()?.to_ascii_lowercase().as_str() {
+        "srt" | "subrip" => Some("srt"),
+        "vtt" | "webvtt" => Some("vtt"),
+        "ass" => Some("ass"),
+        "ssa" => Some("ssa"),
+        "pgs" | "pgssub" | "sup" => Some("sup"),
+        "dvdsub" | "vobsub" | "sub" => Some("mks"),
+        "mov_text" | "ttml" | "sami" => Some("srt"),
+        _ => None,
+    }
+}
+
 fn server_url(server: &str) -> Result<Url> {
     let server = server.trim();
     ensure!(!server.is_empty(), "Enter the Jellyfin server address");
@@ -873,6 +1346,21 @@ fn stream_url(base: &Url, path: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn has_server_subtitle(url: &Url) -> bool {
+    // Jellyfin also sends SubtitleMethod=Encode when it has no subtitle to encode.
+    url.query_pairs().any(|(key, value)| {
+        let index = if key.eq_ignore_ascii_case("SubtitleStreamIndex") {
+            Some(value.as_ref())
+        } else if key.eq_ignore_ascii_case("Params") {
+            // In Jellyfin's packed streaming parameters, slot 7 overrides the index.
+            value.split(';').nth(7)
+        } else {
+            None
+        };
+        index.is_some_and(|index| index.parse::<i32>().is_ok_and(|index| index >= 0))
+    })
+}
+
 #[derive(Debug)]
 struct Unauthorized;
 
@@ -912,12 +1400,14 @@ fn read_json<T: DeserializeOwned>(response: http::Response) -> Result<T> {
         .context("Could not read the Jellyfin response")
 }
 
+#[cfg(not(target_os = "android"))]
 fn device_profile() -> Value {
-    let direct = if cfg!(target_os = "android") {
-        json!({"Type": "Video", "Container": "mp4,m4v", "VideoCodec": "h264", "AudioCodec": "aac"})
-    } else {
-        json!({"Type": "Video", "Container": "mkv,mp4,m4v,avi,mov,webm,mpeg,mpg,mpegts,ts,m2ts,wmv,flv,ogv,asf"})
-    };
+    let direct = json!({"Type": "Video", "Container": "mkv,mp4,m4v,avi,mov,webm,mpeg,mpg,mpegts,ts,m2ts,wmv,flv,ogv,asf"});
+    let subtitles = [
+        "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "pgs", "pgssub", "dvbsub", "dvdsub",
+        "vobsub", "sub",
+    ]
+    .map(|format| json!({"Format": format, "Method": "Embed"}));
     json!({
         "Name": "Jellyfin Rust",
         "MaxStreamingBitrate": 120_000_000,
@@ -927,17 +1417,51 @@ fn device_profile() -> Value {
             "Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts",
             "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "2"
         }, {"Type": "Audio", "Context": "Streaming", "Protocol": "http", "Container": "mp3", "AudioCodec": "mp3", "MaxAudioChannels": "2"}],
-        "SubtitleProfiles": [
-            {"Format": "srt", "Method": "Encode"},
-            {"Format": "ass", "Method": "Encode"},
-            {"Format": "pgs", "Method": "Encode"}
-        ]
+        "SubtitleProfiles": subtitles
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_info_keeps_source_color_and_excludes_authenticated_urls() {
+        let source: MediaSource = serde_json::from_value(json!({
+            "Id": "id", "SupportsDirectPlay": false, "SupportsDirectStream": false,
+            "Container": "mkv", "Bitrate": 42_000_000, "TranscodeReasons": null,
+            "MediaStreams": [
+                {"Type": "Video", "Index": 0, "Codec": "hevc", "Width": 3840, "Height": 2160,
+                 "BitDepth": 10, "RealFrameRate": 24.0, "VideoRangeType": "HDR10", "ColorTransfer": "smpte2084"},
+                {"Type": "Audio", "Index": 1, "Codec": "aac", "Channels": 2},
+                {"Type": "Audio", "Index": 2, "Codec": "eac3", "Channels": 6}
+            ]
+        })).unwrap();
+        let url = Url::parse("https://example.test/Videos/id/master.m3u8?ApiKey=secret&SegmentContainer=ts&TranscodeReasons=VideoCodecNotSupported").unwrap();
+        let rows = source.playback_details(&url, PlayMethod::Transcode, Some(2));
+        assert!(rows.contains(&("Playback method", "Transcoding".into())));
+        assert!(rows.contains(&("Delivery", "HLS · ts".into())));
+        assert!(rows.contains(&("Source color", "HDR10 · smpte2084".into())));
+        assert!(rows.contains(&("Source audio", "EAC3 · 6 ch".into())));
+        assert!(rows.contains(&("Transcode reasons", "Video Codec Not Supported".into())));
+        assert!(!serde_json::to_string(&rows).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn playback_detects_subtitles_selected_in_server_stream_urls() {
+        let base = server_url("https://example.test/jellyfin").unwrap();
+        for (query, subtitles) in [
+            ("VideoCodec=h264", false),
+            ("SubtitleMethod=Encode&SubtitleStreamIndex=-1", false),
+            ("SubtitleMethod=Encode", false),
+            ("subtitleStreamIndex=0", true),
+            ("SubtitleStreamIndex=-1&SubtitleStreamIndex=3", true),
+            ("SubtitleStreamIndex=-1&Params=%3B%3B%3B%3B%3B%3B%3B0", true),
+        ] {
+            let url = stream_url(&base, &format!("/Videos/id/master.m3u8?{query}")).unwrap();
+            assert_eq!(has_server_subtitle(&url), subtitles, "{query}");
+        }
+    }
 
     #[test]
     fn playback_urls_preserve_the_server_base_path() {

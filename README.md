@@ -6,7 +6,7 @@ A native Jellyfin client prototype for Android, Linux, and Windows. Connect with
 
 | Platform | Build and run |
 | --- | --- |
-| Linux | Install the `libmpv.so.2` runtime (usually provided by `mpv` or `libmpv2`) and run `mise run dev`. |
+| Linux | Use `dist/linux-x86_64/jellyfin-rs` or build with `mise run build`. Wayland uses GStreamer. X11 uses the `libmpv.so.2` runtime. |
 | Windows x64 | Extract `dist/jellyfin-rs-windows-x64.zip` and run `jellyfin-rs.exe` with the bundled DLLs beside it. To build from source, run `mise run build` with the Visual Studio C++ build tools installed and put an x64 `libmpv-2.dll` beside the executable. [mpv Windows downloads](https://mpv.io/installation/) |
 | Android | Install `dist/jellyfin-rs-debug.apk` or build it below. The APK includes arm64 for phones and x86-64 for emulators and requires Android 8.0 or later. |
 
@@ -20,9 +20,15 @@ Install mise, then run `mise trust` and `mise install` from the repo root to set
 
 `target/` is disposable. It holds build outputs and generated QA runs. Keep workstation launchers pointed at a copy outside `target/`. Keep hand-written QA scripts with their source and save captures you need later in private persistent storage.
 
+### Linux
+
+Install the GStreamer core, base and bad development libraries, Wayland development libraries, and the libass and FFmpeg development libraries (`libavformat`, `libavcodec`, `libavutil`) to build. For native Wayland HDR presentation, use GStreamer 1.28 or newer with `waylandsink`. Install the base, good, bad, and libav runtime plugins for HTTP streaming, demuxing, audio, and decoding. Install the GStreamer VA plugin and a compatible driver for hardware decoding where available.
+
+The local Linux artifact includes selected GStreamer plugins in the `gstreamer-1.0` directory next to the executable. Keep those files together. The executable uses the operating system's shared libraries.
+
 ### Android
 
-On Linux, install Android SDK Command-line Tools and `zip`. Mise provides JDK 17 for the Android build and setup tasks. [Android SDK Command-line Tools](https://developer.android.com/tools/sdkmanager)
+On Linux, install Android SDK Command-line Tools, `zip`, and `unzip`. Mise provides JDK 17 and Gradle for the Android build. [Android SDK Command-line Tools](https://developer.android.com/tools/sdkmanager)
 
 ```sh
 mise run android:setup
@@ -40,7 +46,7 @@ For in-app Android updates, screenshots, and private tickets, see the [control s
 
 - `src/jellyfin.rs` owns authentication, browsing, stream negotiation, and Jellyfin’s reporting API.
 - `src/app.rs` and `src/playback.rs` run the same native Rust UI and playback lifecycle on all targets. The lifecycle handles loading, playback, progress, stop, and retry with server transcoding.
-- `src/platform` contains the player adapters. Desktop draws libmpv video inside the Rust window with native controls. The current surface uses software rendering and caps its resolution at 1920 × 1080. Android uses a small Java host for the system keyboard, video surface, and media controls, with the rest of the app in Rust.
+- `src/platform` contains the player adapters. Linux Wayland uses a native GStreamer video surface beneath the Rust controls and subtitle overlay. X11 and Windows use the embedded libmpv renderer. Android uses Media3 with a native `SurfaceView`, device-aware stream negotiation, and FFmpeg audio recovery.
 
 A macOS build can reuse the Rust app and embedded libmpv adapter. Packaging and runtime testing are still pending.
 
@@ -64,6 +70,6 @@ Use the [visual QA workflow](qa/visual/README.md) to capture official and Rust H
 
 ## Playback smoke test
 
-With a test movie and a TV library on a real Jellyfin server, sign in, play the movie, pause and seek, stop, then open Continue Watching on Home and resume. Open a show and season and play an episode. Use H.264/AAC in MP4 to test direct play and VP9/Opus in MKV to test Android’s HLS fallback. Use a server base path to cover stream URL resolution and check the server’s recorded position after stopping. Run `mise run test` for the URL regression tests.
+With a test movie and a TV library on a real Jellyfin server, sign in, play the movie, pause and seek, stop, then open Continue Watching on Home and resume. Open a show and season and play an episode. Use H.264/AAC in MP4 to test Direct Play and an unsupported video codec to test Android’s HLS fallback. Use a server base path to cover stream URL resolution and check the server’s recorded position after stopping. Run `mise run test` for the URL regression tests.
 
 The prototype was exercised against Jellyfin 12.4 with a `/jellyfin` base path. Test environments included Linux X11 and nested Wayland, the Windows build under Wine, and Android on an x86-64 emulator. The checks covered resuming on Windows after stopping on Linux and saving a position after seeking through a server-transcoded episode on Android.

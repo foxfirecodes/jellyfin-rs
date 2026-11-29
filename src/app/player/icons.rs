@@ -4,6 +4,7 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, vec2};
 pub enum Icon {
     Back,
     Group,
+    Info,
     Play,
     Pause,
     Rewind,
@@ -54,6 +55,11 @@ impl Icon {
                         color,
                     );
                 }
+            }
+            Self::Info => {
+                painter.circle_stroke(center, 8.0, stroke);
+                painter.circle_filled(point((0.0, -3.8)), 1.0, color);
+                line(&[(0.0, -0.7), (0.0, 4.2)]);
             }
             Self::Play => polygon(&[(-5.0, -8.0), (8.0, 0.0), (-5.0, 8.0)]),
             Self::Pause => {

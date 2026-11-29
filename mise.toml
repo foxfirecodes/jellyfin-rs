@@ -30,22 +30,12 @@ run = "./scripts/build-android.sh --setup"
 [tasks."android:build"]
 description = "Build and sign the Android APK (optionally pass ABI names)"
 tools.java = "17"
+tools.gradle = "9.6.0"
 run = "./scripts/build-android.sh"
 
 [tasks."android:install"]
 description = "Install the built APK on a connected device or emulator"
 run = "./scripts/build-android.sh --install"
-
-[tasks."gstreamer:desktop"]
-description = "Build the experimental desktop GStreamer player"
-run = "cargo build --locked --release --features gstreamer-player,flow-qa --bin jellyfin-rs"
-
-[tasks."gstreamer:android"]
-description = "Build the experimental Android GStreamer APK"
-tools.java = "17"
-env.JELLYFIN_GSTREAMER_ANDROID = "1"
-env.JELLYFIN_APK_OUTPUT = "{{config_root}}/dist/jellyfin-rs-gstreamer-debug.apk"
-run = "./scripts/build-android.sh"
 
 [tasks."android:release-init"]
 description = "Create the long-lived Android signing keys"
@@ -55,6 +45,7 @@ run = "python3 control/release.py init"
 [tasks."android:release"]
 description = "Build, sign, and publish a numbered Android release"
 tools.java = "17"
+tools.gradle = "9.6.0"
 run = "python3 control/release.py publish"
 
 [tasks."android:auto-ship"]
@@ -138,6 +129,7 @@ run = "cargo run --locked --release --features flow-qa --bin jellyfin-rs -- --sc
 [tasks.ship]
 description = "Verify and publish a signed Android release and update the private tickets"
 tools.java = "17"
+tools.gradle = "9.6.0"
 run = "python3 control/ship.py"
 
 [tasks."visual:writable"]

@@ -32,6 +32,7 @@ pub struct Overlay {
     pending_click: Option<f64>,
     fullscreen: bool,
     menu_open: bool,
+    info_open: bool,
     pub has_frame: bool,
 }
 
@@ -52,8 +53,17 @@ impl Overlay {
         tracks: (bool, bool),
         group_intent: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
+        let native_video = view
+            .player
+            .as_ref()
+            .is_some_and(|player| player.native_video());
+        let background = if native_video {
+            Color32::TRANSPARENT
+        } else {
+            Color32::BLACK
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::BLACK))
+            .frame(egui::Frame::new().fill(background))
             .show(ctx, |ui| {
                 self.draw_video(
                     ui,
@@ -84,6 +94,7 @@ impl Overlay {
             self.last_activity = now;
             self.pending_click = None;
             self.has_frame = false;
+            self.info_open = false;
         }
         let has_frame = view
             .player
@@ -94,10 +105,7 @@ impl Overlay {
         }
         self.has_frame = has_frame;
         let controls = view.player.as_ref().map_or_else(
-            || PlayerControls {
-                preferences: preferences.for_playback(view.sync),
-                ..PlayerControls::default()
-            },
+            || PlayerControls::with_preferences(preferences.for_playback(view.sync)),
             |player| player.controls(),
         );
         let current = controls.preferences;
@@ -109,11 +117,43 @@ impl Overlay {
         let key = |key| ctx.input(|input| input.key_pressed(key));
         if key(Key::Escape) && !self.menu_open {
             self.pending_click = None;
-            if fullscreen {
+            if self.info_open {
+                self.info_open = false;
+            } else if fullscreen {
                 toggle_fullscreen(self);
             } else {
                 return Some(Action::Stop);
             }
+        }
+        if self.info_open
+            && let Some(player) = &view.player
+        {
+            let height = (rect.height() - 145.0).max(60.0);
+            egui::Window::new("Playback information")
+                .open(&mut self.info_open)
+                .anchor(Align2::RIGHT_TOP, vec2(-16.0, 55.0))
+                .default_width((rect.width() - 32.0).clamp(180.0, 390.0))
+                .default_height(height.min(600.0))
+                .max_height(height)
+                .resizable(false)
+                .collapsible(false)
+                .vscroll(true)
+                .show(&ctx, |ui| {
+                    if let Some((_, method)) = player.details.first() {
+                        ui.strong(method);
+                    }
+                    for (label, value) in
+                        controls.details.iter().chain(player.details.iter().skip(1))
+                    {
+                        ui.horizontal_top(|ui| {
+                            ui.label(egui::RichText::new(*label).color(Color32::LIGHT_GRAY));
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(value).color(Color32::WHITE))
+                                    .wrap(),
+                            );
+                        });
+                    }
+                });
         }
         let (pointer, moved) = ctx.input(|input| {
             (
@@ -282,6 +322,21 @@ impl Overlay {
         {
             return Some(Action::SyncPlay);
         }
+        if icon(
+            ui,
+            pos2(rect.right() - 84.0, rect.top() + 24.0),
+            46.0,
+            Icon::Info,
+            "Playback information",
+            "header",
+            player.is_some(),
+            self.info_open,
+        )
+        .clicked()
+        {
+            self.info_open = !self.info_open;
+            ctx.request_repaint();
+        }
 
         gradient(
             ui,
@@ -422,7 +477,9 @@ impl Overlay {
         let mut menu_open = settings.is_open();
         if view.started {
             settings.show(|ui| {
-                settings_menu(ui, preferences, view.audio_only, view.sync);
+                let aspect_ratio =
+                    !view.audio_only && player.is_none_or(|player| !player.native_video());
+                settings_menu(ui, preferences, aspect_ratio, view.sync);
             });
         }
 
@@ -555,7 +612,7 @@ fn icon(
         ui.painter()
             .circle_filled(center, size * 0.5, Color32::from_white_alpha(35));
     }
-    let color = if selected && matches!(glyph, Icon::Group) {
+    let color = if selected && matches!(glyph, Icon::Group | Icon::Info) {
         BLUE
     } else if selected {
         Color32::from_rgb(212, 78, 78)
@@ -631,8 +688,8 @@ fn slider(
     None
 }
 
-fn settings_menu(ui: &mut Ui, preferences: &mut PlayerPreferences, audio_only: bool, sync: bool) {
-    if !audio_only {
+fn settings_menu(ui: &mut Ui, preferences: &mut PlayerPreferences, aspect_ratio: bool, sync: bool) {
+    if aspect_ratio {
         ui.menu_button("Aspect Ratio", |ui| {
             for (fill, name) in [(false, "Auto"), (true, "Zoom")] {
                 if ui
@@ -680,15 +737,19 @@ fn track_menu(
             ui.close();
         }
     }
-    for track in tracks {
-        let response = ui.selectable_label(selected == Some(track.id), &track.label);
-        if flow_qa::control(response, &track.label, "option", group).clicked() {
-            player.command(if subtitles {
-                Command::Subtitle(Some(track.id))
-            } else {
-                Command::Audio(track.id)
-            });
-            ui.close();
-        }
-    }
+    egui::ScrollArea::vertical()
+        .max_height((ui.ctx().screen_rect().height() * 0.55).min(400.0))
+        .show(ui, |ui| {
+            for track in tracks {
+                let response = ui.selectable_label(selected == Some(track.id), &track.label);
+                if flow_qa::control(response, &track.label, "option", group).clicked() {
+                    player.command(if subtitles {
+                        Command::Subtitle(Some(track.id))
+                    } else {
+                        Command::Audio(track.id)
+                    });
+                    ui.close();
+                }
+            }
+        });
 }

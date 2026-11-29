@@ -1,6 +1,5 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use gstreamer as gst;
-#[cfg(not(target_os = "android"))]
 use gstreamer::prelude::*;
 use gstreamer_play::{Play, PlayMediaInfo, PlayMessage, PlayState, PlayVideoOverlayVideoRenderer};
 
@@ -20,10 +19,6 @@ pub(super) enum Event {
     Ready,
     SeekDone,
     End,
-    #[cfg(target_os = "android")]
-    Size(u32, u32),
-    #[cfg(target_os = "android")]
-    MediaChanged,
 }
 
 impl Engine {
@@ -31,7 +26,24 @@ impl Engine {
         renderer: Option<PlayVideoOverlayVideoRenderer>,
         audio_only: bool,
     ) -> Result<Self> {
+        ensure!(
+            gst::ElementFactory::find("playbin3").is_some(),
+            "GStreamer is missing playbin3. Install the GStreamer base plugins."
+        );
         let play = Play::new(renderer);
+        if !audio_only && let Ok(pipeline) = play.pipeline().downcast::<gst::Bin>() {
+            pipeline.connect_deep_element_added(|_, _, element| {
+                if element
+                    .factory()
+                    .is_some_and(|factory| factory.name() == "pulsesink")
+                {
+                    // PipeWire's PulseAudio server can grant less than the requested buffer.
+                    // Leave headroom for brief stalls in demuxing, decoding, or scheduling.
+                    let buffer_time = element.property::<i64>("buffer-time");
+                    element.set_property("buffer-time", buffer_time.max(400_000));
+                }
+            });
+        }
         let mut config = play.config();
         config.set_position_update_interval(100);
         config.set_seek_accurate(true);
@@ -75,22 +87,28 @@ impl Engine {
                     self.rate = self.play.rate();
                     notify(Event::SeekDone);
                 }
-                #[cfg(target_os = "android")]
-                Ok(PlayMessage::VideoDimensionsChanged(event)) => {
-                    notify(Event::Size(event.width(), event.height()));
-                }
                 Ok(PlayMessage::MediaInfoUpdated(event)) => {
                     self.info = Some(event.media_info().clone());
-                    #[cfg(target_os = "android")]
-                    notify(Event::MediaChanged);
                 }
                 Ok(PlayMessage::EndOfStream(_)) => notify(Event::End),
                 Ok(PlayMessage::Error(error)) => {
-                    // The debug details can include the authenticated URI.
+                    let error = error.error();
+                    // GstPlay prepends the library's summary to the detailed message and debug
+                    // output, which can include the authenticated URI.
+                    if let Some((_, summary)) = error
+                        .message()
+                        .lines()
+                        .next()
+                        .and_then(|line| line.strip_prefix("Error from element "))
+                        .and_then(|line| line.split_once(": "))
+                        .filter(|(_, summary)| !summary.contains("://"))
+                    {
+                        bail!("GStreamer playback failed. {summary}");
+                    }
                     bail!(
                         "GStreamer playback error ({:?}, code {})",
-                        error.error().domain(),
-                        error.error().code()
+                        error.domain(),
+                        error.code()
                     );
                 }
                 _ => {}
@@ -125,27 +143,14 @@ impl Engine {
             .map(|time| time.mseconds() as i64)
     }
 
-    #[cfg(not(target_os = "android"))]
     pub(super) fn ready(&self) -> bool {
         self.prepared
     }
 
-    #[cfg(not(target_os = "android"))]
     pub(super) fn buffering(&self) -> bool {
         self.state == PlayState::Buffering || self.percent < 100 || self.seeking
     }
 
-    #[cfg(target_os = "android")]
-    pub(super) fn buffer_percent(&self) -> u32 {
-        self.percent
-    }
-
-    #[cfg(target_os = "android")]
-    pub(super) fn running(&self) -> bool {
-        !self.requested_pause && self.state == PlayState::Playing
-    }
-
-    #[cfg(not(target_os = "android"))]
     pub(super) fn paused(&self) -> bool {
         self.requested_pause
     }
@@ -162,7 +167,6 @@ impl Engine {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
     pub(super) fn sync_rate(&mut self, rate: f64) -> bool {
         if (self.rate - rate).abs() < 0.001 {
             return true;
@@ -185,6 +189,55 @@ impl Engine {
 
     pub(super) fn info(&self) -> Option<&PlayMediaInfo> {
         self.info.as_ref()
+    }
+
+    pub(super) fn playback_details(&self) -> crate::jellyfin::PlaybackDetails {
+        use gstreamer_play::prelude::*;
+        let mut rows = vec![("Player", "GStreamer".into())];
+        if let Some(container) = self.info.as_ref().and_then(PlayMediaInfo::container_format) {
+            rows.push(("Stream container", container.to_string()));
+        }
+        if let Some(video) = self.play.current_video_track() {
+            if let Some(codec) = video.codec() {
+                rows.push(("Video codec", codec.to_string()));
+            }
+            if video.width() > 0 && video.height() > 0 {
+                rows.push((
+                    "Decoded size",
+                    format!("{} × {}", video.width(), video.height()),
+                ));
+            }
+        }
+        if let Some(audio) = self.play.current_audio_track() {
+            if let Some(codec) = audio.codec() {
+                rows.push(("Audio codec", codec.to_string()));
+            }
+            if audio.channels() > 0 && audio.sample_rate() > 0 {
+                rows.push((
+                    "Audio format",
+                    format!("{} ch · {} Hz", audio.channels(), audio.sample_rate()),
+                ));
+            }
+        }
+        if self.percent < 100 {
+            rows.push(("Pipeline buffering", format!("{}%", self.percent)));
+        }
+        if let Ok(pipeline) = self.play.pipeline().downcast::<gst::Bin>() {
+            let mut elements = pipeline.iterate_recurse();
+            while let Ok(Some(element)) = elements.next() {
+                if let Some(factory) = element.factory()
+                    && factory.klass().contains("Decoder/Video")
+                    && element
+                        .static_pad("src")
+                        .and_then(|pad| pad.current_caps())
+                        .is_some()
+                {
+                    rows.push(("Video decoder", factory.name().to_string()));
+                    break;
+                }
+            }
+        }
+        rows
     }
 
     pub(super) fn audio(&self, id: i32) {

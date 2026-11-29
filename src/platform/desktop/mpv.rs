@@ -65,6 +65,7 @@ pub(super) fn play(
     let mut last_sample = Instant::now();
     let trace = std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some();
     let mut last_trace = last_sample;
+    let mut last_details = None;
     let mut observed_audio_devices = false;
     let mut audio_devices_changed = false;
     let mut audio_fallback_retry = None;
@@ -152,6 +153,10 @@ pub(super) fn play(
             };
             controls.audio_id = mpv.property(c"aid", MPV_FORMAT_INT64);
             controls.subtitle_id = mpv.property(c"sid", MPV_FORMAT_INT64);
+            if last_details.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(1)) {
+                controls.details = mpv.playback_details(audio_only).into();
+                last_details = Some(Instant::now());
+            }
             let devices_changed = std::mem::take(&mut audio_devices_changed);
             match audio_output.as_deref() {
                 Some("null") if controls.audio_id.is_some_and(|id| id > 0) => {
@@ -332,6 +337,42 @@ impl Mpv {
             .into_owned();
         unsafe { (self.api.free)(value.cast()) };
         Some(text)
+    }
+
+    fn playback_details(&self, audio_only: bool) -> crate::jellyfin::PlaybackDetails {
+        let mut details = vec![("Player", "libmpv".into())];
+        let fields: &[(&str, &CStr)] = if audio_only {
+            &[]
+        } else {
+            details.push(("Video output", "SDR · 8-bit application texture".into()));
+            if let (Some(w), Some(h)) = (
+                self.string(c"video-dec-params/w"),
+                self.string(c"video-dec-params/h"),
+            ) {
+                details.push(("Decoded size", format!("{w} × {h}")));
+            }
+            &[
+                ("Video codec", c"video-format"),
+                ("Input transfer", c"video-dec-params/gamma"),
+                ("Input primaries", c"video-dec-params/primaries"),
+                ("Decoded pixel format", c"video-dec-params/pixelformat"),
+                ("Hardware decoding", c"hwdec-current"),
+                ("Dropped frames", c"frame-drop-count"),
+            ]
+        };
+        for &(label, property) in fields.iter().chain(&[
+            ("Audio codec", c"audio-codec-name"),
+            ("Audio channels", c"audio-params/channels"),
+            ("Audio output", c"current-ao"),
+        ]) {
+            if let Some(value) = self.string(property) {
+                details.push((label, value));
+            }
+        }
+        if let Some(seconds) = self.property::<f64>(c"demuxer-cache-duration", MPV_FORMAT_DOUBLE) {
+            details.push(("Buffer ahead", format!("{seconds:.1} s")));
+        }
+        details
     }
 
     fn tracks(&self) -> (Arc<[Track]>, Arc<[Track]>) {

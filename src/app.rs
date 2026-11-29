@@ -728,6 +728,15 @@ impl eframe::App for App {
         );
     }
 
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        if self.host.native_video() {
+            [0.0; 4]
+        } else {
+            Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         #[cfg(target_os = "android")]
         let first_update = std::mem::take(&mut self.first_update);
@@ -750,7 +759,6 @@ impl eframe::App for App {
             if let Update::Ended(ended) = session.playback.poll(
                 ctx,
                 &session.client,
-                #[cfg(target_os = "android")]
                 &self.host,
                 #[cfg(target_os = "android")]
                 session.home.artwork_cache(),

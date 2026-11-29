@@ -71,11 +71,6 @@ mkdir -p "$build" "$root/dist"
 stage=$(mktemp -d "$build/package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/classes" "$stage/lib"
-gst_enabled=false
-if [[ ${JELLYFIN_GSTREAMER_ANDROID:-0} == 1 ]]; then
-    gst_root=$(realpath "${GSTREAMER_ROOT_ANDROID:?Set GSTREAMER_ROOT_ANDROID to the extracted Android SDK}")
-    gst_enabled=true
-fi
 if [[ $# -eq 0 ]]; then set -- arm64-v8a x86_64; fi
 for abi in "$@"; do
     case "$abi" in
@@ -87,16 +82,8 @@ for abi in "$@"; do
     linker="$llvm/${triple}26-clang"
     target_env=$(printf '%s' "$cargo_triple" | tr '[:lower:]' '[:upper:]')
     mkdir -p "$stage/lib/$abi"
-    cargo_flags=()
-    pkg_env=()
-    if [[ $gst_enabled == true ]]; then
-        bash scripts/build-gstreamer-android.sh "$ndk" "$gst_root/${abi/arm64-v8a/arm64}" "$abi" "$stage"
-        cp "$llvm/../sysroot/usr/lib/$triple/libc++_shared.so" "$stage/lib/$abi/"
-        cargo_flags=(--features gstreamer-player)
-        pkg_env=("PKG_CONFIG_ALLOW_CROSS=1" "PKG_CONFIG_LIBDIR=$stage/gst-$abi/pkgconfig" "PKG_CONFIG_PATH=")
-    fi
     env "CARGO_TARGET_${target_env}_LINKER=$linker" "CC_$cargo_triple=$linker" "AR_$cargo_triple=$llvm/llvm-ar" \
-        "${pkg_env[@]}" cargo rustc --locked --release --lib --target "$triple" "${cargo_flags[@]}" -- \
+        cargo rustc --locked --release --lib --target "$triple" -- \
         -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384
     cp "$cargo_target/$triple/release/libjellyfin_rs.so" "$stage/lib/$abi/"
 done
@@ -112,22 +99,52 @@ package dev.foxfirecodes.jellyfinrs;
 final class BuildInfo {
     static final String REVISION = "$revision";
     static final String RELEASE_PUBLIC_KEY = "$public_key";
-    static final boolean GSTREAMER = $gst_enabled;
 }
 EOF
-gst_sources=()
-apk_entries=(classes.dex lib)
-if [[ $gst_enabled == true ]]; then
-    mapfile -d '' -t gst_sources < <(find "$stage/gst-java" -name '*.java' -print0)
-    apk_entries+=(assets)
-fi
-javac --release 8 -classpath "$platform/android.jar" -d "$stage/classes" \
-    android/src/main/java/dev/foxfirecodes/jellyfinrs/*.java "$stage/BuildInfo.java" "${gst_sources[@]}"
-find "$stage/classes" -name '*.class' -print0 | xargs -0 "$build_tools/d8" \
-    --min-api 26 --lib "$platform/android.jar" --output "$stage"
-"$build_tools/aapt2" link -I "$platform/android.jar" --manifest android/src/main/AndroidManifest.xml \
+
+media3_jars=()
+resource_flags=(--auto-add-overlay --extra-packages androidx.media3.exoplayer --java "$stage/resource-java")
+classpath="$platform/android.jar"
+gradle --no-daemon --gradle-user-home "$build/media3-gradle" \
+    --project-cache-dir "$build/media3-project-cache" --project-dir android/media3 \
+    -Pmedia3Output="$stage/dependencies" stageDependencies
+mkdir -p "$stage/aar" "$stage/resource-java" "$stage/assets/licenses"
+for dependency in "$stage/dependencies"/*; do
+    case "$dependency" in
+        *.jar) media3_jars+=("$dependency") ;;
+        *.aar)
+            dir="$stage/aar/$(basename "$dependency" .aar)"
+            unzip -q "$dependency" -d "$dir"
+            media3_jars+=("$dir/classes.jar")
+            if [[ $(basename "$dependency") == media3-ffmpeg-decoder-*.aar ]]; then
+                for abi in "$@"; do
+                    cp "$dir/jni/$abi/libffmpegJNI.so" "$stage/lib/$abi/"
+                done
+                cp -R android/media3/licenses/ffmpeg "$stage/assets/licenses/"
+            fi
+            if [[ -d $dir/res ]]; then
+                "$build_tools/aapt2" compile --dir "$dir/res" -o "$dir/resources.zip"
+                resource_flags+=(-R "$dir/resources.zip")
+            fi
+            ;;
+    esac
+done
+for jar in "${media3_jars[@]}"; do classpath+=":$jar"; done
+
+"$build_tools/aapt2" link -I "$platform/android.jar" --manifest android/src/main/AndroidManifest.xml "${resource_flags[@]}" \
     --version-code "${JELLYFIN_APK_VERSION_CODE:-1}" --version-name "${JELLYFIN_APK_VERSION_NAME:-0.1.0-dev}" \
     -o "$stage/unsigned.apk"
+resource_sources=()
+while IFS= read -r -d '' source; do
+    resource_sources+=("$source")
+done < <(find "$stage/resource-java" -name '*.java' -print0)
+javac --release 8 -classpath "$classpath" -d "$stage/classes" \
+    android/src/main/java/dev/foxfirecodes/jellyfinrs/*.java "$stage/BuildInfo.java" \
+    "${resource_sources[@]}"
+find "$stage/classes" -name '*.class' -print0 | xargs -0 "$build_tools/d8" \
+    --min-api 26 --lib "$platform/android.jar" --output "$stage" "${media3_jars[@]}"
+apk_entries=(lib assets)
+for dex in "$stage"/classes*.dex; do apk_entries+=("${dex##*/}"); done
 (cd "$stage" && zip -q -0 -r unsigned.apk "${apk_entries[@]}")
 "$build_tools/zipalign" -P 16 -f 4 "$stage/unsigned.apk" "$stage/aligned.apk"
 if [[ -n ${JELLYFIN_APK_KEYSTORE:-} ]]; then

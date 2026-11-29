@@ -1,7 +1,5 @@
-#[cfg(feature = "gstreamer-player")]
+#[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
 mod gst;
-#[cfg(all(feature = "gstreamer-player", target_os = "android"))]
-mod gst_android;
 
 #[cfg(target_os = "android")]
 mod android;

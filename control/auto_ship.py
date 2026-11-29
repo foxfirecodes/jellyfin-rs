@@ -14,10 +14,12 @@ from ship import FLOW_NAMES
 HOOK = ROOT / "scripts/android-post-commit"
 PLAYBACK_FILES = {
     "android/src/main/AndroidManifest.xml",
+    "android/media3/build.gradle",
     "src/platform/android.rs",
     "src/playback.rs",
 }
-PLAYER_CLASSES = {"HostActivity", "PlaybackService", "PlaybackSurface", "VideoControls"}
+PLAYER_CLASSES = {"HostActivity", "Media3DeviceProfile", "PlaybackEngine",
+                  "PlaybackService", "PlaybackSurface", "VideoControls"}
 
 
 def git(*args):

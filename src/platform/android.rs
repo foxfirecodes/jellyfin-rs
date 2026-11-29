@@ -134,6 +134,22 @@ impl Host {
         (pixels >= 0).then_some(pixels as f32)
     }
 
+    pub fn media3_profile(&self) -> Result<serde_json::Value> {
+        let profile = self.with(|env, activity| {
+            let value = env
+                .call_method(
+                    activity,
+                    jni_str!("media3Capabilities"),
+                    jni_sig!(() -> JString),
+                    &[],
+                )?
+                .l()?;
+            let value = env.cast_local::<JString>(value)?;
+            Ok(value.try_to_string(env)?)
+        })?;
+        serde_json::from_str(&profile).context("Invalid Android Media3 device profile")
+    }
+
     pub fn safe_area(&self, ctx: &eframe::egui::Context) -> eframe::egui::Margin {
         let insets = self
             .with(|env, activity| {
@@ -640,13 +656,26 @@ impl Player {
     }
 
     pub fn load(&self, stream: &Stream) -> Result<()> {
+        let details = serde_json::to_string(&stream.details)?;
         self.0.with(|env, activity| {
             let url = env.new_string(stream.url.as_str())?;
+            let options = stream
+                .media3_options
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let options = env.new_string(options)?;
+            let details = env.new_string(&details)?;
             env.call_method(
                 activity,
                 jni_str!("loadPlayer"),
-                jni_sig!((JString, i64) -> ()),
-                &[JValue::Object(&url), JValue::Long(self.1)],
+                jni_sig!((JString, JString, JString, i64) -> ()),
+                &[
+                    JValue::Object(&url),
+                    JValue::Object(&options),
+                    JValue::Object(&details),
+                    JValue::Long(self.1),
+                ],
             )?;
             Ok(())
         })
@@ -686,8 +715,11 @@ impl Player {
                     paused: paused != 0,
                 },
                 completed: status == 4,
-                error: (status == 5)
-                    .then(|| format!("Android could not play this video (error {code})")),
+                error: (status == 5).then(|| {
+                    self.failure_details().unwrap_or_else(|| {
+                        format!("Android could not play this video (error {code})")
+                    })
+                }),
             },
             Err(error) => PlayerStatus::Finished {
                 position: PlaybackPosition {
@@ -698,6 +730,27 @@ impl Player {
                 error: Some(error.to_string()),
             },
         }
+    }
+
+    fn failure_details(&self) -> Option<String> {
+        self.0
+            .with(|env, activity| {
+                let value = env
+                    .call_method(
+                        activity,
+                        jni_str!("playbackFailure"),
+                        jni_sig!((i64) -> JString),
+                        &[JValue::Long(self.1)],
+                    )?
+                    .l()?;
+                if value.is_null() {
+                    return Ok(None);
+                }
+                let value = env.cast_local::<JString>(value)?;
+                Ok(Some(value.try_to_string(env)?))
+            })
+            .ok()
+            .flatten()
     }
 
     pub fn sync_control(&self, paused: Option<bool>, position: Option<i64>) {

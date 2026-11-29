@@ -6,7 +6,10 @@ use super::{
     play_queue::Play,
 };
 use crate::{
-    jellyfin::{Client, Item, ItemKind, MediaStream, PlaybackOptions, home::EpisodeMetadata},
+    jellyfin::{
+        Client, Item, ItemKind, ItemMediaSource, MediaStream, PlaybackOptions,
+        home::EpisodeMetadata,
+    },
     job::Job,
     platform::Host,
 };
@@ -617,10 +620,26 @@ pub(super) fn track_choices(
             .filter(|track| track.kind == "Subtitle")
             .collect::<Vec<_>>();
         if audio.len() > 1 {
-            track_selector(ui, "Audio", &audio, &mut choices.audio, false);
+            track_selector(ui, "Audio", &audio, &mut choices.audio, false, None);
         }
         if !subtitles.is_empty() {
-            track_selector(ui, "Subtitles", &subtitles, &mut choices.subtitle, true);
+            #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+            let hdr = (Host::native_video_requested()
+                && choices.audio.is_none()
+                && streams.iter().any(|track| {
+                    track.kind == "Video" && track.video_range.as_deref() == Some("HDR")
+                }))
+            .then_some(source);
+            #[cfg(not(all(target_os = "linux", feature = "gstreamer-player")))]
+            let hdr = None;
+            track_selector(
+                ui,
+                "Subtitles",
+                &subtitles,
+                &mut choices.subtitle,
+                true,
+                hdr,
+            );
         }
         let mut playback = choices.clone();
         if playback.audio.is_some() || playback.subtitle.is_some() {
@@ -646,6 +665,7 @@ fn track_selector(
     tracks: &[&MediaStream],
     index: &mut Option<i32>,
     off: bool,
+    hdr: Option<&ItemMediaSource>,
 ) {
     let selected = match *index {
         Some(-1) => "Off".to_owned(),
@@ -655,32 +675,97 @@ fn track_selector(
             .map_or_else(|| "Default".into(), |track| track_name(track)),
         None => "Default".to_owned(),
     };
+    let selected_hdr = subtitle_preserves_hdr(hdr, *index);
     ui.horizontal(|ui| {
         ui.weak(label);
-        let selector = egui::ComboBox::from_id_salt(label)
-            .selected_text(selected)
+        let mut combo = egui::ComboBox::from_id_salt(label);
+        if off {
+            combo = combo.height((ui.ctx().screen_rect().height() * 0.45).min(360.0));
+        }
+        let selector = combo
+            .selected_text(track_option_text(ui, &selected, selected_hdr))
             .show_ui(ui, |ui| {
-                ui.selectable_value(index, None, "Default");
-                if off {
-                    flow_qa::control(
-                        ui.selectable_value(index, Some(-1), "Off"),
-                        "Off",
-                        "option",
-                        label,
+                let mut option = |ui: &mut egui::Ui, choice, name: &str| {
+                    let preserves_hdr = subtitle_preserves_hdr(hdr, choice);
+                    let response = ui.selectable_value(
+                        index,
+                        choice,
+                        track_option_text(ui, name, preserves_hdr),
                     );
+                    let response = flow_qa::control(response, name, "option", label);
+                    if preserves_hdr == Some(true) {
+                        response.on_hover_text(hdr_option_tooltip());
+                    }
+                };
+                option(ui, None, "Default");
+                if off {
+                    option(ui, Some(-1), "Off");
                 }
                 for track in tracks {
-                    let name = track_name(track);
-                    flow_qa::control(
-                        ui.selectable_value(index, Some(track.index), &name),
-                        &name,
-                        "option",
-                        label,
-                    );
+                    option(ui, Some(track.index), &track_name(track));
                 }
             });
-        flow_qa::control(selector.response, label, "select", "Playback options");
+        let response = flow_qa::control(selector.response, label, "select", "Playback options");
+        if selected_hdr == Some(true) {
+            response.on_hover_text(hdr_option_tooltip());
+        }
     });
+}
+
+fn subtitle_preserves_hdr(source: Option<&ItemMediaSource>, choice: Option<i32>) -> Option<bool> {
+    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    {
+        let source = source?;
+        let index = choice.or(source.default_subtitle_stream_index)?;
+        if index == -1 {
+            return Some(true);
+        }
+        let track = source
+            .media_streams
+            .iter()
+            .find(|track| track.kind == "Subtitle" && track.index == index)?;
+        track.codec.as_ref()?;
+        (crate::jellyfin::wayland_subtitle_extension(track).is_some()
+            || (track.is_external != Some(true)
+                && track
+                    .codec
+                    .as_deref()
+                    .is_some_and(|codec| codec.eq_ignore_ascii_case("dvbsub"))))
+        .then_some(true)
+    }
+    #[cfg(not(all(target_os = "linux", feature = "gstreamer-player")))]
+    {
+        let _ = (source, choice);
+        None
+    }
+}
+
+fn track_option_text(ui: &egui::Ui, name: &str, preserves_hdr: Option<bool>) -> egui::WidgetText {
+    if preserves_hdr != Some(true) {
+        return name.into();
+    }
+    let mut text = egui::text::LayoutJob::default();
+    egui::RichText::new(name).append_to(
+        &mut text,
+        ui.style(),
+        egui::FontSelection::Default,
+        egui::Align::Center,
+    );
+    egui::RichText::new("   HDR")
+        .size(11.0)
+        .strong()
+        .color(ui.visuals().hyperlink_color)
+        .append_to(
+            &mut text,
+            ui.style(),
+            egui::FontSelection::Default,
+            egui::Align::Center,
+        );
+    text.into()
+}
+
+fn hdr_option_tooltip() -> &'static str {
+    "Keeps HDR when the video can Direct Play"
 }
 
 pub(super) fn rows(

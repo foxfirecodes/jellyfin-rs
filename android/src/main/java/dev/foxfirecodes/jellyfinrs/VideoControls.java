@@ -26,6 +26,7 @@ final class VideoControls extends FrameLayout {
     private static final int ACCENT = 0xff00a4dc;
     private static final int CONTROL_SIZE = 42;
     private final View chrome;
+    private final View bottomBar;
     private final ImageButton syncPlay;
     private final ImageButton lock;
     private final ImageButton toggle;
@@ -92,6 +93,7 @@ final class VideoControls extends FrameLayout {
         trackAvailability(false, false);
 
         LinearLayout footer = new LinearLayout(context);
+        bottomBar = footer;
         footer.setOrientation(LinearLayout.VERTICAL);
         LinearLayout progress = row();
         progress.setPadding(dp(12), 0, dp(12), 0);
@@ -202,6 +204,11 @@ final class VideoControls extends FrameLayout {
 
     boolean dragging() { return dragging; }
     boolean locked() { return locked; }
+
+    int bottomBarTop() {
+        if (locked || !isShown()) return Integer.MAX_VALUE;
+        return getTop() + chrome.getTop() + bottomBar.getTop();
+    }
 
     void trackAvailability(boolean hasPrevious, boolean hasNext) {
         previous.setEnabled(hasPrevious);

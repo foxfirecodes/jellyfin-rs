@@ -1,0 +1,20 @@
+repositories {
+    google { metadataSources { mavenPom(); ignoreGradleMetadataRedirection() } }
+    mavenCentral { metadataSources { mavenPom(); ignoreGradleMetadataRedirection() } }
+}
+
+configurations {
+    media3
+}
+
+dependencies {
+    media3 'androidx.annotation:annotation-jvm:1.6.0'
+    media3 'androidx.media3:media3-exoplayer:1.11.1'
+    media3 'androidx.media3:media3-exoplayer-hls:1.11.1'
+    media3 'io.put:media3-ffmpeg-decoder:1.11.1+1'
+}
+
+tasks.register('stageDependencies', Sync) {
+    from configurations.media3
+    into providers.gradleProperty('media3Output')
+}

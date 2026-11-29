@@ -17,11 +17,13 @@ class AutoShipTest(unittest.TestCase):
         )
 
     def test_native_player_changes_require_all_lifecycle_replays(self):
-        self.assertEqual(
-            release_arguments("42", "pip-dismiss-resume",
-                              ["android/src/main/java/dev/foxfirecodes/jellyfinrs/PlaybackSurface.java"]),
-            ["--ticket", "42", "--android-flow", "all"],
-        )
+        for filename in ("PlaybackSurface.java", "PlaybackEngine.java", "Media3DeviceProfile.java"):
+            with self.subTest(filename=filename):
+                self.assertEqual(
+                    release_arguments("42", "pip-dismiss-resume",
+                                      [f"android/src/main/java/dev/foxfirecodes/jellyfinrs/{filename}"]),
+                    ["--ticket", "42", "--android-flow", "all"],
+                )
 
     def test_no_ticket_build_can_request_a_specific_replay(self):
         self.assertEqual(
