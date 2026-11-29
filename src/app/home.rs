@@ -367,11 +367,9 @@ impl Home {
                 self.reload(ui.ctx(), client);
             }
         }
-        let defaults = Preferences::default();
-        let prefs = self
-            .info
-            .as_ref()
-            .map_or(&defaults, |info| &info.preferences);
+        let Some(info) = &self.info else {
+            return None;
+        };
         let rows = if self.tab == Tab::Favorites {
             &mut self.favorites
         } else {
@@ -381,7 +379,7 @@ impl Home {
             let id = egui::Id::new(("home-rail", index));
             let libraries = matches!(row.source, Source::LibraryTiles | Source::LibraryButtons);
             if let Some(items) = row.items.as_deref().filter(|items| !items.is_empty()) {
-                let mut style = row.source.style(prefs);
+                let mut style = row.source.style(&info.preferences);
                 if matches!(row.source, Source::Resume(Section::Watching)) {
                     style.shape = Shape::Portrait;
                     style.parent_poster = true;

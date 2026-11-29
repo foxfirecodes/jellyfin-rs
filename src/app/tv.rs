@@ -4,9 +4,7 @@ use super::{
     home::rail::{self as media, RailStyle, Shape},
 };
 use crate::jellyfin::{Item, ItemKind};
-use eframe::egui::{
-    self, Color32, FontId, Id, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
-};
+use eframe::egui::{self, Color32, Id, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 const BACKGROUND: Color32 = Color32::from_gray(16);
 const BUTTON: Color32 = Color32::from_gray(43);
