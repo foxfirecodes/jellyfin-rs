@@ -10,7 +10,7 @@ The workspace also contains a [headless media server](specs/media-server.md) for
 | --- | --- |
 | Linux | Use `dist/linux-x86_64/jellyfin-rs` or build with `mise run build`. Wayland uses GStreamer. X11 uses the `libmpv.so.2` runtime. |
 | Windows x64 | Extract `dist/jellyfin-rs-windows-x64.zip` and run `jellyfin-rs.exe` with the bundled DLLs beside it. To build from source, run `mise run build` with the Visual Studio C++ build tools installed and put an x64 `libmpv-2.dll` beside the executable. [mpv Windows downloads](https://mpv.io/installation/) |
-| Android | Install `dist/jellyfin-rs-debug.apk` or build it below. The APK includes arm64 for phones and x86-64 for emulators and requires Android 8.0 or later. |
+| Android | Install `dist/jellyfin-rs-debug.apk` or build it below. The APK supports ARM64, 32-bit ARM (including Google TV Streamer), and x86-64, and requires Android 8.0 or later. |
 
 Use the server’s full address, including any base path, such as `https://media.example.com/jellyfin`. For a local HTTP server, include its port if applicable. The app remembers the server address and username. It keeps the access token in memory, so a new app launch requires signing in again.
 
@@ -40,7 +40,7 @@ mise run android:install
 
 Setup uses the SDK at `~/Android/sdk` or `ANDROID_SDK_ROOT` / `ANDROID_HOME` if set. It installs missing SDK packages and Rust targets. Set `ANDROID_NDK_HOME`, `ANDROID_BUILD_TOOLS`, or `ANDROID_PLATFORM` to use a different installed version of a package.
 
-Pass `arm64-v8a` or `x86_64` to `mise run android:build` for a single-ABI APK. The debug build keeps its signing key in `$XDG_STATE_HOME/jellyfin-rs/android/debug.keystore`, with `~/.local/state` as the default state directory. The first build copies an existing debug key from the old build directory if one is available. Set `ANDROID_SERIAL` to select a device if you have more than one connected.
+Pass `arm64-v8a`, `armeabi-v7a`, or `x86_64` to `mise run android:build` for a single-ABI APK. The debug build keeps its signing key in `$XDG_STATE_HOME/jellyfin-rs/android/debug.keystore`, with `~/.local/state` as the default state directory. The first build copies an existing debug key from the old build directory if one is available. Set `ANDROID_SERIAL` to select a device if you have more than one connected.
 
 For in-app Android updates, screenshots, and private tickets, see the [control server runbook](control/README.md).
 

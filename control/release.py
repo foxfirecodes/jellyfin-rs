@@ -16,6 +16,7 @@ from common import MAX_APK, PACKAGE, data_dir, signing_dir
 
 
 ROOT = Path(__file__).resolve().parent.parent
+APK_ABIS = ("arm64-v8a", "armeabi-v7a", "x86_64")
 KEY_FILES = ("android.p12", "android.password", "feed.pem")
 
 
@@ -219,7 +220,7 @@ def main():
     release.add_argument("version")
     release.add_argument("--data", type=Path, default=data_dir())
     release.add_argument("--keys", type=Path, default=signing_dir())
-    release.add_argument("--abi", action="append", choices=("arm64-v8a", "x86_64"), default=[])
+    release.add_argument("--abi", action="append", choices=APK_ABIS, default=[])
     notes = release.add_mutually_exclusive_group()
     notes.add_argument("--notes", default="")
     notes.add_argument("--notes-file", type=Path)

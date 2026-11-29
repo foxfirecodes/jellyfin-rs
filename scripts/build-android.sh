@@ -45,7 +45,7 @@ case ${1:-} in
             "$sdkmanager" --sdk_root="$sdk" --install "${packages[@]}"
         fi
         check_build_tools
-        rustup target add aarch64-linux-android x86_64-linux-android
+        rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
         exit 0
         ;;
     --install)
@@ -75,7 +75,7 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 mkdir -p "$stage/classes" "$stage/lib" "$stage/tmp"
 export TMPDIR="$stage/tmp"
-if [[ $# -eq 0 ]]; then set -- arm64-v8a x86_64; fi
+if [[ $# -eq 0 ]]; then set -- arm64-v8a armeabi-v7a x86_64; fi
 for abi in "$@"; do
     case "$abi" in
         arm64-v8a) triple=aarch64-linux-android ;;

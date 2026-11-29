@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile, mkdtemp
 from urllib.error import HTTPError
 
 from common import data_dir, origin, signing_dir
-from release import ROOT, lock, publish, verified_feed
+from release import APK_ABIS, ROOT, lock, publish, verified_feed
 from tickets import request
 
 FLOW_NAMES = ("initial-resume", "audio-focus-start", "background-wake", "pip-transition",
@@ -213,7 +213,7 @@ def main():
     parser.add_argument("--from-commit", help=argparse.SUPPRESS)
     parser.add_argument("--version")
     parser.add_argument("--code", type=int)
-    parser.add_argument("--abi", action="append", choices=("arm64-v8a", "x86_64"), default=[])
+    parser.add_argument("--abi", action="append", choices=APK_ABIS, default=[])
     parser.add_argument("--quick", action="store_true", help="Run control tests plus any selected checks or Android flows")
     parser.add_argument("--check", action="append", choices=("check", "test", "control:test", "visual:test"),
                         help="Choose the checks for this release")
