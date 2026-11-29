@@ -18,6 +18,8 @@ The local Windows bundle uses the x64 mpv development DLL and the LLVM MinGW unw
 
 Install mise, then run `mise trust` and `mise install` from the repo root to set up Rust. Run `mise tasks` to list the available commands. `mise run build` builds the desktop release, `mise run fmt` formats Rust, `mise run check` checks formatting and runs Clippy, and `mise run test` runs the tests.
 
+`target/` is disposable. It holds build outputs and generated QA runs. Keep workstation launchers pointed at a copy outside `target/`. Keep hand-written QA scripts with their source and save captures you need later in private persistent storage.
+
 ### Android
 
 On Linux, install Android SDK Command-line Tools and `zip`. Mise provides JDK 17 for the Android build and setup tasks. [Android SDK Command-line Tools](https://developer.android.com/tools/sdkmanager)
@@ -30,7 +32,7 @@ mise run android:install
 
 Setup uses the SDK at `~/Android/sdk` or `ANDROID_SDK_ROOT` / `ANDROID_HOME` if set. It installs missing SDK packages and Rust targets. Set `ANDROID_NDK_HOME`, `ANDROID_BUILD_TOOLS`, or `ANDROID_PLATFORM` to use a different installed version of a package.
 
-Pass `arm64-v8a` or `x86_64` to `mise run android:build` for a single-ABI APK. The build uses a local debug signing key. Set `ANDROID_SERIAL` to select a device if you have more than one connected.
+Pass `arm64-v8a` or `x86_64` to `mise run android:build` for a single-ABI APK. The debug build keeps its signing key in `$XDG_STATE_HOME/jellyfin-rs/android/debug.keystore`, with `~/.local/state` as the default state directory. The first build copies an existing debug key from the old build directory if one is available. Set `ANDROID_SERIAL` to select a device if you have more than one connected.
 
 For in-app Android updates, screenshots, and private tickets, see the [control server runbook](control/README.md).
 

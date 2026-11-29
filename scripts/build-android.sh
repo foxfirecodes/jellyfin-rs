@@ -135,12 +135,30 @@ if [[ -n ${JELLYFIN_APK_KEYSTORE:-} ]]; then
     pass="file:${JELLYFIN_APK_PASSWORD_FILE:?Set the release key password file}"
     alias=jellyfin-release
 else
-    key="$build/debug.keystore"
+    key="${XDG_STATE_HOME:-$HOME/.local/state}/jellyfin-rs/android/debug.keystore"
     pass=pass:android
     alias=androiddebugkey
     if [[ ! -f $key ]]; then
-        keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias "$alias" \
-            -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA -keysize 2048 -validity 10000
+        (
+            umask 077
+            mkdir -p "${key%/*}"
+            key_stage=$(mktemp -d "${key%/*}/.debug-key.XXXXXX")
+            trap 'rm -rf "$key_stage"' EXIT
+            staged_key="$key_stage/debug.keystore"
+            legacy_key="$root/target/android-apk/debug.keystore"
+            if [[ ! -f $legacy_key ]]; then legacy_key="$build/debug.keystore"; fi
+            if [[ -f $legacy_key ]]; then
+                install -m 600 "$legacy_key" "$staged_key"
+            else
+                keytool -genkeypair -keystore "$staged_key" -storepass android -keypass android -alias "$alias" \
+                    -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA -keysize 2048 -validity 10000
+            fi
+            # Publish a complete key and reuse the winner if two builds initialize it together.
+            if ! ln "$staged_key" "$key" 2>/dev/null && [[ ! -f $key ]]; then
+                printf 'Could not save the Android debug key at %s\n' "$key" >&2
+                exit 1
+            fi
+        )
     fi
 fi
 "$build_tools/apksigner" sign --ks "$key" --ks-key-alias "$alias" --ks-pass "$pass" \
