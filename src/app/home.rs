@@ -371,6 +371,25 @@ impl Home {
             return None;
         };
         let rows = if self.tab == Tab::Favorites {
+            if self
+                .favorites
+                .iter()
+                .all(|row| row.items.as_ref().is_none_or(Vec::is_empty))
+            {
+                if self
+                    .favorites
+                    .iter()
+                    .any(|row| matches!(row.state, Feed::Pending | Feed::Loading(_)))
+                {
+                    ui.spinner();
+                } else if self
+                    .favorites
+                    .iter()
+                    .all(|row| matches!(row.state, Feed::Ready))
+                {
+                    ui.label("No favorites yet.");
+                }
+            }
             &mut self.favorites
         } else {
             &mut self.rows

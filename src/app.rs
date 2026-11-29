@@ -1443,6 +1443,14 @@ impl Session {
         self.library_views.get(id).cloned().unwrap_or_default()
     }
 
+    fn open_home_tab(&mut self, ctx: &egui::Context, tab: Tab) {
+        self.history.clear();
+        self.destination = Destination::Home;
+        self.page = Page::new(0);
+        self.home.open_tab(tab);
+        ctx.request_repaint();
+    }
+
     fn back(&mut self, ctx: &egui::Context) -> bool {
         self.close_search();
         if let Some((destination, page)) = self.history.pop() {
@@ -1460,7 +1468,7 @@ impl Session {
                 }
             }
         } else if self.home.is_favorites() {
-            self.home.open_tab(Tab::Home);
+            self.open_home_tab(ctx, Tab::Home);
         } else {
             return false;
         }
@@ -2269,15 +2277,12 @@ impl Session {
             self.drawer_open = false;
         }
         if go_home || go_favorites {
-            self.history.clear();
-            self.destination = Destination::Home;
-            self.page = Page::new(0);
-            self.home.open_tab(if go_favorites {
+            let tab = if go_favorites {
                 Tab::Favorites
             } else {
                 Tab::Home
-            });
-            ctx.request_repaint();
+            };
+            self.open_home_tab(ctx, tab);
             *message = None;
         }
         if let Some(item) = picked_library {

@@ -1,4 +1,6 @@
-use super::{APP_NAME, App, Artwork, Destination, HomeAction, Host, Play, Session, SessionAction};
+use super::{
+    APP_NAME, App, Artwork, Destination, HomeAction, Host, Play, Session, SessionAction, Tab,
+};
 use super::{
     action_menu::material_glyph,
     home::rail::{self as media, RailStyle, Shape},
@@ -26,6 +28,7 @@ pub(super) struct Frame<'a> {
     scroll: bool,
     reveal: bool,
     first_content: Option<Id>,
+    reveal_in_page: Option<Rect>,
     seen: bool,
 }
 
@@ -58,6 +61,7 @@ impl Focus {
             scroll: false,
             reveal,
             first_content: None,
+            reveal_in_page: None,
             seen: false,
         }
     }
@@ -109,8 +113,13 @@ impl Frame<'_> {
         let focused = self.focus.selected == Some(id);
         if focused {
             self.seen = true;
-            if self.scroll && self.reveal && !ui.clip_rect().contains_rect(rect.expand(4.0)) {
-                ui.scroll_to_rect(rect.expand(6.0), None);
+            if self.scroll && self.reveal {
+                let target = rect.expand(6.0);
+                self.reveal_in_page = Some(target);
+                if target.left() < ui.clip_rect().left() || target.right() > ui.clip_rect().right()
+                {
+                    ui.scroll_to_rect(target, None);
+                }
             }
         }
         (
@@ -154,6 +163,16 @@ impl Frame<'_> {
         ui.painter()
             .galley(rect.center() - text.size() * 0.5, text, Color32::WHITE);
         clicked
+    }
+
+    fn reveal_focus_in_page(&mut self, ui: &Ui) {
+        // Horizontal rails consume scroll requests on both axes. Request vertical scrolling
+        // from the page after those rails have finished drawing.
+        if let Some(target) = self.reveal_in_page.take()
+            && (target.top() < ui.clip_rect().top() || target.bottom() > ui.clip_rect().bottom())
+        {
+            ui.scroll_to_rect(target, None);
+        }
     }
 
     fn finish(self, ctx: &egui::Context, allow_header: bool) {
@@ -224,7 +243,7 @@ impl App {
 }
 
 enum Action {
-    Home,
+    HomeTab(Tab),
     Search,
     SyncPlay,
     SignOut,
@@ -244,6 +263,13 @@ impl Session {
         self.syncplay
             .draw(ctx, &self.client, &mut self.playback, host);
         let is_home = self.is_home();
+        let home_tab = is_home.then(|| {
+            if self.home.is_favorites() {
+                Tab::Favorites
+            } else {
+                Tab::Home
+            }
+        });
         let title = self.destination.title();
         let details = matches!(self.destination, Destination::Details(_));
         let summary = if details {
@@ -260,7 +286,7 @@ impl Session {
             action = header(
                 ui,
                 &mut focus,
-                is_home,
+                home_tab,
                 is_search,
                 self.syncplay.group_name(),
             );
@@ -275,7 +301,7 @@ impl Session {
             }
             ui.add_space(14.0);
             egui::ScrollArea::vertical()
-                .id_salt(self.page.id)
+                .id_salt((self.page.id, home_tab))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let picked = if is_home {
@@ -336,15 +362,18 @@ impl Session {
                         }
                         picked
                     };
+                    focus.reveal_focus_in_page(ui);
                     action = picked.or(action.take());
                 });
         });
         focus.finish(ctx, self.page.request.is_none());
         match action {
-            Some(Action::Home) => {
-                while !self.is_home() && self.back(ctx) {}
+            Some(Action::HomeTab(tab)) if home_tab != Some(tab) => {
+                self.open_home_tab(ctx, tab);
+                self.page.tv_focus.selected = Some(Id::new(("tv-tab", tab)));
                 *message = None;
             }
+            Some(Action::HomeTab(_)) => {}
             Some(Action::Search) => {
                 if let Err(error) = host.show_search(&self.search) {
                     *message = Some(error.to_string());
@@ -371,7 +400,7 @@ impl Session {
 fn header(
     ui: &mut Ui,
     focus: &mut Frame<'_>,
-    at_home: bool,
+    home_tab: Option<Tab>,
     at_search: bool,
     group_name: Option<&str>,
 ) -> Option<Action> {
@@ -380,7 +409,7 @@ fn header(
     let tabs = Rect::from_center_size(
         bounds.center(),
         egui::vec2(
-            2.0 * TAB_WIDTH + ui.spacing().item_spacing.x,
+            3.0 * TAB_WIDTH + 2.0 * ui.spacing().item_spacing.x,
             bounds.height(),
         ),
     );
@@ -391,7 +420,7 @@ fn header(
             .max_rect(bounds)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    if at_home
+    if home_tab.is_some()
         && focus.paint_button(
             &mut left,
             Id::new("sign-out"),
@@ -407,14 +436,16 @@ fn header(
             .max_rect(tabs)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    if focus.paint_button(
-        &mut center,
-        Id::new("home"),
-        RichText::new("Home").size(18.0),
-        Some(TAB_WIDTH),
-        at_home,
-    ) {
-        action = Some(Action::Home);
+    for (tab, label) in [(Tab::Home, "Home"), (Tab::Favorites, "Favorites")] {
+        if focus.paint_button(
+            &mut center,
+            Id::new(("tv-tab", tab)),
+            RichText::new(label).size(18.0),
+            Some(TAB_WIDTH),
+            home_tab == Some(tab),
+        ) {
+            action = Some(Action::HomeTab(tab));
+        }
     }
     if focus.paint_button(
         &mut center,
