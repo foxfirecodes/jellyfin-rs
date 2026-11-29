@@ -455,9 +455,8 @@ final class VideoControls extends FrameLayout {
 
     private StateListDrawable focusBackground() {
         GradientDrawable focused = new GradientDrawable();
-        focused.setColor(0xff484848);
+        focused.setColor(0x38ffffff);
         focused.setCornerRadius(dp(28));
-        focused.setStroke(dp(2), Color.WHITE);
         StateListDrawable background = new StateListDrawable();
         background.addState(new int[] {android.R.attr.state_enabled, android.R.attr.state_focused}, focused);
         background.addState(new int[0], new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));

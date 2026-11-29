@@ -4,7 +4,7 @@ use super::{
     home::rail::{self as media, RailStyle, Shape},
 };
 use crate::jellyfin::{Item, ItemKind};
-use eframe::egui::{self, Color32, Id, Key, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{self, Color32, Id, Key, Rect, RichText, Sense, Ui, Vec2};
 
 const BACKGROUND: Color32 = Color32::from_gray(16);
 const BUTTON: Color32 = Color32::from_gray(43);
@@ -145,7 +145,7 @@ impl Frame<'_> {
                 rect,
                 23,
                 if focused {
-                    Color32::from_gray(82)
+                    Color32::from_gray(65)
                 } else {
                     BUTTON
                 },
@@ -153,7 +153,6 @@ impl Frame<'_> {
         }
         ui.painter()
             .galley(rect.center() - text.size() * 0.5, text, Color32::WHITE);
-        outline(ui, rect, 23, focused);
         clicked
     }
 
@@ -173,17 +172,6 @@ impl Frame<'_> {
             }
         }
         self.focus.rows = self.rows;
-    }
-}
-
-fn outline(ui: &Ui, rect: Rect, radius: u8, focused: bool) {
-    if focused {
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(2.0_f32, Color32::WHITE),
-            StrokeKind::Inside,
-        );
     }
 }
 
@@ -633,15 +621,21 @@ fn card(
         focus.target(ui, id, egui::vec2(width, image_height + title_height));
     if ui.is_rect_visible(rect) {
         let image = Rect::from_min_size(rect.min, egui::vec2(width, image_height));
-        media::paint_media_image(ui, artwork, item, image, style);
-        outline(ui, image, 3, focused);
+        // Reserve the focused artwork's bounds so adjacent cards and captions stay in place.
+        let art = if focused {
+            image
+        } else {
+            Rect::from_center_size(image.center(), image.size() / 1.05)
+        };
+        media::paint_media_image(ui, artwork, item, art, style);
         if style.show_title {
             let title = if style.series_first && item.kind == ItemKind::Episode {
                 item.series_name.as_deref().unwrap_or(item.title())
             } else {
                 item.title()
             };
-            media::centered_line(ui, title, image, 5.0, 16.0, Color32::WHITE);
+            let title_color = if focused { Color32::WHITE } else { SECONDARY };
+            media::centered_line(ui, title, image, 5.0, 16.0, title_color);
             if style.second_line {
                 media::centered_line(ui, &item.subtitle(), image, 24.0, 13.0, SECONDARY);
             }

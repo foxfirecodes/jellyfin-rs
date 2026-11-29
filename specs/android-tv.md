@@ -13,6 +13,8 @@ The Android APK offers a TV launcher entry and uses the TV interface on Leanback
 | Press Back while browsing | Return to the parent page and restore focus to the item that opened it when that item remains available. |
 | Open SyncPlay | Open the native remote-operable group menu. Playback in a group uses the shared SyncPlay commands and queue behavior. |
 
+D-pad focus uses a soft surface fill for buttons and the timeline. Focused artwork grows by 5% within its reserved space and its title brightens.
+
 ## Verification
 
 Follow the [Android TV replay](../qa/visual/README.md#android-tv-remote-replay) and the [phone playback lifecycle replays](../qa/visual/README.md#android-playback-lifecycle-replays). Verify the software path on a dedicated TV system image. Record hardware decoding, display output, and audio routing as independent results on physical devices.
