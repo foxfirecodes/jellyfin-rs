@@ -104,10 +104,12 @@ For `android-player-paused`, play Signal from Continue Watching in portrait. Use
 
 Use the Linux Android SDK emulator with KVM, Android 37 Google Play 16 KB x86_64 image (`system-images;android-37.0;google_apis_playstore_ps16k;x86_64`), Docker and ffmpeg. The runner manages a disposable AVD at emulator port 5580 and a separate loopback Jellyfin fixture at port 18098. It reinstalls the APK and resets watch progress before each flow.
 
+During iteration, pass the flow that exercises the change. This builds just the emulator APK, or you can pass `--apk` to reuse a candidate you already built. Add a baseline on the first reproduction when useful and reuse its screenshots and results for subsequent edits to the same scenario.
+
 ```sh
-mise run visual:android -- --baseline-build 24
+mise run visual:android -- --flow episode-handoff --baseline-build 32
+mise run visual:android -- --flow episode-handoff
 mise run visual:android -- --apk dist/jellyfin-rs-android.apk --flow background-wake
-mise run visual:android -- --build 24 --flow pip-dismiss-resume --flow episode-handoff
 ```
 
 - `initial-resume` seeds a saved position and opens a direct-play MP4 and an HLS stream. It verifies the requested stream route, the resumed position, the loading spinner clearing, and changing video frames.
@@ -118,6 +120,8 @@ mise run visual:android -- --build 24 --flow pip-dismiss-resume --flow episode-h
 - `background-refresh` changes Continue Watching on the fixture server while Android is backgrounded. It checks that a brief visit away leaves Home alone and a longer visit refreshes the visible content in the same app process.
 
 With no candidate specified, the task builds an x86_64 debug APK. Use `--apk` or an archived `--build` for an exact candidate. Use `--baseline PATH` or `--baseline-build CODE` to replay the reported build in the same run. Build codes resolve under the private control data directory. The printed run directory contains `results.json` with the actual APK versions, assertions, and checkpoint or failure screenshots. The exit status follows the candidate results. These flows exercise Jellyfin Rust builds. The official-app scenarios above cover visual parity.
+
+Omit `--flow` to run all cases after a broad player change. The [Android release hook](../../control/README.md#ship-a-batch-of-fixes) selects replays on the signed release APK once per batch.
 
 ## Review and enforce parity
 

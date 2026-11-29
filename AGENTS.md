@@ -1,6 +1,6 @@
 # Jellyfin Rust behavior
 
-Before changing playback behavior, read the spec for each affected surface and follow its verification steps. Keep deliberate behavior changes, their specs, and the relevant regression checks in the same change. Report which checks ran and the platform, player, or client pairing they covered.
+Before changing playback behavior, read the spec for each affected surface. During iteration, run the smallest check that exercises the behavior you changed. Reuse a baseline capture while its build, fixture, and scenario stay the same. Run broader checks when a change reaches shared behavior or when the batch is ready to ship. Keep deliberate behavior changes, their specs, and the relevant regression checks in the same change. Report which checks ran and the platform, player, or client pairing they covered.
 
 | When touching | Read |
 | --- | --- |

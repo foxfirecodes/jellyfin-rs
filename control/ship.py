@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, mkdtemp
@@ -16,6 +17,14 @@ from tickets import request
 
 FLOW_NAMES = ("initial-resume", "audio-focus-start", "background-wake", "pip-dismiss-resume",
               "episode-handoff", "background-refresh")
+PLAYBACK_FILES = {
+    "android/src/main/AndroidManifest.xml",
+    "android/media3/build.gradle",
+    "src/platform/android.rs",
+    "src/playback.rs",
+}
+PLAYER_CLASSES = {"HostActivity", "Media3DeviceProfile", "PlaybackEngine",
+                  "PlaybackService", "PlaybackSurface", "VideoControls"}
 
 
 def tracker(server, path, body=None):
@@ -43,6 +52,32 @@ def ticket_revisions(args):
     return revisions
 
 
+def android_flows(requested, *, automatic, release, previous):
+    flows = list(dict.fromkeys(requested or ()))
+    if "all" in flows:
+        return list(FLOW_NAMES)
+    if not automatic:
+        return flows
+    # Use the signed baseline selected under the release lock.
+    base = (previous or {}).get("revision") or ""
+    if not re.fullmatch(r"[a-f0-9]{12,64}", base):
+        return list(FLOW_NAMES)
+    result = subprocess.run(
+        ["git", "diff", "--name-only", "--no-renames", "-z", base, release["revision"], "--"],
+        cwd=ROOT, capture_output=True, check=False,
+    )
+    if result.returncode:
+        return list(FLOW_NAMES)
+    paths = os.fsdecode(result.stdout).split("\0")
+    if any(path in PLAYBACK_FILES or path.startswith("src/playback/")
+           or path.startswith("android/src/main/java/") and Path(path).stem in PLAYER_CLASSES
+           for path in paths):
+        return list(FLOW_NAMES)
+    if "src/app/play_queue.rs" in paths:
+        flows.append("episode-handoff")
+    return [flow for flow in FLOW_NAMES if flow in flows]
+
+
 def run_checks(args, apk, release, signer, previous, revisions):
     selected = (["control:test", *(args.check or [])] if args.quick
                 else args.check or ["check", "test", "control:test"])
@@ -51,12 +86,13 @@ def run_checks(args, apk, release, signer, previous, revisions):
         subprocess.run(["mise", "run", task], cwd=ROOT, check=True)
     evidence = None
     android = []
-    if args.android_flow:
+    flows = android_flows(args.android_flow, automatic=bool(args.from_commit),
+                          release=release, previous=previous)
+    if flows:
         directory = ROOT / "target/visual/android"
         directory.mkdir(parents=True, exist_ok=True)
         evidence_root = Path(mkdtemp(prefix=f"ship-{release['version_code']}-", dir=directory))
         output = evidence_root / "results"
-        flows = FLOW_NAMES if "all" in args.android_flow else list(dict.fromkeys(args.android_flow))
         command = ["mise", "run", "visual:android", "--", "--apk", str(apk), "--output", str(output)]
         for flow in flows:
             command.extend(("--flow", flow))
@@ -75,7 +111,7 @@ def run_checks(args, apk, release, signer, previous, revisions):
         replay.check_returncode()
         android = [result["flow"] for result in results
                    if result["role"] == "candidate" and result["status"] == "passed"]
-        if android != list(flows):
+        if android != flows:
             raise ValueError("Evidence is missing a passing result for one or more selected Android flows")
         evidence = str(output.relative_to(ROOT))
     return {"release": release, "signer": signer, "tickets": revisions,

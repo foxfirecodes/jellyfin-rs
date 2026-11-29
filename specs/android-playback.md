@@ -11,8 +11,8 @@
 
 ## Verification
 
-Run the [Android lifecycle replays](../qa/visual/README.md#android-playback-lifecycle-replays) against the reported APK and the candidate. For episode changes, run `mise run visual:android -- --apk PATH --flow episode-handoff`. It checks the original window and orientation across Next and Previous in portrait and fullscreen, then verifies natural advance and cancellation with Back in fullscreen. The fixture delays the stop report and rejects one destination's direct stream to exercise the transcode retry.
+Choose the [Android lifecycle replay](../qa/visual/README.md#android-playback-lifecycle-replays) that matches the change. Capture the reported build once when you need a baseline. Run subsequent iterations against the candidate. For episode changes, run `mise run visual:android -- --flow episode-handoff`. It checks the original window and orientation across Next and Previous in portrait and fullscreen, then verifies natural advance and cancellation with Back in fullscreen. The fixture delays the stop report and rejects one destination's direct stream to exercise the transcode retry.
 
 Run `initial-resume` and `audio-focus-start` for startup and `background-wake` and `pip-dismiss-resume` for lifecycle changes. Also verify the paused fullscreen app-switch case with a real app-switch gesture. The deep-idle replay covers a different path.
 
-The [Android release hook](../control/README.md) already selects lifecycle replays for player changes and `episode-handoff` for queue changes.
+The [Android release hook](../control/README.md#ship-a-batch-of-fixes) selects lifecycle replays from the whole batch since the last signed release.
