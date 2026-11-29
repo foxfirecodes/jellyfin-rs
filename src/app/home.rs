@@ -403,8 +403,9 @@ impl Home {
                     style.shape = Shape::Portrait;
                     style.parent_poster = true;
                 }
-                ui.label(RichText::new(row.source.title()).size(23.0));
-                if let Some(item) = super::tv::rail(ui, artwork, focus, id, items, style) {
+                if let Some(item) =
+                    super::tv::rail(ui, artwork, focus, id, &row.source.title(), items, style)
+                {
                     action = Some(if libraries {
                         Action::Library(item)
                     } else {

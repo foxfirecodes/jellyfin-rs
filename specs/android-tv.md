@@ -7,7 +7,7 @@ The Android APK offers a TV launcher entry and uses the TV interface on Leanback
 | Open the installed app from the TV launcher | Show the TV sign-in screen and visibly focus Connect, or restore the saved session and focus the first available Home card. |
 | Select Connect | Open the Android sign-in form. The remote can move between fields, open the system keyboard, and submit the form. |
 | Browse a Home rail, library, or episode grid with the D-pad | Use a dark canvas, centered Home, Favorites, and Search shortcuts, the shared media art and progress treatment, and a TV-only 80% UI scale. Visibly focus one control or card at a time, scroll the focused item into view, and select it with Center. |
-| Move focus below or above the visible part of a page | Scroll the page vertically to reveal the focused card. Keep horizontal rail scrolling independent. |
+| Move focus below or above the visible part of a page | Scroll the page vertically to reveal the focused card and its rail heading. Keep horizontal rail scrolling independent. |
 | Open Favorites | Show the account's shared Favorites feed. Open an item from a rail and press Back to return to that same card. Back from the Favorites page returns to Home. |
 | Open an episode or movie | Focus the primary action when details load. Offer Resume at the saved position and Play from beginning when progress exists. |
 | Open playback | Keep video fullscreen. Focus Play/Pause when the player is ready, provide D-pad seek and queue transport, and let the remote open and select audio and subtitle tracks. A remote key reveals hidden controls. |

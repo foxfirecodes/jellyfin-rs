@@ -29,6 +29,7 @@ pub(super) struct Frame<'a> {
     reveal: bool,
     first_content: Option<Id>,
     reveal_in_page: Option<Rect>,
+    heading_top: Option<f32>,
     seen: bool,
 }
 
@@ -62,6 +63,7 @@ impl Focus {
             reveal,
             first_content: None,
             reveal_in_page: None,
+            heading_top: None,
             seen: false,
         }
     }
@@ -98,6 +100,7 @@ impl Frame<'_> {
     pub(super) fn row(&mut self, scroll: bool) {
         self.rows.push(Vec::new());
         self.scroll = scroll;
+        self.heading_top = None;
     }
 
     fn target(&mut self, ui: &mut Ui, id: Id, size: Vec2) -> (Rect, bool, bool) {
@@ -115,7 +118,11 @@ impl Frame<'_> {
             self.seen = true;
             if self.scroll && self.reveal {
                 let target = rect.expand(6.0);
-                self.reveal_in_page = Some(target);
+                let mut page_target = target;
+                if let Some(top) = self.heading_top {
+                    page_target.min.y = page_target.top().min(top);
+                }
+                self.reveal_in_page = Some(page_target);
                 if target.left() < ui.clip_rect().left() || target.right() > ui.clip_rect().right()
                 {
                     ui.scroll_to_rect(target, None);
@@ -313,15 +320,12 @@ impl Session {
                             detail(ui, &mut self.artwork, &mut focus, item).map(Action::Item)
                         });
                         if !self.page.episode_rail.is_empty() {
-                            ui.heading(
-                                RichText::new(if details { "More episodes" } else { "Next Up" })
-                                    .size(23.0),
-                            );
                             picked = rail(
                                 ui,
                                 &mut self.artwork,
                                 &mut focus,
                                 Id::new("episodes-rail"),
+                                if details { "More episodes" } else { "Next Up" },
                                 &self.page.episode_rail,
                                 RailStyle::default(),
                             )
@@ -562,11 +566,14 @@ pub(super) fn rail(
     artwork: &mut Artwork,
     focus: &mut Frame<'_>,
     id: Id,
+    title: &str,
     items: &[Item],
     style: RailStyle,
 ) -> Option<Item> {
     let width = card_width(style.shape);
+    let heading = ui.label(RichText::new(title).size(23.0));
     focus.row(true);
+    focus.heading_top = Some(heading.rect.top());
     egui::ScrollArea::horizontal()
         .id_salt(id)
         .auto_shrink([false, true])
