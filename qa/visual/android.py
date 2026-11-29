@@ -351,12 +351,17 @@ def movie_item(server, title=MOVIE):
 
 
 @contextmanager
-def proxy(fixture_port, *, resume_requested=None, stream_requested=None):
+def proxy(fixture_port, *, resume_requested=None, stream_requested=None, direct_failures=None):
     delayed = Event()
 
     class Handler(BaseHTTPRequestHandler):
         def relay(self):
             path = urlsplit(self.path).path
+            rejected = direct_failures.get(path) if direct_failures is not None else None
+            if rejected is not None:
+                rejected.set()
+                self.send_error(404)
+                return
             if resume_requested is not None and self.command == "GET" and path == "/UserItems/Resume":
                 resume_requested.set()
             if stream_requested is not None and self.command == "GET":
@@ -573,8 +578,9 @@ def pip_dismiss_resume(device, _idle, _delayed):
     return {"restored_fullscreen": True}
 
 
-def episode_handoff(device, _idle, delayed):
+def episode_handoff(device, delayed, server, direct_failures):
     device.open("Arrival")
+    device.dispatch("pause")
 
     def handoff(step, action, destination=None):
         window = device.player_dialog()
@@ -587,7 +593,7 @@ def episode_handoff(device, _idle, delayed):
             require(device.player_dialog() == window and device.landscape() == landscape,
                     f"Player window or orientation changed while waiting for {step}")
             device.capture(f"{step}-waiting")
-            until(f"{destination} did not start playing", lambda: device.playing(destination))
+            until(f"{destination} did not start playing", lambda: device.playing(destination), 30)
             device.dispatch("pause")
             require(device.player_dialog() == window and device.landscape() == landscape,
                     f"Player window or orientation changed after {step}")
@@ -598,16 +604,31 @@ def episode_handoff(device, _idle, delayed):
                     "Back during handoff did not cancel playback and restore portrait browsing")
         device.capture(f"{step}-settled")
 
-    handoff("portrait-next", lambda: device.click(device.show_player_control("Next track")), "Departure")
+    def next_while_playing():
+        next_track = device.control("Next track")
+        device.dispatch("play")
+        device.click(next_track)
+
+    handoff("portrait-next", next_while_playing, "Departure")
     handoff("portrait-previous", lambda: device.click(device.control("Previous track")), "Arrival")
     device.fullscreen()
-    handoff("next", lambda: device.click(device.control("Next track")), "Departure")
+    departure = next(item for item in server.call(
+        "/Items?recursive=true&includeItemTypes=Episode&searchTerm=Departure")["Items"]
+        if item["Name"] == "Departure" and item.get("SeriesName") == "Night Shift")
+    direct_path = f"/Videos/{departure['Id']}/stream"
+    rejected = Event()
+    direct_failures[direct_path] = rejected
+    try:
+        handoff("next-with-fallback", lambda: device.click(device.control("Next track")), "Departure")
+        require(rejected.is_set(), "The fixture did not reject the destination's direct stream")
+    finally:
+        del direct_failures[direct_path]
     handoff("previous", lambda: device.click(device.control("Previous track")), "Arrival")
     _, y0, x1, y1 = device.bounds(device.control("Seek"))
     device.tap(x1 - 35, (y0 + y1) // 2)
     handoff("natural-end", lambda: device.dispatch("play"), "Departure")
     handoff("back", lambda: device.click(device.control("Next track")))
-    return {"stop_report_delay_seconds": HANDOFF_DELAY, "transitions": 6}
+    return {"stop_report_delay_seconds": HANDOFF_DELAY, "transitions": 6, "transcode_fallback": True}
 
 
 FLOWS = {
@@ -655,11 +676,12 @@ def run_suite(args, run):
     results = []
     resume_requested = Event()
     stream_requested = {"direct": Event(), "hls": Event()} if "initial-resume" in selected else None
+    direct_failures = {}
     with (
         fixture_server(args.fixture_port, needs_movie, episodes="episode-handoff" in selected,
                        resume_stream="initial-resume" in selected) as server,
         proxy(args.fixture_port, resume_requested=resume_requested,
-              stream_requested=stream_requested) as (port, delayed),
+              stream_requested=stream_requested, direct_failures=direct_failures) as (port, delayed),
     ):
         with emulator(run) as device:
             device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
@@ -689,6 +711,8 @@ def run_suite(args, run):
                             result.update(initial_resume(device, server, stream_requested))
                         elif flow == "background-refresh":
                             result.update(background_refresh(device, server, resume_requested))
+                        elif flow == "episode-handoff":
+                            result.update(episode_handoff(device, delayed, server, direct_failures))
                         else:
                             result.update(FLOWS[flow](device, args.idle_seconds, delayed))
                         result["status"] = "passed"

@@ -111,6 +111,7 @@ run = [
 [tasks."visual:android"]
 description = "Replay Android playback lifecycle on a disposable emulator"
 tools.java = "17"
+tools.gradle = "9.6.0"
 tools.uv = "0.11.28"
 run = "uv run --script qa/visual/android.py"
 

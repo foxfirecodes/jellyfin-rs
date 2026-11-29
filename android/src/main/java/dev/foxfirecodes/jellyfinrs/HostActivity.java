@@ -384,23 +384,23 @@ public final class HostActivity extends NativeActivity {
 
     public void dismissPlayerTransition() {
         runOnUiThread(() -> {
-            if (waitingForNext()) finishPlayer(STOPPED, 0);
+            if (waitingForReplacement()) finishPlayer(STOPPED, 0);
         });
     }
 
-    private boolean waitingForNext() {
-        return playerDialog != null && (playback[0] == STOPPED || playback[0] == COMPLETE);
+    private boolean waitingForReplacement() {
+        return playerDialog != null && (playback[0] == STOPPED || playback[0] == COMPLETE || playback[0] == ERROR);
     }
 
     private void exitPlayer() {
-        boolean cancel = waitingForNext();
+        boolean cancel = waitingForReplacement();
         finishPlayer(STOPPED, 0);
         if (cancel) transport.offer(new long[] {CANCEL_TRANSITION, 0});
     }
 
     private void showPlayer(String title, int start, boolean audioOnly, long key, boolean sync) {
-        if (waitingForNext() && this.audioOnly != audioOnly) finishPlayer(STOPPED, 0);
-        boolean continuing = waitingForNext();
+        if (waitingForReplacement() && this.audioOnly != audioOnly) finishPlayer(STOPPED, 0);
+        boolean continuing = waitingForReplacement();
         trace.opening();
         position = start;
         playbackFailure = null;
@@ -1101,7 +1101,8 @@ public final class HostActivity extends NativeActivity {
         mediaPlayer = null;
         prepared = false;
         mediaArt = null;
-        if (transition && started && !pip && !isInPictureInPictureMode()) {
+        // Rust can retry a failed direct stream with a transcode in the same window.
+        if ((transition || reason == ERROR) && started && !pip && !isInPictureInPictureMode()) {
             video.setVisibility(View.INVISIBLE);
             loadingArtwork.setImageDrawable(null);
             loadingArtwork.setVisibility(View.GONE);
