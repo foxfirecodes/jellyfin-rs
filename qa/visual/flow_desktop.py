@@ -205,6 +205,14 @@ class Desktop:
     def window_inventory(self):
         return int(self.window.window), self.window.windows()
 
+    def close_sidebar(self):
+        def open_sidebar(snapshot):
+            return snapshot and any(c["group"] == "sidebar" and c["point"] for c in snapshot["controls"])
+
+        if open_sidebar(self.snapshot()):
+            self.window.xdo("key", "Escape")
+            wait_for(self.snapshot, lambda snapshot: not open_sidebar(snapshot), "sidebar closed", settle=False)
+
 
 class Official(Desktop):
     def __init__(self, stack, path, run, size, origin):
@@ -236,6 +244,7 @@ class Official(Desktop):
         return self.cdp.eval(self.observe)
 
     def reset(self):
+        self.close_sidebar()
         self.window.park()
         self.cdp.eval("location.hash='/home'")
 
@@ -264,13 +273,26 @@ class Candidate(Desktop):
             return None
 
     def reset(self):
-        current = self.snapshot()
+        self.close_sidebar()
         self.window.park()
+        current = self.snapshot()
         if current and current["screen"] != "home":
-            home = next((c for c in current["controls"] if c["name"] == "Home" and c["role"] == "navigation"), None)
-            if not home:
-                raise QAError("Rust did not expose the Home control for reset")
-            self.window.act("click", home)
+            home = next((c for c in current["controls"] if c["name"] == "Home"
+                         and c["role"] == "navigation" and c["point"]), None)
+            if home:
+                self.window.act("click", home)
+                return
+            menu = next((c for c in current["controls"] if c["name"] == "Open Menu" and c["point"]), None)
+            if not menu:
+                raise QAError("Rust did not expose the navigation menu for reset")
+            self.window.act("click", menu)
+
+            def home_link(snapshot):
+                return snapshot and next((c for c in snapshot["controls"]
+                                          if c["group"] == "sidebar" and c["name"] == "Home" and c["point"]), None)
+
+            drawer = wait_for(self.snapshot, home_link, "Home link in sidebar")
+            self.window.act("click", home_link(drawer))
 
 
 def verify_fixture(origin):

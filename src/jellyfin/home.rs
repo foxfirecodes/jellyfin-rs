@@ -200,6 +200,8 @@ impl Preferences {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct HomeInfo {
     pub server_name: Option<String>,
+    #[serde(default)]
+    pub server_version: Option<String>,
     pub views: Vec<Item>,
     pub preferences: Preferences,
     pub live_tv: bool,
@@ -430,6 +432,11 @@ impl Client {
                 .as_ref()
                 .and_then(|info| info["ServerName"].as_str())
                 .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+            server_version: public_info
+                .as_ref()
+                .and_then(|info| info["Version"].as_str())
+                .filter(|version| !version.is_empty())
                 .map(str::to_owned),
             views: page.items,
             preferences: Preferences::from_response(&display, &user)?,

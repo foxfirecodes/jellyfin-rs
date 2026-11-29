@@ -28,10 +28,12 @@
     if (right <= left || bottom <= top) return [];
     const card = element.closest(".card");
     const header = element.closest("header, [role=banner], .skinHeader");
+    const sidebar = element.closest(".MuiDrawer-paper, .mainDrawer");
     const href = element.getAttribute("href") || "";
     const cardAction = element.matches(".cardImageContainer") && card;
     const opensCard = cardAction && href.startsWith("#/") && ["", "link"].includes(element.dataset.action || "");
-    const navigation = header && (element.matches('.headerHomeButton, .headerBackButton, .emby-tab-button, [role="tab"]') || href.startsWith("#/"));
+    const navigation = sidebar && href
+      || header && (element.matches('.headerHomeButton, .headerBackButton, .emby-tab-button, [role="tab"], [aria-label="Open Menu"]') || href.startsWith("#/"));
     const role = opensCard ? "card" : navigation ? "navigation"
       : element.matches('input[type="range"]') ? "slider"
       : element.matches("input:not([type=checkbox]):not([type=radio]), textarea") ? "textbox"
@@ -44,7 +46,7 @@
     const label = normalize(element.getAttribute("aria-label") || element.getAttribute("title") || sliderName || visibleText
       || element.getAttribute("placeholder") || element.labels?.[0]?.textContent);
     if (!label) return [];
-    const group = header ? "header"
+    const group = sidebar ? "sidebar" : header ? "header"
       : normalize(element.closest(".verticalSection")?.querySelector("h2")?.textContent);
     const episode = group === "Episodes" &&
       normalize(element.closest(".listItem")?.querySelector(".listItemBodyText")?.textContent).replace(/^\d+\.\s*/, "");

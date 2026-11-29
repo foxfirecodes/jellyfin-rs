@@ -596,6 +596,11 @@ impl Home {
             .and_then(|info| info.server_name.as_deref())
     }
 
+    #[cfg(not(target_os = "android"))]
+    pub fn server_version(&self) -> Option<&str> {
+        self.info.as_ref()?.server_version.as_deref()
+    }
+
     pub fn edit(&mut self, ctx: &egui::Context, client: &Client) {
         if let Some(info) = &self.info {
             self.editor = Some(Editor::new(ctx, client, info, self.next_up));
@@ -1120,6 +1125,7 @@ mod tests {
         };
         let info = HomeInfo {
             server_name: None,
+            server_version: None,
             views: vec![
                 view("shows", "Shows", "tvshows"),
                 view("movies", "Movies", "movies"),

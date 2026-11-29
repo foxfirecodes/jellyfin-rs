@@ -66,6 +66,8 @@ mise run visual:capture -- linux-home candidate --window CANDIDATE_ID --display 
 
 On Windows, capture the 1280 × 900 client area of both apps on the same host and import the original PNGs with `--png /path/to/capture.png`. Use the `windows-home` and `windows-favorites` scenarios. PNG import also works for Wayland. Keep the same compositor, display scale, and rendering environment on both sides. Record Wine as such if you use it. The initial run left the Windows scenarios incomplete after the official portable build crashed under Wine.
 
+For desktop navigation, use `home-favorites-signal` to replay the wide v12 header at 1280 × 900 and `desktop-sidebar` to open the drawer at 800 × 900. The [desktop navigation spec](../../specs/desktop-navigation.md) describes the layout and dismissal behavior.
+
 ### Web
 
 Start a dedicated Chromium profile on localhost with remote debugging enabled, then sign in to the fixture Web app. Open Home or Favorites. Obtain the page target ID from `http://127.0.0.1:19225/json/list`. The capture command sets the exact viewport at scale 1. Use the Rust desktop screenshot of the same state as the candidate.

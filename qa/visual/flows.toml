@@ -5,20 +5,20 @@ size = [1280, 900]
 [[flow.home-favorites-signal.step]]
 id = "home"
 screen = "home"
-present = [{ name = "Signal", role = "card", group = "Continue Watching" },
-           { role = "card", group = "Next Up" }]
+present = [{ name = "Signal", group = "Continue Watching" },
+           { name = "Night Shift", group = "Next Up" }]
 
 [[flow.home-favorites-signal.step]]
 id = "favorites"
 gesture = "click"
 target = { name = "Favorites", group = "header" }
 screen = "favorites"
-present = [{ name = "Signal", role = "card", group = "Movies" }]
+present = [{ name = "Signal", role = "link", group = "Movies" }]
 
 [[flow.home-favorites-signal.step]]
 id = "signal"
 gesture = "click"
-target = { name = "Signal", role = "card", group = "Movies" }
+target = { name = "Signal", role = "link", group = "Movies" }
 screen = "details"
 title = "Signal"
 present = [{ name_prefix = "Resume" }]
@@ -139,6 +139,46 @@ gesture = "click"
 target = { name = "Back", group = "header" }
 screen = "details"
 title = "Arrival"
+
+[flow.desktop-sidebar]
+title = "Home → Sidebar → Movies → Sidebar → Favorites"
+size = [800, 900]
+
+[[flow.desktop-sidebar.step]]
+id = "home"
+screen = "home"
+present = [{ name = "Open Menu", group = "header" }]
+
+[[flow.desktop-sidebar.step]]
+id = "sidebar"
+gesture = "click"
+target = { name = "Open Menu", group = "header" }
+screen = "home"
+present = [{ name = "Home", group = "sidebar" }, { name = "Favorites", group = "sidebar" },
+           { name = "Movies", role = "navigation", group = "sidebar" }, { name = "Shows", group = "sidebar" }]
+
+[[flow.desktop-sidebar.step]]
+id = "movies"
+gesture = "click"
+target = { name = "Movies", role = "navigation", group = "sidebar" }
+screen = "browse"
+title = "Movies"
+present = [{ name = "Open Menu", group = "header" }, { name = "Back", group = "header" }]
+
+[[flow.desktop-sidebar.step]]
+id = "library-sidebar"
+gesture = "click"
+target = { name = "Open Menu", group = "header" }
+screen = "browse"
+title = "Movies"
+present = [{ name = "Favorites", group = "sidebar" }]
+
+[[flow.desktop-sidebar.step]]
+id = "favorites"
+gesture = "click"
+target = { name = "Favorites", group = "sidebar" }
+screen = "favorites"
+present = [{ name = "Open Menu", group = "header" }]
 
 [flow.desktop-library]
 title = "Home → Movies → Signal → More"

@@ -31,6 +31,8 @@ mod episodes;
 mod feedback;
 mod flow_qa;
 mod home;
+#[cfg(not(target_os = "android"))]
+mod navigation;
 mod play_queue;
 #[cfg(not(target_os = "android"))]
 mod player;
@@ -165,6 +167,8 @@ struct Session {
     player_tracks: (bool, bool),
     next_page_id: u64,
     drawer_open: bool,
+    #[cfg(not(target_os = "android"))]
+    navigation: navigation::Navigation,
     recording: Option<(Item, bool)>,
     episode_dialog: Option<episodes::Dialog>,
 }
@@ -968,6 +972,8 @@ impl Session {
             player_tracks: (false, false),
             next_page_id: 1,
             drawer_open: false,
+            #[cfg(not(target_os = "android"))]
+            navigation: navigation::Navigation::default(),
             recording: None,
             episode_dialog: None,
         }
@@ -1445,7 +1451,16 @@ impl Session {
             ..safe
         };
         let width = ctx.screen_rect().width();
-        let compact = width < 720.0;
+        let compact = width
+            < if cfg!(target_os = "android") {
+                720.0
+            } else {
+                900.0
+            };
+        #[cfg(not(target_os = "android"))]
+        let mut desktop_nav = None;
+        #[cfg(not(target_os = "android"))]
+        let mut go_back = false;
         let padding = (width * 0.033).round().clamp(10.0, 60.0) as i8;
         let left = safe.left + padding;
         let right = safe.right + padding;
@@ -1485,11 +1500,23 @@ impl Session {
                 }
                 ui.add_enabled_ui(self.preparing.is_none(), |ui| {
                     ui.horizontal(|ui| {
-                        if compact {
-                            if header_icon(ui, HeaderIcon::Menu).clicked() {
-                                self.drawer_open = true;
-                            }
-                        } else {
+                        if compact && header_icon(ui, HeaderIcon::Menu).clicked() {
+                            self.drawer_open = true;
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        if !self.is_home() && header_icon(ui, HeaderIcon::Back).clicked() {
+                            go_back = true;
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        if !compact {
+                            let library = navigation::library_id(&self.destination, &self.history);
+                            let at_home = self.is_home();
+                            desktop_nav = self
+                                .navigation
+                                .shortcuts(ui, &self.home, width, at_home, library);
+                        }
+                        #[cfg(target_os = "android")]
+                        if !compact {
                             let name = self.home.server_name().unwrap_or(APP_NAME);
                             if flow_qa::control(
                                 ui.add_sized(
@@ -1587,6 +1614,7 @@ impl Session {
                                     ui.close();
                                 }
                             });
+                            #[cfg(target_os = "android")]
                             if header_icon(
                                 ui,
                                 HeaderIcon::SyncPlay(self.syncplay.group_name().is_some()),
@@ -1621,6 +1649,15 @@ impl Session {
                             {
                                 *message = Some(error.to_string());
                             }
+                            #[cfg(not(target_os = "android"))]
+                            if header_icon(
+                                ui,
+                                HeaderIcon::SyncPlay(self.syncplay.group_name().is_some()),
+                            )
+                            .clicked()
+                            {
+                                self.syncplay.open_menu(ctx, &self.client);
+                            }
                         });
                     });
                 });
@@ -1632,6 +1669,34 @@ impl Session {
         if let Some(action) = selected_action {
             self.home_action(ctx, action, message);
         }
+        #[cfg(not(target_os = "android"))]
+        {
+            if go_back {
+                self.back(ctx);
+                *message = None;
+            }
+            if !compact && std::mem::take(&mut self.drawer_open) {
+                ctx.request_repaint();
+            }
+            if self.drawer_open {
+                let library = navigation::library_id(&self.destination, &self.history);
+                let (closed, page) =
+                    self.navigation
+                        .show(ctx, &self.home, &self.destination, library);
+                self.drawer_open = !closed;
+                if closed {
+                    ctx.request_repaint();
+                }
+                desktop_nav = page;
+            }
+            match desktop_nav {
+                Some(navigation::Page::Home) => go_home = true,
+                Some(navigation::Page::Favorites) => go_favorites = true,
+                Some(navigation::Page::Library(view)) => picked_library = Some(*view),
+                None => {}
+            }
+        }
+        #[cfg(target_os = "android")]
         if compact && self.drawer_open {
             let screen = ctx.screen_rect();
             let id = egui::Id::new("library-drawer");
@@ -1731,6 +1796,7 @@ impl Session {
         };
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             ui.add_enabled_ui(self.preparing.is_none(), |ui| {
+                #[cfg(target_os = "android")]
                 if !self.is_home()
                     && flow_qa::control(ui.button("‹  Back"), "Back", "navigation", "header")
                         .clicked()
@@ -2038,6 +2104,7 @@ impl Session {
     }
 }
 
+#[cfg(target_os = "android")]
 fn drawer_link(ui: &mut egui::Ui, label: &str, width: f32, active: bool) -> bool {
     ui.add_sized(
         [width, 43.0],
@@ -2051,6 +2118,8 @@ fn drawer_link(ui: &mut egui::Ui, label: &str, width: f32, active: bool) -> bool
 
 enum HeaderIcon {
     Menu,
+    #[cfg(not(target_os = "android"))]
+    Back,
     Search,
     Account,
     SyncPlay(bool),
@@ -2073,7 +2142,30 @@ fn header_icon(ui: &mut egui::Ui, icon: HeaderIcon) -> egui::Response {
                     stroke,
                 );
             }
-            "Libraries"
+            if cfg!(target_os = "android") {
+                "Libraries"
+            } else {
+                "Open Menu"
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        HeaderIcon::Back => {
+            painter.line_segment(
+                [
+                    center + egui::vec2(-7.0, 0.0),
+                    center + egui::vec2(7.0, 0.0),
+                ],
+                stroke,
+            );
+            painter.add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-1.0, -6.0),
+                    center + egui::vec2(-7.0, 0.0),
+                    center + egui::vec2(-1.0, 6.0),
+                ],
+                stroke,
+            ));
+            "Back"
         }
         HeaderIcon::Search => {
             painter.circle_stroke(center - egui::Vec2::splat(2.1), 5.8, stroke);
@@ -2126,7 +2218,12 @@ fn header_icon(ui: &mut egui::Ui, icon: HeaderIcon) -> egui::Response {
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
     });
-    flow_qa::control(response, label, "button", "header").on_hover_text(label)
+    let role = if matches!(label, "Open Menu" | "Back") {
+        "navigation"
+    } else {
+        "button"
+    };
+    flow_qa::control(response, label, role, "header").on_hover_text(label)
 }
 
 fn library_controls(

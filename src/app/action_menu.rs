@@ -23,7 +23,11 @@ pub enum Icon {
 }
 
 pub fn glyph(icon: Icon, size: f32) -> RichText {
-    RichText::new(char::from_u32(icon as u32).unwrap().to_string())
+    material_glyph(char::from_u32(icon as u32).unwrap(), size)
+}
+
+pub(super) fn material_glyph(glyph: char, size: f32) -> RichText {
+    RichText::new(glyph.to_string())
         .family(FontFamily::Name(MATERIAL_ICONS.into()))
         .size(size)
 }
