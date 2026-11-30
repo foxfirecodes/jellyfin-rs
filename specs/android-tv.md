@@ -12,6 +12,7 @@ The Android APK offers a TV launcher entry and uses the TV interface on Leanback
 | Open Favorites | Show the account's shared Favorites feed. Open an item from a rail and press Back to return to that same card. Back from the Favorites page returns to Home. |
 | Open an episode or movie | Focus the primary action when details load. Offer Resume at the saved position and Play from beginning when progress exists. |
 | Open playback | Keep video fullscreen. Focus Play/Pause when the player is ready, provide D-pad seek and queue transport, and let the remote open and select audio and subtitle tracks. A remote key reveals hidden controls. |
+| Activate the focused Play/Pause button | Suppress its system click while the player outputs DD+ or DD+ Atmos, including while paused. On other audio outputs the button follows the system sound preference. Keep its focus, Play/Pause accessibility label, and native click action. |
 | Press Back during playback | Dismiss the open track picker or playback information first. With the transport visible, hide it while leaving the video and play state in place. Back with the transport hidden returns to the originating page and restores its focused item. |
 | Press Back while browsing | Return to the parent page and restore focus to the item that opened it when that item remains available. |
 | Open SyncPlay | Open the native remote-operable group menu. Playback in a group uses the shared SyncPlay commands and queue behavior. |

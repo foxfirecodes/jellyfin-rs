@@ -151,6 +151,8 @@ Record the ADB target, Media3 decoder and hardware flag, display HDR modes and a
 
 ## Review and enforce parity
 
+On a TV with DD+ output, use a synthetic MKV containing 5.1 E-AC-3 and stereo AAC. With D-pad Center on Play/Pause, verify that pause and resume work on both tracks. Check the actual Media3 output encoding in logcat. With system click sounds enabled, Android should play the focused button click on PCM and suppress it on E-AC-3 (including E-AC-3 JOC). Switch tracks while paused in both directions and repeat. The button should keep focus and expose the action label Play when paused and Pause when playing. A dedicated media key bypasses the button click, so use Center for this check.
+
 ### Linux desktop audio recovery
 
 Run `mise run visual:audio-switch` on a Linux host with PipeWire, WirePlumber, and the X11 and fixture dependencies above. The replay removes a synthetic output, starts playback during the device gap, and checks that the app sends audio to a replacement and keeps advancing. It starts its own Jellyfin fixture and audio graph. Captures and the result are under `target/visual/audio-switch`.

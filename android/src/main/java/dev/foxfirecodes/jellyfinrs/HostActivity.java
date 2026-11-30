@@ -990,6 +990,9 @@ public final class HostActivity extends NativeActivity {
                     controls.ready(mediaPlayer.getDuration(), hasTrack(PlaybackEngine.SUBTITLE), syncPlaying);
                     if (background) PlaybackService.updateMetadata(HostActivity.this);
                 }
+                @Override public void audioOutputChanged(int encoding) {
+                    if (current()) controls.setAudioOutputEncoding(encoding);
+                }
                 @Override public void buffer(int percent) {
                     if (current()) buffered = percent;
                 }

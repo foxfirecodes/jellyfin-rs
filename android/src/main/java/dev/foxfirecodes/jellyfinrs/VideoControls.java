@@ -15,6 +15,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.AudioFormat;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -337,6 +338,14 @@ final class VideoControls extends FrameLayout {
         duration.setText(clock(total));
         subtitles.setVisibility(hasSubtitles ? VISIBLE : GONE);
         if (television && firstReady) focusTransport();
+    }
+
+    void setAudioOutputEncoding(int encoding) {
+        if (television) {
+            // A system click mixed into DD+ playback can cause an audible dropout on resume.
+            toggle.setSoundEffectsEnabled(encoding != AudioFormat.ENCODING_E_AC3
+                && encoding != AudioFormat.ENCODING_E_AC3_JOC);
+        }
     }
 
     void focusTransport() {

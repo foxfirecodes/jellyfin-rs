@@ -63,6 +63,7 @@ final class PlaybackEngine {
         void text(CharSequence text);
         void seekDone();
         void mediaChanged();
+        void audioOutputChanged(int encoding);
         void buffer(int percent);
         void info(int info);
         void ended();
@@ -229,6 +230,7 @@ final class PlaybackEngine {
             }
             @Override public void onAudioTrackInitialized(EventTime time, AudioSink.AudioTrackConfig config) {
                 if (released) return;
+                listener.audioOutputChanged(config.encoding);
                 int channels = Integer.bitCount(config.channelConfig);
                 trace.state(AUDIO_OUTPUT_ENCODING, Math.max(0, config.encoding));
                 trace.state(AUDIO_OUTPUT_CHANNELS, channels);
@@ -239,6 +241,10 @@ final class PlaybackEngine {
             }
             @Override public void onAudioTrackReleased(EventTime time, AudioSink.AudioTrackConfig config) {
                 if (!released) trace.add(AUDIO_OUTPUT_RELEASED, 0);
+            }
+            @Override public void onAudioDisabled(EventTime time, DecoderCounters counters) {
+                // A track release can arrive after its replacement has initialized.
+                if (!released) listener.audioOutputChanged(C.ENCODING_INVALID);
             }
             @Override public void onAudioPositionAdvancing(EventTime time, long playoutStartSystemTimeMs) {
                 if (!released) trace.add(AUDIO_POSITION_ADVANCING, 0);
