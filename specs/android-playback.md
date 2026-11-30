@@ -8,6 +8,7 @@
 | Press Back during a pending episode handoff | Cancel the destination, close the player, and return to the originating browse view. Release the fullscreen orientation so portrait browsing can resume. A late stop response must not reopen playback. |
 | Pause fullscreen playback, switch to another app without entering PiP, and return | The player is still fullscreen and paused at the same position. Play resumes with moving video and Back exits to browsing. |
 | Leave fullscreen playback into PiP, dismiss PiP, and resume through the media notification | Notification Play resumes playback without reopening the floating window. Reopen the app to restore the fullscreen player, then exit fullscreen to return to portrait on a portrait-held device. |
+| Resize video playback with text captions visible, including entering or leaving PiP | Center text captions within 80% of the fitted video width. Use up to 18 sp, capped at 9% of the fitted video height, and recompute the size as the window changes. |
 
 ## Verification
 

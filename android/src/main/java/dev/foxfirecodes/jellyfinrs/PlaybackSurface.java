@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.os.Build;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.SurfaceView;
 import android.view.View;
@@ -12,6 +13,10 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 final class PlaybackSurface extends FrameLayout {
+    private static final int CAPTION_TEXT_SP = 18;
+    private static final float CAPTION_WIDTH_FRACTION = 0.8f;
+    private static final float CAPTION_TEXT_HEIGHT_FRACTION = 0.09f;
+
     abstract static class BitmapCaptions extends View {
         BitmapCaptions(Context context) { super(context); }
         abstract void bottomInset(float pixels);
@@ -36,7 +41,7 @@ final class PlaybackSurface extends FrameLayout {
 
         captions = new TextView(context);
         captions.setTextColor(Color.WHITE);
-        captions.setTextSize(18);
+        captions.setTextSize(CAPTION_TEXT_SP);
         captions.setGravity(Gravity.CENTER);
         captions.setShadowLayer(dp(3), 0, dp(1), Color.BLACK);
         LayoutParams caption = new LayoutParams(-1, -2, Gravity.BOTTOM);
@@ -102,6 +107,20 @@ final class PlaybackSurface extends FrameLayout {
         return true;
     }
 
+    private void sizeTextCaptions(int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        int gutter = Math.max(dp(12), (int) Math.ceil(width * (1.0 - CAPTION_WIDTH_FRACTION) / 2));
+        gutter = Math.min(gutter, width / 2);
+        LayoutParams layout = (LayoutParams) captions.getLayoutParams();
+        layout.setMargins(gutter, 0, gutter, Math.min(dp(8), Math.round(height * 0.05f)));
+        float defaultSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP,
+            CAPTION_TEXT_SP, getResources().getDisplayMetrics());
+        float size = Math.min(defaultSize, height * CAPTION_TEXT_HEIGHT_FRACTION);
+        if (Math.abs(captions.getTextSize() - size) >= 0.5f) {
+            captions.setTextSize(TypedValue.COMPLEX_UNIT_PX, size);
+        }
+    }
+
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         int width = MeasureSpec.getSize(widthSpec);
         int height = MeasureSpec.getSize(heightSpec);
@@ -112,6 +131,7 @@ final class PlaybackSurface extends FrameLayout {
                 height = Math.round(width * (float) videoHeight / videoWidth);
             }
         }
+        sizeTextCaptions(width, height);
         super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
                         MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
     }
