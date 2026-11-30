@@ -1,12 +1,12 @@
 """The allowlisted Android playback trace. User-entered report text is stored separately."""
 
-BOOLEAN_EVENTS = frozenset({
+STATE_RANGES = dict.fromkeys({
     "visible", "fullscreen", "pip", "surface", "buffering", "loading", "playing", "playhead_moving",
-})
+}, (0, 1))
 MAX_BACKGROUND_MS = 7 * 24 * 60 * 60 * 1000
 MAX_SESSION_AGE_MS = 24 * 60 * 60 * 1000
 EVENT_RANGES = {
-    **dict.fromkeys(BOOLEAN_EVENTS, (0, 1)),
+    **STATE_RANGES,
     "player": (1, 5),
     "background": (0, 0),
     "foreground": (0, MAX_BACKGROUND_MS),
@@ -14,6 +14,19 @@ EVENT_RANGES = {
     "audio_focus": (-3, 1),
     "first_frame": (0, 0),
     "seek": (0, 0),
+}
+AUDIO_OUTPUT_RANGES = {
+    "audio_output_encoding": (0, 2**31 - 1),
+    "audio_output_channels": (0, 32),
+    "audio_output_sample_rate": (0, 768_000),
+}
+AUDIO_EVENT_RANGES = {
+    **AUDIO_OUTPUT_RANGES,
+    "audio_output_initialized": (0, 16 * 1024 * 1024),
+    "audio_output_released": (0, 0),
+    "audio_position_advancing": (0, 0),
+    **dict.fromkeys(("audio_play_request", "audio_pause_request", "audio_underrun",
+                     "audio_underrun_buffer"), (-1, 600_000)),
 }
 SESSION_FIELDS = {"events", "current", "last_background_ms"}
 
@@ -26,22 +39,23 @@ def valid_trace(trace):
     if not isinstance(trace, dict) or not bounded(trace.get("version"), (1, 2)):
         return False
     if trace["version"] == 1:
-        return trace.keys() == SESSION_FIELDS | {"version"} and valid_session(trace, EVENT_RANGES)
+        return trace.keys() == SESSION_FIELDS | {"version"} and valid_session(trace, EVENT_RANGES, STATE_RANGES)
     fields = SESSION_FIELDS | {"startup"}
     if trace.keys() != fields | {"version", "previous_sessions"}:
         return False
     history = trace["previous_sessions"]
     if not isinstance(history, list) or len(history) > 3:
         return False
-    event_ranges = EVENT_RANGES | {"activity_destroyed": (0, 0)}
+    event_ranges = EVENT_RANGES | {"activity_destroyed": (0, 0)} | AUDIO_EVENT_RANGES
+    state_ranges = STATE_RANGES | AUDIO_OUTPUT_RANGES
     last_age = MAX_SESSION_AGE_MS
     for previous in history:
         if (not isinstance(previous, dict) or previous.keys() != fields | {"checkpoint_ago_ms"}
                 or not bounded(previous["checkpoint_ago_ms"], (0, last_age))
-                or not valid_startup(previous["startup"]) or not valid_session(previous, event_ranges)):
+                or not valid_startup(previous["startup"]) or not valid_session(previous, event_ranges, state_ranges)):
             return False
         last_age = previous["checkpoint_ago_ms"]
-    return valid_startup(trace["startup"]) and valid_session(trace, event_ranges)
+    return valid_startup(trace["startup"]) and valid_session(trace, event_ranges, state_ranges)
 
 
 def valid_startup(phases):
@@ -57,12 +71,12 @@ def valid_startup(phases):
     return True
 
 
-def valid_session(trace, event_ranges):
+def valid_session(trace, event_ranges, state_ranges):
     if not bounded(trace["last_background_ms"], (0, MAX_BACKGROUND_MS)):
         return False
     current = trace["current"]
-    if (not isinstance(current, dict) or not current.keys() <= BOOLEAN_EVENTS
-            or not all(bounded(value, (0, 1)) for value in current.values())):
+    if (not isinstance(current, dict) or not current.keys() <= state_ranges.keys()
+            or not all(bounded(value, state_ranges[name]) for name, value in current.items())):
         return False
     events = trace["events"]
     if not isinstance(events, list) or len(events) > 64 or not (events or current or trace.get("startup")):

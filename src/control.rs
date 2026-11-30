@@ -32,7 +32,7 @@ pub struct Report {
 pub struct PlaybackTrace {
     version: u8,
     events: Vec<PlaybackEvent>,
-    current: std::collections::BTreeMap<String, u8>,
+    current: std::collections::BTreeMap<String, u32>,
     last_background_ms: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     startup: Option<Vec<StartupTraceEvent>>,
@@ -45,7 +45,7 @@ pub struct PlaybackTrace {
 struct PreviousPlaybackTrace {
     checkpoint_ago_ms: u32,
     events: Vec<PlaybackEvent>,
-    current: std::collections::BTreeMap<String, u8>,
+    current: std::collections::BTreeMap<String, u32>,
     last_background_ms: u32,
     startup: Vec<StartupTraceEvent>,
 }

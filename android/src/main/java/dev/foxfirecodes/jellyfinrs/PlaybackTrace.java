@@ -22,7 +22,10 @@ import org.json.JSONObject;
 final class PlaybackTrace {
     enum Event {
         STARTUP, ACTIVITY_DESTROYED, PLAYER, BACKGROUND, FOREGROUND, VISIBLE, ORIENTATION, FULLSCREEN,
-        PIP, AUDIO_FOCUS, SURFACE, FIRST_FRAME, BUFFERING, LOADING, PLAYING, PLAYHEAD_MOVING, SEEK
+        PIP, AUDIO_FOCUS, SURFACE, FIRST_FRAME, BUFFERING, LOADING, PLAYING, PLAYHEAD_MOVING, SEEK,
+        AUDIO_OUTPUT_ENCODING, AUDIO_OUTPUT_CHANNELS, AUDIO_OUTPUT_SAMPLE_RATE,
+        AUDIO_OUTPUT_INITIALIZED, AUDIO_OUTPUT_RELEASED,
+        AUDIO_PLAY_REQUEST, AUDIO_PAUSE_REQUEST, AUDIO_POSITION_ADVANCING, AUDIO_UNDERRUN, AUDIO_UNDERRUN_BUFFER
     }
 
     private static final int MAX_EVENTS = 64;
@@ -69,15 +72,19 @@ final class PlaybackTrace {
         }
     }
 
-    synchronized void state(Event event, boolean enabled) {
-        int value = enabled ? 1 : 0;
+    void state(Event event, boolean enabled) {
+        state(event, enabled ? 1 : 0);
+    }
+
+    synchronized void state(Event event, int value) {
         Integer old = states.put(event, value);
         if (old == null || old != value) add(event, value);
     }
 
     synchronized void opening() {
         lastPosition = -1;
-        for (Event event : new Event[] {Event.BUFFERING, Event.LOADING, Event.PLAYING, Event.PLAYHEAD_MOVING}) {
+        for (Event event : new Event[] {Event.BUFFERING, Event.LOADING, Event.PLAYING, Event.PLAYHEAD_MOVING,
+                Event.AUDIO_OUTPUT_ENCODING, Event.AUDIO_OUTPUT_CHANNELS, Event.AUDIO_OUTPUT_SAMPLE_RATE}) {
             states.remove(event);
         }
         add(Event.PLAYER, 1);

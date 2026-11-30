@@ -26,6 +26,8 @@ In the trace, `startup` uses milliseconds since that process started. Codes 1–
 
 An `audio_focus` event with value `0` means Android denied a playback focus request. Value `1` means focus was granted or restored. Negative values reflect Android's focus-loss callbacks.
 
+For an audio gap, reproduce it and use the player's report button within two minutes. Select **Attach playback trace**. The trace records the last AudioTrack encoding, channel count, and sample rate, plus output initialization and release. Initialization records the AudioTrack buffer size in bytes. Compare `audio_play_request` with `audio_position_advancing` to estimate the time until Android's audio clock moved. Play and pause requests and `audio_underrun_buffer` record the media buffer ahead in milliseconds. `audio_underrun` records the time since Media3 last fed the audio sink. A duration of `-1` means it was unavailable. Update the control server before distributing builds with these audio events so it can accept the trace.
+
 Use **Reply** on an existing ticket to add details. Choose **Still happens** on a closed, shipped ticket to reopen it with the build you tested. **Open tickets** and **Open ticket** in the Android app fill in the installed build. The browser also accepts a build entered directly.
 
 Start triage with the compact inbox. Keep its cursor in the private handoff and pass it on the next sweep to see changed tickets, including replies on closed ones. The inbox preview includes the latest relevant note and build. Open the ticket for the full history, original report, and attachment links.

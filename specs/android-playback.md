@@ -11,6 +11,7 @@
 | Leave fullscreen playback into PiP, dismiss PiP, and resume through the media notification | Notification Play resumes playback without reopening the floating window. Reopen the app to restore the fullscreen player, then exit fullscreen to return to portrait on a portrait-held device. |
 | Use Previous or Next in the system PiP controls | Each action is available when the fullscreen player has that queue neighbor. It switches episodes in the same floating window and updates the available actions for the new episode. |
 | Resize video playback with text captions visible, including entering or leaving PiP | Center text captions within 80% of the fitted video width. Use up to 18 sp, capped at 9% of the fitted video height, and recompute the size as the window changes. |
+| Report an audio gap shortly after play or resume | The optional playback trace includes the last output format, play and pause requests, when the audio clock advanced, and any Media3 underruns and buffered durations. These records use relative timing and persist with the other diagnostics across app restarts. |
 
 ## Verification
 

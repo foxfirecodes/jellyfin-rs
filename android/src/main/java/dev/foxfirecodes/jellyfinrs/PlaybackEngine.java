@@ -1,5 +1,7 @@
 package dev.foxfirecodes.jellyfinrs;
 
+import static dev.foxfirecodes.jellyfinrs.PlaybackTrace.Event.*;
+
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
@@ -30,6 +32,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.exoplayer.DecoderCounters;
 import androidx.media3.exoplayer.DecoderReuseEvaluation;
 import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException;
@@ -81,6 +84,7 @@ final class PlaybackEngine {
     private static final String TAG = "JellyfinMedia3";
     private final ExoPlayer player;
     private final Handler handler;
+    private final PlaybackTrace trace;
     private final Listener listener;
     private final BitmapCaptions bitmapCaptions;
     private final boolean audioOnly;
@@ -93,8 +97,9 @@ final class PlaybackEngine {
     private volatile AudioDecoderRetry audioRetry;
 
     PlaybackEngine(Context context, String url, boolean audioOnly, AudioAttributes attributes,
-                         Handler handler, Listener listener, String options) {
+                         Handler handler, PlaybackTrace trace, Listener listener, String options) {
         this.handler = handler;
+        this.trace = trace;
         this.listener = listener;
         this.audioOnly = audioOnly;
         bitmapCaptions = new BitmapCaptions(context);
@@ -221,14 +226,49 @@ final class PlaybackEngine {
                 audioFormat = format;
                 Log.i(TAG, "Audio " + format.sampleMimeType + " " + format.channelCount + " channels");
             }
+            @Override public void onAudioTrackInitialized(EventTime time, AudioSink.AudioTrackConfig config) {
+                if (released) return;
+                int channels = Integer.bitCount(config.channelConfig);
+                trace.state(AUDIO_OUTPUT_ENCODING, Math.max(0, config.encoding));
+                trace.state(AUDIO_OUTPUT_CHANNELS, channels);
+                trace.state(AUDIO_OUTPUT_SAMPLE_RATE, Math.max(0, Math.min(768_000, config.sampleRate)));
+                trace.add(AUDIO_OUTPUT_INITIALIZED, Math.max(0, Math.min(16 * 1024 * 1024, config.bufferSize)));
+                Log.i(TAG, "Audio output encoding=" + config.encoding + " channels=" + channels
+                    + " rate=" + config.sampleRate + " offload=" + config.offload);
+            }
+            @Override public void onAudioTrackReleased(EventTime time, AudioSink.AudioTrackConfig config) {
+                if (!released) trace.add(AUDIO_OUTPUT_RELEASED, 0);
+            }
+            @Override public void onAudioPositionAdvancing(EventTime time, long playoutStartSystemTimeMs) {
+                if (!released) trace.add(AUDIO_POSITION_ADVANCING, 0);
+            }
+            @Override public void onAudioUnderrun(EventTime time, int bufferSize, long bufferSizeMs, long elapsedMs) {
+                if (released) return;
+                int sinceFeed = audioDuration(elapsedMs);
+                int buffered = audioDuration(player.getTotalBufferedDuration());
+                trace.add(AUDIO_UNDERRUN, sinceFeed);
+                trace.add(AUDIO_UNDERRUN_BUFFER, buffered);
+                Log.w(TAG, "Audio underrun sinceFeedMs=" + sinceFeed + " sinkBufferMs=" + audioDuration(bufferSizeMs)
+                    + " mediaBufferedMs=" + buffered);
+            }
         });
         player.setMediaItem(item.build());
     }
 
     void prepareAsync() { player.prepare(); handler.post(poll); }
     void setSurface(Surface surface) { player.setVideoSurface(surface); }
-    void start() { player.play(); }
-    void pause() { player.pause(); }
+    void start() {
+        trace.add(AUDIO_PLAY_REQUEST, audioDuration(player.getTotalBufferedDuration()));
+        player.play();
+    }
+    void pause() {
+        trace.add(AUDIO_PAUSE_REQUEST, audioDuration(player.getTotalBufferedDuration()));
+        player.pause();
+    }
+
+    private static int audioDuration(long value) {
+        return (int) Math.max(-1, Math.min(600_000, value));
+    }
     void seekTo(int millis) {
         seeking = true;
         player.seekTo(millis);

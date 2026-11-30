@@ -602,7 +602,7 @@ public final class HostActivity extends NativeActivity {
             .setContentType(audioOnly ? AudioAttributes.CONTENT_TYPE_MUSIC : AudioAttributes.CONTENT_TYPE_MOVIE).build();
         PlaybackEngine media;
         try {
-            media = new PlaybackEngine(this, url, audioOnly, attributes, handler, new PlaybackEngine.Listener() {
+            media = new PlaybackEngine(this, url, audioOnly, attributes, handler, trace, new PlaybackEngine.Listener() {
                 private boolean current() { return video == opening && mediaPlayer != null; }
                 @Override public void size(int width, int height) {
                     if (current()) opening.aspectRatio(width, height);

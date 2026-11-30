@@ -135,6 +135,31 @@ class ControlServerTest(unittest.TestCase):
             self.assertEqual(error.exception.code, 400)
             error.exception.close()
 
+    def test_audio_trace_keeps_output_and_resume_diagnostics_across_runs(self):
+        state = {"audio_output_encoding": 6, "audio_output_channels": 6, "audio_output_sample_rate": 48000}
+        events = [
+            {"event": "audio_output_initialized", "ago_ms": 2500, "value": 196608},
+            {"event": "audio_pause_request", "ago_ms": 1800, "value": 14500},
+            {"event": "audio_play_request", "ago_ms": 1000, "value": 14800},
+            {"event": "audio_underrun", "ago_ms": 800, "value": 200},
+            {"event": "audio_underrun_buffer", "ago_ms": 800, "value": 14600},
+            {"event": "audio_position_advancing", "ago_ms": 400, "value": 0},
+        ]
+        current = {"current": state, "events": events, "last_background_ms": 0,
+                   "startup": [{"phase": 1, "elapsed_ms": 0}]}
+        trace = dict(current, version=2, previous_sessions=[dict(current, checkpoint_ago_ms=25000)])
+        ticket = self.report(trace=trace)
+        self.assertEqual(self.json(f"/api/tickets/{ticket}/trace"), trace)
+        for invalid in (
+            dict(trace, current=dict(state, audio_output_sample_rate="48000")),
+            dict(trace, events=[dict(events[3], value=600001)]),
+            dict(trace, events=[dict(events[3], source="private.mkv")]),
+        ):
+            with self.assertRaises(HTTPError) as error:
+                self.report(trace=invalid)
+            self.assertEqual(error.exception.code, 400)
+            error.exception.close()
+
     def test_browser_still_happens_reopens_existing_ticket_with_current_build(self):
         ticket = self.report(client_build="0.3.10 (22)")
         url = f"/tickets/{ticket}"
