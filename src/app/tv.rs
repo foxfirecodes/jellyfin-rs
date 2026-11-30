@@ -211,6 +211,7 @@ impl App {
         let mut focus = self.tv_login.frame(ctx, self.sign_in.is_none());
         let mut connect = false;
         let mut retry = false;
+        let mut feedback = false;
         panel(safe).show(ctx, |ui| {
             ui.add_space(ui.available_height() * 0.2);
             ui.vertical_centered(|ui| {
@@ -231,9 +232,14 @@ impl App {
                 }
                 focus.row(true);
                 connect = focus.button(ui, Id::new("connect"), "Connect to Jellyfin");
+                focus.row(true);
+                feedback = focus.button(ui, Id::new("feedback"), "Updates & feedback");
             });
         });
         focus.finish(ctx, false);
+        if feedback && let Err(error) = self.host.show_control("login") {
+            self.message = Some(error.to_string());
+        }
         if retry {
             self.restore(ctx);
         }
@@ -253,6 +259,7 @@ enum Action {
     HomeTab(Tab),
     Search,
     SyncPlay,
+    Feedback,
     SignOut,
     Open(Item),
     Item(HomeAction),
@@ -384,6 +391,16 @@ impl Session {
                 }
             }
             Some(Action::SyncPlay) => self.syncplay.open_android_menu(ctx, &self.client),
+            Some(Action::Feedback) => {
+                let screen = if home_tab == Some(Tab::Favorites) {
+                    "favorites"
+                } else {
+                    "home"
+                };
+                if let Err(error) = host.show_control(screen) {
+                    *message = Some(error.to_string());
+                }
+            }
             Some(Action::SignOut) => return Some(SessionAction::SignOut),
             Some(Action::Open(item)) => {
                 *message = None;
@@ -434,6 +451,9 @@ fn header(
         )
     {
         action = Some(Action::SignOut);
+    }
+    if home_tab.is_some() && focus.button(&mut left, Id::new("feedback"), "Updates & feedback") {
+        action = Some(Action::Feedback);
     }
     let mut center = ui.new_child(
         egui::UiBuilder::new()
