@@ -93,6 +93,7 @@ public final class HostActivity extends NativeActivity {
     private int playbackOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
     private boolean pipSupported;
     private boolean pip;
+    private PictureInPictureParams lastPipParams;
     private boolean audioOnly;
     private boolean needsFrame;
     private boolean primingFrame;
@@ -261,7 +262,8 @@ public final class HostActivity extends NativeActivity {
         runOnUiThread(() -> {
             previousAvailable = hasPrevious;
             nextAvailable = hasNext;
-            if (controls != null) controls.trackAvailability(prepared && hasPrevious, prepared && hasNext);
+            if (controls != null) controls.trackAvailability(canSkipTrack(false), canSkipTrack(true));
+            if (prepared && background) updatePlayer();
         });
     }
     public void finishHost() { runOnUiThread(this::finish); }
@@ -412,7 +414,7 @@ public final class HostActivity extends NativeActivity {
         lastCheckpoint = 0;
         syncPlaying = sync;
         buffering = false;
-        playWhenReady = !sync;
+        playWhenReady = !sync && (!continuing || started || pip || isInPictureInPictureMode());
         this.audioOnly = audioOnly;
         if (!continuing) fullscreen = !audioOnly && orientation == Configuration.ORIENTATION_LANDSCAPE;
         needsFrame = false;
@@ -446,8 +448,8 @@ public final class HostActivity extends NativeActivity {
         overlay.addView(loading, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER));
         controls = new VideoControls(this, title, new VideoControls.Actions() {
             @Override public void stop() { exitPlayer(); }
-            @Override public void previous() { if (prepared && previousAvailable) transport.offer(new long[] {4, 0}); }
-            @Override public void next() { if (prepared && nextAvailable) transport.offer(new long[] {3, 0}); }
+            @Override public void previous() { skipTrack(false); }
+            @Override public void next() { skipTrack(true); }
             @Override public void toggle() {
                 if (!prepared) return;
                 if (syncPlaying) {
@@ -556,19 +558,14 @@ public final class HostActivity extends NativeActivity {
                 if (playerDialog == dialog) exitPlayer();
             });
         }
-        Rect lastSource = new Rect();
-        Rect source = new Rect();
         ViewTreeObserver.OnPreDrawListener positionCaptions = () -> {
             if (opening != video) return true;
             opening.avoidControls(controls.bottomBarTop(), !pip);
-            // Insets can move the dialog without changing the video's layout bounds.
-            if (pipSupported && Build.VERSION.SDK_INT >= 31 && !pip && canEnterPip()
-                    && opening.visibleBoundsOnScreen(source) && !lastSource.equals(source)) {
-                lastSource.set(source);
-                updatePip();
-            }
             return true;
         };
+        opening.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (opening == video) updatePip();
+        });
         overlay.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View view) {
                 view.getViewTreeObserver().addOnPreDrawListener(positionCaptions);
@@ -596,6 +593,7 @@ public final class HostActivity extends NativeActivity {
         });
         if (!continuing) playerDialog.show();
         setPlayerFullscreen(fullscreen);
+        if (pip) hideControlsForPip();
     }
 
     private void preparePlayer(String url, String options) {
@@ -622,6 +620,7 @@ public final class HostActivity extends NativeActivity {
                     if (position > 0) seek(position);
                     applyPlayIntent();
                     keepControlsVisible();
+                    if (background) PlaybackService.updateMetadata(HostActivity.this);
                     startMediaSession();
                     updatePip();
                     handler.removeCallbacks(tick);
@@ -821,7 +820,6 @@ public final class HostActivity extends NativeActivity {
         trace.state(FULLSCREEN, fullscreen);
         applyPlayerInsets();
         controls.fullscreen(fullscreen);
-        keepControlsVisible();
     }
 
     private void toggleFullscreen() {
@@ -834,6 +832,7 @@ public final class HostActivity extends NativeActivity {
             requestPlayerOrientation();
             setPlayerFullscreen(true);
         }
+        keepControlsVisible();
     }
 
     private void releaseFullscreen() {
@@ -848,9 +847,10 @@ public final class HostActivity extends NativeActivity {
     }
 
     private void requestPlayerOrientation() {
-        // Keep fullscreen orientation available to Android before a task-switch animation starts.
-        int requested = pip ? ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED : playbackOrientation;
-        if (getRequestedOrientation() != requested) setRequestedOrientation(requested);
+        // Android ignores this request while pinned and uses it to lay out the expanding task.
+        if (getRequestedOrientation() != playbackOrientation) {
+            setRequestedOrientation(playbackOrientation);
+        }
     }
 
     private void applyPlayerInsets() {
@@ -902,6 +902,14 @@ public final class HostActivity extends NativeActivity {
     float backgroundSpeed() { return speed; }
     boolean backgroundPlaying() { return prepared && !primingFrame && mediaPlayer.isPlaying(); }
 
+    boolean canSkipTrack(boolean next) {
+        return prepared && (next ? nextAvailable : previousAvailable);
+    }
+
+    void skipTrack(boolean next) {
+        if (canSkipTrack(next)) transport.offer(new long[] {next ? 3 : 4, 0});
+    }
+
     void backgroundPlay(boolean play) {
         if (!hasBackgroundPlayback() || !prepared) return;
         playWhenReady = play;
@@ -912,7 +920,8 @@ public final class HostActivity extends NativeActivity {
 
     private void pauseHiddenVideo() {
         if (!started && !pip && !isInPictureInPictureMode() && !audioOnly && playWhenReady) {
-            backgroundPlay(false);
+            playWhenReady = false;
+            if (prepared) backgroundPlay(false);
         }
     }
 
@@ -943,15 +952,26 @@ public final class HostActivity extends NativeActivity {
                 if (ratio >= 1f / 2.39f && ratio <= 2.39f) builder.setAspectRatio(new Rational(width, height));
             }
             Rect source = new Rect();
-            if (video.visibleBoundsOnScreen(source)) builder.setSourceRectHint(source);
+            if (video.visibleBoundsOnScreen(source)) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    // The player is a dialog, but Android offsets the hint by the activity bounds.
+                    Rect window = getWindowManager().getCurrentWindowMetrics().getBounds();
+                    source.offset(-window.left, -window.top);
+                }
+                builder.setSourceRectHint(source);
+            }
         }
         return builder.build();
     }
 
     private void updatePip() {
-        if (pipSupported && Build.VERSION.SDK_INT >= 31 && !pip) {
-            setPictureInPictureParams(pipParams(canEnterPip()));
-        }
+        // Keep the fullscreen hint while Android moves the task to its pinned bounds.
+        if (!pipSupported || Build.VERSION.SDK_INT < 31 || !foreground || pip
+                || isInPictureInPictureMode()) return;
+        PictureInPictureParams params = pipParams(canEnterPip());
+        if (params.equals(lastPipParams)) return;
+        setPictureInPictureParams(params);
+        lastPipParams = params;
     }
 
     private void checkpoint() {
@@ -1072,6 +1092,8 @@ public final class HostActivity extends NativeActivity {
 
     private void finishPlayer(int reason, int error, boolean transition) {
         if (video == null) return;
+        boolean pinned = pip || isInPictureInPictureMode();
+        boolean keepWindow = (transition || reason == ERROR) && (started || pinned);
         transport.clear();
         handler.removeCallbacks(tick);
         handler.removeCallbacks(hideControls);
@@ -1086,8 +1108,11 @@ public final class HostActivity extends NativeActivity {
         trace.playhead(position, false);
         if (background) {
             checkpointPlayback(playbackKey, position, true);
-            PlaybackService.stop(this);
-            background = false;
+            // Keep the media session available while replacing an episode in PiP.
+            if (!keepWindow || !pinned) {
+                PlaybackService.stop(this);
+                background = false;
+            }
         }
         if (focusHeld) getSystemService(AudioManager.class).abandonAudioFocusRequest(audioFocus);
         focusHeld = false;
@@ -1102,13 +1127,14 @@ public final class HostActivity extends NativeActivity {
         prepared = false;
         mediaArt = null;
         // Rust can retry a failed direct stream with a transcode in the same window.
-        if ((transition || reason == ERROR) && started && !pip && !isInPictureInPictureMode()) {
+        if (keepWindow) {
             video.setVisibility(View.INVISIBLE);
             loadingArtwork.setImageDrawable(null);
             loadingArtwork.setVisibility(View.GONE);
             setLoading(true);
             controls.waitingForMedia();
             keepControlsVisible();
+            if (background) PlaybackService.update(this, false, position, speed);
             updatePip();
             return;
         }
@@ -1148,10 +1174,6 @@ public final class HostActivity extends NativeActivity {
             closePlayerSyncMenu();
             if (playerMenu != null) playerMenu.dismiss();
             hideControlsForPip();
-            requestPlayerOrientation();
-        } else if (foreground) {
-            requestPlayerOrientation();
-            keepControlsVisible();
         }
         if (wasPip && !inPip) pauseHiddenVideo();
         updateSurface();
@@ -1216,9 +1238,11 @@ public final class HostActivity extends NativeActivity {
             applyPlayerInsets();
             updateSurface();
             applyPlayIntent();
-            keepControlsVisible();
+            if (!backgroundPlaying()) keepControlsVisible();
             handler.removeCallbacks(tick);
             if (prepared) tick.run();
+        } else {
+            updatePip();
         }
     }
 

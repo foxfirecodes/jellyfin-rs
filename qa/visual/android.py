@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import socket
+from statistics import median
 import struct
 import subprocess
 import sys
@@ -107,7 +108,7 @@ def emulator(run):
                     "Device on the QA port is not the disposable emulator")
             device.shell("wm", "size", "864x1776")
             device.shell("wm", "density", "420")
-            device.shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
+            device.shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "0")
             device.shell("settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
             device.shell("settings", "put", "system", "screen_off_timeout", "900000")
             device.shell("input", "keyevent", "KEYCODE_WAKEUP")
@@ -544,6 +545,109 @@ def audio_focus_start(device, _idle, _delayed):
     return {"started_with_one_tap": True}
 
 
+def pip_bounds(device):
+    bounds = re.search(r"mode=pinned.*?taskBounds=Rect\((\d+), (\d+) - (\d+), (\d+)\)",
+                       device.activities(), re.S)
+    return tuple(map(int, bounds.groups())) if bounds else None
+
+
+def open_pip_menu(device):
+    def ready():
+        bounds = pip_bounds(device)
+        if bounds is None:
+            return None
+        shell = device.shell("cmd", "window", "shell", "dump")
+        if re.search(r"PipTouchHandler\s+mMenuState=[1-9]", shell):
+            # System UI can move the window up to make room for the menu.
+            return bounds
+        x0, y0, x1, y1 = bounds
+        device.tap((x0 + x1) // 2, (y0 + y1) // 2)
+        time.sleep(0.7)
+        return None
+
+    return until("PiP transport controls did not open", ready, 5)
+
+
+@contextmanager
+def record_pip(device, name):
+    path = device.path.resolve() / f"{name}.webm"
+    # Record the physical emulator display so the video canvas survives a display rotation.
+    response = device.adb("emu", "screenrecord", "start", "--size", "720x720",
+                          "--fps", "60", "--time-limit", "8", path)
+    require(b"OK" in response and b"KO" not in response, response.decode(errors="replace"))
+    try:
+        time.sleep(0.7)
+        yield
+        time.sleep(1.2)
+    finally:
+        device.adb("emu", "screenrecord", "stop", check=False)
+
+
+def check_pip_recording(path):
+    raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", path, "-vf", "scale=96:96", "-pix_fmt", "rgb24",
+        "-f", "rawvideo", "-",
+    ])
+    frame_bytes = 96 * 96 * 3
+    colors = []
+    for offset in range(0, len(raw), frame_bytes):
+        frame = raw[offset:offset + frame_bytes]
+        # The fixture is highly saturated. The launcher and app icon occupy very few such pixels.
+        colors.append(sum(max(r, g, b) - min(r, g, b) > 96
+                          for r, g, b in zip(frame[::3], frame[1::3], frame[2::3])))
+    require(len(colors) >= 16, f"Too few frames in {path.name}")
+    small, large = sorted((median(colors[:8]), median(colors[-8:])))
+    require(small > 100 and large > small * 3, f"{path.name} did not capture both player sizes")
+    require(any(small * 1.5 < color < large * .9 for color in colors),
+            f"{path.name} did not capture the animated resize")
+    obscured = sum(color < small / 2 for color in colors)
+    require(obscured == 0, f"{path.name} lost the video image in {obscured} frames")
+    return {"frames": len(colors), "obscured_frames": obscured}
+
+
+def pip_transition(device, _idle, _delayed):
+    device.open(MOVIE)
+    device.dispatch("pause")
+    device.fullscreen()
+    device.dispatch("play")
+    window = device.player_dialog()
+    require(window, "Fullscreen player window is missing")
+    device.capture("fullscreen-before")
+    device.shell("cmd", "window", "shell", "protolog", "enable-text", "WM_SHELL_PICTURE_IN_PICTURE")
+    device.adb("logcat", "-c")
+    try:
+        with record_pip(device, "enter"):
+            width, height = device.size()
+            # The first swipe can reveal Android's bars when the player is immersive.
+            for _ in range(2):
+                device.shell("input", "swipe", width // 2, height - 3, width // 2, height // 2, 340)
+                time.sleep(0.3)
+                if device.pinned():
+                    break
+            until("Fullscreen video did not enter PiP", device.pinned)
+        until("The launcher did not return to portrait", lambda: not device.landscape())
+        require(device.playing(MOVIE), "Entering PiP paused the video")
+        require(device.player_dialog() == window, "Entering PiP replaced the player window")
+        device.capture("pinned")
+        x0, y0, x1, y1 = open_pip_menu(device)
+        device.capture("expand-menu")
+        with record_pip(device, "expand"):
+            # The expand control is above the media controls in the system PiP menu.
+            device.tap((x0 + x1) // 2, y0 + (y1 - y0) * 42 // 100)
+            until("The PiP Expand button did not restore landscape", lambda: not device.pinned() and device.landscape())
+        require(device.playing(MOVIE), "Expanding PiP paused the video")
+        require(device.player_dialog() == window, "Expanding PiP replaced the player window")
+        device.capture("fullscreen-after")
+    finally:
+        log = device.adb("logcat", "-d", "-s", "WindowManagerShell:V", "ShellProtoLog:V")
+        (device.path / "transitions.log").write_bytes(log)
+        device.shell("cmd", "window", "shell", "protolog", "disable-text", "WM_SHELL_PICTURE_IN_PICTURE")
+    entry_log = log.split(b"state=exiting-pip", 1)[0]
+    require(b"isSourceRectHintValidForEnterPip=false" not in entry_log,
+            "Android rejected the fullscreen video bounds and used its PiP fallback")
+    return {name: check_pip_recording(device.path / f"{name}.webm") for name in ("enter", "expand")}
+
+
 def pip_dismiss_resume(device, _idle, _delayed):
     device.open(MOVIE)
     device.dispatch("pause")
@@ -554,12 +658,7 @@ def pip_dismiss_resume(device, _idle, _delayed):
     until("PiP did not settle into portrait", lambda: not device.landscape())
     time.sleep(0.6)
     device.capture("floating-playing")
-    bounds = re.search(r"mode=pinned.*?taskBounds=Rect\((\d+), (\d+) - (\d+), (\d+)\)",
-                       device.activities(), re.S)
-    require(bounds is not None, "Unable to locate floating player")
-    x0, y0, x1, y1 = map(int, bounds.groups())
-    device.tap((x0 + x1) // 2, (y0 + y1) // 2)
-    time.sleep(0.4)
+    _, y0, x1, _ = open_pip_menu(device)
     device.capture("floating-controls")
     device.tap(x1 - 63, y0 + 60)
     until("Dismissed PiP did not pause playback",
@@ -581,6 +680,41 @@ def pip_dismiss_resume(device, _idle, _delayed):
     until("Exiting fullscreen did not restore portrait", lambda: not device.landscape())
     device.capture("returned-portrait")
     return {"restored_fullscreen": True}
+
+
+def pip_episode_handoff(device, _idle, delayed):
+    device.open("Arrival")
+    device.key("KEYCODE_HOME")
+    until("Arrival did not continue in PiP", lambda: device.pinned() and device.playing("Arrival"))
+    time.sleep(0.6)
+    window = device.player_dialog()
+    require(window, "PiP video window is missing")
+
+    def media_actions():
+        session = device.shell("dumpsys", "media_session").partition(f"package={PACKAGE}")[2]
+        actions = re.search(r"state=PlaybackState [^\n]+?actions=(\d+)", session)
+        return int(actions[1]) if actions else 0
+
+    for direction, fraction, destination, action_bit in (
+        ("next", 80, "Departure", 1 << 5), ("previous", 20, "Arrival", 1 << 4),
+    ):
+        until(f"The media session did not enable {direction} in PiP",
+              lambda: bool(media_actions() & action_bit))
+        x0, y0, x1, y1 = open_pip_menu(device)
+        device.capture(f"{direction}-menu")
+        delayed.clear()
+        device.tap(x0 + (x1 - x0) * fraction // 100, y0 + (y1 - y0) * 78 // 100)
+        require(delayed.wait(8), f"PiP {direction} did not request an episode change")
+        require(device.pinned() and device.player_dialog() == window,
+                f"PiP closed its video window during {direction}")
+        until(f"{destination} did not play in PiP",
+              lambda: device.pinned() and device.playing(destination), 30)
+        require(device.player_dialog() == window, f"PiP replaced its video window after {direction}")
+        device.capture(f"{direction}-playing")
+    skip_previous, skip_next = 1 << 4, 1 << 5
+    until("PiP did not restore Next-only availability on the first episode",
+          lambda: media_actions() & (skip_previous | skip_next) == skip_next)
+    return {"same_window_handoffs": 2}
 
 
 def episode_handoff(device, delayed, server, direct_failures):
@@ -640,7 +774,9 @@ FLOWS = {
     "initial-resume": initial_resume,
     "audio-focus-start": audio_focus_start,
     "background-wake": background_wake,
+    "pip-transition": pip_transition,
     "pip-dismiss-resume": pip_dismiss_resume,
+    "pip-episode-handoff": pip_episode_handoff,
     "episode-handoff": episode_handoff,
     "background-refresh": background_refresh,
 }
@@ -676,14 +812,16 @@ def run_suite(args, run):
     if baseline is not None:
         apks = {"baseline": baseline, **apks}
     builds = {role: apk_build(apk) for role, apk in apks.items()}
-    needs_movie = any(name in ("initial-resume", "audio-focus-start", "background-wake", "pip-dismiss-resume")
+    needs_movie = any(name in ("initial-resume", "audio-focus-start", "background-wake",
+                              "pip-transition", "pip-dismiss-resume")
                       for name in selected)
+    needs_episodes = any(name in ("episode-handoff", "pip-episode-handoff") for name in selected)
     results = []
     resume_requested = Event()
     stream_requested = {"direct": Event(), "hls": Event()} if "initial-resume" in selected else None
     direct_failures = {}
     with (
-        fixture_server(args.fixture_port, needs_movie, episodes="episode-handoff" in selected,
+        fixture_server(args.fixture_port, needs_movie, episodes=needs_episodes,
                        resume_stream="initial-resume" in selected) as server,
         proxy(args.fixture_port, resume_requested=resume_requested,
               stream_requested=stream_requested, direct_failures=direct_failures) as (port, delayed),
@@ -701,7 +839,7 @@ def run_suite(args, run):
                         device.reset_portrait()
                         device.adb("uninstall", PACKAGE, check=False)
                         device.adb("install", apk.resolve())
-                        if flow == "episode-handoff":
+                        if flow in ("episode-handoff", "pip-episode-handoff"):
                             server.reset_episode_progress()
                         elif flow == "background-refresh":
                             server.reset_signal_progress()

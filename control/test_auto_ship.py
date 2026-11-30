@@ -77,7 +77,7 @@ class AndroidReleaseQaTest(unittest.TestCase):
                 self.assertEqual(
                     ship.android_flows(["pip-dismiss-resume"], automatic=True,
                                        release=release, previous=previous),
-                    ["pip-dismiss-resume", "episode-handoff"],
+                    ["pip-dismiss-resume", "pip-episode-handoff", "episode-handoff"],
                 )
                 commit("Fix Android player", "android/src/main/java/example/HostActivity.java")
                 player_release = commit("Publish player fix")

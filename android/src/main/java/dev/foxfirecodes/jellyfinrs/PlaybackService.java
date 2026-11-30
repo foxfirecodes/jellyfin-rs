@@ -27,6 +27,7 @@ public final class PlaybackService extends Service {
     private long position;
     private long updatedAt;
     private float rate;
+    private long actions;
     private boolean seekable;
 
     static boolean start(HostActivity activity) {
@@ -43,7 +44,9 @@ public final class PlaybackService extends Service {
     static HostActivity owner() { return owner.get(); }
 
     static void update(HostActivity activity, boolean playing, int position, float speed) {
-        if (running != null && owner() == activity && running.setup) running.publish(playing, position, speed);
+        if (running != null && owner() == activity && running.setup) {
+            running.publish(activity, playing, position, speed);
+        }
     }
 
     static void updateMetadata(HostActivity activity) {
@@ -76,6 +79,14 @@ public final class PlaybackService extends Service {
                 HostActivity activity = owner();
                 if (activity != null) activity.backgroundSeek(position);
             }
+            @Override public void onSkipToNext() {
+                HostActivity activity = owner();
+                if (activity != null) activity.skipTrack(true);
+            }
+            @Override public void onSkipToPrevious() {
+                HostActivity activity = owner();
+                if (activity != null) activity.skipTrack(false);
+            }
         });
     }
 
@@ -96,7 +107,7 @@ public final class PlaybackService extends Service {
         setMetadata(activity);
         session.setActive(true);
         setup = false;
-        publish(activity.backgroundPlaying(), activity.backgroundPosition(), activity.backgroundSpeed());
+        publish(activity, activity.backgroundPlaying(), activity.backgroundPosition(), activity.backgroundSpeed());
         return START_NOT_STICKY;
     }
 
@@ -121,20 +132,24 @@ public final class PlaybackService extends Service {
         if (activity != null) activity.backgroundPlay(play);
     }
 
-    private void publish(boolean playing, int position, float speed) {
+    private void publish(HostActivity activity, boolean playing, int position, float speed) {
         long now = SystemClock.elapsedRealtime();
         float newRate = playing ? speed : 0f;
+        long newActions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+            | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP
+            | (seekable ? PlaybackState.ACTION_SEEK_TO : 0)
+            | (activity.canSkipTrack(true) ? PlaybackState.ACTION_SKIP_TO_NEXT : 0)
+            | (activity.canSkipTrack(false) ? PlaybackState.ACTION_SKIP_TO_PREVIOUS : 0);
         boolean stateChanged = !setup || this.playing != playing;
         long expected = this.position + (long) ((now - updatedAt) * rate);
-        if (!stateChanged && rate == newRate && Math.abs(expected - position) < 1200) return;
+        if (!stateChanged && rate == newRate && actions == newActions && Math.abs(expected - position) < 1200) return;
         this.playing = playing;
         this.position = position;
         rate = newRate;
+        actions = newActions;
         updatedAt = now;
         session.setPlaybackState(new PlaybackState.Builder()
-            .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
-                | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP
-                | (seekable ? PlaybackState.ACTION_SEEK_TO : 0))
+            .setActions(actions)
             .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
                 position, rate, now).build());
         if (stateChanged) showNotification();

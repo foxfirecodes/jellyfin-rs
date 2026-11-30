@@ -15,13 +15,14 @@ from common import data_dir, origin, signing_dir
 from release import ROOT, lock, publish, verified_feed
 from tickets import request
 
-FLOW_NAMES = ("initial-resume", "audio-focus-start", "background-wake", "pip-dismiss-resume",
-              "episode-handoff", "background-refresh")
+FLOW_NAMES = ("initial-resume", "audio-focus-start", "background-wake", "pip-transition",
+              "pip-dismiss-resume", "pip-episode-handoff", "episode-handoff", "background-refresh")
 PLAYBACK_FILES = {
     "android/src/main/AndroidManifest.xml",
     "android/media3/build.gradle",
     "src/platform/android.rs",
     "src/playback.rs",
+    "vendor/winit/src/platform_impl/android/mod.rs",
 }
 PLAYER_CLASSES = {"HostActivity", "Media3DeviceProfile", "PlaybackEngine",
                   "PlaybackService", "PlaybackSurface", "VideoControls"}
@@ -74,7 +75,7 @@ def android_flows(requested, *, automatic, release, previous):
            for path in paths):
         return list(FLOW_NAMES)
     if "src/app/play_queue.rs" in paths:
-        flows.append("episode-handoff")
+        flows.extend(("episode-handoff", "pip-episode-handoff"))
     return [flow for flow in FLOW_NAMES if flow in flows]
 
 

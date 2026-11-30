@@ -10,7 +10,7 @@ use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
-use tracing::{debug, trace, warn};
+use tracing::{trace, warn};
 
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
@@ -266,11 +266,7 @@ impl<T: 'static> EventLoop<T> {
                     callback(event::Event::MemoryWarning, self.window_target());
                 },
                 MainEvent::Start => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: forward onStart notification to application");
-                },
-                MainEvent::Resume { .. } => {
-                    debug!("App Resumed - is running");
+                    // Android can pause an activity while its window is still visible in PiP.
                     self.running = true;
                 },
                 MainEvent::SaveState { .. } => {
@@ -278,13 +274,9 @@ impl<T: 'static> EventLoop<T> {
                     // XXX: also how do we expose state restoration to apps?
                     warn!("TODO: forward saveState notification to application");
                 },
-                MainEvent::Pause => {
-                    debug!("App Paused - stopped running");
-                    self.running = false;
-                },
+                MainEvent::Resume { .. } | MainEvent::Pause => {},
                 MainEvent::Stop => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: forward onStop notification to application");
+                    self.running = false;
                 },
                 MainEvent::Destroy => {
                     // XXX: maybe exit mainloop to drop things before being
