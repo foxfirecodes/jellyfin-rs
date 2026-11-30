@@ -42,6 +42,12 @@ run = "./scripts/build-android.sh"
 description = "Install the built APK on a connected device or emulator"
 run = "./scripts/build-android.sh --install"
 
+[tasks."qa:atmos-resume"]
+description = "Build the offline TV Atmos resume comparison from local media"
+tools.java = "17"
+tools.gradle = "9.6.0"
+run = "bash qa/atmos-resume/build.sh"
+
 [tasks."android:release-init"]
 description = "Create the long-lived Android signing keys"
 tools.java = "17"
