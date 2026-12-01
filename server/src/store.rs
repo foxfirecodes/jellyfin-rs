@@ -32,6 +32,15 @@ pub struct Account {
     pub administrator: bool,
     pub libraries: LibraryAccess,
     pub playback: PlaybackPreferences,
+    pub sync_play: SyncPlayAccess,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum SyncPlayAccess {
+    None,
+    JoinGroups,
+    #[default]
+    CreateAndJoinGroups,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -166,6 +175,12 @@ impl Store {
                  PRAGMA user_version = 4;",
             )?;
         }
+        if version < 5 {
+            schema.execute_batch(
+                "ALTER TABLE users ADD COLUMN sync_play TEXT NOT NULL DEFAULT '\"CreateAndJoinGroups\"';
+                 PRAGMA user_version = 5;",
+            )?;
+        }
         schema.commit()?;
         db.execute("INSERT OR IGNORE INTO server VALUES (1, ?)", [new_id()])?;
         let server_id = db.query_row("SELECT id FROM server", [], |row| row.get(0))?;
@@ -265,9 +280,9 @@ impl Store {
         let user: Option<(Account, String)> = self
             .db()?
             .query_row(
-                "SELECT id, name, administrator, library_folders, playback_preferences, password FROM users WHERE name = ?",
+                "SELECT id, name, administrator, library_folders, playback_preferences, sync_play, password FROM users WHERE name = ?",
                 [name],
-                |row| Ok((read_account(row)?, row.get(5)?)),
+                |row| Ok((read_account(row)?, row.get(6)?)),
             )
             .optional()?;
         // Do comparable work for an unknown username.
@@ -302,7 +317,7 @@ impl Store {
 
     pub fn session_by_hash(&self, token_hash: &[u8]) -> Result<Option<Session>> {
         let account = self.db()?.query_row(
-            "SELECT u.id, u.name, u.administrator, u.library_folders, u.playback_preferences FROM users u JOIN tokens t ON t.user_id = u.id WHERE t.hash = ?",
+            "SELECT u.id, u.name, u.administrator, u.library_folders, u.playback_preferences, u.sync_play FROM users u JOIN tokens t ON t.user_id = u.id WHERE t.hash = ?",
             [token_hash], read_account,
         ).optional()?;
         Ok(account.map(|account| Session {
@@ -315,7 +330,7 @@ impl Store {
         Ok(self
             .db()?
             .query_row(
-                "SELECT id, name, administrator, library_folders, playback_preferences FROM users WHERE id = ?",
+                "SELECT id, name, administrator, library_folders, playback_preferences, sync_play FROM users WHERE id = ?",
                 [id],
                 read_account,
             )
@@ -325,20 +340,33 @@ impl Store {
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let db = self.db()?;
         let mut query =
-            db.prepare("SELECT id, name, administrator, library_folders, playback_preferences FROM users ORDER BY name")?;
+            db.prepare("SELECT id, name, administrator, library_folders, playback_preferences, sync_play FROM users ORDER BY name")?;
         Ok(query
             .query_map([], read_account)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn set_library_access(&self, id: &str, access: &LibraryAccess) -> Result<bool> {
+    pub fn set_user_policy(
+        &self,
+        id: &str,
+        access: Option<&LibraryAccess>,
+        sync_play: Option<SyncPlayAccess>,
+    ) -> Result<bool> {
         let folders = match access {
-            LibraryAccess::All => None,
-            LibraryAccess::Only(folders) => Some(serde_json::to_string(folders)?),
+            Some(LibraryAccess::Only(folders)) => Some(serde_json::to_string(folders)?),
+            _ => None,
         };
         Ok(self.db()?.execute(
-            "UPDATE users SET library_folders = ? WHERE id = ?",
-            params![folders, id],
+            "UPDATE users SET library_folders = CASE WHEN ? THEN ? ELSE library_folders END,
+                sync_play = COALESCE(?, sync_play) WHERE id = ?",
+            params![
+                access.is_some(),
+                folders,
+                sync_play
+                    .map(|access| serde_json::to_string(&access))
+                    .transpose()?,
+                id
+            ],
         )? != 0)
     }
 
@@ -547,6 +575,9 @@ fn read_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         administrator: row.get(2)?,
         libraries,
         playback,
+        sync_play: serde_json::from_str(&row.get::<_, String>(5)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(error))
+        })?,
     })
 }
 

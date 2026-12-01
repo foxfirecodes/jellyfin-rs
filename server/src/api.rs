@@ -1,6 +1,7 @@
 mod artwork;
 mod hls;
 mod library;
+mod syncplay;
 mod tasks;
 
 use self::library::{
@@ -62,6 +63,7 @@ struct Server {
     artwork_workers: Arc<Semaphore>,
     remux: Option<Arc<Remux>>,
     playback_access: Mutex<()>,
+    syncplay: syncplay::SyncPlay,
 }
 
 impl State {
@@ -82,6 +84,7 @@ impl State {
             artwork_workers: Arc::new(Semaphore::new(2)),
             remux,
             playback_access: Mutex::new(()),
+            syncplay: syncplay::SyncPlay::default(),
         }))
     }
 
@@ -167,9 +170,11 @@ pub fn router(state: State) -> Router {
         .route("/studios", get(empty_page))
         .route("/artists", get(empty_page))
         .route("/persons", get(empty_page))
+        .route("/getutctime", get(syncplay::utc_time))
+        .route("/syncplay/list", get(syncplay::list))
         .route(
-            "/syncplay/list",
-            get(|_: Scope| async { Json(Vec::<Value>::new()) }),
+            "/syncplay/{action}",
+            get(syncplay::get_group).post(syncplay::action),
         )
         .route(
             "/displaypreferences/{id}",
@@ -540,7 +545,7 @@ fn user_dto(server: &Server, user: &Account) -> Value {
             "EnableLiveTvAccess": false, "EnableAudioPlaybackTranscoding": false,
             "EnableVideoPlaybackTranscoding": server.remux.as_ref().is_some_and(|remux| remux.software_h264),
             "EnablePlaybackRemuxing": server.remux.is_some(),
-            "EnableContentDownloading": false, "EnableContentDeletion": false, "SyncPlayAccess": "None"
+            "EnableContentDownloading": false, "EnableContentDeletion": false, "SyncPlayAccess": user.sync_play
         },
         "Configuration": {
             "PlayDefaultAudioTrack": user.playback.play_default_audio_track,
@@ -659,7 +664,8 @@ async fn save_playback_preferences(
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct LibraryPolicy {
-    enable_all_folders: bool,
+    enable_all_folders: Option<bool>,
+    sync_play_access: Option<crate::store::SyncPlayAccess>,
     #[serde(default)]
     enabled_folders: Vec<String>,
 }
@@ -672,9 +678,7 @@ async fn save_library_access(
 ) -> ApiResult<StatusCode> {
     scope.require_admin()?;
     let id = key(&id).ok_or(NOT_FOUND)?;
-    let access = if policy.enable_all_folders {
-        LibraryAccess::All
-    } else {
+    let access = if policy.enable_all_folders == Some(false) {
         let folders = policy
             .enabled_folders
             .iter()
@@ -688,20 +692,31 @@ async fn save_library_access(
                     .ok_or(BAD_REQUEST)
             })
             .collect::<ApiResult<BTreeSet<_>>>()?;
-        LibraryAccess::Only(folders)
+        Some(LibraryAccess::Only(folders))
+    } else {
+        policy.enable_all_folders.map(|_| LibraryAccess::All)
     };
     let _offers = state.0.playback_access.lock().expect("playback access");
-    if !state.0.store.set_library_access(&id, &access)? {
+    if !state
+        .0
+        .store
+        .set_user_policy(&id, access.as_ref(), policy.sync_play_access)?
+    {
         return Err(NOT_FOUND);
     }
-    if let Some(remux) = &state.0.remux {
+    if let (Some(remux), Some(access)) = (&state.0.remux, access) {
         remux.stop_inaccessible(&id, &access);
     }
+    state
+        .0
+        .syncplay
+        .maintain(&state.0.store, &state.0.catalog.snapshot());
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn logout(ExtractState(state): ExtractState<State>, scope: Scope) -> ApiResult<StatusCode> {
     state.0.store.logout(&scope.session)?;
+    state.0.syncplay.logout(&scope.session.token_hash);
     if let Some(remux) = &state.0.remux {
         remux.stop(&scope.session.token_hash, None, None);
     }

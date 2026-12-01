@@ -1,4 +1,4 @@
-use super::{ApiError, ApiResult, NOT_FOUND, Scope, State, key};
+use super::{ApiError, ApiResult, NOT_FOUND, Scope, State, key, syncplay::SyncPlay};
 use crate::catalog::{ScanOutcome, ScanStart, ScanState};
 use axum::{
     Json,
@@ -120,28 +120,43 @@ pub(super) async fn socket(
     scope: Scope,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let administrator = scope.session.account.administrator;
     let token = scope.token;
+    let session = scope.session;
     ws.on_upgrade(move |mut socket| async move {
+        enum Change {
+            Task,
+            Library(std::sync::Arc<crate::catalog::LibraryBatch>),
+            SyncPlay(std::sync::Arc<super::syncplay::Event>),
+            KeepAlive,
+        }
+
         let mut updates = state.0.catalog.subscribe_scan();
         let mut library = state.0.catalog.subscribe_library();
+        let mut syncplay = state
+            .0
+            .syncplay
+            .connect(&session.token_hash, &session.account);
+        let mut keep_alive = tokio::time::interval(std::time::Duration::from_secs(10));
         let mut subscribed = false;
         loop {
             let change = tokio::select! {
                 incoming = socket.recv() => match incoming {
-                    Some(Ok(Message::Text(text))) if administrator => {
+                    Some(Ok(Message::Text(text))) => {
                         let Ok(request) = serde_json::from_str::<SocketRequest>(&text) else {
                             continue;
                         };
                         match request.kind.as_str() {
-                            "ScheduledTasksInfoStart" => subscribed = true,
+                            "ScheduledTasksInfoStart" if session.account.administrator => {
+                                subscribed = true;
+                                Change::Task
+                            }
                             "ScheduledTasksInfoStop" => {
                                 subscribed = false;
                                 continue;
                             }
+                            "KeepAlive" => Change::KeepAlive,
                             _ => continue,
                         }
-                        None
                     }
                     None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
                     _ => continue,
@@ -150,20 +165,32 @@ pub(super) async fn socket(
                     if changed.is_err() {
                         break;
                     }
-                    None
+                    Change::Task
                 },
                 changed = library.recv() => match changed {
-                    Ok(change) => Some(change),
+                    Ok(change) => Change::Library(change),
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => break,
-                }
+                },
+                changed = syncplay.recv() => match changed {
+                    Ok(change) => Change::SyncPlay(change),
+                    Err(RecvError::Lagged(_)) => break,
+                    Err(RecvError::Closed) => break,
+                },
+                _ = keep_alive.tick() => Change::KeepAlive,
             };
-            let Ok(Some(session)) = state.0.store.authorize(&token) else {
+            let Ok(Some(current_session)) = state.0.store.authorize(&token) else {
                 break;
             };
             let message = match change {
-                Some(batch) => {
-                    let access = &session.account.libraries;
+                Change::SyncPlay(event) => {
+                    if !event.visible_to(&current_session.token_hash, &current_session.account) {
+                        continue;
+                    }
+                    event.message.clone()
+                }
+                Change::Library(batch) => {
+                    let access = &current_session.account.libraries;
                     let Some(change) = batch.visible_to(access) else {
                         continue;
                     };
@@ -179,24 +206,31 @@ pub(super) async fn socket(
                                 .collect()
                         };
                     json!({
-                    "MessageId": super::new_id(),
-                    "MessageType": "LibraryChanged",
-                    "Data": {
-                        "FoldersAddedTo": change.folders_added_to,
-                        "FoldersRemovedFrom": change.folders_removed_from,
-                        "ItemsAdded": change.items_added,
-                        "ItemsRemoved": change.items_removed,
-                        "ItemsUpdated": change.items_updated,
-                        "CollectionFolders": collections,
-                        "IsEmpty": false,
-                    },
+                        "MessageId": super::new_id(),
+                        "MessageType": "LibraryChanged",
+                        "Data": {
+                            "FoldersAddedTo": change.folders_added_to,
+                            "FoldersRemovedFrom": change.folders_removed_from,
+                            "ItemsAdded": change.items_added,
+                            "ItemsRemoved": change.items_removed,
+                            "ItemsUpdated": change.items_updated,
+                            "CollectionFolders": collections,
+                            "IsEmpty": false,
+                        },
                     })
                 }
-                None if session.account.administrator => {
+                Change::Task if current_session.account.administrator => {
                     let task = task_dto(&updates.borrow_and_update());
                     json!({"MessageType": "ScheduledTasksInfo", "Data": [task]})
                 }
-                None => break,
+                Change::Task => break,
+                Change::KeepAlive => {
+                    state
+                        .0
+                        .syncplay
+                        .maintain(&state.0.store, &state.0.catalog.snapshot());
+                    json!({"MessageType": "KeepAlive"})
+                }
             };
             if socket
                 .send(Message::Text(message.to_string().into()))
@@ -206,5 +240,6 @@ pub(super) async fn socket(
                 break;
             }
         }
+        SyncPlay::disconnect(state, session.token_hash);
     })
 }
