@@ -1,0 +1,849 @@
+use super::{
+    ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, UNAUTHORIZED, check_user, key,
+};
+use crate::{
+    catalog::{Catalog, Item, Kind, RefreshError, Track},
+    store::{PlaybackPreferences, Watch},
+};
+use axum::{
+    Json,
+    extract::{Path, State as ExtractState},
+    http::{HeaderMap, Method, StatusCode},
+};
+use serde_json::{Value, json};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
+
+type WatchHistory = HashMap<String, Watch>;
+
+impl Catalog {
+    pub(super) fn item(&self, id: &str) -> ApiResult<&Item> {
+        key(id)
+            .and_then(|id| self.items.get(&id).map(Arc::as_ref))
+            .ok_or(NOT_FOUND)
+    }
+
+    fn views(&self) -> Vec<&Item> {
+        let mut views: Vec<_> = self.libraries().map(Arc::as_ref).collect();
+        views.sort_by(|left, right| left.name.cmp(&right.name));
+        views
+    }
+}
+
+impl Scope {
+    fn series(&self, id: &str) -> ApiResult<&Item> {
+        let item = self.item(id)?;
+        if matches!(item.kind, Kind::Series) {
+            Ok(item)
+        } else {
+            Err(NOT_FOUND)
+        }
+    }
+
+    fn views(&self) -> Vec<&Item> {
+        self.catalog
+            .views()
+            .into_iter()
+            .filter(|item| self.visible(item))
+            .collect()
+    }
+}
+
+fn episode_counts(
+    catalog: &Catalog,
+    item: &Item,
+    history: &WatchHistory,
+) -> Option<(usize, usize)> {
+    let (mut total, mut played) = (0, 0);
+    let mut count = |episode: &Item| {
+        total += 1;
+        played += usize::from(history.get(&episode.id).is_some_and(|row| row.played));
+    };
+    match item.kind {
+        Kind::Series => catalog.episodes(item).for_each(&mut count),
+        Kind::Season(_) => catalog.children(&item.id).for_each(&mut count),
+        _ => return None,
+    }
+    Some((total, played))
+}
+
+fn watch_dto(
+    catalog: &Catalog,
+    item: &Item,
+    history: &WatchHistory,
+    duration: Option<i64>,
+) -> Value {
+    let empty = Watch::default();
+    let watch = history.get(&item.id).unwrap_or(&empty);
+    let mut data = json!({
+        "Key": item.id, "ItemId": item.id, "PlaybackPositionTicks": watch.ticks, "Played": watch.played,
+        "PlayCount": watch.play_count, "IsFavorite": watch.favorite,
+    });
+    if let Some(stamp) = watch
+        .last_played_ms
+        .and_then(|value| jiff::Timestamp::from_millisecond(value).ok())
+    {
+        data["LastPlayedDate"] = json!(stamp.to_string());
+    }
+    if watch.ticks > 0
+        && let Some(duration) = duration
+    {
+        data["PlayedPercentage"] = json!(100.0 * watch.ticks as f64 / duration as f64);
+    }
+    if let Some((total, played)) = episode_counts(catalog, item, history) {
+        data["UnplayedItemCount"] = json!(total - played);
+        data["Played"] = json!(total > 0 && total == played);
+        if total > 0 {
+            data["PlayedPercentage"] = json!(100.0 * played as f64 / total as f64);
+        }
+    }
+    data
+}
+
+fn updated_watch(state: &State, scope: &Scope, item: &Item) -> ApiResult<Json<Value>> {
+    let history = state.0.store.watch(&scope.session.account.id)?;
+    let duration = item.video().and_then(|video| video.duration_ticks());
+    Ok(Json(watch_dto(&scope.catalog, item, &history, duration)))
+}
+
+pub(super) async fn set_favorite(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+    method: Method,
+) -> ApiResult<Json<Value>> {
+    let item = scope.item(&id)?;
+    state
+        .0
+        .store
+        .set_favorite(&scope.session.account.id, &item.id, method == Method::POST)?;
+    updated_watch(&state, &scope, item)
+}
+
+pub(super) async fn set_played(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+    method: Method,
+) -> ApiResult<Json<Value>> {
+    let item = scope.item(&id)?;
+    let catalog = &scope.catalog;
+    let targets: Vec<_> = match item.kind {
+        Kind::Movie(_) | Kind::Episode(..) => vec![item.id.as_str()],
+        Kind::Series => catalog
+            .episodes(item)
+            .map(|episode| episode.id.as_str())
+            .collect(),
+        Kind::Season(_) => catalog
+            .children(&item.id)
+            .map(|episode| episode.id.as_str())
+            .collect(),
+        Kind::Library(..) => return Err(NOT_FOUND),
+    };
+    let played = method == Method::POST;
+    let date_played = if played {
+        scope
+            .query
+            .get("dateplayed")
+            .map(|date| cutoff_ms(date).ok_or(BAD_REQUEST))
+            .transpose()?
+    } else {
+        None
+    };
+    state
+        .0
+        .store
+        .set_played(&scope.session.account.id, targets, played, date_played)?;
+    updated_watch(&state, &scope, item)
+}
+
+fn dto(
+    catalog: &Catalog,
+    server_id: &str,
+    item: &Item,
+    history: &WatchHistory,
+    prefs: Option<&PlaybackPreferences>,
+) -> Value {
+    let video = item.video();
+    let mut data = json!({
+        "Id": item.id, "ServerId": server_id, "Name": item.name,
+        "SortName": item.name.to_lowercase(), "Type": item.kind.name(),
+        "MediaType": if video.is_some() { "Video" } else { "Unknown" },
+        "IsFolder": video.is_none(), "ParentId": item.parent_id, "DisplayPreferencesId": item.id,
+        "LocationType": "FileSystem", "ProductionYear": item.year, "Overview": item.overview,
+        "DateCreated": item.added.to_string(), "PlayAccess": "Full", "CanDelete": false, "CanDownload": false,
+        "SpecialFeatureCount": 0, "LocalTrailerCount": 0, "EnableMediaSourceDisplay": true,
+        "ImageTags": {}, "BackdropImageTags": [], "ProviderIds": {}, "People": [],
+        "Genres": [], "GenreItems": [], "Studios": [], "Taglines": [], "Chapters": [], "Trickplay": {},
+        "UserData": watch_dto(catalog, item, history, video.as_ref().and_then(|video| video.duration_ticks())),
+    });
+    if let Some(art) = &item.primary {
+        data["ImageTags"]["Primary"] = json!(art.tag);
+        data["PrimaryImageAspectRatio"] = json!(art.aspect_ratio);
+    }
+    if let Some(art) = &item.thumb {
+        data["ImageTags"]["Thumb"] = json!(art.tag);
+    }
+    data["BackdropImageTags"] = json!(
+        item.backdrops
+            .iter()
+            .map(|art| &art.tag)
+            .collect::<Vec<_>>()
+    );
+    if let Some(number) = item.kind.index() {
+        data["IndexNumber"] = json!(number);
+    }
+    if let Kind::Library(library, _) = item.kind {
+        data["CollectionType"] = json!(library.collection_type());
+    }
+    if video.is_none() {
+        data["ChildCount"] = json!(catalog.children(&item.id).count());
+    }
+    let series = match item.kind {
+        Kind::Season(_) => catalog.parent(item),
+        Kind::Episode(..) => {
+            let season = catalog.parent(item).expect("episode has a season");
+            data["SeasonId"] = json!(season.id);
+            data["SeasonName"] = json!(season.name);
+            data["ParentIndexNumber"] = json!(season.kind.index());
+            catalog.parent(season)
+        }
+        _ => None,
+    };
+    if let Some(series) = series {
+        data["SeriesId"] = json!(series.id);
+        data["SeriesName"] = json!(series.name);
+        if let Some(art) = &series.primary {
+            data["SeriesPrimaryImageTag"] = json!(art.tag);
+        }
+        if !series.backdrops.is_empty() {
+            data["ParentBackdropItemId"] = json!(series.id);
+            data["ParentBackdropImageTags"] = json!(
+                series
+                    .backdrops
+                    .iter()
+                    .map(|art| &art.tag)
+                    .collect::<Vec<_>>()
+            );
+        }
+        if let Some(art) = &series.thumb {
+            data["ParentThumbItemId"] = json!(series.id);
+            data["ParentThumbImageTag"] = json!(art.tag);
+        }
+    }
+    if let Some(video) = video {
+        data["VideoType"] = json!("VideoFile");
+        data["Container"] = json!(video.container);
+        data["RunTimeTicks"] = json!(video.duration_ticks());
+        if let Some(prefs) = prefs {
+            let source = item.media_source(&video, true, prefs);
+            data["MediaStreams"] = source["MediaStreams"].clone();
+            data["MediaSources"] = json!([source]);
+        }
+    }
+    data
+}
+
+fn page(values: impl IntoIterator<Item = Value>, count: usize, start: usize) -> Json<Value> {
+    Json(json!({
+        "Items": values.into_iter().collect::<Vec<_>>(),
+        "TotalRecordCount": count, "StartIndex": start,
+    }))
+}
+
+fn item_page(
+    scope: &Scope,
+    server_id: &str,
+    history: &WatchHistory,
+    items: &[&Item],
+) -> Json<Value> {
+    let query = &scope.query;
+    let start = query.number("startindex").unwrap_or(0);
+    let limit = query.number("limit").unwrap_or(items.len());
+    let detailed = query.list("fields").any(|field| {
+        field.eq_ignore_ascii_case("MediaSources") || field.eq_ignore_ascii_case("MediaStreams")
+    });
+    page(
+        items.iter().skip(start).take(limit).map(|item| {
+            dto(
+                &scope.catalog,
+                server_id,
+                item,
+                history,
+                detailed.then_some(&scope.session.account.playback),
+            )
+        }),
+        items.len(),
+        start,
+    )
+}
+
+pub(super) async fn empty_page(scope: Scope) -> Json<Value> {
+    page([], 0, scope.query.number("startindex").unwrap_or(0))
+}
+
+pub(super) async fn empty_admin_page(scope: Scope) -> ApiResult<Json<Value>> {
+    scope.require_admin()?;
+    Ok(empty_page(scope).await)
+}
+
+pub(super) async fn views(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> (HeaderMap, Json<Value>) {
+    (
+        scope.artwork_cookie(),
+        item_page(
+            &scope,
+            &state.0.store.server_id,
+            &HashMap::new(),
+            &scope.views(),
+        ),
+    )
+}
+
+pub(super) async fn media_folders(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
+    scope.require_admin()?;
+    Ok(item_page(
+        &scope,
+        &state.0.store.server_id,
+        &HashMap::new(),
+        &scope.catalog.views(),
+    ))
+}
+
+pub(super) async fn item(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let item = scope.item(&id)?;
+    let history = state.0.store.watch(&scope.session.account.id)?;
+    Ok(Json(dto(
+        &scope.catalog,
+        &state.0.store.server_id,
+        item,
+        &history,
+        Some(&scope.session.account.playback),
+    )))
+}
+
+pub(super) async fn user_item(
+    state: ExtractState<State>,
+    scope: Scope,
+    Path((user, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    check_user(&user, &scope.session.account)?;
+    item(state, scope, Path(id)).await
+}
+
+pub(super) async fn refresh_item(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    let item = scope.item(&id)?;
+    let scan = |field| {
+        scope
+            .query
+            .get(field)
+            .is_none_or(|mode| mode.eq_ignore_ascii_case("Default"))
+    };
+    if !item.is_video()
+        || !scan("metadatarefreshmode")
+        || !scan("imagerefreshmode")
+        || [
+            "replaceallmetadata",
+            "replaceallimages",
+            "regeneratetrickplay",
+        ]
+        .into_iter()
+        .any(|field| scope.query.flag(field) == Some(true))
+    {
+        return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+    }
+    state
+        .0
+        .catalog
+        .queue_item_refresh(&item.id)
+        .map_err(|error| match error {
+            RefreshError::Busy => ApiError(StatusCode::SERVICE_UNAVAILABLE),
+            RefreshError::Missing => NOT_FOUND,
+        })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn virtual_folders(scope: Scope) -> ApiResult<Json<Vec<Value>>> {
+    scope.require_admin()?;
+    let folders = scope
+        .catalog
+        .views()
+        .into_iter()
+        .filter_map(|view| {
+            let Kind::Library(library, root) = &view.kind else {
+                return None;
+            };
+            Some(json!({
+                "Name": view.name, "ItemId": view.id, "Locations": [root.path.to_string_lossy()],
+                "PrimaryImageItemId": view.primary.as_ref().map(|_| &view.id),
+                "CollectionType": library.collection_type(),
+                "LibraryOptions": {"Enabled": true, "EnableRealtimeMonitor": false},
+            }))
+        })
+        .collect();
+    Ok(Json(folders))
+}
+
+fn related(catalog: &Catalog, parent: &Item, item: &Item, recursive: bool) -> bool {
+    if recursive {
+        catalog
+            .ancestors(item)
+            .any(|ancestor| ancestor.id == parent.id)
+    } else {
+        item.parent_id.as_deref() == Some(&parent.id)
+    }
+}
+
+fn matching<'a>(
+    scope: &'a Scope,
+    history: &WatchHistory,
+    recursive: bool,
+) -> ApiResult<Vec<&'a Item>> {
+    let catalog = &scope.catalog;
+    let query = &scope.query;
+    let parent = query
+        .get("parentid")
+        .map(|id| scope.item(id).map_err(|_| UNAUTHORIZED))
+        .transpose()?;
+    let includes = |field, expected: &str| {
+        query.get(field).is_none()
+            || query
+                .list(field)
+                .any(|value| value.eq_ignore_ascii_case(expected))
+    };
+    let ids = query
+        .get("ids")
+        .map(|_| query.list("ids").filter_map(key).collect::<HashSet<_>>());
+    let search = query.get("searchterm").map(str::to_lowercase);
+    let lower = query.get("namestartswithorgreater").map(str::to_lowercase);
+    let upper = query.get("namelessthan").map(str::to_lowercase);
+    let years = query.get("years").map(|_| {
+        query
+            .list("years")
+            .filter_map(|year| year.parse::<u16>().ok())
+            .collect::<HashSet<_>>()
+    });
+    let filters: Vec<_> = query.list("filters").map(str::to_ascii_lowercase).collect();
+    let has_filter = |filter: &str| filters.iter().any(|f| f == filter);
+    let favorite = query
+        .flag("isfavorite")
+        .or_else(|| has_filter("isfavorite").then_some(true));
+    let played = query.flag("isplayed").or_else(|| {
+        if has_filter("isplayed") {
+            Some(true)
+        } else if has_filter("isunplayed") {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    Ok(scope
+        .visible_items()
+        .filter(|item| {
+            let name = item.name.to_lowercase();
+            let watch = history.get(&item.id);
+            parent.is_none_or(|parent| related(catalog, parent, item, recursive))
+                && includes("includeitemtypes", item.kind.name())
+                && !query
+                    .list("excludeitemtypes")
+                    .any(|kind| kind.eq_ignore_ascii_case(item.kind.name()))
+                && includes(
+                    "mediatypes",
+                    if item.is_video() { "Video" } else { "Unknown" },
+                )
+                && query
+                    .flag("isfolder")
+                    .is_none_or(|folder| folder != item.is_video())
+                && ids.as_ref().is_none_or(|ids| ids.contains(&item.id))
+                && years
+                    .as_ref()
+                    .is_none_or(|years| item.year.is_some_and(|year| years.contains(&year)))
+                && search.as_ref().is_none_or(|term| name.contains(term))
+                && lower.as_ref().is_none_or(|lower| &name >= lower)
+                && upper.as_ref().is_none_or(|upper| &name < upper)
+                && favorite.is_none_or(|favorite| watch.is_some_and(|row| row.favorite) == favorite)
+                && played.is_none_or(|played| {
+                    episode_counts(catalog, item, history).map_or_else(
+                        || watch.is_some_and(|row| row.played),
+                        |(total, watched)| total > 0 && total == watched,
+                    ) == played
+                })
+        })
+        .collect())
+}
+
+pub(super) async fn items(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
+    let server = &state.0;
+    let catalog = &scope.catalog;
+    let query = &scope.query;
+    let recursive = query.flag("recursive") == Some(true);
+    if !recursive
+        && [
+            "parentid",
+            "searchterm",
+            "includeitemtypes",
+            "ids",
+            "mediatypes",
+        ]
+        .iter()
+        .all(|key| query.get(key).is_none())
+    {
+        return Ok(item_page(
+            &scope,
+            &server.store.server_id,
+            &HashMap::new(),
+            &scope.views(),
+        ));
+    }
+    let watch = server.store.watch(&scope.session.account.id)?;
+    let mut items = matching(&scope, &watch, recursive)?;
+    let sort: Vec<_> = query.list("sortby").map(str::to_ascii_lowercase).collect();
+    let runtimes: HashMap<_, _> = if sort.iter().any(|field| field == "runtime") {
+        items
+            .iter()
+            .filter_map(|item| Some((&item.id, item.video()?.duration_ticks()?)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let parent_index = |item: &Item| catalog.parent(item).and_then(|parent| parent.kind.index());
+    items.sort_by(|left, right| {
+        sort.iter()
+            .map(|field| match field.as_str() {
+                "datecreated" => left.added.cmp(&right.added),
+                "premieredate" => left.year.cmp(&right.year),
+                "runtime" => runtimes.get(&left.id).cmp(&runtimes.get(&right.id)),
+                "dateplayed" => watched_at(&watch, left).cmp(&watched_at(&watch, right)),
+                "indexnumber" => left.kind.index().cmp(&right.kind.index()),
+                "parentindexnumber" => parent_index(left).cmp(&parent_index(right)),
+                "sortname" | "seriessortname" | "name" => {
+                    left.name.to_lowercase().cmp(&right.name.to_lowercase())
+                }
+                _ => std::cmp::Ordering::Equal,
+            })
+            .find(|order| order.is_ne())
+            .unwrap_or_else(|| {
+                left.kind
+                    .index()
+                    .cmp(&right.kind.index())
+                    .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            })
+    });
+    if query
+        .list("sortorder")
+        .next()
+        .is_some_and(|order| order.eq_ignore_ascii_case("Descending"))
+    {
+        items.reverse();
+    }
+    Ok(item_page(&scope, &server.store.server_id, &watch, &items))
+}
+
+pub(super) async fn seasons(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let server = &state.0;
+    let catalog = &scope.catalog;
+    let series = scope.series(&id)?;
+    let history = server.store.watch(&scope.session.account.id)?;
+    let seasons: Vec<_> = catalog.children(&series.id).collect();
+    Ok(item_page(
+        &scope,
+        &server.store.server_id,
+        &history,
+        &seasons,
+    ))
+}
+
+pub(super) async fn episodes(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let server = &state.0;
+    let catalog = &scope.catalog;
+    let series = scope.series(&id)?;
+    let history = server.store.watch(&scope.session.account.id)?;
+    let selected = scope
+        .query
+        .get("seasonid")
+        .map(|id| scope.item(id))
+        .transpose()?;
+    let number = scope.query.number("season");
+    let start = scope.query.get("startitemid").map(key);
+    let episodes: Vec<_> = catalog
+        .children(&series.id)
+        .filter(|season| {
+            selected.is_none_or(|selected| selected.id == season.id)
+                && number.is_none_or(|number| season.kind.index().map(usize::from) == Some(number))
+        })
+        .flat_map(|season| catalog.children(&season.id))
+        .skip_while(|episode| {
+            start
+                .as_ref()
+                .is_some_and(|start| start.as_deref() != Some(&episode.id))
+        })
+        .collect();
+    Ok(item_page(
+        &scope,
+        &server.store.server_id,
+        &history,
+        &episodes,
+    ))
+}
+
+pub(super) async fn latest(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Vec<Value>>> {
+    let server = &state.0;
+    let catalog = &scope.catalog;
+    let watch = server.store.watch(&scope.session.account.id)?;
+    let mut videos = matching(&scope, &watch, true)?;
+    videos.retain(|item| {
+        item.is_video()
+            && (scope.query.flag("isplayed").is_some()
+                || !watch.get(&item.id).is_some_and(|row| row.played))
+    });
+    videos.sort_by_key(|item| Reverse(item.added));
+    let mut seen = HashSet::new();
+    let group = scope.query.flag("groupitems") != Some(false);
+    let latest = videos
+        .into_iter()
+        .filter_map(|item| {
+            let item = if group && matches!(item.kind, Kind::Episode(..)) {
+                catalog
+                    .ancestors(item)
+                    .find(|parent| matches!(parent.kind, Kind::Series))
+                    .unwrap_or(item)
+            } else {
+                item
+            };
+            seen.insert(&item.id).then_some(item)
+        })
+        .take(scope.query.number("limit").unwrap_or(20))
+        .map(|item| dto(catalog, &server.store.server_id, item, &watch, None))
+        .collect();
+    Ok(Json(latest))
+}
+
+pub(super) async fn resume(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
+    let server = &state.0;
+    let history = server.store.watch(&scope.session.account.id)?;
+    let mut items = matching(&scope, &history, true)?;
+    items.retain(|item| item.is_video() && history.get(&item.id).is_some_and(|row| row.ticks > 0));
+    items.sort_by_key(|item| Reverse(watched_at(&history, item)));
+    Ok(item_page(&scope, &server.store.server_id, &history, &items))
+}
+
+fn watched_at(history: &WatchHistory, item: &Item) -> Option<i64> {
+    history.get(&item.id).and_then(|watch| watch.last_played_ms)
+}
+
+fn cutoff_ms(iso: &str) -> Option<i64> {
+    iso.parse::<jiff::Timestamp>()
+        .ok()
+        .or_else(|| {
+            iso.parse::<jiff::civil::Date>()
+                .ok()
+                .and_then(|date| date.at(0, 0, 0, 0).to_zoned(jiff::tz::TimeZone::UTC).ok())
+                .map(|date| date.timestamp())
+        })
+        .map(|stamp| stamp.as_millisecond())
+}
+
+pub(super) async fn next_up(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
+    let server = &state.0;
+    let catalog = &scope.catalog;
+    let query = &scope.query;
+    let history = server.store.watch(&scope.session.account.id)?;
+    let series = query
+        .get("seriesid")
+        .map(|id| scope.series(id))
+        .transpose()?;
+    let parent = query.get("parentid").map(|id| scope.item(id)).transpose()?;
+    let resumable = query.flag("enableresumable") != Some(false);
+    let cutoff = query.get("nextupdatecutoff").and_then(cutoff_ms);
+    let mut has_watched_series = false;
+    let mut next: Vec<_> = scope
+        .visible_items()
+        .filter(|item| {
+            matches!(item.kind, Kind::Series)
+                && series.is_none_or(|series| series.id == item.id)
+                && parent.is_none_or(|parent| {
+                    parent.id == item.id || related(catalog, parent, item, true)
+                })
+        })
+        .filter_map(|series| {
+            let episodes: Vec<_> = catalog
+                .children(&series.id)
+                .filter(|season| season.kind.index() != Some(0))
+                .flat_map(|season| catalog.children(&season.id))
+                .collect();
+            let last_watched = episodes
+                .iter()
+                .rposition(|episode| history.get(&episode.id).is_some_and(|watch| watch.played));
+            let last_activity = episodes
+                .iter()
+                .filter_map(|episode| watched_at(&history, episode))
+                .max();
+            has_watched_series |= last_activity.is_some();
+            if cutoff
+                .zip(last_activity)
+                .is_some_and(|(cutoff, activity)| activity < cutoff)
+            {
+                return None;
+            }
+            let remaining = &episodes[last_watched.map_or(0, |index| index + 1)..];
+            let unfinished = remaining
+                .iter()
+                .copied()
+                .filter(|episode| {
+                    history
+                        .get(&episode.id)
+                        .is_some_and(|watch| watch.ticks > 0)
+                })
+                .max_by_key(|episode| watched_at(&history, episode));
+            let episode = match unfinished {
+                Some(unfinished) => resumable.then_some(unfinished)?,
+                None => *remaining.first()?,
+            };
+            Some((episode, last_activity))
+        })
+        .collect();
+    next.sort_by(|(left, left_date), (right, right_date)| {
+        right_date
+            .cmp(left_date)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    // The global rail offers a first episode only until the viewer has started a show.
+    if series.is_none() && !parent.is_some_and(|item| matches!(item.kind, Kind::Series)) {
+        if has_watched_series {
+            next.retain(|(_, activity)| activity.is_some());
+        } else {
+            next.truncate(1);
+        }
+    }
+    let items: Vec<_> = next.into_iter().map(|(episode, _)| episode).collect();
+    Ok(item_page(&scope, &server.store.server_id, &history, &items))
+}
+
+pub(super) async fn empty_item_page(
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    scope.item(&id)?;
+    Ok(empty_page(scope).await)
+}
+
+pub(super) async fn no_features(scope: Scope, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    scope.item(&id)?;
+    Ok(Json(json!([])))
+}
+
+pub(super) async fn user_intros(
+    scope: Scope,
+    Path((user, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    check_user(&user, &scope.session.account)?;
+    empty_item_page(scope, Path(id)).await
+}
+
+pub(super) async fn ancestors(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let item = scope.item(&id)?;
+    let watch = state.0.store.watch(&scope.session.account.id)?;
+    Ok(Json(json!(
+        scope
+            .catalog
+            .ancestors(item)
+            .map(|parent| dto(
+                &scope.catalog,
+                &state.0.store.server_id,
+                parent,
+                &watch,
+                None
+            ))
+            .collect::<Vec<_>>()
+    )))
+}
+
+pub(super) async fn theme_media(scope: Scope, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let item = scope.item(&id)?;
+    let empty = |owner: &str| json!({ "OwnerId": owner, "Items": [], "TotalRecordCount": 0, "StartIndex": 0 });
+    Ok(Json(
+        json!({ "ThemeSongsResult": empty(&item.id), "ThemeVideosResult": empty(&item.id),
+                    "SoundtrackSongsResult": empty("00000000000000000000000000000000") }),
+    ))
+}
+
+pub(super) async fn filters(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
+    let watch = state.0.store.watch(&scope.session.account.id)?;
+    let years: BTreeSet<_> = matching(&scope, &watch, true)?
+        .into_iter()
+        .filter_map(|item| item.year)
+        .collect();
+    Ok(Json(
+        json!({ "Genres": [], "Tags": [], "OfficialRatings": [], "Years": years }),
+    ))
+}
+
+pub(super) async fn language_filters(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
+    let watch = state.0.store.watch(&scope.session.account.id)?;
+    let items = matching(&scope, &watch, true)?;
+    let videos: Vec<_> = items.iter().filter_map(|item| item.video()).collect();
+    let languages = |kind| {
+        videos
+            .iter()
+            .flat_map(|video| &video.tracks)
+            .filter(|track| track.codec_type == kind)
+            .filter_map(Track::language)
+            .collect::<BTreeSet<_>>()
+    };
+    let mut subtitles = languages("subtitle");
+    subtitles.extend(
+        items
+            .iter()
+            .flat_map(|item| item.subtitles.iter().filter_map(|track| track.language)),
+    );
+    Ok(Json(json!({
+        "Genres": [], "Tags": [], "AudioLanguages": languages("audio"), "SubtitleLanguages": subtitles
+    })))
+}

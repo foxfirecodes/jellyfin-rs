@@ -1,0 +1,2639 @@
+mod changes;
+mod nfo;
+mod subtitles;
+
+use crate::{
+    files::Source,
+    remux::Remux,
+    store::{PlaybackPreferences, Store, stable_id},
+};
+use anyhow::{Context, Result, anyhow, ensure};
+pub use changes::LibraryBatch;
+use changes::{LibraryNotifications, Published};
+use jellyfin_protocol::TICKS_PER_MS;
+use nfo::MovieNfo;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+pub use subtitles::{Subtitle, SubtitleFormat, cultures};
+use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
+use walkdir::WalkDir;
+
+const METADATA_WORKERS: u32 = 4;
+
+#[derive(Clone, Default)]
+pub struct Catalog {
+    pub items: BTreeMap<String, Arc<Item>>,
+    children: BTreeMap<String, Vec<String>>,
+}
+
+pub struct CatalogState {
+    current: RwLock<Arc<Catalog>>,
+    changes: Arc<LibraryNotifications>,
+    refreshes: Arc<tokio::sync::Semaphore>,
+    store: Arc<Store>,
+    remux: Option<Arc<Remux>>,
+    scan: tokio::sync::watch::Sender<ScanState>,
+    shutdown: CancellationToken,
+}
+
+#[derive(Clone)]
+pub struct ScanState {
+    request: Option<ScanRequest>,
+    pub last: Option<ScanExecution>,
+}
+
+impl ScanState {
+    pub fn running(&self) -> bool {
+        self.request.is_some()
+    }
+
+    pub fn cancelling(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| request.stop.is_some())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ScanExecution {
+    pub start: jiff::Timestamp,
+    pub end: jiff::Timestamp,
+    pub outcome: ScanOutcome,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum ScanOutcome {
+    Completed,
+    Failed(Vec<String>),
+    Cancelled,
+    Aborted,
+}
+
+#[derive(Clone, Copy)]
+enum ScanStop {
+    User,
+    Shutdown,
+}
+
+pub enum ScanStart {
+    Scheduled,
+    Refresh,
+}
+
+#[derive(Clone, Default)]
+struct ScanRequest {
+    cancel: CancellationToken,
+    stop: Option<ScanStop>,
+    follow_up: bool,
+}
+
+impl ScanState {
+    fn request_start(&mut self, mode: ScanStart) -> bool {
+        match (&mut self.request, mode) {
+            (None, _) => {
+                self.request = Some(ScanRequest::default());
+                true
+            }
+            (Some(_), ScanStart::Scheduled) => false,
+            (Some(request), ScanStart::Refresh) => {
+                if request.follow_up {
+                    return false;
+                }
+                request.follow_up = true;
+                self.request_stop(ScanStop::User);
+                true
+            }
+        }
+    }
+
+    fn request_stop(&mut self, reason: ScanStop) -> bool {
+        let Some(request) = self
+            .request
+            .as_mut()
+            .filter(|request| request.stop.is_none())
+        else {
+            return false;
+        };
+        request.stop = Some(reason);
+        request.cancel.cancel();
+        true
+    }
+}
+
+pub enum RefreshError {
+    Busy,
+    Missing,
+}
+
+impl CatalogState {
+    pub fn new(catalog: Catalog, store: Arc<Store>, remux: Option<Arc<Remux>>) -> Self {
+        let last = store.last_library_scan().unwrap_or_else(|error| {
+            eprintln!("Could not load library scan result: {error:#}");
+            None
+        });
+        Self {
+            current: RwLock::new(Arc::new(catalog)),
+            changes: LibraryNotifications::new(),
+            refreshes: Arc::new(tokio::sync::Semaphore::new(METADATA_WORKERS as usize)),
+            store,
+            remux,
+            scan: tokio::sync::watch::Sender::new(ScanState {
+                request: None,
+                last,
+            }),
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<Catalog> {
+        self.current.read().expect("published catalogue").clone()
+    }
+
+    fn publish_movie(
+        &self,
+        root: &LibraryRoot,
+        cancel: &CancellationToken,
+        movie: &Arc<Item>,
+    ) -> Result<bool> {
+        let video = movie.video().expect("movie has media descriptors");
+        let file = video.source.file().expect("scan a file");
+        // A new entry can become visible once its descriptors are ready. Stop and
+        // publication use the same gate, including the final file version check.
+        let _scan = self.scan.borrow();
+        ensure!(!cancel.is_cancelled(), "library scan cancelled");
+        root.verify()?;
+        if !Source::open(&file.path).is_ok_and(|source| video.accepts_snapshot(&source)) {
+            eprintln!(
+                "Skipping new movie changed during indexing: {}",
+                file.path.display()
+            );
+            return Ok(false);
+        }
+        let mut current = self.current.write().expect("published catalogue");
+        Arc::make_mut(&mut current).insert(movie.clone());
+        self.changes.record(&current, [Published::Added(movie)]);
+        Ok(true)
+    }
+
+    fn publish_catalogue(&self, next: Catalog) {
+        let next = Arc::new(next);
+        let previous = std::mem::replace(
+            &mut *self.current.write().expect("published catalogue"),
+            next.clone(),
+        );
+        let updates = next
+            .items
+            .values()
+            .filter_map(|item| match previous.items.get(&item.id) {
+                None => Some(Published::Added(item)),
+                Some(old) if !Arc::ptr_eq(old, item) && !item.same_metadata(old) => {
+                    Some(Published::Updated(item))
+                }
+                _ => None,
+            });
+        let removals = previous.items.values().filter_map(|item| {
+            (!next.items.contains_key(&item.id)).then_some(Published::Removed(item))
+        });
+        self.changes.record(&next, updates);
+        self.changes.record(&previous, removals);
+    }
+
+    pub fn queue_item_refresh(self: &Arc<Self>, id: &str) -> Result<(), RefreshError> {
+        let slot = self
+            .refreshes
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RefreshError::Busy)?;
+        // A scan holds all slots through publication. Look up the item after taking a slot.
+        let catalog = self.snapshot();
+        let item = catalog
+            .items
+            .get(id)
+            .cloned()
+            .ok_or(RefreshError::Missing)?;
+        if item
+            .video()
+            .is_some_and(|video| video.source.file().is_none())
+        {
+            return Ok(());
+        }
+        let root = catalog.root(&item).to_owned();
+        let owner = self.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Err(error) = owner.refresh_item(&item, &root).await
+                && !owner.shutdown.is_cancelled()
+            {
+                eprintln!("Media refresh for {}: {error:#}", item.id);
+            }
+        });
+        Ok(())
+    }
+
+    async fn refresh_item(&self, item: &Item, root: &Path) -> Result<()> {
+        let last = item.video().context("item has no video")?;
+        let source = Source::open(&last.source.file().context("refresh a local file")?.path)?;
+        let video = if cfg!(unix) && last.reusable(&source).await? {
+            last
+        } else {
+            Arc::new(
+                Video::probe(
+                    source,
+                    last.container,
+                    &self.shutdown,
+                    self.remux.as_deref(),
+                )
+                .await?,
+            )
+        };
+        let path = &video.source.file().expect("refresh a local file").path;
+        let sidecar = matches!(item.kind, Kind::Movie(_))
+            .then(|| MovieNfo::read(root, path))
+            .flatten();
+
+        let mut current = self.current.write().expect("published catalogue");
+        // A scan waits for this refresh. Other refreshes can finish first, so
+        // recheck the inputs and apply the patch to the latest published item.
+        ensure!(
+            video.accepts_snapshot(&Source::open(path)?),
+            "{} changed during media refresh",
+            path.display()
+        );
+        ensure!(!self.shutdown.is_cancelled(), "media refresh cancelled");
+        let previous = current.items.get(&item.id).context("item was removed")?;
+        let mut updated = (**previous).clone();
+        match &mut updated.kind {
+            Kind::Movie(current) | Kind::Episode(_, current) => *current = video.clone(),
+            _ => unreachable!("refresh an indexed video"),
+        }
+        if let Some(sidecar) = sidecar {
+            match sidecar.verify(root, path) {
+                Ok(()) => {
+                    if let Some(title) = sidecar.metadata.title {
+                        updated.name = title;
+                    }
+                    if let Some(plot) = sidecar.metadata.plot {
+                        updated.overview = Some(plot);
+                    }
+                }
+                Err(error) => eprintln!("Movie NFO for {}: {error:#}", path.display()),
+            }
+        }
+        updated.discover_subtitles(path, Some(previous));
+        let mut notify = !updated.same_metadata(previous);
+        if matches!(updated.kind, Kind::Movie(_)) {
+            match Artwork::movie_primary(&item.id, path) {
+                Ok(primary) => {
+                    // An updated tag for the same local image path is visible
+                    // on fresh item reads. Registration changes notify viewers.
+                    notify |= primary.as_ref().map(|artwork| &artwork.path)
+                        != previous.primary.as_ref().map(|artwork| &artwork.path);
+                    updated.primary = primary;
+                }
+                Err(error) => eprintln!("Movie poster for {}: {error:#}", path.display()),
+            }
+            match Artwork::movie_backdrops(&item.id, root, path, &previous.backdrops) {
+                Ok(backdrops) => {
+                    // New backdrop paths notify. Retagging and pruning existing
+                    // paths change the list returned by fresh item reads.
+                    notify |= backdrops
+                        .iter()
+                        .any(|image| !previous.backdrops.iter().any(|old| old.path == image.path));
+                    updated.backdrops = backdrops;
+                }
+                Err(error) => eprintln!("Movie backdrops for {}: {error:#}", path.display()),
+            }
+        }
+        if !updated.same_metadata(previous) {
+            let updated = Arc::new(updated);
+            Arc::make_mut(&mut current)
+                .items
+                .insert(updated.id.clone(), updated.clone());
+            if notify {
+                self.changes
+                    .record(&current, [Published::Updated(&updated)]);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn queue_scan(self: &Arc<Self>, mode: ScanStart) {
+        let mut start = false;
+        self.scan.send_if_modified(|state| {
+            if self.shutdown.is_cancelled() {
+                return false;
+            }
+            let idle = !state.running();
+            let changed = state.request_start(mode);
+            start = idle && changed;
+            changed
+        });
+        if start {
+            tokio::spawn(self.clone().run_scans());
+        }
+    }
+
+    pub fn cancel_scan(&self) -> bool {
+        self.scan
+            .send_if_modified(|state| state.request_stop(ScanStop::User))
+    }
+
+    pub fn scan_state(&self) -> ScanState {
+        self.scan.borrow().clone()
+    }
+
+    pub fn subscribe_scan(&self) -> tokio::sync::watch::Receiver<ScanState> {
+        self.scan.subscribe()
+    }
+
+    pub fn subscribe_library(&self) -> tokio::sync::broadcast::Receiver<Arc<LibraryBatch>> {
+        self.changes.subscribe()
+    }
+
+    pub fn stop(&self) {
+        self.scan.send_if_modified(|state| {
+            self.shutdown.cancel();
+            state.request_stop(ScanStop::Shutdown)
+        });
+        self.refreshes.close();
+    }
+
+    pub async fn drained(&self) {
+        let _ = self
+            .scan
+            .subscribe()
+            .wait_for(|state| !state.running())
+            .await;
+    }
+
+    async fn run_scans(self: Arc<Self>) {
+        loop {
+            let cancel = self
+                .scan
+                .borrow()
+                .request
+                .as_ref()
+                .expect("active scan")
+                .cancel
+                .clone();
+            let requested = jiff::Timestamp::now();
+            let slots = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                slots = self.refreshes.acquire_many(METADATA_WORKERS) => slots.ok(),
+            };
+            let (start, built) = if slots.is_some() && !cancel.is_cancelled() {
+                let start = jiff::Timestamp::now();
+                let previous = self.snapshot();
+                let runtime = tokio::runtime::Handle::current();
+                let owner = self.clone();
+                let built = tokio::task::spawn_blocking(move || {
+                    eprintln!("Validating media library");
+                    runtime.block_on(previous.rescan(&owner, &cancel))
+                })
+                .await;
+                (start, Some(built))
+            } else {
+                (requested, None)
+            };
+            let mut follow_up = false;
+            self.scan.send_modify(|state| {
+                let request = state.request.take().expect("active scan");
+                // Decide publication under the same lock as Stop, so a late worker cannot
+                // install the tree after a cancellation has been accepted.
+                let outcome = match (request.stop, built) {
+                    (Some(ScanStop::User), _) => ScanOutcome::Cancelled,
+                    (Some(ScanStop::Shutdown), Some(_)) => ScanOutcome::Aborted,
+                    (_, None) => return,
+                    (None, Some(Ok(next))) => {
+                        let count = next.items.len();
+                        self.publish_catalogue(next);
+                        eprintln!("Library scan complete: {count} item(s)");
+                        ScanOutcome::Completed
+                    }
+                    (None, Some(Err(error))) => {
+                        eprintln!("Library scan failed: {error}");
+                        ScanOutcome::Failed(vec![
+                            "Scan worker did not finish. Previous catalogue retained.".into(),
+                        ])
+                    }
+                };
+                let result = ScanExecution {
+                    start,
+                    end: jiff::Timestamp::now().max(start),
+                    outcome,
+                };
+                if let Err(error) = self.store.save_library_scan(&result) {
+                    eprintln!("Could not save library scan result: {error:#}");
+                }
+                drop(slots);
+                state.last = Some(result);
+                follow_up = request.follow_up && !self.shutdown.is_cancelled();
+                if follow_up {
+                    state.request = Some(ScanRequest::default());
+                }
+            });
+            if !follow_up {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::{ScanStart, ScanState, ScanStop};
+
+    #[test]
+    fn scheduled_starts_and_stop_do_not_change_the_queued_refresh() {
+        let mut scan = ScanState {
+            request: None,
+            last: None,
+        };
+        assert!(scan.request_start(ScanStart::Scheduled));
+        assert!(!scan.request_start(ScanStart::Scheduled));
+        assert!(!scan.request.as_ref().unwrap().follow_up);
+
+        assert!(scan.request_start(ScanStart::Refresh));
+        assert!(scan.cancelling());
+        assert!(!scan.request_start(ScanStart::Refresh));
+        assert!(!scan.request_start(ScanStart::Scheduled));
+        assert!(!scan.request_stop(ScanStop::User));
+        let request = scan.request.unwrap();
+        assert!(request.follow_up);
+        assert!(request.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn refresh_queues_once_after_a_user_stop() {
+        let mut scan = ScanState {
+            request: None,
+            last: None,
+        };
+        assert!(scan.request_start(ScanStart::Scheduled));
+        assert!(scan.request_stop(ScanStop::User));
+        assert!(!scan.request_start(ScanStart::Scheduled));
+        assert!(scan.request_start(ScanStart::Refresh));
+        assert!(!scan.request_start(ScanStart::Refresh));
+        assert!(scan.request.unwrap().follow_up);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LibraryRoot {
+    pub path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl LibraryRoot {
+    fn open(path: PathBuf) -> Result<Self> {
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("open library root {}", path.display()))?;
+        ensure!(
+            metadata.is_dir() && path.canonicalize()? == path,
+            "library root {} must be a canonical directory",
+            path.display()
+        );
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    fn verify(&self) -> Result<()> {
+        ensure!(
+            *self == Self::open(self.path.clone())?,
+            "library root {} was replaced",
+            self.path.display()
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Library {
+    Movies,
+    Shows,
+}
+
+impl Library {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Movies => "Movies",
+            Self::Shows => "Shows",
+        }
+    }
+
+    pub fn collection_type(self) -> &'static str {
+        match self {
+            Self::Movies => "movies",
+            Self::Shows => "tvshows",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Kind {
+    Library(Library, LibraryRoot),
+    Movie(Arc<Video>),
+    Series,
+    Season(u16),
+    Episode(u16, Arc<Video>),
+}
+
+impl Kind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Library(..) => "CollectionFolder",
+            Self::Movie(_) => "Movie",
+            Self::Series => "Series",
+            Self::Season(_) => "Season",
+            Self::Episode(..) => "Episode",
+        }
+    }
+
+    pub fn index(&self) -> Option<u16> {
+        match self {
+            Self::Season(number) | Self::Episode(number, _) => Some(*number),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Item {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub kind: Kind,
+    pub name: String,
+    pub year: Option<u16>,
+    pub overview: Option<String>,
+    pub added: jiff::Timestamp,
+    pub primary: Option<Artwork>,
+    pub backdrops: Vec<Artwork>,
+    pub thumb: Option<Artwork>,
+    pub subtitles: Vec<Subtitle>,
+}
+
+impl Item {
+    fn discover_subtitles(&mut self, path: &Path, previous: Option<&Self>) {
+        self.subtitles = match Subtitle::discover(path) {
+            Ok(subtitles) => subtitles,
+            Err(error) => {
+                eprintln!("Local subtitles for {}: {error:#}", path.display());
+                previous.map_or_else(Vec::new, |item| item.subtitles.clone())
+            }
+        };
+    }
+
+    fn same_metadata(&self, other: &Self) -> bool {
+        self.parent_id == other.parent_id
+            && self.kind.name() == other.kind.name()
+            && self.kind.index() == other.kind.index()
+            && self.name == other.name
+            && self.year == other.year
+            && self.overview == other.overview
+            && self.added == other.added
+            && self.primary == other.primary
+            && self.backdrops == other.backdrops
+            && self.thumb == other.thumb
+            && self.subtitles == other.subtitles
+            && self.video() == other.video()
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self.kind, Kind::Movie(_) | Kind::Episode(..))
+    }
+
+    pub fn video(&self) -> Option<Arc<Video>> {
+        match &self.kind {
+            Kind::Movie(video) | Kind::Episode(_, video) => Some(video.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn wire_stream_index(&self, index: i32) -> i32 {
+        // Jellyfin lists sidecars first. Keep FFmpeg's source indices on Video.
+        index + self.subtitles.len() as i32
+    }
+
+    pub fn embedded_subtitles<'a>(
+        &self,
+        video: &'a Video,
+    ) -> impl Iterator<Item = (&'a Track, EmbeddedSubtitle)> {
+        let movie = matches!(self.kind, Kind::Movie(_));
+        video
+            .tracks
+            .iter()
+            .filter(move |_| movie)
+            .filter_map(|track| track.embedded_subtitle().map(|codec| (track, codec)))
+    }
+
+    fn select_subtitle(&self, video: &Video, selection: &subtitles::Selection) -> Option<i32> {
+        let tracks: Vec<_> = self
+            .subtitles
+            .iter()
+            .enumerate()
+            .map(|(index, track)| track.choice(index))
+            .chain(
+                self.embedded_subtitles(video)
+                    .map(|(track, _)| track.subtitle_choice(self.wire_stream_index(track.index))),
+            )
+            .collect();
+        selection.recommended(&tracks)
+    }
+
+    pub fn recommended_subtitle(&self, video: &Video, prefs: &PlaybackPreferences) -> Option<i32> {
+        let selection =
+            subtitles::Selection::new(prefs, video.default_audio(prefs).and_then(Track::language));
+        self.select_subtitle(video, &selection)
+    }
+
+    fn media_streams(&self, video: &Video, selection: &subtitles::Selection) -> Vec<Value> {
+        self.subtitles
+            .iter()
+            .enumerate()
+            .map(|(index, subtitle)| subtitle.dto(index, selection.score(&subtitle.choice(index))))
+            .chain(video.tracks.iter().map(|track| {
+                let index = self.wire_stream_index(track.index);
+                let mut dto = track.dto(index);
+                if matches!(self.kind, Kind::Movie(_))
+                    && let Some(codec) = track.embedded_subtitle()
+                {
+                    let choice = track.subtitle_choice(index);
+                    dto["Codec"] = json!(codec.wire_name());
+                    dto["DisplayTitle"] = json!(track.subtitle_display_title(&choice, codec));
+                    dto["Score"] = json!(selection.score(&choice));
+                }
+                dto
+            }))
+            .collect()
+    }
+
+    pub fn media_source(&self, video: &Video, direct: bool, prefs: &PlaybackPreferences) -> Value {
+        let audio = video.default_audio(prefs);
+        let selection = subtitles::Selection::new(prefs, audio.and_then(Track::language));
+        let subtitle = direct
+            .then(|| self.select_subtitle(video, &selection))
+            .flatten();
+        let file = video.source.file();
+        json!({
+            "Id": self.id, "Name": file.and_then(|file| file.path.file_stem())
+                .map_or(Cow::Borrowed(self.name.as_str()), |name| name.to_string_lossy()),
+            "Protocol": "File", "Type": "Default", "Container": video.container, "Size": file.map(Source::size),
+            "RunTimeTicks": video.duration_ticks(), "Bitrate": video.bitrate,
+            "SupportsDirectPlay": direct && file.is_some(), "SupportsDirectStream": false, "SupportsTranscoding": false,
+            "IsInfiniteStream": file.is_none(),
+            "SupportsProbing": true, "RequiresOpening": false, "RequiresClosing": false, "IsRemote": false,
+            "VideoType": "VideoFile", "MediaStreams": self.media_streams(video, &selection),
+            "DefaultAudioStreamIndex": audio.map(|track| self.wire_stream_index(track.index)),
+            "DefaultSubtitleStreamIndex": subtitle,
+            "Formats": [], "MediaAttachments": [], "RequiredHttpHeaders": {}
+        })
+    }
+
+    fn new(
+        id: String,
+        parent_id: Option<&str>,
+        kind: Kind,
+        path: &Path,
+        name: &str,
+        nfo: Nfo,
+    ) -> Self {
+        let (title, year) = title_from_filename(name);
+        let added = fs::metadata(path)
+            .and_then(|metadata| metadata.created().or_else(|_| metadata.modified()))
+            .ok()
+            .and_then(|time| jiff::Timestamp::try_from(time).ok())
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+        Self {
+            id,
+            parent_id: parent_id.map(str::to_owned),
+            kind,
+            added,
+            name: nfo
+                .title
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| title.to_owned()),
+            year: nfo.year.or(year),
+            overview: nfo.plot,
+            primary: None,
+            backdrops: Vec::new(),
+            thumb: None,
+            subtitles: Vec::new(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Video {
+    pub source: VideoSource,
+    duration: Option<i64>,
+    pub container: &'static str,
+    clock: TransportClock,
+    pub bitrate: Option<u64>,
+    pub tracks: Vec<Track>,
+    pub fonts: Vec<FontAttachment>,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum VideoSource {
+    File(Source),
+    Tcp(SocketAddr),
+}
+
+impl VideoSource {
+    pub fn file(&self) -> Option<&Source> {
+        if let Self::File(file) = self {
+            Some(file)
+        } else {
+            None
+        }
+    }
+
+    fn label(&self) -> Cow<'_, str> {
+        match self {
+            Self::File(file) => file.path.to_string_lossy(),
+            Self::Tcp(address) => Cow::Owned(format!("tcp://{address}")),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum TransportClock {
+    Continuous,
+    Growing,
+    Spliced,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct FontAttachment {
+    pub index: i32,
+    pub size: u64,
+    pub filename: String,
+    pub mime: String,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+pub struct Track {
+    pub index: i32,
+    pub codec_type: String,
+    pub codec_name: Option<String>,
+    codec_tag_string: Option<String>,
+    profile: Option<String>,
+    field_order: Option<String>,
+    color_transfer: Option<String>,
+    color_space: Option<String>,
+    color_primaries: Option<String>,
+    color_range: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    channels: Option<u32>,
+    channel_layout: Option<String>,
+    sample_rate: Option<String>,
+    bit_rate: Option<String>,
+    extradata_size: Option<u64>,
+    level: Option<i32>,
+    pix_fmt: Option<String>,
+    avg_frame_rate: Option<String>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+    #[serde(default)]
+    disposition: Disposition,
+    #[serde(default)]
+    side_data_list: Vec<TrackSideData>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct TrackSideData {
+    side_data_type: String,
+    dv_profile: Option<u8>,
+    dv_bl_signal_compatibility_id: Option<u8>,
+    rpu_present_flag: Option<u8>,
+    bl_present_flag: Option<u8>,
+    el_present_flag: Option<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddedSubtitle {
+    Pgs,
+    Ass,
+}
+
+impl EmbeddedSubtitle {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Pgs => "PGSSUB",
+            Self::Ass => "ass",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Main10Color {
+    Bt709,
+    Hdr10,
+    Hlg,
+    DolbyVision5,
+}
+
+impl Main10Color {
+    pub fn needs_tonemap(self) -> bool {
+        matches!(self, Self::Hdr10 | Self::Hlg | Self::DolbyVision5)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Main10Codec {
+    Hevc,
+    Av1,
+    Vp9,
+}
+
+#[derive(Clone, Copy)]
+pub enum ExplicitVideoDecoder {
+    Av1,
+    Vp9,
+}
+
+impl ExplicitVideoDecoder {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Av1 => "av1",
+            Self::Vp9 => "vp9",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum H264Input {
+    Sdr8,
+    Interlaced,
+    Profile0 {
+        decoder: ExplicitVideoDecoder,
+        bt709_limited: bool,
+    },
+    Main10 {
+        codec: Main10Codec,
+        color: Main10Color,
+    },
+}
+
+impl H264Input {
+    pub fn explicit_decoder(self) -> Option<ExplicitVideoDecoder> {
+        match self {
+            Self::Profile0 { decoder, .. } => Some(decoder),
+            Self::Main10 {
+                codec: Main10Codec::Av1,
+                ..
+            } => Some(ExplicitVideoDecoder::Av1),
+            Self::Main10 {
+                codec: Main10Codec::Vp9,
+                ..
+            } => Some(ExplicitVideoDecoder::Vp9),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FrameSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl FrameSize {
+    pub fn downscale(self, max_width: Option<u32>, max_height: Option<u32>) -> Option<Self> {
+        let (width, height) = (u64::from(self.width), u64::from(self.height));
+        let w = u64::from(max_width.unwrap_or(self.width).min(self.width));
+        let h = u64::from(max_height.unwrap_or(self.height).min(self.height));
+        if w < 2 || h < 2 {
+            return None;
+        }
+        let (w, h) = if w * height <= h * width {
+            (w, w * height / width)
+        } else {
+            (h * width / height, h)
+        };
+        let size = Self {
+            width: w as u32 & !1,
+            height: h as u32 & !1,
+        };
+        (size.width >= 2 && size.height >= 2).then_some(size)
+    }
+}
+
+#[derive(Default, Deserialize, PartialEq, Eq)]
+struct Disposition {
+    #[serde(default)]
+    default: u8,
+    #[serde(default)]
+    forced: u8,
+    #[serde(default)]
+    attached_pic: u8,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Artwork {
+    pub path: PathBuf,
+    pub tag: String,
+    pub aspect_ratio: f64,
+}
+
+#[derive(Default, Deserialize)]
+struct Nfo {
+    title: Option<String>,
+    year: Option<u16>,
+    plot: Option<String>,
+    season: Option<u16>,
+    episode: Option<u16>,
+}
+
+impl Nfo {
+    fn load(paths: &[PathBuf]) -> Self {
+        paths
+            .iter()
+            .filter(|path| {
+                path.symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 1024 * 1024)
+            })
+            .find_map(|path| {
+                quick_xml::de::from_reader(fs::File::open(path).ok().map(std::io::BufReader::new)?)
+                    .ok()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    streams: Vec<Track>,
+    format: Format,
+    #[serde(default)]
+    programs: Vec<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct ProbeFrames {
+    frames: Vec<FrameColor>,
+}
+
+#[derive(Deserialize)]
+struct FrameColor {
+    color_transfer: Option<String>,
+    color_space: Option<String>,
+    color_primaries: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Format {
+    duration: Option<String>,
+    bit_rate: Option<String>,
+}
+
+impl Catalog {
+    pub async fn add_live_feed(&mut self, address: SocketAddr) -> Result<()> {
+        let library = self
+            .libraries()
+            .find(|item| matches!(item.kind, Kind::Library(Library::Movies, _)))
+            .context("--live-ts needs a Movies root")?;
+        let video = Video::probe_tcp(address).await?;
+        let id = stable_id(&library.id, format!("live-mpegts\0{address}").as_bytes());
+        let item = Item::new(
+            id,
+            Some(&library.id),
+            Kind::Movie(Arc::new(video)),
+            self.root(library),
+            "Live MPEG-TS",
+            Nfo::default(),
+        );
+        self.insert(Arc::new(item));
+        Ok(())
+    }
+
+    pub async fn scan(
+        movies: Option<&Path>,
+        shows: Option<&Path>,
+        server_id: &str,
+        remux: Option<&Remux>,
+    ) -> Result<Self> {
+        let probe = Command::new("ffprobe")
+            .arg("-version")
+            .output()
+            .context("start ffprobe to index the libraries")?;
+        ensure!(probe.status.success(), "ffprobe -version failed");
+        let mut catalog = Self::default();
+        let empty = Self::default();
+        let startup = CancellationToken::new();
+        for (library, path) in [(Library::Movies, movies), (Library::Shows, shows)] {
+            let Some(path) = path else {
+                continue;
+            };
+            let root = path
+                .canonicalize()
+                .with_context(|| format!("open {} library {}", library.name(), path.display()))?;
+            ensure!(
+                catalog
+                    .roots()
+                    .all(|existing| !existing.starts_with(&root) && !root.starts_with(existing)),
+                "library roots must be separate directories"
+            );
+            let id = stable_id(server_id, root.as_os_str().as_encoded_bytes());
+            let location = LibraryRoot::open(root.clone())?;
+            let mut view = Item::new(
+                id.clone(),
+                None,
+                Kind::Library(library, location),
+                &root,
+                library.name(),
+                Nfo::default(),
+            );
+            view.primary = Artwork::find(&id, &root, &["folder", "poster"]);
+            let mut scanned = empty
+                .scan_library(Arc::new(view), &startup, None, remux)
+                .await?;
+            catalog.items.append(&mut scanned.items);
+            catalog.children.append(&mut scanned.children);
+        }
+        Ok(catalog)
+    }
+
+    async fn rescan(&self, owner: &CatalogState, cancel: &CancellationToken) -> Self {
+        let mut next = Self::default();
+        for view in self.libraries() {
+            let scanned = self
+                .scan_library(view.clone(), cancel, Some(owner), owner.remux.as_deref())
+                .await;
+            if cancel.is_cancelled() {
+                break;
+            }
+            match scanned {
+                Ok(mut scanned) => {
+                    next.items.append(&mut scanned.items);
+                    next.children.append(&mut scanned.children);
+                }
+                Err(error) => {
+                    eprintln!("Library scan kept {}: {error:#}", view.name);
+                    owner.snapshot().copy_subtree(view, &mut next);
+                }
+            }
+        }
+        next
+    }
+
+    async fn scan_library(
+        &self,
+        view: Arc<Item>,
+        cancel: &CancellationToken,
+        owner: Option<&CatalogState>,
+        remux: Option<&Remux>,
+    ) -> Result<Self> {
+        let Kind::Library(library, root) = &view.kind else {
+            unreachable!("scan a library view");
+        };
+        root.verify()?;
+        let mut scanned = Self::default();
+        match library {
+            Library::Movies => {
+                scanned
+                    .scan_movies(&view.id, root, self, cancel, owner, remux)
+                    .await?
+            }
+            Library::Shows => {
+                scanned
+                    .scan_shows(&view.id, &root.path, self, cancel, remux)
+                    .await?
+            }
+        }
+        for id in self.children.get(&view.id).into_iter().flatten() {
+            let item = &self.items[id];
+            if item
+                .video()
+                .is_some_and(|video| video.source.file().is_none())
+            {
+                scanned.insert(item.clone());
+            }
+        }
+        root.verify()?;
+        scanned.insert(view);
+        Ok(scanned)
+    }
+
+    fn copy_subtree(&self, item: &Arc<Item>, next: &mut Self) {
+        next.insert(item.clone());
+        if let Some(children) = self.children.get(&item.id) {
+            for id in children {
+                self.copy_subtree(&self.items[id], next);
+            }
+        }
+    }
+
+    pub fn libraries(&self) -> impl Iterator<Item = &Arc<Item>> {
+        self.items
+            .values()
+            .filter(|item| matches!(item.kind, Kind::Library(..)))
+    }
+
+    pub fn roots(&self) -> impl Iterator<Item = &Path> {
+        self.libraries().filter_map(|item| match &item.kind {
+            Kind::Library(_, root) => Some(root.path.as_path()),
+            _ => None,
+        })
+    }
+
+    pub fn parent<'a>(&'a self, item: &Item) -> Option<&'a Item> {
+        self.items.get(item.parent_id.as_deref()?).map(Arc::as_ref)
+    }
+
+    pub fn ancestors<'a>(&'a self, item: &Item) -> impl Iterator<Item = &'a Item> {
+        std::iter::successors(self.parent(item), |parent| self.parent(parent))
+    }
+
+    pub fn root<'a>(&'a self, item: &'a Item) -> &'a Path {
+        match &self.library_of(item).kind {
+            Kind::Library(_, root) => &root.path,
+            _ => unreachable!("every catalog item belongs to a library"),
+        }
+    }
+
+    pub fn library_of<'a>(&'a self, item: &'a Item) -> &'a Item {
+        self.ancestors(item).last().unwrap_or(item)
+    }
+
+    pub fn children(&self, id: &str) -> impl Iterator<Item = &Item> {
+        self.children
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|id| self.items[id].as_ref())
+    }
+
+    pub fn episodes(&self, series: &Item) -> impl Iterator<Item = &Item> {
+        self.children(&series.id)
+            .flat_map(|season| self.children(&season.id))
+    }
+
+    fn insert(&mut self, item: Arc<Item>) {
+        if let Some(parent) = &item.parent_id {
+            self.children
+                .entry(parent.clone())
+                .or_default()
+                .push(item.id.clone());
+        }
+        self.items.insert(item.id.clone(), item);
+    }
+
+    async fn scan_movies(
+        &mut self,
+        library: &str,
+        root: &LibraryRoot,
+        previous: &Self,
+        cancel: &CancellationToken,
+        owner: Option<&CatalogState>,
+        remux: Option<&Remux>,
+    ) -> Result<()> {
+        for entry in WalkDir::new(&root.path)
+            .follow_links(false)
+            .follow_root_links(false)
+            .sort_by_file_name()
+        {
+            ensure!(!cancel.is_cancelled(), "library scan cancelled");
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let id = stable_id(
+                library,
+                path.strip_prefix(&root.path)?
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+            let Some(video) = previous.open_video(path, &id, cancel, remux).await else {
+                continue;
+            };
+            let stem = path
+                .file_stem()
+                .context("movie filename")?
+                .to_string_lossy();
+            let mut nfo = MovieNfo::read(&root.path, path)
+                .map(|sidecar| sidecar.metadata)
+                .unwrap_or_default();
+            if let Some(old) = previous.items.get(&id) {
+                nfo.title = nfo.title.or_else(|| Some(old.name.clone()));
+                nfo.plot = nfo.plot.or_else(|| old.overview.clone());
+            }
+            let mut movie = Item::new(
+                id.clone(),
+                Some(library),
+                Kind::Movie(video),
+                path,
+                &stem,
+                nfo,
+            );
+            movie.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
+            movie.primary = match Artwork::movie_primary(&id, path) {
+                Ok(primary) => primary,
+                Err(error) => {
+                    eprintln!("Movie poster for {}: {error:#}", path.display());
+                    previous.items.get(&id).and_then(|old| old.primary.clone())
+                }
+            };
+            let previous_backdrops = previous
+                .items
+                .get(&id)
+                .map_or(&[][..], |old| &old.backdrops);
+            movie.backdrops =
+                match Artwork::movie_backdrops(&id, &root.path, path, previous_backdrops) {
+                    Ok(backdrops) => backdrops,
+                    Err(error) => {
+                        eprintln!("Movie backdrops for {}: {error:#}", path.display());
+                        previous_backdrops.to_vec()
+                    }
+                };
+            let movie = Arc::new(movie);
+            if let Some(owner) = owner
+                && !previous.items.contains_key(&id)
+                && !owner.publish_movie(root, cancel, &movie)?
+            {
+                continue;
+            }
+            self.insert(movie);
+        }
+        Ok(())
+    }
+
+    async fn scan_shows(
+        &mut self,
+        library: &str,
+        root: &Path,
+        previous: &Self,
+        cancel: &CancellationToken,
+        remux: Option<&Remux>,
+    ) -> Result<()> {
+        for entry in WalkDir::new(root)
+            .min_depth(1)
+            .max_depth(1)
+            .follow_links(false)
+            .follow_root_links(false)
+            .sort_by_file_name()
+        {
+            ensure!(!cancel.is_cancelled(), "library scan cancelled");
+            let entry = entry?;
+            if entry.file_type().is_dir() {
+                self.scan_series(library, entry.path(), previous, cancel, remux)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn scan_series(
+        &mut self,
+        library: &str,
+        root: &Path,
+        previous: &Self,
+        cancel: &CancellationToken,
+        remux: Option<&Remux>,
+    ) -> Result<()> {
+        let name = root.file_name().context("series directory name")?;
+        let series_id = stable_id(library, name.as_encoded_bytes());
+        let mut seasons = BTreeMap::<u16, (Item, Vec<Item>)>::new();
+        for entry in WalkDir::new(root)
+            .min_depth(1)
+            .follow_links(false)
+            .follow_root_links(false)
+            .sort_by_file_name()
+        {
+            ensure!(!cancel.is_cancelled(), "library scan cancelled");
+            let entry = entry?;
+            if !entry.file_type().is_file() || container(entry.path()).is_none() {
+                continue;
+            }
+            let path = entry.path();
+            let stem = path
+                .file_stem()
+                .context("episode filename")?
+                .to_string_lossy();
+            let nfo = Nfo::load(&[path.with_extension("nfo")]);
+            let numbers = episode_numbers(&stem);
+            let directory = path.parent().context("episode directory")?;
+            let season_folder = directory
+                .ancestors()
+                .take_while(|directory| *directory != root)
+                .find_map(|directory| {
+                    Some((
+                        directory,
+                        season_number(&directory.file_name()?.to_string_lossy())?,
+                    ))
+                });
+            let season = nfo
+                .season
+                .or(numbers.map(|(season, _)| season))
+                .or(season_folder.map(|(_, number)| number));
+            let episode = nfo.episode.or(numbers.map(|(_, episode)| episode));
+            let (Some(season), Some(episode)) = (season, episode) else {
+                continue;
+            };
+            let id = stable_id(
+                &series_id,
+                path.strip_prefix(root)?.as_os_str().as_encoded_bytes(),
+            );
+            let Some(video) = previous.open_video(path, &id, cancel, remux).await else {
+                continue;
+            };
+            let (season_item, episodes) = seasons.entry(season).or_insert_with(|| {
+                let folder = season_folder
+                    .filter(|(_, number)| *number == season)
+                    .map(|(path, _)| path);
+                (make_season(&series_id, season, folder, root), Vec::new())
+            });
+            let mut item = Item::new(
+                id.clone(),
+                Some(&season_item.id),
+                Kind::Episode(episode, video),
+                path,
+                &stem,
+                nfo,
+            );
+            item.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
+            item.primary = Artwork::find(
+                &id,
+                directory,
+                &[&format!("{stem}-thumb"), &format!("{stem}-poster"), &stem],
+            );
+            episodes.push(item);
+        }
+        if seasons.is_empty() {
+            return Ok(());
+        }
+        let nfo = Nfo::load(&[root.join("tvshow.nfo")]);
+        let mut series = Item::new(
+            series_id.clone(),
+            Some(library),
+            Kind::Series,
+            root,
+            &name.to_string_lossy(),
+            nfo,
+        );
+        series.primary = Artwork::find(&series_id, root, &["poster", "folder"]);
+        series.backdrops = Artwork::find(&series_id, root, &["backdrop", "fanart"])
+            .into_iter()
+            .collect();
+        series.thumb = Artwork::find(&series_id, root, &["thumb", "landscape"]);
+        self.insert(Arc::new(series));
+        for (_, (season, mut episodes)) in seasons {
+            episodes.sort_by(|left, right| {
+                left.kind
+                    .index()
+                    .cmp(&right.kind.index())
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            self.insert(Arc::new(season));
+            for episode in episodes {
+                self.insert(Arc::new(episode));
+            }
+        }
+        Ok(())
+    }
+
+    async fn open_video(
+        &self,
+        path: &Path,
+        id: &str,
+        cancel: &CancellationToken,
+        remux: Option<&Remux>,
+    ) -> Option<Arc<Video>> {
+        let container = container(path)?;
+        let previous = self.items.get(id).and_then(|item| item.video());
+        let probe = async {
+            let source = Source::open(path)?;
+            if cfg!(unix)
+                && let Some(video) = &previous
+                && video.reusable(&source).await?
+            {
+                return Ok(video.clone());
+            }
+            let video = Video::probe(source, container, cancel, remux).await?;
+            ensure!(
+                video.accepts_snapshot(&Source::open(path)?),
+                "{} changed during indexing",
+                path.display()
+            );
+            Ok::<_, anyhow::Error>(Arc::new(video))
+        };
+        match probe.await {
+            Ok(video) => Some(video),
+            Err(error) => {
+                if !cancel.is_cancelled() {
+                    let action = if previous.is_some() {
+                        "kept previous descriptors"
+                    } else {
+                        "skipped new file"
+                    };
+                    eprintln!(
+                        "Could not read video {} ({action}): {error:#}",
+                        path.display()
+                    );
+                }
+                previous
+            }
+        }
+    }
+}
+
+fn make_season(series: &str, number: u16, folder: Option<&Path>, show_root: &Path) -> Item {
+    let id = stable_id(series, &number.to_be_bytes());
+    let name = if number == 0 {
+        "Specials".into()
+    } else {
+        format!("Season {number}")
+    };
+    let nfo = folder.map_or_else(Nfo::default, |folder| {
+        Nfo::load(&[folder.join("season.nfo")])
+    });
+    let mut item = Item::new(
+        id.clone(),
+        Some(series),
+        Kind::Season(number),
+        folder.unwrap_or(show_root),
+        &name,
+        nfo,
+    );
+    item.primary = folder
+        .and_then(|folder| Artwork::find(&id, folder, &["poster", "folder"]))
+        .or_else(|| Artwork::find(&id, show_root, &[&format!("season{number:02}-poster")]));
+    item
+}
+
+fn season_number(name: &str) -> Option<u16> {
+    let name = name.to_ascii_lowercase();
+    if name == "specials" {
+        Some(0)
+    } else {
+        name.strip_prefix("season")?.trim().parse().ok()
+    }
+}
+
+fn episode_numbers(stem: &str) -> Option<(u16, u16)> {
+    // Match delimited S01E02 and 1x02 markers within the filename.
+    let lower = stem.to_ascii_lowercase();
+    lower
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .find_map(|part| {
+            let (season, episode) = if let Some(part) = part.strip_prefix('s') {
+                part.split_once('e')?
+            } else {
+                part.split_once('x')?
+            };
+            Some((season.parse().ok()?, episode.parse().ok()?))
+        })
+}
+
+fn container(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => Some("mp4"),
+        "mkv" => Some("mkv"),
+        "webm" => Some("webm"),
+        "mov" => Some("mov"),
+        "flv" => Some("flv"),
+        "ts" => Some("ts"),
+        _ => None,
+    }
+}
+
+impl Video {
+    fn accepts_snapshot(&self, current: &Source) -> bool {
+        self.source
+            .file()
+            .is_some_and(|file| file == current || (self.growing() && file.accepts_append(current)))
+    }
+
+    async fn reusable(&self, source: &Source) -> Result<bool> {
+        Ok(self.accepts_snapshot(source)
+            && (self.container != "ts" || source.recording_marker().await? == self.growing()))
+    }
+
+    pub fn growing(&self) -> bool {
+        self.clock == TransportClock::Growing
+    }
+
+    pub fn discontinuous(&self) -> bool {
+        self.clock == TransportClock::Spliced
+    }
+
+    pub fn duration_ticks(&self) -> Option<i64> {
+        self.duration
+    }
+
+    async fn probe_tcp(address: SocketAddr) -> Result<Self> {
+        let source = VideoSource::Tcp(address);
+        let mut command = Self::ffprobe("ts");
+        command.args([
+            "-protocol_whitelist",
+            "tcp",
+            "-timeout",
+            "2000000",
+            "-analyzeduration",
+            "1000000",
+            "-probesize",
+            "262144",
+            "-f",
+            "mpegts",
+            "-show_format",
+            "-show_streams",
+            "-show_programs",
+        ]);
+        let output = Self::run_probe(
+            command,
+            Path::new(source.label().as_ref()),
+            &CancellationToken::new(),
+            Duration::from_secs(8),
+        )
+        .await?;
+        Self::from_probe(source, "ts", output)
+    }
+
+    async fn probe(
+        source: Source,
+        container: &'static str,
+        cancel: &CancellationToken,
+        remux: Option<&Remux>,
+    ) -> Result<Self> {
+        let mut command = Self::ffprobe(container);
+        let growing = cfg!(unix) && container == "ts" && source.recording_marker().await?;
+        command.args(["-show_format", "-show_streams"]);
+        if container == "ts" {
+            command.arg("-show_programs");
+        }
+        let output =
+            Self::run_probe(command, &source.path, cancel, Duration::from_secs(30)).await?;
+        let mut video = Self::from_probe(VideoSource::File(source), container, output)?;
+        let file = video.source.file().expect("probe a local file");
+        if cfg!(unix) && container == "ts" {
+            if growing {
+                video.clock = TransportClock::Growing;
+            } else if let Some(remux) = remux
+                && let Some(duration) = remux.transport_runtime(file, cancel).await?
+            {
+                video.duration = Some(duration);
+                video.clock = TransportClock::Spliced;
+            }
+        }
+        if container == "mkv"
+            && let Some(track) = video
+                .tracks
+                .iter_mut()
+                .find(|track| track.codec_type == "video")
+                .filter(|track| track.needs_frame_color())
+        {
+            // Matroska may omit Colour fields that HEVC carries in its coded VUI.
+            let frames = Self::probe_frame_color(&file.path, track.index, cancel).await;
+            ensure!(!cancel.is_cancelled(), "media probe cancelled");
+            match frames {
+                Ok(Some(color)) => track.fill_frame_color(color),
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "Could not read coded color metadata for {}: {error:#}",
+                    file.path.display()
+                ),
+            }
+        }
+        Ok(video)
+    }
+
+    async fn probe_frame_color(
+        path: &Path,
+        index: i32,
+        cancel: &CancellationToken,
+    ) -> Result<Option<FrameColor>> {
+        let mut command = Self::ffprobe("mkv");
+        command.args([
+            "-probesize",
+            "2097152",
+            "-analyzeduration",
+            "1000000",
+            "-threads",
+            "2",
+            "-select_streams",
+            &index.to_string(),
+            "-skip_frame",
+            "nokey",
+            "-read_intervals",
+            "%+#16",
+            "-show_frames",
+            "-show_entries",
+            "frame=color_transfer,color_space,color_primaries",
+        ]);
+        let output = Self::run_probe(command, path, cancel, Duration::from_secs(5)).await?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let frames: ProbeFrames = serde_json::from_slice(&output.stdout)?;
+        Ok(frames.frames.into_iter().next())
+    }
+
+    async fn run_probe(
+        mut command: Command,
+        path: &Path,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Output> {
+        ensure!(!cancel.is_cancelled(), "media probe cancelled");
+        command.args(["-of", "json"]).arg(path);
+        let mut child = tokio::process::Command::from(command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("start ffprobe {}", path.display()))?;
+        let mut stdout = child.stdout.take().expect("piped FFprobe stdout");
+        let mut stderr = child.stderr.take().expect("piped FFprobe stderr");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let output = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow!("media probe cancelled")),
+            _ = tokio::time::sleep(timeout) => Err(anyhow!("media probe timed out")),
+            output = async { tokio::try_join!(child.wait(), stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)) } => {
+                output.map(|(status, _, _)| Output { status, stdout: out, stderr: err }).map_err(Into::into)
+            }
+        };
+        if output.is_err() {
+            child.kill().await.context("stop and reap FFprobe")?;
+        }
+        output.with_context(|| format!("ffprobe {}", path.display()))
+    }
+
+    fn ffprobe(container: &str) -> Command {
+        let mut command = Command::new("ffprobe");
+        command.args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            if container == "ts" {
+                "mpegts"
+            } else {
+                "mov,matroska,webm,flv"
+            },
+        ]);
+        command
+    }
+
+    fn from_probe(source: VideoSource, container: &'static str, output: Output) -> Result<Self> {
+        let label = source.label();
+        ensure!(
+            output.status.success(),
+            "{}: {}",
+            label,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let Probe {
+            format,
+            streams,
+            programs,
+        } = serde_json::from_slice(&output.stdout)
+            .with_context(|| format!("read ffprobe metadata for {label}"))?;
+        ensure!(
+            container != "ts" || programs.len() == 1,
+            "{} must contain one MPEG-TS program",
+            label
+        );
+        let duration = format
+            .duration
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|seconds| (seconds * (1000 * TICKS_PER_MS) as f64).round() as i64)
+            .unwrap_or(0);
+        let fonts = streams.iter().filter_map(Track::font_attachment).collect();
+        let tracks: Vec<_> = streams
+            .into_iter()
+            .filter(|stream| {
+                stream.disposition.attached_pic == 0
+                    && (matches!(stream.codec_type.as_str(), "video" | "audio")
+                        || (source.file().is_some() && stream.codec_type == "subtitle"))
+            })
+            .collect();
+        ensure!(
+            (duration > 0 || source.file().is_none())
+                && tracks.iter().any(|track| track.codec_type == "video"),
+            "{} has no timed video",
+            label
+        );
+        let duration = source.file().map(|_| duration);
+        Ok(Self {
+            source,
+            duration,
+            container,
+            clock: TransportClock::Continuous,
+            bitrate: format.bit_rate.and_then(|value| value.parse().ok()),
+            tracks,
+            fonts,
+        })
+    }
+
+    pub fn default_audio(&self, prefs: &PlaybackPreferences) -> Option<&Track> {
+        self.tracks
+            .iter()
+            .filter(|track| track.codec_type == "audio")
+            .max_by_key(|track| {
+                (
+                    prefs.play_default_audio_track && track.disposition.default != 0,
+                    subtitles::language_matches(
+                        track.language(),
+                        prefs.audio_language_preference.as_deref(),
+                    ),
+                    std::cmp::Reverse(track.index),
+                )
+            })
+    }
+}
+
+fn title_from_filename(stem: &str) -> (&str, Option<u16>) {
+    if let Some((title, year)) = stem
+        .strip_suffix(')')
+        .and_then(|stem| stem.rsplit_once(" ("))
+        && year.len() == 4
+        && let Ok(year) = year.parse()
+    {
+        return (title, Some(year));
+    }
+    (stem, None)
+}
+
+impl Track {
+    fn has_color_value(value: &Option<String>) -> bool {
+        value
+            .as_deref()
+            .is_some_and(|value| !matches!(value, "" | "unknown" | "unspecified"))
+    }
+
+    fn needs_frame_color(&self) -> bool {
+        self.codec_name.as_deref() == Some("hevc")
+            && self.profile.as_deref() == Some("Main 10")
+            && self.pix_fmt.as_deref() == Some("yuv420p10le")
+            && self.progressive()
+            && !self.dolby_vision()
+            && [
+                &self.color_transfer,
+                &self.color_space,
+                &self.color_primaries,
+            ]
+            .into_iter()
+            .any(|value| !Self::has_color_value(value))
+    }
+
+    fn fill_frame_color(&mut self, frame: FrameColor) {
+        for (stream, decoded) in [
+            (&mut self.color_transfer, frame.color_transfer),
+            (&mut self.color_space, frame.color_space),
+            (&mut self.color_primaries, frame.color_primaries),
+        ] {
+            if !Self::has_color_value(stream) && Self::has_color_value(&decoded) {
+                *stream = decoded;
+            }
+        }
+    }
+
+    fn embedded_subtitle(&self) -> Option<EmbeddedSubtitle> {
+        match (self.codec_type.as_str(), self.codec_name.as_deref()) {
+            ("subtitle", Some("hdmv_pgs_subtitle")) => Some(EmbeddedSubtitle::Pgs),
+            ("subtitle", Some("ass")) => Some(EmbeddedSubtitle::Ass),
+            _ => None,
+        }
+    }
+
+    fn subtitle_choice(&self, index: i32) -> subtitles::Choice<'_> {
+        subtitles::Choice {
+            index,
+            language: self.language(),
+            default: self.disposition.default != 0,
+            forced: self.disposition.forced != 0,
+            external: false,
+        }
+    }
+
+    fn subtitle_display_title(
+        &self,
+        choice: &subtitles::Choice,
+        codec: EmbeddedSubtitle,
+    ) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if let Some(title) = self.tags.get("title").filter(|title| !title.is_empty()) {
+            parts.push(title.as_str());
+        }
+        let language = choice
+            .language
+            .and_then(subtitles::language)
+            .map_or("Undefined", |(_, name)| name);
+        parts.push(language);
+        if choice.default {
+            parts.push("Default");
+        }
+        if choice.forced {
+            parts.push("Forced");
+        }
+        parts.push(match codec {
+            EmbeddedSubtitle::Pgs => "PGSSUB",
+            EmbeddedSubtitle::Ass => "ASS",
+        });
+        parts.join(" - ")
+    }
+
+    fn progressive(&self) -> bool {
+        self.field_order
+            .as_deref()
+            .is_none_or(|order| matches!(order, "progressive" | "unknown"))
+    }
+
+    pub fn is_interlaced(&self) -> bool {
+        matches!(self.field_order.as_deref(), Some("tt" | "bb" | "tb" | "bt"))
+    }
+
+    fn progressive_sdr_420(&self) -> bool {
+        self.progressive() && self.sdr_420()
+    }
+
+    pub fn is_limited_bt709(&self) -> bool {
+        self.color_range.as_deref() == Some("tv")
+            && self.color_primaries.as_deref() == Some("bt709")
+            && self.color_transfer.as_deref() == Some("bt709")
+            && self.color_space.as_deref() == Some("bt709")
+    }
+
+    fn sdr_420(&self) -> bool {
+        matches!(self.pix_fmt.as_deref(), Some("yuv420p" | "yuvj420p"))
+            && !matches!(
+                self.color_transfer.as_deref(),
+                Some("smpte2084" | "arib-std-b67")
+            )
+    }
+
+    fn dolby_vision_configuration(&self) -> Option<&TrackSideData> {
+        self.side_data_list
+            .iter()
+            .find(|data| data.side_data_type == "DOVI configuration record")
+    }
+
+    fn dolby_vision(&self) -> bool {
+        matches!(
+            self.codec_tag_string.as_deref(),
+            Some("dvh1" | "dvhe" | "dav1" | "dovi")
+        ) || self.dolby_vision_configuration().is_some()
+    }
+
+    fn dolby_vision_single_layer(&self, profile: u8, compatibility_id: u8) -> bool {
+        self.dolby_vision_configuration().is_some_and(|data| {
+            data.dv_profile == Some(profile)
+                && data.dv_bl_signal_compatibility_id == Some(compatibility_id)
+                && data.rpu_present_flag == Some(1)
+                && data.bl_present_flag == Some(1)
+                && data.el_present_flag == Some(0)
+        })
+    }
+
+    fn main10_input(&self) -> Option<(Main10Codec, Main10Color)> {
+        let codec = match (self.codec_name.as_deref(), self.profile.as_deref()) {
+            (Some("hevc"), Some("Main 10")) => Main10Codec::Hevc,
+            (Some("av1"), Some("Main")) => Main10Codec::Av1,
+            (Some("vp9"), Some("Profile 2")) => Main10Codec::Vp9,
+            _ => return None,
+        };
+        if self.pix_fmt.as_deref() != Some("yuv420p10le") || !self.progressive() {
+            return None;
+        }
+        if codec == Main10Codec::Hevc
+            && self.dolby_vision_single_layer(5, 0)
+            && self
+                .color_space
+                .as_deref()
+                .is_none_or(|space| matches!(space, "ipt-c2" | "unknown"))
+        {
+            return Some((codec, Main10Color::DolbyVision5));
+        }
+        if self.color_range.as_deref() != Some("tv") {
+            return None;
+        }
+        let color = match (
+            self.color_primaries.as_deref(),
+            self.color_transfer.as_deref(),
+            self.color_space.as_deref(),
+        ) {
+            (Some("bt709"), Some("bt709"), Some("bt709")) => Some(Main10Color::Bt709),
+            (Some("bt2020"), Some("smpte2084"), Some("bt2020nc")) => Some(Main10Color::Hdr10),
+            (Some("bt2020"), Some("arib-std-b67"), Some("bt2020nc")) => Some(Main10Color::Hlg),
+            _ => None,
+        }?;
+        if codec != Main10Codec::Hevc {
+            return (color == Main10Color::Hdr10 && !self.dolby_vision()).then_some((codec, color));
+        }
+        // Profile 8.1 has an independently decodable HDR10 base layer.
+        (!self.dolby_vision()
+            || (color == Main10Color::Hdr10 && self.dolby_vision_single_layer(8, 1)))
+        .then_some((codec, color))
+    }
+
+    fn video_range_type(&self) -> Option<&'static str> {
+        if self.codec_type != "video" {
+            return None;
+        }
+        if self.dolby_vision() {
+            return Some(
+                if self.dolby_vision_single_layer(8, 1)
+                    && self.main10_input() == Some((Main10Codec::Hevc, Main10Color::Hdr10))
+                {
+                    "DOVIWithHDR10"
+                } else {
+                    "DOVI"
+                },
+            );
+        }
+        match self.color_transfer.as_deref() {
+            Some("arib-std-b67") => Some("HLG"),
+            Some("smpte2084") => {
+                matches!(self.main10_input(), Some((_, Main10Color::Hdr10))).then_some("HDR10")
+            }
+            _ => Some("SDR"),
+        }
+    }
+
+    pub fn h264_input(&self) -> Option<(H264Input, FrameSize)> {
+        let size = FrameSize {
+            width: self.width?,
+            height: self.height?,
+        };
+        let input = if let Some((codec, color)) = self.main10_input() {
+            H264Input::Main10 { codec, color }
+        } else if matches!(self.codec_name.as_deref(), Some("mpeg2video" | "h264"))
+            && self.is_interlaced()
+            && self.sdr_420()
+        {
+            H264Input::Interlaced
+        } else if self.progressive_sdr_420() {
+            let decoder = match (self.codec_name.as_deref(), self.profile.as_deref()) {
+                (Some("mpeg4" | "h264"), _) | (Some("hevc"), Some("Main")) => None,
+                (Some("av1"), Some("Main")) => Some(ExplicitVideoDecoder::Av1),
+                (Some("vp9"), Some("Profile 0")) => Some(ExplicitVideoDecoder::Vp9),
+                _ => return None,
+            };
+            decoder.map_or(H264Input::Sdr8, |decoder| H264Input::Profile0 {
+                decoder,
+                bt709_limited: self.is_limited_bt709(),
+            })
+        } else {
+            return None;
+        };
+        let (max_width, max_height, max_rate) = match input {
+            H264Input::Main10 {
+                color: Main10Color::Bt709,
+                ..
+            } => (3840, 2160, 60.0),
+            H264Input::Main10 { .. } => (3840, 2160, 30.0),
+            H264Input::Interlaced => (1920, 1080, 30.0),
+            H264Input::Sdr8 | H264Input::Profile0 { .. } => (1920, 1080, 60.0),
+        };
+        (size.width > 0
+            && size.width <= max_width
+            && size.width.is_multiple_of(2)
+            && size.height > 0
+            && size.height <= max_height
+            && size.height.is_multiple_of(2)
+            && self
+                .frame_rate()
+                .is_some_and(|rate| rate > 0.0 && rate <= max_rate))
+        .then_some((input, size))
+    }
+
+    pub fn hls_copy_compatible(&self) -> bool {
+        match self.codec_name.as_deref() {
+            Some("h264") => {
+                self.progressive_sdr_420()
+                    && matches!(
+                        self.profile.as_deref(),
+                        Some("Constrained Baseline" | "Baseline" | "Main" | "High")
+                    )
+            }
+            Some("aac") => self.profile.as_deref() == Some("LC"),
+            Some("opus") => {
+                self.sample_rate() == Some(48_000) && matches!(self.channels(), Some(1 | 2))
+            }
+            _ => false,
+        }
+    }
+
+    pub fn hevc_hls_copy_compatible(&self) -> bool {
+        self.codec_name.as_deref() == Some("hevc")
+            && self.profile.as_deref() == Some("Main")
+            && self.progressive_sdr_420()
+            && !self.dolby_vision()
+    }
+
+    pub fn is_hevc_hdr10(&self) -> bool {
+        self.main10_input() == Some((Main10Codec::Hevc, Main10Color::Hdr10)) && !self.dolby_vision()
+    }
+
+    pub fn channels(&self) -> Option<u32> {
+        self.channels
+    }
+
+    pub fn channel_layout(&self) -> Option<&str> {
+        self.channel_layout.as_deref()
+    }
+
+    fn font_attachment(&self) -> Option<FontAttachment> {
+        if self.codec_type != "attachment" {
+            return None;
+        }
+        let mime = self.tags.get("mimetype")?;
+        if !matches!(
+            mime.as_str(),
+            "application/x-truetype-font"
+                | "application/x-font-ttf"
+                | "application/vnd.ms-opentype"
+                | "application/font-sfnt"
+                | "font/ttf"
+                | "font/otf"
+        ) {
+            return None;
+        }
+        let size = self
+            .extradata_size
+            .filter(|size| (1..=8 * 1024 * 1024).contains(size))?;
+        Some(FontAttachment {
+            index: self.index,
+            size,
+            filename: self.tags.get("filename")?.clone(),
+            mime: mime.clone(),
+        })
+    }
+
+    pub fn sample_rate(&self) -> Option<u32> {
+        self.sample_rate.as_deref()?.parse().ok()
+    }
+
+    pub fn bitrate(&self) -> Option<u64> {
+        self.bit_rate
+            .as_ref()
+            .into_iter()
+            .chain(self.tags.get("BPS-eng").or_else(|| self.tags.get("BPS")))
+            .filter_map(|value| value.parse().ok())
+            .find(|rate| *rate > 0)
+    }
+
+    fn bit_depth(&self) -> Option<u32> {
+        match self.pix_fmt.as_deref()? {
+            "yuv420p" | "yuvj420p" => Some(8),
+            "yuv420p10le" | "yuv420p10be" => Some(10),
+            _ => None,
+        }
+    }
+
+    pub fn frame_rate(&self) -> Option<f64> {
+        let (numerator, denominator) = self.avg_frame_rate.as_deref()?.split_once('/')?;
+        let rate = numerator.parse::<f64>().ok()? / denominator.parse::<f64>().ok()?;
+        rate.is_finite().then_some(rate)
+    }
+
+    pub fn capability(&self, property: &str) -> Option<String> {
+        match property {
+            "VideoProfile" | "AudioProfile" => self.profile.clone(),
+            "VideoLevel" => self.level.map(|n| n.to_string()),
+            "Width" => self.width.map(|n| n.to_string()),
+            "Height" => self.height.map(|n| n.to_string()),
+            "VideoFramerate" => self.frame_rate().map(|rate| rate.to_string()),
+            "AudioChannels" => self.channels.map(|n| n.to_string()),
+            "AudioSampleRate" => self.sample_rate.clone(),
+            "VideoBitrate" | "AudioBitrate" => self.bitrate().map(|rate| rate.to_string()),
+            "VideoBitDepth" => self.bit_depth().map(|depth| depth.to_string()),
+            "VideoRangeType" => self.video_range_type().map(str::to_owned),
+            "IsInterlaced" => Some(self.is_interlaced().to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn language(&self) -> Option<&str> {
+        self.tags
+            .get("language")
+            .map(String::as_str)
+            .filter(|value| *value != "und")
+    }
+
+    fn dto(&self, index: i32) -> Value {
+        let frame_rate = self.frame_rate();
+        json!({
+            "Index": index, "Type": match self.codec_type.as_str() {
+                "audio" => "Audio", "video" => "Video", _ => "Subtitle",
+            },
+            "Codec": self.codec_name, "CodecTag": self.codec_tag_string, "Profile": self.profile,
+            "Width": self.width, "Height": self.height, "Channels": self.channels, "Level": self.level,
+            "BitRate": self.bitrate(), "BitDepth": self.bit_depth(),
+            "SampleRate": self.sample_rate.as_deref().and_then(|value| value.parse::<u32>().ok()),
+            "PixelFormat": self.pix_fmt, "AverageFrameRate": frame_rate, "RealFrameRate": frame_rate,
+            "ColorSpace": self.color_space, "ColorTransfer": self.color_transfer, "ColorPrimaries": self.color_primaries,
+            "VideoRangeType": self.video_range_type(),
+            "IsInterlaced": self.is_interlaced(),
+            "Language": self.tags.get("language"), "Title": self.tags.get("title"),
+            "DisplayTitle": self.tags.get("title").or(self.codec_name.as_ref()),
+            "IsDefault": self.disposition.default != 0, "IsForced": self.disposition.forced != 0,
+            "IsExternal": false, "SupportsExternalStream": false,
+            "IsTextSubtitleStream": self.codec_name.as_deref().is_some_and(|codec| matches!(codec, "ass" | "subrip" | "mov_text" | "webvtt"))
+        })
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::{ExplicitVideoDecoder, H264Input, Track};
+    use serde_json::json;
+
+    #[test]
+    fn interlaced_video_reports_field_order_and_requires_deinterlacing() {
+        let mut stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "mpeg2video",
+            "width": 1920, "height": 1080, "pix_fmt": "yuv420p", "avg_frame_rate": "30000/1001",
+        });
+        for codec in ["mpeg2video", "h264"] {
+            stream["codec_name"] = json!(codec);
+            stream["profile"] = json!(if codec == "h264" { "High" } else { "Main" });
+            for order in ["tt", "bb", "tb", "bt"] {
+                stream["field_order"] = json!(order);
+                let track: Track = serde_json::from_value(stream.clone()).unwrap();
+                assert_eq!(track.capability("IsInterlaced").as_deref(), Some("true"));
+                assert!(matches!(
+                    track.h264_input(),
+                    Some((H264Input::Interlaced, _))
+                ));
+                assert!(!track.hls_copy_compatible());
+            }
+            stream["field_order"] = json!("progressive");
+            let track: Track = serde_json::from_value(stream.clone()).unwrap();
+            assert_eq!(track.capability("IsInterlaced").as_deref(), Some("false"));
+            if codec == "h264" {
+                assert!(track.hls_copy_compatible());
+                assert!(matches!(track.h264_input(), Some((H264Input::Sdr8, _))));
+            } else {
+                assert!(track.h264_input().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn vp9_profile_zero_is_eligible_for_h264_conversion() {
+        let mut stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "vp9", "profile": "Profile 0",
+            "width": 1920, "height": 1080, "avg_frame_rate": "24/1", "pix_fmt": "yuv420p",
+            "color_range": "tv", "color_space": "bt709", "color_transfer": "bt709",
+            "color_primaries": "bt709",
+        });
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert!(matches!(
+            track.h264_input(),
+            Some((
+                H264Input::Profile0 {
+                    decoder: ExplicitVideoDecoder::Vp9,
+                    bt709_limited: true,
+                },
+                _
+            ))
+        ));
+        assert!(!track.hls_copy_compatible());
+        stream["profile"] = json!("Profile 2");
+        stream["pix_fmt"] = json!("yuv420p10le");
+        let track: Track = serde_json::from_value(stream).unwrap();
+        assert!(track.h264_input().is_none());
+    }
+
+    #[test]
+    fn opus_copy_accepts_ordinary_mono_and_stereo() {
+        let mut stream = json!({
+            "index": 1, "codec_type": "audio", "codec_name": "opus",
+            "channels": 2, "sample_rate": "48000"
+        });
+        for (channels, supported) in [(1, true), (2, true), (6, false)] {
+            stream["channels"] = json!(channels);
+            let track: Track = serde_json::from_value(stream.clone()).unwrap();
+            assert_eq!(track.hls_copy_compatible(), supported);
+        }
+    }
+
+    #[test]
+    fn av1_h264_input_accepts_eight_bit_sdr_main_profile() {
+        let mut stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "av1", "profile": "Main",
+            "width": 1920, "height": 1080, "avg_frame_rate": "24/1",
+            "pix_fmt": "yuv420p", "color_range": "tv", "color_space": "bt709",
+            "color_transfer": "bt709", "color_primaries": "bt709",
+        });
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert!(matches!(
+            track.h264_input(),
+            Some((
+                H264Input::Profile0 {
+                    decoder: ExplicitVideoDecoder::Av1,
+                    bt709_limited: true
+                },
+                _
+            ))
+        ));
+        stream["color_primaries"] = json!(null);
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert!(matches!(
+            track.h264_input(),
+            Some((
+                H264Input::Profile0 {
+                    decoder: ExplicitVideoDecoder::Av1,
+                    bt709_limited: false
+                },
+                _
+            ))
+        ));
+        stream["color_transfer"] = json!("smpte2084");
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert!(track.h264_input().is_none());
+        stream["color_transfer"] = json!("bt709");
+        stream["pix_fmt"] = json!("yuv420p10le");
+        let track: Track = serde_json::from_value(stream).unwrap();
+        assert!(track.h264_input().is_none());
+    }
+
+    #[test]
+    fn av1_hdr10_uses_the_av1_decoder_and_pq_tone_mapping() {
+        let mut stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "av1", "profile": "Main",
+            "width": 3840, "height": 2160, "avg_frame_rate": "24/1",
+            "pix_fmt": "yuv420p10le", "color_range": "tv", "color_space": "bt2020nc",
+            "color_transfer": "smpte2084", "color_primaries": "bt2020",
+        });
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert_eq!(track.video_range_type(), Some("HDR10"));
+        let (input, _) = track.h264_input().unwrap();
+        assert!(matches!(
+            input,
+            H264Input::Main10 {
+                color: super::Main10Color::Hdr10,
+                ..
+            }
+        ));
+        assert!(matches!(
+            input.explicit_decoder(),
+            Some(ExplicitVideoDecoder::Av1)
+        ));
+
+        for (property, unsupported) in [
+            ("profile", "Professional"),
+            ("pix_fmt", "yuv420p"),
+            ("color_range", "pc"),
+            ("color_transfer", "arib-std-b67"),
+            ("codec_tag_string", "dav1"),
+            ("avg_frame_rate", "60000/1001"),
+        ] {
+            let mut other = stream.clone();
+            other[property] = json!(unsupported);
+            let other: Track = serde_json::from_value(other).unwrap();
+            assert!(other.h264_input().is_none(), "{property}={unsupported}");
+        }
+        stream["side_data_list"] = json!([{ "side_data_type": "DOVI configuration record" }]);
+        let dovi: Track = serde_json::from_value(stream).unwrap();
+        assert_eq!(dovi.video_range_type(), Some("DOVI"));
+        assert!(dovi.h264_input().is_none());
+    }
+
+    #[test]
+    fn vp9_profile_two_requires_limited_pq_for_hdr10_conversion() {
+        let stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "vp9", "profile": "Profile 2",
+            "width": 3840, "height": 2160, "avg_frame_rate": "24/1",
+            "pix_fmt": "yuv420p10le", "color_range": "tv", "color_space": "bt2020nc",
+            "color_transfer": "smpte2084", "color_primaries": "bt2020",
+        });
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert_eq!(track.video_range_type(), Some("HDR10"));
+        let (input, _) = track.h264_input().unwrap();
+        assert!(matches!(
+            input,
+            H264Input::Main10 {
+                codec: super::Main10Codec::Vp9,
+                color: super::Main10Color::Hdr10,
+            }
+        ));
+        assert!(matches!(
+            input.explicit_decoder(),
+            Some(ExplicitVideoDecoder::Vp9)
+        ));
+        for (field, value) in [
+            ("profile", "Profile 3"),
+            ("pix_fmt", "yuv420p12le"),
+            ("color_range", "pc"),
+            ("color_transfer", "arib-std-b67"),
+            ("color_transfer", "unknown"),
+        ] {
+            let mut other = stream.clone();
+            other[field] = json!(value);
+            let other: Track = serde_json::from_value(other).unwrap();
+            assert!(other.h264_input().is_none(), "{field}={value}");
+        }
+    }
+
+    #[test]
+    fn hdr10_tone_mapping_distinguishes_dolby_vision_with_an_hdr10_base() {
+        let mut stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc", "profile": "Main 10",
+            "width": 3840, "height": 2160, "avg_frame_rate": "24/1",
+            "pix_fmt": "yuv420p10le", "color_range": "tv", "color_space": "bt2020nc",
+            "color_transfer": "smpte2084", "color_primaries": "bt2020",
+        });
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert_eq!(track.video_range_type(), Some("HDR10"));
+        assert!(track.h264_input().is_some());
+        assert!(track.is_hevc_hdr10());
+        stream["avg_frame_rate"] = json!("60000/1001");
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert!(track.h264_input().is_none());
+
+        stream["avg_frame_rate"] = json!("24/1");
+        stream["side_data_list"] = json!([{ "side_data_type": "DOVI configuration record" }]);
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert_eq!(track.video_range_type(), Some("DOVI"));
+        assert!(track.h264_input().is_none());
+
+        let p81 = json!({
+            "side_data_type": "DOVI configuration record",
+            "dv_profile": 8, "dv_bl_signal_compatibility_id": 1,
+            "rpu_present_flag": 1, "bl_present_flag": 1, "el_present_flag": 0,
+        });
+        stream["side_data_list"][0] = p81.clone();
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert_eq!(track.video_range_type(), Some("DOVIWithHDR10"));
+        assert!(!track.is_hevc_hdr10());
+        assert!(matches!(
+            track.h264_input(),
+            Some((
+                H264Input::Main10 {
+                    color: super::Main10Color::Hdr10,
+                    ..
+                },
+                _
+            ))
+        ));
+
+        for (property, alternate) in [
+            ("dv_profile", 5),
+            ("dv_profile", 7),
+            ("dv_bl_signal_compatibility_id", 4),
+            ("rpu_present_flag", 0),
+            ("bl_present_flag", 0),
+            ("el_present_flag", 1),
+        ] {
+            stream["side_data_list"][0] = p81.clone();
+            stream["side_data_list"][0][property] = json!(alternate);
+            let track: Track = serde_json::from_value(stream.clone()).unwrap();
+            assert!(track.h264_input().is_none(), "{property}={alternate}");
+        }
+        stream["side_data_list"][0] = p81;
+        stream["color_transfer"] = json!("arib-std-b67");
+        let track: Track = serde_json::from_value(stream).unwrap();
+        assert!(track.h264_input().is_none());
+    }
+
+    #[test]
+    fn dolby_vision_five_accepts_ipt_and_requires_a_single_layer_rpu() {
+        let mut stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc", "profile": "Main 10",
+            "width": 1920, "height": 1080, "avg_frame_rate": "24/1",
+            "pix_fmt": "yuv420p10le", "color_range": "pc", "color_space": "ipt-c2",
+            "side_data_list": [{
+                "side_data_type": "DOVI configuration record", "dv_profile": 5,
+                "dv_bl_signal_compatibility_id": 0, "rpu_present_flag": 1,
+                "bl_present_flag": 1, "el_present_flag": 0,
+            }],
+        });
+        for space in [json!("ipt-c2"), json!(null)] {
+            stream["color_space"] = space;
+            let track: Track = serde_json::from_value(stream.clone()).unwrap();
+            assert_eq!(track.video_range_type(), Some("DOVI"));
+            assert!(matches!(
+                track.h264_input(),
+                Some((
+                    H264Input::Main10 {
+                        color: super::Main10Color::DolbyVision5,
+                        ..
+                    },
+                    _
+                ))
+            ));
+        }
+        stream["color_space"] = json!("bt2020nc");
+        let mislabeled: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert!(mislabeled.h264_input().is_none());
+        stream["color_space"] = json!("ipt-c2");
+        stream["side_data_list"][0]["rpu_present_flag"] = json!(0);
+        let unshaped: Track = serde_json::from_value(stream).unwrap();
+        assert!(unshaped.h264_input().is_none());
+    }
+
+    #[test]
+    fn hlg_tone_mapping_requires_limited_bt2020_main10_without_dolby_vision() {
+        let mut stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc", "profile": "Main 10",
+            "width": 3840, "height": 2160, "avg_frame_rate": "24/1",
+            "pix_fmt": "yuv420p10le", "color_range": "tv", "color_space": "bt2020nc",
+            "color_transfer": "arib-std-b67", "color_primaries": "bt2020",
+        });
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert_eq!(track.video_range_type(), Some("HLG"));
+        assert!(!track.is_hevc_hdr10());
+        assert!(matches!(
+            track.h264_input(),
+            Some((
+                H264Input::Main10 {
+                    color: super::Main10Color::Hlg,
+                    ..
+                },
+                _
+            ))
+        ));
+        stream["color_range"] = json!("pc");
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert!(track.h264_input().is_none());
+        stream["color_range"] = json!("tv");
+        stream["side_data_list"] = json!([{ "side_data_type": "DOVI configuration record" }]);
+        let track: Track = serde_json::from_value(stream).unwrap();
+        assert_eq!(track.video_range_type(), Some("DOVI"));
+        assert!(track.h264_input().is_none());
+    }
+}
+
+fn dedicated_movie_directory(root: &Path, movie: &Path) -> Result<bool> {
+    let parent = movie.parent().context("movie directory")?;
+    if parent == root {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path != movie && container(&path).is_some() && entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl Artwork {
+    fn movie_primary(id: &str, video: &Path) -> Result<Option<Self>> {
+        let directory = video.parent().context("movie directory")?;
+        let stem = video
+            .file_stem()
+            .context("movie filename")?
+            .to_string_lossy();
+        let filename = format!("{stem}-poster");
+        Self::find_local(id, directory, &[&filename, "poster", "folder"])
+    }
+
+    fn movie_backdrops(
+        id: &str,
+        root: &Path,
+        video: &Path,
+        previous: &[Self],
+    ) -> Result<Vec<Self>> {
+        let directory = video.parent().context("movie directory")?;
+        let stem = video
+            .file_stem()
+            .context("movie filename")?
+            .to_string_lossy();
+        if !dedicated_movie_directory(root, video)? {
+            let prefixed = format!("{stem}-backdrop");
+            let old_names = [prefixed.as_str(), "backdrop", "fanart"];
+            return Ok(Self::find_local(id, directory, &old_names)?
+                .into_iter()
+                .collect());
+        }
+
+        let mut backdrops = Vec::new();
+        for (name, separator) in [("fanart", "-"), ("backdrop", "")] {
+            let prefixed = format!("{stem}-{name}");
+            for name in [prefixed.as_str(), name] {
+                backdrops.extend(Self::find_local(id, directory, &[name])?);
+                let mut missing = 0;
+                for number in 1..=20 {
+                    let numbered = format!("{name}{separator}{number}");
+                    if let Some(art) = Self::find_local(id, directory, &[&numbered])? {
+                        backdrops.push(art);
+                    } else {
+                        missing += 1;
+                        if missing == 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Gaps limit discovery of new images. Keep any surviving registered
+        // files in their original order and append newly discovered paths.
+        for old in previous {
+            if !backdrops.iter().any(|art| art.path == old.path) {
+                backdrops.extend(Self::read_local(id, &old.path)?);
+            }
+        }
+        backdrops.sort_by_key(|art| {
+            previous
+                .iter()
+                .position(|old| old.path == art.path)
+                .unwrap_or(usize::MAX)
+        });
+        Ok(backdrops)
+    }
+
+    fn find_local(id: &str, directory: &Path, names: &[&str]) -> Result<Option<Self>> {
+        for path in Self::candidates(directory, names) {
+            if let Some(art) = Self::read_local(id, &path)? {
+                return Ok(Some(art));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_local(id: &str, path: &Path) -> Result<Option<Self>> {
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+        }
+        let source = Source::open(path)?;
+        let (width, height) = image::image_dimensions(path)
+            .with_context(|| format!("read dimensions of {}", path.display()))?;
+        ensure!(width > 0 && height > 0, "image dimensions must be positive");
+        ensure!(
+            Source::open(path)? == source,
+            "{} changed during artwork refresh",
+            path.display()
+        );
+        Ok(Some(Self {
+            path: path.to_owned(),
+            tag: Self::source_tag(id, &source),
+            aspect_ratio: f64::from(width) / f64::from(height),
+        }))
+    }
+
+    pub fn source_tag(id: &str, source: &Source) -> String {
+        stable_id(id, format!("{source:?}").as_bytes())
+    }
+
+    fn candidates<'a>(
+        directory: &'a Path,
+        stems: &'a [&'a str],
+    ) -> impl Iterator<Item = PathBuf> + 'a {
+        stems.iter().flat_map(move |stem| {
+            ["jpg", "jpeg", "png", "webp"]
+                .into_iter()
+                .map(move |extension| directory.join(format!("{stem}.{extension}")))
+        })
+    }
+
+    fn find(id: &str, directory: &Path, stems: &[&str]) -> Option<Self> {
+        for path in Self::candidates(directory, stems) {
+            let Ok(metadata) = path.symlink_metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let Ok((width, height)) = image::image_dimensions(&path) else {
+                continue;
+            };
+            let version = format!(
+                "{}:{:?}:{}",
+                path.file_name()
+                    .expect("artwork filename")
+                    .to_string_lossy(),
+                metadata.modified().ok(),
+                metadata.len()
+            );
+            return Some(Self {
+                path,
+                tag: stable_id(id, version.as_bytes()),
+                aspect_ratio: f64::from(width) / f64::from(height),
+            });
+        }
+        None
+    }
+}

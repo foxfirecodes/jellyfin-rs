@@ -59,6 +59,8 @@ On Linux, capture a particular X11 client window with ImageMagick. `mise run vis
 
 Each X11 run stores its app profile, caches and temporary files under `target/visual/x11-*`. The session launcher stops its child processes and removes those files and its short socket directory under `/tmp` on exit. Save captures and logs you need after the run in your report directory.
 
+The automated server Web replays keep Chromium profiles in their per-run scratch and its temporary files and crash data under `target/tmp/web-*`. The launcher stops Chromium and its helpers before deleting both directories. Android replays create the AVD and temporary files together under the run's disk-backed scratch and disable external crash reporting for the disposable emulator. Copy irreplaceable results to private persistent storage before discarding `target/`.
+
 ```sh
 mise run visual:capture -- linux-home reference --window REFERENCE_ID --display :N \
   --build 'Jellyfin Desktop 2.1.0-pre2 · Web 12.4'
@@ -107,6 +109,10 @@ For `android-player-paused`, play Signal from Continue Watching in portrait. Use
 ### Android playback lifecycle replays
 
 Use the Linux Android SDK emulator with KVM, Android 37 Google Play 16 KB x86_64 image (`system-images;android-37.0;google_apis_playstore_ps16k;x86_64`), Docker and ffmpeg. The runner manages a disposable AVD at emulator port 5580 and a separate loopback Jellyfin fixture at port 18098. It reinstalls the APK and resets watch progress before each flow.
+
+When starting an isolated ADB daemon, set `ANDROID_ADB_LOG_PATH` to a file in its disk-backed run directory before calling `adb start-server`. Stop that daemon before removing its run directory.
+
+For a physical Android TV with a 32-bit Android userspace, install the Rust `armv7-linux-androideabi` target and build with `mise run android:build -- armeabi-v7a`. Check the connected device's ABI before choosing a build.
 
 During iteration, pass the flow that exercises the change. This builds just the emulator APK, or you can pass `--apk` to reuse a candidate you already built. Add a baseline on the first reproduction when useful and reuse its screenshots and results for subsequent edits to the same scenario.
 

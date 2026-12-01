@@ -1,0 +1,786 @@
+# Headless media server
+
+The Rust server implements the Jellyfin 12.4 API used to sign in, browse movies and shows, direct-play a video, and resume it on another client. `jellyfin-server` builds independently of the native client and its player dependencies. `jellyfin-protocol` carries the shared playback report and 100 ns tick units.
+
+## Run locally
+
+Install FFmpeg with `ffprobe`, the native AAC encoder, and libx264 on the server. `ffprobe` indexes media and `ffmpeg` provides HLS packaging and conversion. The server checks for each software encoder before offering its conversion. Use an empty data directory to create a new instance and separate directories containing movies and shows.
+
+```sh
+cargo build --locked -p jellyfin-server
+read -rs -p 'Jellyfin password: ' JELLYFIN_LOCAL_PASSWORD
+printf '\n'
+printf '%s\n' "$JELLYFIN_LOCAL_PASSWORD" | target/debug/jellyfin-server add-user --data /path/to/server-data viewer
+unset JELLYFIN_LOCAL_PASSWORD
+target/debug/jellyfin-server serve --data /path/to/server-data --movies /path/to/movies \
+  --shows /path/to/shows --web /path/to/built/jellyfin-web
+```
+
+Open `http://127.0.0.1:8096/web/` or enter `http://127.0.0.1:8096` in the native client. Supply either library or both. Omit `--web` for API-only use. Supply a built, unmodified Jellyfin Web distribution with `index.html` at its root. The server reports API compatibility version 12.4.0. HTTP binds to loopback by default. Run `add-user` again for another account.
+
+On Linux, `serve --vaapi-device /dev/dri/renderD128` enables VA-API stages for supported HEVC Main10, AV1 Main, VP9 Profile 0 and VP9 Profile 2 HDR10 sources. Grant the server process access to the render node. FFmpeg must provide `libx264`, `h264_vaapi` and `scale_vaapi`. Startup checks that the configured device can scale and encode and reports an error if initialization fails. AV1 and VP9 additionally check their respective decode profiles with `vainfo` when available. For HDR10 PQ, HLG or Dolby Vision Profile 5 to SDR, put a compatible Jellyfin FFmpeg build providing `tonemapx` on the server's PATH. Profile 5 also requires its `apply_dovi` option. [Jellyfin FFmpeg features](https://github.com/jellyfin/jellyfin-ffmpeg/wiki/Features/cac3ed1487de2868e4de054a7eb2590fe71b7691)
+
+## Behavior
+
+- The Movies view indexes regular MP4, M4V, MKV, WebM, MOV, and FLV files recursively on startup, along with single-program MPEG-TS recordings named `.ts`. FFprobe supplies duration and stream metadata. Local movie NFOs can provide title, year, and overview. The index recognizes local poster and backdrop artwork. Same-path movies keep their IDs across restarts with the same data directory and library root.
+- Each direct subdirectory of the Shows root is a series. Episodes can be inside season directories or directly under the series. Use a numbered filename such as `S01E02` or `1x02`, or give the season and episode numbers in an adjacent NFO. `tvshow.nfo` and `season.nfo` provide series and season metadata. Seasons order by number and contain episodes ordered by number. The series directory, season number, and episode file path give stable item IDs across restarts. Each episode currently has one indexed source.
+- Passwords and access tokens are stored as hashes in SQLite. Catalogue, artwork, and video requests require authentication. User-scoped media and watch requests use the authenticated account. Progress and display preferences follow the account. Logout revokes the calling token.
+- Playback negotiation matches the supplied direct-play container and codecs and the streaming bitrate limit. Supported clients get the original file through authenticated GET, HEAD, and HTTP byte ranges. Each movie or episode has one source.
+- Playback reports persist date and position per account and video. The resume window uses Jellyfin's defaults of 5% through just under 90% on videos at least five minutes long. Positions near the end mark the video played, as do qualifying reports for shorter videos. An explicit stop closes its playback session so late progress from that session cannot overwrite the stop. When Web changes Quality it retires the old HLS encoding and starts reporting an initialized offer under a new playback ID. The same authenticated session can transfer progress to that offer after retiring the prior encoding, with the same play count.
+- Continue Watching combines unfinished movies and episodes for the signed-in account. A series' Next Up follows the regular season and episode order. An unfinished next episode stays in Continue Watching and appears in a series-specific Next Up request. The Home Next Up query excludes that episode and waits for its completion before showing the successor. Home offers a first-episode suggestion before the viewer starts a show, then limits the rail to shows with playback history. Previously watched episodes advance the sequence even if an earlier episode was skipped. Specials, alternate orderings, and the optional rewatch queue are outside this Next Up slice.
+
+### Account library access
+
+An administrator can open **Dashboard → Users**, select an existing account, and use its **Access** tab. Clearing **Enable access to all libraries** exposes the configured Movies and Shows choices. Saving uses `POST /Users/{id}/Policy` with `EnableAllFolders` and `EnabledFolders`. Rust persists those choices in SQLite. Existing and new accounts start with all configured libraries. An empty selection with all-library access off grants no libraries. The operator continues to create accounts with `add-user`. The Access route updates only library access.
+
+The current policy applies to existing tokens, including requests from a browser that already had a page open. Views, item searches and IDs, latest, filters, Continue Watching, and Next Up use the permitted roots. Scoped item reads, playback negotiation and reports, artwork, subtitles, Direct Play, and HLS also check the item's root before serving it. Rust returns 404 for denied direct item requests and 401 for a list request naming an inaccessible parent. The browser sends an HttpOnly, first-party artwork credential tied to its current session. API and native clients can authenticate artwork with the normal token. An image tag alone grants no access.
+
+Saving a restriction cancels that account's HLS plans for the denied roots. An older offer stays invalid when access is restored. Other viewers' offers remain usable. A request already authorized and streaming bytes can finish. A fresh stock Web session reads the new library list. A browser may retain cards or bytes it already received. The policy never clears watch history, so a restored library exposes the earlier saved position.
+
+### Refresh an existing file
+
+Create an operator with `add-user --data /path/to/server-data --admin operator`, supplying the password on standard input as above. In stock Web, open a movie or episode and choose **Refresh metadata → Scan for new and updated files**. Web posts `/Items/{id}/Refresh` with both refresh modes set to `Default`. On both pinned Jellyfin and Rust, HTTP 204 acknowledges the background refresh. The Rust route requires an administrator and refreshes the media descriptors of an indexed movie or episode.
+
+Stage the complete replacement on the same filesystem, then rename it over the indexed file. Rust publishes the new runtime, size, bitrate, and stream descriptors together. The item, its hierarchy, and its per-account playback state keep their identities. The Unix version includes the indexed path, device, inode, size, mtime, and ctime. Other platforms use path, size, and mtime. Rust skips fresh probes for matching Unix versions.
+
+PlaybackInfo and Direct Play return HTTP 409 when the current file differs from the published descriptors. Direct Play sends the current bytes with `Cache-Control: private, no-store` because successive versions can share the same URL and modification date. A failed or superseded refresh keeps the last valid catalogue entry. Repeat the action once the file is ready. Probes time out after 30 seconds. Four refresh jobs can run at once, and the endpoint returns HTTP 503 while all four slots are occupied. FFprobe validates readable source descriptors. Stage complete files so playback can also read every advertised packet.
+
+An explicit refresh queues a `LibraryChanged` update when it publishes a different media version, changes the local movie title or overview, registers a different primary artwork path, discovers a new movie backdrop path, or changes the set or file version of external SRT tracks on a movie or episode. The update names the existing item ID in `ItemsUpdated` and leaves the item-added, item-removed, folder, and collection arrays empty. Unchanged input, failed probes, and superseded results send no update unless another input to the refresh publishes a change. Concurrent refreshes of the same result publish once. The usual batch window and account library policies apply.
+
+On both servers, the already-open stock Web item details kept the old runtime after the frame, including beyond the Movies grid's 10-second refresh window. The administrator's page and the independent viewer's page made no item-detail request during that observation. Playing from the open page used fresh PlaybackInfo and the replacement media. A fresh Web session displayed the updated runtime.
+
+### Local movie NFO edits
+
+For regular movie files, put `movie.nfo` in a dedicated single-movie subdirectory. That sidecar takes precedence over an NFO whose basename matches the video. At the library root and in folders shared by multiple movies, use the matching basename. A movie sidecar is a complete UTF-8 `<movie>` document. Rust accepts regular sidecar files up to 1 MiB.
+
+Edit `<title>` or `<plot>` in the selected sidecar and use the same **Scan for new and updated files** action. Omitted, empty, and whitespace-only fields retain their existing values. If the preferred sidecar disappears, the matching filename can take over. With no sidecar, previously published fields remain available for the current server run. A malformed or concurrently changed sidecar keeps the last published fields. Write a complete document to a temporary sibling and rename it into place.
+
+Rust reads the current sidecar on explicit refresh. On pinned Jellyfin 12.4, the same mode picked up the edit after the sidecar's mtime exceeded the item's last save time by more than a minute. Rust has no NFO writer and applies the edit without that self-write delay. An unchanged media file keeps its descriptors without another probe on Unix. Item ID, watch position, and playback bytes remain stable. This explicit refresh covers local movie title and overview, with metadata replacement modes and other NFO fields outside the route's scope. [Pinned NFO timestamp guard](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.XbmcMetadata/Providers/BaseNfoProvider.cs#L62-L74)
+
+In the stock Web replay, an update-only frame left both the already-open item page and Movies grid showing their old text. Neither view refetched the relevant item or list during the following 14 seconds. A fresh Web session showed the revised title in Movies and the revised title and overview on the details page.
+
+### Local movie primary artwork
+
+Place `poster.png` next to the video in its dedicated movie folder. Replace it with a complete image at the same path and choose **Refresh metadata → Scan for new and updated files**. The item and Movies list publish a new `ImageTags.Primary` when the image version changes. Removing `poster.png` lets a local `folder.png` take over. In the offline fixture, removing both cleared the tag and the image route returned 404. The replay covers the two PNG names above. [Jellyfin movie artwork names](https://jellyfin.org/docs/general/server/media/movies/#metadata-images)
+
+Pinned 12.4 picked up the poster with its ordinary modification time as soon as the operator refreshed it. The local image path compares the saved image mtime and uses a one-second tolerance when deciding whether to reset saved dimensions. The NFO provider still applies its separate one-minute self-write guard. In a separate pinned HTTP check, an atomic poster replacement that kept the exact mtime and length retained the old item tag and the old resized rendition. The unscaled route read the replacement bytes. Rust identifies the poster using the same file-version attributes as the media source, so a Unix same-path replacement can change its tag even with an identical mtime and length. [Pinned local image merge](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Providers/Manager/ItemImageProvider.cs#L405-L438)
+
+Pinned returned a one-year public immutable cache policy for tagged image URLs and echoed the requested tag as its ETag, including for an old tag after replacement. Rust authenticates the current viewer and checks library access before answering either 200 or 304. It responds with `private, no-cache` and derives the original image's ETag from the current file version. A formerly valid ETag on the old URL therefore receives 200 with the current image after replacement. A matching ETag for an accessible current image receives 304. While the catalogue still advertises the previous tag, a new request to the already indexed path can read the newly installed file. [Pinned image request caching](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/ImageController.cs#L1910-L1960)
+
+The same-path poster replacement published a new tag without a `LibraryChanged` frame in the observed window. An unchanged refresh kept the tag and stayed quiet as well. Switching to the fallback and then clearing it within one batch produced one `ItemsUpdated` notification to permitted sessions. On both servers, the open item page and Movies grid kept the old poster without refetching the item, list, or image during the replacement. Fresh navigation displayed the replacement. On normal reload, Chromium reused the pinned image from disk cache and revalidated the Rust image with HTTP 304. On Rust, an unchanged Unix video keeps its stream descriptors without another FFprobe call. The movie ID, NFO fields and per-user watch state stay intact.
+
+### Local movie backdrops
+
+In a dedicated movie folder, use `backdrop.png` and numbered names such as `backdrop2.png`. The test supplied the numbered file first and the base filename still occupied index zero. The numbered file occupied index one even with no `backdrop1.png`. Pinned 12.4 skipped `backdrop-1.png` in this layout. A later `backdrop1.png` appended after the two registered paths. Rust preserves the order of surviving registrations during scans and explicit refreshes. On startup it rebuilds their order from the files. [Pinned local image discovery](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.LocalMetadata/Images/LocalImageProvider.cs#L286-L365) · [Pinned backdrop registration](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Controller/Entities/BaseItem.cs#L2366-L2415)
+
+The detail DTO lists the current `BackdropImageTags` in route order. `/Items/{id}/Images/Backdrop` selects index zero, and `/Items/{id}/Images/Backdrop/{index}` selects a zero-based index. A negative or missing index returns 404. Removing the first image shifts the survivor to index zero with the same tag and bytes. Replacing an image at the same path updates its tag and preserves its index. After removal of the last image, the unindexed and indexed routes return 404.
+
+Rust reuses the movie poster file-version validator for the authorized backdrop at the requested index. After reindexing, a request with index zero's old URL tag and old ETag receives 200 with the blue survivor and its current ETag. Pinned echoed the requested tag and returned 304 on that stale conditional URL, even though an unconditional request to the same URL returned blue. Both return 304 for a matching current validator. Rust uses private revalidation and checks library access before reading or validating an image. [Pinned tagged image response](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/ImageController.cs#L1910-L1960)
+
+The default explicit refresh applied the tested same-path edit and both removals without a `LibraryChanged` update for the movie. Adding the lower-numbered backdrop sent one `ItemsUpdated` frame without changing either existing index. Backdrop refresh keeps the poster, NFO fields, item ID, and watch state. Rust reuses unchanged Unix media descriptors.
+
+Stock Web renders the default movie details banner in Chromium without a preference change. It requests tagged indexes 0 and 1 as it rotates through the two images. Open details used the old rotation URLs and retained cached pictures after refresh. A tab that had loaded the two-image list before reindexing continued trying the removed index and received 404. A fresh detail load showed lime after replacement, blue at index zero after reindexing, and no backdrop after the final removal. [Stock Web backdrop rotation](https://github.com/jellyfin/jellyfin-web/blob/v12.4/src/components/backdrop/backdrop.js#L145-L230)
+
+### Movie artwork width limits
+
+For movie Primary and Backdrop routes, `maxWidth` caps the output width. The height follows the source aspect ratio, rounded to the nearest pixel with ties to even and a one-pixel minimum. A source already within the limit keeps its dimensions. A 1537×2303 poster became 337×505 or 641×960, and 2519×1417 backdrop became 1280×720. A 321×179 backdrop stayed 321×179.
+
+Default stock Web on Chromium sent `maxWidth=1280&quality=80` on indexed Backdrops and advertised WebP. Pinned returned WebP for both the resized large image and the small unchanged geometry. Pinned preserved the original bytes within the requested dimensions at quality 90 or above in the PNG and JPEG checks. The Primary width-cap coverage uses the HTTP endpoint. [Stock Web backdrop requests](https://github.com/jellyfin/jellyfin-web/blob/v12.4/src/components/backdrop/backdrop.js#L145-L155)
+
+Rust uses the current file version and the effective dimensions and format for generated ETags. JPEG renditions also include encoder quality. WebP and PNG output use lossless encoders. Derivatives vary on `Accept` and use `private, no-cache`. A validator from another size, format, source version or displaced index returns 200 with the requested rendition. A matching current validator returns 304 before decoding the image pixels. Raw and within-limit pass-through responses keep the source ETag. Pinned's tagged requests reused their URL tag across the measured renditions. [Pinned image options and encoder selection](https://github.com/jellyfin/jellyfin/blob/v12.4/src/Jellyfin.Drawing/ImageProcessor.cs#L110-L229)
+
+Widths outside the signed 32-bit range or with invalid text return 400. Empty, zero and negative widths impose no cap. At default quality Rust can serve the original for these requests. Pinned converted the numeric zero and negative cases to full-sized WebP with the observed browser `Accept` header. To bound rendition work, Rust uses two workers, checks source size, dimensions and pixel count before decoding, and returns 413 for oversized inputs. Requests wait asynchronously for an available worker and recheck the session's current library access before opening the source. The limits are 32 MiB encoded, 8192 pixels per side, and 16 Mi pixels. Generated bytes are request-local.
+
+### Movie Primary fill dimensions
+
+Stock Web's Primary cards and movie details use `fillWidth` and `fillHeight` with quality 96. At a 1280×900 viewport, the observed Movies grid requested 213×320 and received 214×320. The details view requested 320×480 and received 321×480. Both responses were WebP. [Stock Web card fill dimensions](https://github.com/jellyfin/jellyfin-web/blob/v12.4/src/components/cardbuilder/utils/url.ts#L143-L158)
+
+Rust scales the whole image by the larger requested axis ratio, capped at the source size. It rounds up the proportional axis. The response covers the requested box when the source is large enough. In the replay, a 320×160 box returned 320×480 and a 160×320 box returned 214×320. The decoded image preserved all four borders and both off-center marks. A 120×180 poster matched a 60×90 box exactly and kept its original dimensions for larger requests. With quality 90 or higher and all requested bounds at or above the source, Rust serves the original representation. If one axis requests a smaller size and the other would require an upscale, the source keeps its dimensions and goes through format negotiation.
+
+A single positive axis supplies the scale, and zero contributes no minimum. A positive `maxWidth` applied with fill caps the resulting width and derives height using the existing width rounding rule. These combinations were exercised over HTTP. Rust rejects negative fill dimensions with 400. Pinned returned a full-size rendition in the tested negative case.
+
+The existing source and rendition validators apply to fill, including changes in geometry, format and source version. A request that resolves to the same dimensions, format and encoder settings can reuse the rendition's validator. Stock Web's Movies grid and details were replayed with changed local artwork using fresh navigation. The fill path applies to movie Primary images.
+
+Quality-sensitive WebP encoding is deferred. Current WebP renditions use the lossless encoder.
+
+### External movie SRT
+
+Place `Movie.en.srt` beside `Movie.mp4`, with the same movie filename stem. Rust reads UTF-8 SubRip with optional BOM and supports the bare stem and ISO 639-1 or corresponding ISO 639-2 language suffixes. For Signal, pinned 12.4 published the English track as `subrip`, language `eng`, and display title **English - SUBRIP - External**. Its flags marked it external and text-based, with default, forced and hearing-impaired clear. Sidecars appear before the video and audio streams. With one sidecar and two embedded streams the API uses indices 0, 1 and 2 respectively. FFmpeg still uses the embedded stream's original file index. [Jellyfin external subtitle naming](https://jellyfin.org/docs/general/server/media/movies/#external-subtitles-and-audio-tracks)
+
+Stock Web on Chromium advertised External VTT, ASS and SSA. PlaybackInfo offered the SRT track with `DeliveryMethod=External` and a zero-offset `Stream.vtt` URL. Stock Web requested `Stream.js` at that URL and rendered the returned JSON `TrackEvents` against the original movie clock. The existing Rust Android client builds the URL ending in `/Subtitles/{index}/Stream.srt` and consumes the raw SRT. Rust supports all three representations through the current item access checks. Missing or stale sidecars return 404 and responses use `private, no-store`. The local sidecar cap is 2 MiB. Movie playback stays Direct Play with a compatible selected external track or with captions off. Rust retains the existing captions-off account default. The pinned fixture initially selected English.
+
+Explicit **Refresh metadata → Scan for new and updated files** and library scans discover added, changed and removed sidecars. On Unix a sidecar-only refresh reuses the media descriptors. The movie ID and saved progress persist. The scoped HTTP replay recognized the new caption bytes after remove and re-add. A Shows-only viewer could retrieve Signal's SRT from a known URL on the pinned reference. Rust applies the Movies policy to that URL and returns 404.
+
+The existing Rust Android Media3 APK displayed both cues against each server when playback crossed the cue starts. It cleared the visible cue on Off and stayed on Direct Play. A seek to about 147.6 seconds, inside the second cue, left it blank on both pairings. Seeking just before the 142-second cue start displayed it when playback crossed that boundary on both. Stock Web displayed the cue after seeking inside it.
+
+### External episode SRT
+
+Place `Night Shift S01E01.en.srt` beside `Night Shift S01E01.mp4`. Each episode indexes sidecars matching its own filename stem and uses the same stream descriptors, Direct Play negotiation and whole-track delivery as movies. Stream indices are local to an episode's media source. In the Night Shift replay, Arrival and Departure each had English at index 0 and a different SRT payload. Return stayed caption-free despite the adjacent sidecars and the unmatched `Season.en.srt`. Rust checks both the requested item and media-source ID before serving a track. [Jellyfin episode subtitle naming](https://jellyfin.org/docs/general/server/media/shows/#external-subtitles-and-audio-tracks)
+
+Stock Web uses the account's `RememberSubtitleSelections` setting when it matches the prior track against the next episode. Rust supplies the measured pinned default of true. The captions-off initial `SubtitleMode` still applies when playback starts without a prior selection. Stock Web can carry index 0 into Departure's PlaybackInfo, then fetch and render Departure's own track from its distinct subtitle URL. [Pinned Web track matching and playback negotiation](https://github.com/jellyfin/jellyfin-web/blob/v12.4/src/components/playback/playbackmanager.js#L2376-L2393)
+
+The explicit item refresh updates a replaced episode sidecar and the scheduled library scan removes a missing sidecar. Rust returns 404 for an obsolete version until refresh and for a removed track after the scan. The pinned fixture served the replacement immediately at the old path and returned 500 for the removed track after dropping it from PlaybackInfo. An existing Movies-only token got 404 from Rust's episode subtitle route and from both servers' PlaybackInfo. Pinned still served the known subtitle URL. On Unix, text-only changes reuse the episode's FFprobe descriptors and preserve its catalogue ID, watch position and Next Up.
+
+The existing Rust Android Media3 APK used the in-player Next control on both servers, requested each episode's own raw SRT, and rendered its later cue after seeking before the cue began. Off cleared Departure's cue and Android saved its stop position. This episode replay used before-cue seeks. The separate movie replay records what this APK does when it seeks into an already active cue.
+
+### External SRT flags and initial selection
+
+Language and marks can appear in either order after the media filename stem. `Film.default.fr.srt` is French and default, `Film.en.forced.srt` is English and forced, and `Episode.en.forced.default.srt` carries both marks. Stream flags follow each file. The per-account `DefaultSubtitleStreamIndex` is the recommendation for the current source. An explicit subtitle index or `-1` for Off takes precedence in Direct Play. [Jellyfin external subtitle naming](https://jellyfin.org/docs/general/server/media/shows/#external-subtitles-and-audio-tracks)
+
+Rust stores the playback settings supplied to `POST /Users/Configuration` or `POST /Users/{id}/Configuration` for the authenticated account or an administrator's target account. The supported fields are `SubtitleMode`, `SubtitleLanguagePreference`, `AudioLanguagePreference`, `PlayDefaultAudioTrack` and `RememberSubtitleSelections`. Existing and new Rust accounts start with captions off until a mode is saved. The pinned fixture account started in Default mode.
+
+For external SRT, Default gives priority to a marked default track. In the replay this is the French track even with English preferred. Only Forced chooses an eligible forced track in the preferred language or with unspecified language. Smart chooses a preferred subtitle when the account's default audio is in another language and uses the forced rule when the languages agree. Always prefers a matching full track and falls back to the forced rule. None makes no recommendation. A container-default audio track takes precedence when requested by the account. An explicit audio index controls playback while the initial subtitle recommendation still comes from the account's default audio, as observed on pinned. [Pinned subtitle selection rules](https://github.com/jellyfin/jellyfin/blob/v12.4/Emby.Server.Implementations/Library/MediaStreamSelector.cs#L12-L79)
+
+On both servers, stock Web selected the recommended marked track in the tested Default, Only Forced and matching-audio Smart cases. In None mode, the independent PlaybackInfo recommendation was empty and Web explicitly requested `-1`. The existing Rust Android APK started Only Forced without requesting a subtitle index, received the forced recommendation and rendered it. Both clients could turn it off and explicitly display the unmarked track while staying on Direct Play.
+
+External SRT uses the same authorized, zero-offset whole-track URL during Direct Play and HLS when the client accepts an external format. The selected sidecar stays separate from the encoded picture and audio. Stock Chromium Web with a WAVPack track requiring HLS selected SRT, rendered its second cue after seeking to 151 s, and cleared the overlay on Off against both servers. The remember setting supports matching a track at the stock Web queue handoff. Per-item persistence, other filename flags, character encoding conversion and nonzero subtitle clipping remain deferred.
+
+### Embedded PGS movie burn-in
+
+The movie catalogue exposes embedded Blu-ray bitmap tracks as `PGSSUB`, with their language, default and forced flags and existing wire stream indices. The account's subtitle settings can recommend a forced track. Explicit selection overrides that recommendation and `-1` selects Off. Stock Chromium Web offers external VTT, ASS and SSA and requests the bitmap track by index. For supported progressive 8-bit H.264 sources the selected PGS track forces an H.264 HLS encode. PlaybackInfo publishes `DeliveryMethod: Encode`, `SubtitleMethod=Encode`, the selected `SubtitleStreamIndex` and `SubtitleCodecNotSupported`. Off restores the ordinary video and audio negotiation. The replay uses AAC-LC copy. Pinned also advertises external extraction support for its embedded PGS tracks. Rust advertises the verified Encode delivery and has no external bitmap endpoint.
+
+The first fragment request for a selected PGS track copies its packets to a subtitle-only Matroska input. It performs one demux pass for that playback offer and shares the result across its fragments. The worker uses the existing job slots and session cancellation and limits the temporary subtitle file to 64 MiB. Each fragment seeks the video locally. FFmpeg infers the canvas from the compact track, aligns its timestamps to the source clock and decodes the bitmap state through the fragment's start. The overlay and scaling run in software, followed by libx264. This includes the tested Radeon-configured server. The subtitle-only input and partial outputs are retired with the playback offer.
+
+Pinned 12.4 renders the opening forced cue and shows the clean picture in the gap. Its new FFmpeg process for the tested deep seek enters after the long cue's opening packet and the cue is absent, including on cold resume. The Rust replay renders the active cue on deep seeks in both directions and after restart. Its video worker does the usual bounded encode and reads the earlier state from the subtitle-only input.
+
+### Embedded ASS movie burn-in
+
+The movie catalogue exposes embedded ASS with its source language, default and forced flags, and stream index. An explicit selection overrides the account's recommendation. With **Burn subtitles → Auto**, stock Web accepts external ASS. Pinned 12.4 and Rust Direct Play the tested H.264/AAC Matroska and serve the ASS track and its indexed TrueType font separately. The decoded video stays clear and Web renders the styled glyphs in its overlay. Rust checks item access and source identity on both asset routes, uses bounded FFmpeg extraction, and supplies the encoding configuration read required by the Web renderer. Server-provided fallback fonts remain out of scope.
+
+**Settings → Subtitles → Burn subtitles → All Complex Formats** excludes ASS and SSA from Web's profile. Selecting the track then requests HLS burn-in with `SubtitleMethod=Encode` and `SubtitleCodecNotSupported`. The measured encode supports progressive 8-bit H.264 with FFmpeg libass. Off with compatible video and audio restores Direct Play. Rust supplies the settings page's authenticated `GET /Localization/Cultures` from the same language table it uses for subtitle selection. [Pinned stock Web subtitle profile](https://raw.githubusercontent.com/jellyfin/jellyfin-web/v12.4/src/scripts/browserDeviceProfile.js) · [Pinned text subtitle filters](https://raw.githubusercontent.com/jellyfin/jellyfin/v12.4/MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs)
+
+The first HLS initialization or fragment request copies the selected track and its container attachments into one compact Matroska file for that offer. The same job slots, source-version checks, cancellation and 64 MiB limit as PGS apply. FFmpeg loads the attachments recognized as fonts directly into libass. The bounded H.264 worker reads the compact file and renders its cues on the normalized source timeline at the scaled output size. This lets jobs entering mid-cue render its active style and placement. Scale, subtitle composition and H.264 encode run in software. The offer owns the temporary file and fragment jobs. Stop and cancellation release them, and the usual library and session authorization applies to the playlist and each media request. [FFmpeg subtitles filter and font loading](https://ffmpeg.org/doxygen/trunk/vf__subtitles_8c_source.html)
+
+### Scan for added and removed files
+
+In stock Web, an administrator can use **Dashboard → Libraries → Scan All Libraries** or start the task from **Dashboard → Scheduled Tasks**. Both actions use `POST /ScheduledTasks/Running/{id}` for the `RefreshLibrary` task. API clients can also use `POST /Library/Refresh`. Both endpoints require an administrator, return HTTP 204, and start the same scan when the task is Idle.
+
+Scheduled Tasks Start leaves a Running or Cancelling task alone. `POST /Library/Refresh` requests cancellation of a Running pass and queues one replacement. When the pass is already Cancelling, including after a dashboard Stop, Refresh queues a replacement if one is absent. Further Refresh requests during that Cancelling phase share the same replacement. The replacement uses a fresh cancellation token after the first pass releases its scan resources. Once the replacement is Running, another Refresh can supersede it. The task API and dashboard subscription report the last finished result throughout each active pass. While the replacement runs, the superseded pass is the last result and has status Cancelled.
+
+Each pass walks the configured Movies and Shows roots using the startup indexing rules. On Unix it reuses the descriptors of unchanged file versions and probes additions and changed sources. A file that is still present but fails its probe keeps its last published descriptors if available. Removed paths disappear from fresh lists, lookups, and playback requests. The scan keeps stable IDs and per-account watch state. It rebuilds episode and season membership before publishing the new catalogue. Reopen or reload the viewer's library page to fetch the new lists.
+
+While a pass runs, new movies become visible once their descriptors, source version, and library root have been verified. The pass publishes removals, changed entries, and show and season membership together when it finishes. Cancellation keeps the published additions and discards work that has yet to publish. A missing root, traversal error, or changed root device or inode on Unix keeps that root's latest published contents, including any completed additions, and logs the failure. A healthy root with zero supported files publishes an empty library. On Unix, remounting a library at a different directory identity requires a server restart. Scans use the roots configured at server start and run on demand.
+
+A pass waits for active item refreshes before it takes ownership of metadata work. Cancelling or superseding the waiting scan leaves those refreshes running. A replacement also waits for them. New item refresh requests can retry after the library scan finishes.
+
+### Library change notifications
+
+Manual scans and explicit media refreshes feed the same `LibraryChanged` batch on the authenticated WebSocket. A batch starts with its first published change and normally sends 30 seconds later, the default measured on pinned Jellyfin 12.4. Rust sends a full batch at 2,000 item changes. The notification includes a message ID, added, removed, and updated item IDs, the parent folder IDs for additions and removals, the collection folders, and `IsEmpty: false`. The IDs refer to the server's catalogue. Rust uses its library ID as the parent of top-level movies. Pinned Jellyfin has separate physical-parent IDs and virtual collection IDs.
+
+An unchanged scan sends no batch. A movie that published before Stop remains in the pending notification. A follow-up scan compares against the published catalogue, so re-encountering that movie without changes adds no second entry. A held probe that never publishes contributes nothing. Rust startup indexing is outside this notification flow.
+
+Both administrators and ordinary viewers can receive library notifications without subscribing to Scheduled Tasks. Rust records each change with its owning root, including the former root of a removed item. It rechecks the session and the current policy when the batch sends. The frame contains only visible item and folder IDs and is skipped when nothing remains. The tested pinned Shows-only account received a removed Movies ID. Rust withholds it. Rust's Scheduled Tasks subscription remains administrator-only.
+
+The already-open stock Web Movies grid still shows its previous cards when the notification arrives. In Chromium it requested `GET /Items` for the Movies view about 10 seconds after receipt and updated the cards without navigation or reload. A fresh stock Web session also requested the list and showed the new cards. Other Web pages and clients were outside this replay. [Stock Web's items container](https://github.com/jellyfin/jellyfin-web/blob/v12.4/src/elements/emby-itemscontainer/emby-itemscontainer.js)
+
+### Scheduled task results
+
+Administrators can read the scan task through `GET /ScheduledTasks` and `GET /ScheduledTasks/{id}`. Stock Web's **Dashboard → Scheduled Tasks** also subscribes to task updates over the authenticated socket. While a run is active, the task reports Running and keeps the previous result visible through the API. Stock Web shows running activity, then the elapsed time and outcome after the run ends. The latest finished run is saved in SQLite with UTC start and end times. It survives restart. Before the first manual run the task has no last result.
+
+A scan that reaches publication reports Completed. This covers zero changes and the tested missing-root and broken-file cases, matching pinned Jellyfin 12.4. Local errors are logged with the affected path and whether the server kept previous entries or skipped a new file. Healthy changes still publish. Failed and its administrator error fields describe a task failure that prevented the pass from finishing.
+
+Stock Web's **Stop** control sends `DELETE /ScheduledTasks/Running/{id}`. The administrator receives HTTP 204 when a running scan accepts Stop. The task reports Cancelling while it winds down, then saves Cancelled and returns to Idle when no other pass is queued. A Stop against an Idle or Cancelling task returns HTTP 500 as on the pinned server. The result and its UTC dates survive restart. The manual scan reports indeterminate progress while it runs.
+
+Rust reaps the active metadata probe before a replacement can start its traversal. The held probe on pinned Jellyfin was still present after Stop, and the task finished when the test released it. Both servers kept the earlier, fully indexed movie available through cancellation. Pinned also listed the held movie before its runtime was present and populated its runtime after the probe was released. Rust publishes new entries after the probe completes and the movie's version is verified. The paired replay establishes this ordering for new movies in one root. Partial publication of changed items, removals, and episode or season changes on pinned Jellyfin remains unverified.
+
+Graceful shutdown records Aborted for an active pass and drops its pending follow-up. Each execution replaces the single previous result.
+
+### HLS playback
+
+When the client cannot direct-play a source, its device profile can offer streaming HLS with fragmented MP4 or MPEG-TS. Rust prefers eligible audio copy and uses device-profile order among otherwise equivalent offers. Both containers support video without audio, AAC-LC, and progressive 8-bit H.264 that meets the profile's conditions. Fragmented MP4 also supports copy of mono or stereo 48 kHz Opus and keeps its pre-skip in the initialization segment. An incompatible audio track can be encoded to AAC-LC at 48 kHz with one, two or six channels when the profile and budget accept that output. Audio conversion works with either copied or encoded video. [Pinned HLS codec selection](https://raw.githubusercontent.com/jellyfin/jellyfin/v12.4/MediaBrowser.Model/Dlna/StreamBuilder.cs) · [FFmpeg Opus fMP4 muxing](https://ffmpeg.org/doxygen/trunk/movenc_8c_source.html)
+
+Progressive 8-bit SDR 4:2:0 HEVC Main can also be copied when the HLS profile explicitly includes HEVC and the source meets its conditions. With an effective streaming bitrate cap, copy requires a known per-stream bitrate within that cap. The catalogue reads FFprobe's stream bitrate first and falls back to the Matroska `BPS-eng` or `BPS` track tag. Pinned Jellyfin re-encoded a measured source with the bitrate unset, then copied the same picture from a tagged remux under the same native profile. FFmpeg carries HEVC in the selected TS or fMP4 container, with `hvc1` signaling in fMP4. When the selected audio alone needs conversion, the client reports `Transcode` and FFmpeg encodes AAC while copying the video. [Pinned copy preconditions](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs#L2189) · [Pinned bitrate probing](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.MediaEncoding/Probing/ProbeResultNormalizer.cs#L900)
+
+The HEVC copy path includes progressive Main10 limited-range BT.2020/PQ 4:2:0 when the HEVC codec profile explicitly accepts HDR10 and its other conditions fit. The HLS master signals `VIDEO-RANGE=PQ`. The TS copy preserves the coded color and in-band HDR10 mastering and content-light metadata. The measured HDR10 output is 3840×2160 at 24 fps. Clients with SDR-only or unspecified HEVC video range use the existing H.264 conversion when FFmpeg has the required mapper. The scope here covers HDR10. HLG, Dolby Vision and container-only HDR metadata are outside the copy verification. [Pinned HDR master variants](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Helpers/DynamicHlsHelper.cs#L247-L264)
+
+The current copy gate also checks the original container's total bitrate. At a 1 Mbps HTTP cap on Sunreef, the original WavPack made that total exceed the cap. Pinned still offered PQ copy because the HEVC track fit its video budget after allowing for AAC. Rust selected the existing SDR encode. The ordinary Streamer profile was above both limits and selected PQ copy on each server.
+
+When a known HEVC HDR10 **video-track bitrate** exceeds the effective budget after reserving the selected output audio, Rust can encode smaller HEVC Main10 fragments. The client must explicitly offer HEVC HLS and accept HDR10. Direct Play and eligible copy take precedence. This covers progressive, limited-range 4:2:0 BT.2020/PQ up to 3840×2160 at 30 fps. The server keeps the input cadence, fits the source within the bitrate and client dimensions, and checks the advertised HEVC constraints against the planned output. The UHD output uses level 5 Main tier with a video VBV limit of at most 25 Mbps. Lower budgets or levels select smaller geometry. HDR-ineligible clients continue through the existing SDR H.264 path. [HEVC level limits](https://raw.githubusercontent.com/FFmpeg/FFmpeg/master/libavcodec/h265_profile_level.c)
+
+The same bounded workers write PQ HLS in TS or fMP4 and copy compatible audio. FFmpeg passes decoded HDR10 mastering and content-light side data to libx265. With VA-API configured and Main10 decode and encode available, the workers use HEVC VA-API decode, P010 scaling when resizing, and `hevc_vaapi` with HDR SEI. Otherwise they use libx265. The measured path forwards source mastering and light metadata. It covers static HDR10 and retains existing handling of HLG and Dolby Vision. [FFmpeg libx265 metadata handling](https://github.com/FFmpeg/FFmpeg/blob/n8.1/libavcodec/libx265.c) · [FFmpeg VA-API HEVC encoder](https://github.com/FFmpeg/FFmpeg/blob/n8.1/libavcodec/vaapi_encode_h265.c)
+
+Palisade uses a 166.5 Mbps video stream with the existing 4K24 PQ chart and stereo AAC. At the ordinary Streamer cap of 120 Mbps, pinned 12.4 produced 4K SDR AVC for the captured native profile even with `AllowHevcEncoding` enabled. A separate HEVC-only HTTP offer selected libx265 with SDR tone mapping. Rust preserves PQ for the ordinary HDR-capable Streamer profile in this bitrate-driven case. The physical Streamer replay used the Radeon TS path and showed the active Android 4K PQ layer, both seeks and exact resume after restart. The software TS and the 8 Mbps 1080p fMP4 results use focused HTTP and decoded-media checks. The fixture carries its mastering metadata in-band. Container-only HDR metadata remains unverified.
+
+An MPEG-TS offer uses `TranscodingContainer=ts`, `SegmentContainer=ts` and numbered `.ts` media responses with `video/mp2t`. FFmpeg writes transport program headers for each independent segment and preserves its timestamps on the movie-relative clock. Each job marks its initial transport packets as a discontinuity for the transport continuity counters. Playlist times and elementary stream timestamps stay continuous across jobs. MPEG-TS has no initialization segment, and its first successfully prepared media segment makes the offer eligible for the same playback-session handoff as an initialized fMP4 offer. [FFmpeg MPEG-TS muxer](https://ffmpeg.org/ffmpeg-formats.html#mpegts)
+
+At movie start, the HLS worker skips copied AAC packets whose decode time precedes the normalized movie origin. Matroska can carry a negative AAC encoder-delay packet before its reported start time. That packet would produce a negative `tfdt` value in fMP4, which Media3 rejects. AAC packets at and after zero remain byte-identical and keep their timeline, and Opus retains its pre-skip. The HTTP fMP4 replay covers the negative-start case across adjacent fragments. [Media3 unsigned decode-time issue](https://github.com/androidx/media/issues/3412)
+
+When an AAC offer reduces more than two source channels to stereo, FFmpeg applies the pinned Jellyfin default 2× downmix boost and its normalized stereo conversion using the decoded layout and mixing metadata. The stereo conversion uses signed 16-bit samples before passing them to the AAC encoder. Pinned uses the same default blend before libfdk_aac. On the measured E-AC-3 5.1(side) source, front and surround signals stay on their own side, center contributes to both, and LFE is omitted. The same bounded AAC preroll and fragment grid apply. Other Jellyfin administrator downmix algorithms and boost settings are outside this slice. [Pinned downmix filter selection](https://raw.githubusercontent.com/jellyfin/jellyfin/v12.4/MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs) · [FFmpeg resampler](https://ffmpeg.org/ffmpeg-resampler.html)
+
+Six-channel conversion requires a known `5.1` or `5.1(side)` source and a profile that explicitly allows at least six channels within the effective bandwidth budget. FFmpeg maps the side pair to the corresponding surround channels of the standard six-channel AAC-LC configuration, preserving all six signal levels including LFE. The target is 640 kbps. The routed-HDMI Google TV Streamer profile selected six-channel WAVPack-to-AAC MPEG-TS on both servers, with progressive H.264 copy and advancing 48 kHz six-channel PCM after a seek. Adjacent TS captures preserved labeled channels and audio cadence. The fMP4 six-channel control uses HTTP. This covers a 5.1 bed. 7.1 output and bitstream passthrough are separate paths.
+
+For progressive 8-bit SDR MPEG-4 Part 2, H.264, HEVC Main, AV1 Main or VP9 Profile 0 input, the software path uses libx264. It accepts even source resolutions up to 1920×1080 and nominal frame rates up to 60 fps. AV1 conversion requires FFmpeg with libdav1d or libaom-av1. VP9 conversion uses the native FFmpeg `vp9` decoder. Compatible AV1 and VP9 sources can Direct Play. A budget-driven encode for either reports `ContainerBitrateExceedsLimit`. Progressive HEVC Main10 with 10-bit 4:2:0 supports even source dimensions through 3840×2160. Limited-range BT.709 retains its signal while converting to 8-bit and supports source rates up to 60 fps. Limited-range BT.2020 input with a nonconstant luminance matrix and either HDR10 PQ or HLG (ARIB STD-B67) transfer maps to limited-range BT.709 at source rates up to 30 fps. The HEVC HDR10 path can retain up to 3840×2160 when the client budget supports it. The other Main10 conversions have a 1920×1080 output ceiling. Selected PGS movie burn-in uses the 8-bit SDR H.264 path described above.
+
+For interlaced MPEG-2 or H.264, the H.264 path accepts 8-bit SDR 4:2:0 up to 1920×1080 and 30 source frames per second. The catalogue reports the stored scan type as `IsInterlaced`. Direct Play respects the profile's interlace condition. In the measured stock Web cases, the HLS offer includes `VideoCodecNotSupported` for MPEG-2 and `InterlacedVideoNotSupported` for interlaced H.264. FFmpeg decodes the source and uses `yadif=0:-1:0`, matching pinned Jellyfin's default single-rate deinterlacing with decoded field parity. The filter runs before any cadence cap, segment trim or resizing. An eligible AAC track is copied. An incompatible audio track can be converted to stereo AAC in the same worker. [Pinned deinterlacing options](https://raw.githubusercontent.com/jellyfin/jellyfin/v12.4/MediaBrowser.Model/Configuration/EncodingOptions.cs) · [FFmpeg YADIF](https://ffmpeg.org/ffmpeg-filters.html#yadif)
+
+The default encoder for that path is libx264. With a configured VA-API device, FFmpeg uploads the progressive NV12 frames and encodes them through `h264_vaapi`. Decode, deinterlacing and any resizing on this path run on the CPU. A device failure during an already selected job follows the usual HLS error path. Double-rate deinterlacing is outside this slice.
+
+For completed single-program MPEG-TS, the catalogue accepts local `.ts` files through FFprobe's MPEG-TS demuxer and uses the usual media identity and access rules. On Unix with FFmpeg available, the catalogue uses the shared packet index to detect discontinuities and publish the runtime when descriptor probing opens a finalized file version. The cold index is a packet scan. Later HLS offers and server restarts reuse the source-version index. Continuous recordings use their original FFprobe runtime and remain eligible for Direct Play as `video/mp2t`. AAC copied to fMP4 passes through FFmpeg's `aac_adtstoasc` bitstream filter to write the AAC configuration and remove ADTS framing. [FFmpeg input seek](https://ffmpeg.org/ffmpeg.html) · [FFmpeg AAC bitstream filter](https://ffmpeg.org/ffmpeg-bitstream-filters.html#aac_005fadtstoasc)
+
+The finalized VOD index can splice up to 64 clock spans after detecting DTS jumps beyond two seconds. The supported boundary changes all timed A/V streams, keeps a stable program and stream layout, starts on a video keyframe, and has a nonoverlapping byte range. Item details, PlaybackInfo and the HLS playlist use the combined presentation runtime. A fresh playback offer uses HLS. FFmpeg's concat demuxer seeks on the continuous presentation clock and the subfile protocol confines each input span to its original bytes. Fragment workers retain their existing input preroll and muxers. They write only a generated input manifest and the requested output fragment. The source stays intact and the persisted entry contains timings and byte offsets. Reset layouts that fail these checks fail indexing so the server can retain the previous catalogue entry. This uses a new MPEG-TS cache namespace for the expanded timeline representation. [FFmpeg concat demuxer](https://ffmpeg.org/ffmpeg-formats.html#concat) · [FFmpeg subfile protocol](https://ffmpeg.org/ffmpeg-protocols.html#subfile)
+
+#### Growing local recordings
+
+On Unix a trusted recorder can place a regular sidecar named `<filename>.ts.recording` next to a single-program recording. The catalogue can discover a probeable prefix while the writer keeps appending. Keep the program and tracks fixed and append to the same file in place. The server checks the canonical path, device and inode and rejects replacement, shrinkage and changes detected at the same size. The producer must leave previously written bytes intact. Close the writer before removing the marker.
+
+PlaybackInfo advertises an infinite HLS source with no fixed runtime while the marker is present. The video path supports compatible H.264 copy or the scoped software SDR H.264 encode, with compatible AAC copy or silence. A playback offer uses one existing FFmpeg worker slot to read the file sequentially from the beginning and feed the negotiated fMP4 or MPEG-TS muxer. At the current end of the file the worker waits for more bytes. FFmpeg publishes complete segments, keeps a 30-segment playlist plus deletion grace on disk, and normalizes large MPEG-TS clock jumps onto the rolling playback timeline. Seek is limited to the available window. Offer cancellation, expiry and shutdown stop the worker and release its output.
+
+After marker removal the existing offer drains the file, writes `EXT-X-ENDLIST`, and can still serve the retained window. The live offer leaves VOD completion and resume positions alone. After a normal administrator item refresh, fresh offers use the finalized runtime and the recorded clock layout. Growing offers never write to the persisted VOD packet index. [FFmpeg timestamp discontinuity correction](https://ffmpeg.org/ffmpeg.html) · [FFmpeg HLS muxer](https://ffmpeg.org/ffmpeg-formats.html#hls-2)
+
+#### Local TCP test feed
+
+Add `--live-ts 127.0.0.1:19080` to `serve` with a Movies root to expose one **Live MPEG-TS** item. This option accepts a numeric loopback socket address with a nonzero port. The operator runs a listener that sends raw single-program MPEG-TS. Startup uses a bounded FFprobe connection to read the actual streams. Have the listener running before starting Rust and ready for another connection after the probe. FFmpeg's single-client TCP listener needs a new invocation after the probe disconnects. [FFmpeg TCP protocol](https://ffmpeg.org/ffmpeg-protocols.html#tcp)
+
+The item inherits Movies library access. Playback negotiates an infinite authenticated HLS offer using the same rolling worker as a growing recording. The client receives a server HLS URL and the source has no fixed runtime. Active playback offers for the configured feed share one upstream TCP connection. Each offer keeps its own FFmpeg job, negotiated rendition, playback clock, token and segment URLs. A viewer who joins later starts near the current feed position. Use a stable program with repeated stream headers and regular video keyframes so FFmpeg can discover it from an in-progress stream.
+
+On EOF, a socket error, or five seconds without a read, the shared input retries the same address within 30 seconds of the last received bytes. Active viewers keep their FFmpeg process, initialization and HLS sequence. A browser can exhaust its buffered media while the feed is offline. FFmpeg normalizes a large source clock jump when media returns, and active offers can resume without new negotiation. The input coalesces small TCP reads before publishing to a bounded queue. A viewer that falls behind the queue fails its offer and releases its worker slot. Stop and session cancellation release each viewer's job. The last viewer closes the upstream connection or cancels reconnect, and a fresh feed run waits for the old socket to close. Exhausting the reconnect window fails all attached offers and releases their scratch. The feed makes no VOD index entries and playback leaves VOD progress alone. The feature covers a local test feed with a stable program. Tuner integration, remote feeds and program changes are separate paths.
+
+Compatible H.264 stays on Direct Play or stream copy when its effective constraints fit. H.264 can be copied when audio conversion is the only incompatibility. A lower streaming bitrate, an effective resolution or frame-rate cap, or an incompatible level can require video encoding. Negotiation selects the lowest supported H.264 High level from 3.1, 3.2, 4.0, 4.2, 5.0 and 5.1 that fits the offered picture and macroblocks per second. At 1920×1080, 30 fps fits level 4.0 and 59.94 or 60 fps needs level 4.2. At 3840×2160, 24 fps needs level 5.1. If an explicit HLS cap changes the normalized dimensions, the selected level may increase within the device profile. The profile must explicitly accept H.264 in the selected HLS container and allow the output codec properties and audio track. The server reserves peak AAC bandwidth or a 510 kbps mono/stereo Opus allowance, plus mux overhead, before setting the video VBV cap. It declines requests below its minimum video budget. [AVC macroblock limits](https://github.com/FFmpeg/FFmpeg/blob/n8.1.1/libavcodec/h264_levels.c#L34-L42) · [Opus encoder bitrate range](https://www.rfc-editor.org/rfc/rfc6716.html#section-2.1.1)
+
+By default FFmpeg decodes, scales, reduces bit depth and encodes HEVC Main10 in software. With a configured VA-API device a HEVC Main10 encode that retains cadence uses HEVC hardware decode, `scale_vaapi` and `h264_vaapi`. SDR scales to 8-bit NV12 on the device. HDR10 and HLG scale to P010 on the device, download the packed picture directly into CPU `tonemapx`, and upload SDR NV12 for hardware encode. The VA-API tone-mapping filter pool uses up to four CPU threads above 1920×1080, within the existing worker limit. Presentation trimming, AAC handling and fMP4 muxing stay on the CPU. Cadence reduction selects software. A job failure in an already selected hardware session follows the normal HLS error and retry path.
+
+For the primary progressive HEVC Main10 track in Matroska, the catalogue can fill missing matrix, transfer and primaries from the first decoded keyframe. This applies to ordinary 10-bit 4:2:0 HEVC. The supplemental FFprobe call uses the selected stream index, a 16-packet interval, two decoder threads and a five-second timeout. The stream probe's known values retain precedence, range comes from the stream probe, and fields still unspecified remain unset. The merged descriptor is reused by item details and PlaybackInfo for the indexed file version. It feeds the same BT.709, PQ and HLG negotiation as a complete stream probe. Complete color metadata and Dolby Vision skip the supplemental call. A supplemental error retains the ordinary stream descriptor, and cancelling indexing also stops the supplemental process. [FFprobe frame and interval options](https://ffmpeg.org/ffprobe.html)
+
+Limited-range BT.709 AV1 Main and VP9 Profile 0 can also use VA-API decode, NV12 scaling and H.264 encode. The configured device must report the corresponding Profile 0 VLD entry point through `vainfo`, and FFmpeg must include the native decoder. If capability is unavailable, the source lacks the required color properties, or the client requests a lower cadence, the server uses software. FFmpeg receives explicit source BT.709 properties on the decoded frames for software scaling or at the VA-API scaler. Both encoders signal them on output. An already selected hardware session uses the same HLS failure and retry behavior as Main10.
+
+HDR10 and HLG use Jellyfin FFmpeg's `tonemapx` BT.2390 filter in both modes. For each measured source, pinned 12.4 ran that software filter for both values of `EnableTonemapping` with hardware acceleration off. Rust enables conversion when the installed filter is available and negotiation needs a supported H.264 encode. Without that filter, clients that require the encode receive NoCompatibleStream. An eligible HDR client can Direct Play the original, and the measured SDR copy routes continue using the original packets.
+
+Dolby Vision Profile 8.1 with an HDR10-compatible base layer uses the existing PQ path when the client needs SDR H.264. The HEVC Main10 descriptor must report profile 8, base compatibility ID 1, a base layer and RPU, no enhancement layer, and the supported limited-range BT.2020 PQ signal. The stream is advertised as `DOVIWithHDR10`, so clients that explicitly accept it can Direct Play the intact source. This conversion covers the HDR10-compatible base layer as measured with Jellyfin FFmpeg 8.1.3. [Jellyfin stream range classification](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Model/Entities/MediaStream.cs#L739)
+
+Dolby Vision Profile 5 uses RPU-aware `tonemapx` for SDR H.264. The progressive HEVC Main10 descriptor must report profile 5, compatibility ID 0, a base layer and RPU, no enhancement layer, and IPTPQc2 or unspecified matrix signaling. FFmpeg reshapes the planar 10-bit picture before resizing it. With VA-API selected, it downloads P010 after hardware decode, maps on the CPU and uploads NV12 for hardware encode. The stream remains `DOVI` for an explicitly compatible Direct Play profile. A required SDR encode without the RPU-aware mapper reports NoCompatibleStream. Profile 5 evidence covers RPU reshaping and BT.2390 on the tested input. Other Dolby Vision profiles and dynamic SDR trims are outside this scope.
+
+Progressive AV1 Main and VP9 Profile 2 HDR10 with 10-bit 4:2:0, limited range and BT.2020 PQ can use the HDR10-to-SDR path at source sizes up to 3840×2160 and rates up to 30 fps. Rust advertises the source as `HDR10` and preserves Direct Play for an eligible client. An H.264 encode uses the existing AV1 software decoder selection or native FFmpeg `vp9`, with the same `tonemapx` path as HEVC PQ. With cadence retained, the corresponding AV1 Profile 0 or VP9 Profile 2 VA-API decode capability enables device decode and P010 scaling, CPU mapping, and VA-API H.264 encode. A lower cadence or unavailable device decode uses software. The FFprobe descriptor must identify the PQ transfer. VP9 WebM can carry that field and static HDR metadata in the container. The measured paths cover HDR10 PQ for these codecs. [Matroska/WebM Colour fields](https://www.matroska.org/technical/elements.html)
+
+PlaybackInfo reads size limits from `Width` and `Height` maxima on the H.264 codec profile, using `LessThanEqual` conditions. A top-level `MaxHeight` in the PlaybackInfo body or query has no effect. An already negotiated HLS encode can also receive explicit `MaxWidth`, `MaxHeight`, or `Height` on its playlist request. Those parameters can tighten the profile's bounds before the first playlist or fragment selects the output size for the session.
+
+A `VideoFramerate` maximum on the H.264 codec profile can reduce the rate. The HLS encode offer includes the effective `MaxFramerate`. An explicit `MaxFramerate` on the negotiated HLS URL can tighten the rate before the output is selected. A top-level `MaxFramerate` in PlaybackInfo does not set a cap. All fragments in a Rust session use the same selected size and rate. FFmpeg keeps source picture timestamps when retaining cadence and uses its `fps` filter on the source clock before trimming when a lower rate is required. Rate reduction supports caps of at least 1 fps. [FFmpeg fps filter](https://ffmpeg.org/ffmpeg-filters.html#fps)
+
+When the requested video budget is below the known video stream bitrate or stream bitrate is unavailable, Rust uses Jellyfin's measured H.264 SDR width tiers based on video bitrate and effective frame rate. Sizing uses the client budget after nominal audio and before the local VBV cap. If the bitrate-derived width is tighter than the client width or supplies a missing width, it takes precedence over the height bound. With stream bitrate headroom, supplied width and height constrain the output directly. Paired bounds round coded dimensions down to even values, and the output sample aspect ratio preserves display aspect after rounding. An effective odd height with no width bound fails the HLS media request, as it does upstream. The user policy and the source's transcoding capability expose Web's Quality control for supported Direct Play sources. [Jellyfin resolution normalizer](https://github.com/jellyfin/jellyfin/blob/master/MediaBrowser.Model/Dlna/ResolutionNormalizer.cs)
+
+For the HEVC HDR10 encode above 1080p, sizing always applies the video budget tiers and honors both client dimension bounds. It preserves the source aspect ratio and stays within its dimensions. If the client omits a level limit this path permits High 5.1. A level cap of 5.0 limits output to 2560×1440, and 4.2 limits it to 1920×1080. A declared H.264 video bitrate ceiling also limits sizing and the encoder cap. Output above 1080p has a 50 Mbps local peak ceiling after the usual budget allowances. At or below 1080p the existing peak limits apply. Radeon UHD encoding uses VBR with a nominal target below the peak to avoid CBR padding.
+
+The offer uses Jellyfin's `TranscodingUrl` and `TranscodingSubProtocol: hls` fields. Stock Web reports `Transcode` for this route, as it does against upstream. The VOD playlist points to an authenticated fragmented-MP4 initialization segment and numbered media fragments. Playlist durations follow actual video keyframes spaced at least six seconds apart, then end at the last selected media packet. Copy jobs cut on decode timestamps. Software encoding trims on presentation timestamps and starts each fragment with a closed GOP. Both paths preserve the zero-based timeline across startup, seeks, and resume.
+
+On Unix, an HLS playlist scans packet metadata on a source-version cache miss. The in-process index is keyed by canonical path, device, inode, size, mtime, and ctime. It contains the source timestamp origin, the last packet end for each audio/video stream, and the presentation and decode timestamps of video keyframes. A playback session selects its own streams and derives its own cuts, duration, and output mode from that index. The server retains the 16 most recently used indexes, with a limit of 65,536 allocated keyframe slots and 64 streams per retained source. Larger scans can serve the waiting sessions.
+
+The server database also retains the 16 most recently completed distinct indexes, with a 4 MiB payload limit per index. A restarted server can reuse a successful scan for the same Unix source identity, index schema and reported FFprobe version. Missing, oversized or unreadable cache data falls back to a fresh scan. The playback offer continues to check authorization and the current source version. Newly indexed media still requires a full packet scan on its first HLS playlist request.
+
+Concurrent requests for the same source version share a cold scan. Cancelling one requester leaves the scan available to other waiters. The last requester cancels the scan if it is still running. A failed probe can be retried. If the file changes while FFprobe is running, the server discards that scan. An HLS offer binds the selected streams to the catalogue's file version before the first playlist request. An identity change returns HTTP 409 for all its playlist and fragment requests. After a successful item refresh, a new PlaybackInfo request negotiates from the new streams and the playlist uses their updated timing.
+
+Each fragment request starts FFmpeg near the requested keyframe and packages its interval. Software H.264 encoding supports windows up to 12 seconds and generates the initialization header near the requested resume position. Audio conversion uses up to two AAC frames of preroll and one frame of lookahead at each interior boundary so the AAC overlap retains signal at the join. FFmpeg discards the extra encoded packets and keeps the fragments on one AAC frame grid. Copied video stops at its decode-time cut. The server retains the derived timeline and the small initialization header for the session. Scratch holds work in progress and is removed once the response opens the fragment. The scanner and packaging jobs share four worker slots.
+
+Concurrent requests for the same fragment share a worker. The worker keeps running while it has a requester. Disconnecting the last requester cancels and reaps it. A stop report, an active-encoding cancellation, logout, idle expiration, or graceful shutdown cancels the session's jobs. Failed requests can be retried. Idle sessions expire after 30 minutes. Sparse keyframes make individual fragments larger. Input seek efficiency depends on the file's seek index and demuxer.
+
+#### Future work: shared HLS encodes
+
+In a SyncPlay watch party, several viewers may request the same encoded segment. Today a configured live TCP feed can share its upstream connection while each playback offer owns its encoding worker. The proposal is to share one FFmpeg job and its output across eligible sessions requesting the same rendition and segment.
+
+Sharing requires the same source version, normalized output settings, selected tracks, subtitle delivery and burn-in settings, and timeline and segment boundaries. Each viewer would keep their own authorization checks and session URLs. SyncPlay would still coordinate playback timing. A late join or seek could reuse matching work and start separate work for a different segment. Cancelling a request or stopping a viewer would release only that viewer's interest. The last viewer would release the shared work, worker and scratch.
+
+For acceptance, count FFmpeg jobs while two independently authorized viewers request the same segment concurrently. Expect one job for identical plans and a separate job when the audio track or burn-in differs. Check that a late join can follow the group, a seek requests the intended segment, stopping either viewer preserves the other's playback, and final Stop removes the worker and scratch.
+
+## Verification
+
+```sh
+cargo build --locked -p jellyfin-server
+python qa/server/smoke.py
+```
+
+The HTTP check uses two accounts and tests sign-in, browse, playback negotiation, HEAD and range bytes, progress isolation, logout, and identity and resume across restart. It uses synthetic movies in a disposable directory.
+
+For the client replay, install Docker and Chromium and set up the Android emulator image listed in the [visual QA runbook](../qa/visual/README.md#android-playback-lifecycle-replays).
+
+```sh
+JELLYFIN_APK_OUTPUT="$PWD/target/server-qa-candidate.apk" mise run android:build -- x86_64
+uv run --script qa/server/smoke.py --browser "$(command -v chromium)" --apk target/server-qa-candidate.apk
+```
+
+The replay uses the pinned upstream fixture image and copies its stock Web assets for the Rust server. It extends synthetic Signal to six minutes so the same real seek and stop gesture produces a resume point on both servers. Chromium signs in, opens Signal from Movies, direct-plays, seeks, and stops. The check restarts Rust and confirms the saved tick position. The same Rust APK then opens the Continue Watching card on upstream and on restarted Rust and checks that playback starts near the Web stop time and advances. Omit `--apk` to run the Web replay alone. Each run prints its evidence directory under `target/server-qa`.
+
+### Episode replay
+
+```sh
+python qa/server/episodes.py
+uv run --script qa/server/episodes.py --browser "$(command -v chromium)" --apk target/server-qa-candidate.apk
+```
+
+The HTTP replay uses the Night Shift fixture and adds another season and a flat series. It checks parent IDs, ordering and pagination, account isolation, resume and Next Up across restart, and a successor across the season boundary. The client replay keeps the existing first season and extends Departure to six minutes. With Arrival already played, stock Web opens Season 1, seeks in Departure, and stops. The check restarts Rust and verifies the same IDs and partial watch state. Rust Android resumes Departure from Continue Watching and completes it. Stock Web then displays Return in Next Up. Omit `--apk` to complete the episode over HTTP during a Web-only iteration. The replay records results and screenshots for both servers under `target/server-qa`. Save receipts needed beyond the run in private persistent storage.
+
+### Remux replay
+
+```sh
+python qa/server/remux.py
+uv run --script qa/server/remux.py --browser "$(command -v chromium)"
+```
+
+The HTTP check verifies that the copy-only offer respects client capabilities, then reconstructs fragmented MP4 and compares normalized input and output packet hashes and decode timestamps for both tracks. It decodes fragments independently with variable GOPs and B-frames. It checks playlist duration, byte ranges, retry after an FFmpeg input error, and job and scratch cleanup after explicit cancellation, disconnect, and server shutdown. The cancellation check holds owned processes to test two requests for the same fragment, a disconnected playlist scan, and a discontinued seek while a different fragment remains active.
+
+The browser replay uses stock Web from the pinned upstream image in Chromium. Relay is a synthetic six-minute H.264/AAC FLV. Chromium requests fragmented-MP4 HLS without overriding its capabilities. On both servers Web starts, seeks, stops, and resumes after a server restart. The replay records the negotiated offer, playlist and segment requests, reported play method, decoded playback, and upstream FFmpeg copy mappings.
+
+For the long-source replay, run:
+
+```sh
+uv run --script qa/server/long_remux.py --browser "$(command -v chromium)"
+```
+
+The 42-minute Relay has uneven keyframe spacing. Stock Web starts, seeks forward and then backward using the playback slider, stops, and resumes from Continue Watching after restart on each server. The replay captures presented frame time, playlist spacing, fragment requests and bytes delivered, scratch size at each checkpoint, and FFmpeg's copy intervals. Assertions compare completed startup work with the size and duration of the source and check that the new seek jobs read windows near the requested position. The fixtures and scratch are disposable. Preserve compact results and selected screenshots in private persistent storage.
+
+### Audio conversion replay
+
+```sh
+uv run --script qa/server/audio_conversion.py --browser "$(command -v chromium)"
+```
+
+Pulse is a 15-minute H.264 Matroska fixture with default DTS audio and an alternate AAC track. Stock Web supplies its ordinary Chromium device profile and selects the DTS track. The replay inspects the negotiated offer, verifies Chromium is presenting video and decoding unmuted audio at each checkpoint, then checks stop and resume after restart on both servers. It compares the coded H.264 slices with the source and decodes representative pairs of adjacent fragments. A flashing square and corresponding audio pulses measure alignment. The alternate track uses a different tone to verify track selection. The Rust checks also assert contiguous AAC packet timestamps, bounded seek jobs, and cleanup of a held audio conversion after cancellation.
+
+### Software video encoding replay
+
+```sh
+uv run --script qa/server/video_transcode.py --browser "$(command -v chromium)"
+```
+
+Beacon is a 15-minute Matroska fixture with MPEG-4 Part 2 video and stereo AAC-LC. Stock Web requests H.264 fMP4 HLS using Chromium's normal device profile. The replay checks the first presented picture, two slider seeks, persisted stop ticks, and restart resume on both servers. It verifies independently decodable H.264 fragments, original AAC packet hashes, and flash-to-tone timing in adjacent fragments. A separate HTTP-only mono device profile converts the stereo track to mono AAC-LC on both servers. The Rust check also inspects encoder seek and trim ranges, serves a bitrate-capped fragment, and cancels a held libx264 worker through ActiveEncodings.
+
+### E-AC-3 5.1 downmix replay
+
+```sh
+uv run --offline --script qa/server/eac3_downmix.py --browser "$(command -v chromium)"
+```
+
+Soundfield is a 306-second H.264 MKV with a 48 kHz E-AC-3 `5.1(side)` default track and an AAC-LC stereo alternate. Stock Chromium Web under Auto quality excludes E-AC-3 from MKV Direct Play and supplies a two-channel HLS target. Both servers copy the H.264 video and deliver stereo AAC-LC. The replay checks channel levels and clipping against six distinct input signals, aligns the center pulse to video flashes, and measures packet and signal continuity over fragment joins. It seeks in both directions and resumes after restart. The audio menu selects the alternate and returns to the surround track. The replay monitors the actual alternate tone from a disposable PipeWire sink supplied through `PULSE_SINK`. The HTTP checks exercise both-stream copy, B-frame video order, cancellation and revocation of an existing downmix offer.
+
+### TrueHD 7.1 downmix replay
+
+```sh
+uv run --offline --script qa/server/eac3_downmix.py --browser "$(command -v chromium)" \
+  --truehd-bed /path/to/eightfold-bed.thd
+```
+
+Eightfold uses the same replay with a 48 kHz TrueHD `7.1` bed. The four-second elementary fixture has distinct front, center, LFE, side and rear signals, with a center pulse every two seconds. The replay checks the embedded layout and the eight decoded channels before playing. It repeats the elementary stream before muxing it into Matroska alongside the synthetic H.264 picture and stereo AAC alternate. This lets FFmpeg generate the TrueHD timestamps from the full sample sequence. The replay records the measured video bitrate as a Matroska `BPS` track statistic. In the untagged trial, pinned offered audio conversion but re-encoded the video when the video stream bitrate was unknown. The track statistic exercises copy with the ordinary stock Web device profile. Generate the bed with a TrueHD encoder that supports 7.1. The installed FFmpeg encoders support up to 5.1. [Pinned bitrate normalization](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.MediaEncoding/Probing/ProbeResultNormalizer.cs) · [Pinned video copy conditions](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs#L2189)
+
+At Auto, stock Chromium Web selects the TrueHD track and requests stereo HLS. The existing FFmpeg path copies compatible H.264 and converts the decoded TrueHD bed to AAC-LC. Front, side and rear signals contribute to their own side, center contributes to both, and LFE is omitted under the tested default stereo mix. The replay checks coded H.264 slices, per-channel gains, both surround pairs across joins, timing against the center pulse, forward and backward seeks, and resume after restart. Selecting the stereo AAC alternate avoids audio conversion. Use a disposable stereo sink through `PULSE_SINK`. The replay covers the channel-based 7.1 bed. Object rendering, passthrough and other device audio settings are outside this measurement.
+
+Rust kept the sampled AAC packet clock contiguous with the ordinary 1 ms Matroska fixture. Independent workers can round TrueHD timestamps to slightly different PCM phases. The forward-seek dip repeated against continuous source PCM and pinned AAC at the same absolute time. The measured shift reached eight input samples before AAC, with the affected tone recovering after one AAC frame. Changes to FFmpeg's asynchronous resampling thresholds preserved the shift on host FFmpeg n9.0.2 and Jellyfin FFmpeg 8.1.3. This measures a short tone window. The separate sample-precision Matroska HTTP replay preserved alignment at the tested cuts. Pinned occasionally restarted a neighboring fragment after a seek with an audio timestamp gap, which the replay records with the measured duration.
+
+The same payload muxed with a seven-sample audio delay had identical TrueHD packet PTS and DTS in 1 ms Matroska, while the 48 kHz MP4 control exposed the delay. Starting a new sample counter from FFmpeg's first decoded PTS preserved the seek offset. Rounding to the fixture's known sample grid aligned its tested cuts. The tested 1 ms packet timestamps leave that phase ambiguous. The bounded worker still uses its existing audio path. Recovering a stable relative phase across seeks would require a source-clock anchor and rules for audio gaps and offsets.
+
+### Combined software video and audio encoding replay
+
+```sh
+uv run --script qa/server/dual_transcode.py --browser "$(command -v chromium)"
+```
+
+Survey is a five-minute 1920×1080 Matroska fixture with HEVC Main at 24 fps and stereo AC-3. Unmodified Web in Chromium naturally requests H.264/AAC fMP4 HLS and reports `Transcode`. Pinned Jellyfin 12.4 uses libx264 and libfdk_aac. Rust uses libx264 and the native AAC encoder. The replay verifies presented frames and advancing unmuted audio at startup, after forward and backward slider seeks, and on Continue Watching after server restart. It decodes adjoining fragments and measures flash-to-tone alignment. The Rust check also verifies contiguous audio packet timestamps, bounded FFmpeg input and trim intervals, and cleanup on stop and cancellation. An HTTP-only case checks an explicitly capped 1280×720 level 3.1 output and its combined bitrate budget.
+
+### Native Android Media3 transcode replay
+
+```sh
+uv run --offline --script qa/server/android_transcode.py --apk /path/to/x86_64.apk --reference-only
+uv run --offline --script qa/server/android_transcode.py --apk /path/to/x86_64.apk --rust-only
+```
+
+Use the Android 37 x86_64 Google Play emulator from the [visual QA runbook](../qa/visual/README.md#android-playback-lifecycle-replays), with a separate isolated ADB daemon for each invocation. The app sends its ordinary device profile through a recording relay. Survey is the existing 1080p24 HEVC Main and stereo AC-3 control. Tenfold uses 10-bit HEVC Main 10 with distinct rendered seek markers and the same AC-3 audio. The emulator advertises an eight-bit HEVC ceiling and accepts AC-3 for eligible Direct Play.
+
+The original Android APK advertises only MPEG-TS video HLS and the current app advertises MPEG-TS first and fMP4 second. Both can negotiate MPEG-TS H.264/AAC for Tenfold. An earlier fMP4-first run on pinned failed before the first picture because its first audio fragment carried a negative decode time in `tfdt`, which Media3 1.11.1 rejects. [Pinned profile ranking](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Model/Dlna/StreamBuilder.cs#L763) · [Media3 negative decode time issue](https://github.com/androidx/media/issues/3412)
+
+The replay checks actual PlaybackInfo requests, original ranges or HLS delivery, the reported playback method, Media3 decoder input types, and advancing decoded PCM on the app's Android audio track. It checks moving rendered frames at startup and after both timeline seeks, then Stop and resume after a server restart. Tenfold's Continue Watching replay checks the decoded return marker as well as the playhead.
+
+Run the original APK with `--capture-media` to inspect its actual playlists and TS responses. Pinned 12.4 used three-second segments and a 10-second transport decode-time offset on Tenfold. Rust used six-second keyframe-bounded segments on the movie-relative clock. Media3 reported movie time on both servers. The transport HTTP check measures independently decodable starts and packet continuity, including in a copied B-frame GOP, and cancels a live FFmpeg job. The existing fMP4 check still exercises copied AAC with negative initial decode time.
+
+```sh
+uv run --offline --script qa/server/android_transcode.py --apk /path/to/original-ts-only.apk --capture-media
+uv run --offline --script qa/server/hls_ts.py
+uv run --offline --script qa/server/remux.py
+```
+
+The current Media3 APK also plays Breakwater on the Android 37 x86_64 emulator. This 300-second Matroska source has 1080p24 HEVC Main, a default WavPack 5.1(side) track and a stereo AAC alternate. The ordinary app profile accepts the HEVC picture and does not advertise WavPack. It chooses stereo AAC HLS with TS first. Pinned 12.4 and Rust copy the HEVC picture, convert stream 1 to AAC and report `Transcode`. The paired replay verifies moving picture and decoded PCM, both timeline seeks, and the exact saved position in the restart PlaybackInfo request. Captured TS pairs are independently decodable and contain matching coded picture slices from the source. The same APK Direct Plays a control containing the AAC alternate and the same picture. The focused HTTP replay selects that alternate explicitly, checks an HEVC-capable fMP4-only profile, and cancels a held HEVC-copy worker. [Media3 Matroska codec support](https://github.com/androidx/media/blob/1.11.1/libraries/extractor/src/main/java/androidx/media3/extractor/mkv/MatroskaExtractor.java)
+
+Pass `--coded-color` to replay the original Tenfold layout. Its HEVC VUI carries limited-range BT.709. Its Matroska Colour element carries matrix and range and omits transfer and primaries. On this source pinned 12.4 leaves both missing wire fields unset and still delivers BT.709 H.264/AAC. Rust recovers both fields during indexing. The HTTP comparison independently checks the Matroska and coded fields and compares decoded color against a packet-identical remux with complete container tags.
+
+```sh
+uv run --offline --script qa/server/android_transcode.py --apk /path/to/x86_64.apk --coded-color
+uv run --offline --script qa/server/coded_color.py --android-wire /path/to/pinned/Tenfold/seek/android-wire.json --reference --deliver --check
+```
+
+### Native Android 4K HDR10 replay
+
+Beaconlight is the same 4K24 HDR10 PQ and stereo AAC chart used in the stock Web replay. The physical Google TV Streamer running Android 14 uses a 32-bit Android ABI. In both native pairings its ordinary profile accepted original-byte Matroska Direct Play, and the MediaTek HEVC decoder received limited-range 10-bit BT.2020/PQ. During playback on both servers, the Android compositor showed the QA video surface as a 3840×2160 PQ output layer carrying HDR metadata, with HDR conversion configured for passthrough. External HDMI signaling and panel luminance are outside these captures.
+
+Sunreef uses Beaconlight's identical coded picture, a measured video bitrate tag, default WavPack 5.1(side) and a stereo AAC alternate. The Streamer's ordinary profile excludes WavPack and offers HEVC and AVC in TS first. Pinned advertised PQ HEVC plus an SDR AVC variant, and the app selected PQ. Rust offered PQ HEVC on the same profile. Both delivered the original HEVC picture slices and converted stream 1 to stereo AAC. The TV replay checks advancing decoded PCM and picture, the 3840×2160 PQ layer, both seeks, and exact resume after server restart. Pixel samples, HDR10 static metadata and adjacent fragment A/V timestamps also matched the expected source. The compatible AAC control uses Direct Play. The HEVC fMP4 offer and SDR-only HDR fallback have separate HTTP coverage.
+
+The Android 37 x86_64 emulator advertises SDR and 8-bit HEVC. With the ordinary app at Auto, pinned and Rust send 3840×2160 at 24 fps as H.264 High 5.1 in MPEG-TS HLS. Both tone-map the HDR10 chart to limited-range BT.709 and copy the selected AAC. Media3's goldfish AVC decoder accepted the 4K format and rendered to the emulator viewport. The native replay checks advancing picture and PCM, both seeks and exact Continue Watching resume after server restart. The earlier Rust fMP4 replay covered the copied AAC start-time fix at 1920×1080.
+
+The 8 Mbps stock Web replay and a level-4.2 HTTP profile deliver 1920×1080. The 1.5 Mbps HTTP replay delivers 1280×720, and a level-5.0 cap delivers 2560×1440. The HTTP regression also checks a 720p source at Auto, HDR10 Direct Play and copy, and cancellation of an active 4K worker.
+
+```sh
+uv run --offline --script qa/server/uhd_avc.py --ffmpeg /path/to/jellyfin-ffmpeg
+```
+
+### High-frame-rate software playback replay
+
+```sh
+uv run --script qa/server/high_framerate.py --browser "$(command -v chromium)"
+```
+
+Cadence is a five-minute 1920×1080 HEVC Main and stereo AAC-LC Matroska fixture generated at 60000/1001 fps. The ordinary Chromium Web profile sends an H.264 level ceiling of 5.2 and no frame-rate ceiling. In a separate Chromium pass the harness adds a 30 fps H.264 codec condition to PlaybackInfo. Both servers deliver 1080p in the browser cases. Pinned emits High level 5.1 in both, while Rust emits High level 4.2 at retained cadence and 4.0 with the profile cap. The replay checks decoded frames and advancing audio at startup, after both slider seeks, and from Continue Watching after restart. Frame markers, PTS steps, matching AAC packets and the flash-to-tone offset distinguish retained cadence, frame drops and duplicated pictures at fragment joins. HTTP checks cover an encoded stream's explicit HLS rate cap, an ignored PlaybackInfo field, and exact 60 fps AVC Direct Play and copy paths. The Rust run checks FFmpeg's local seek windows, output level and job cleanup. Use `--mode` to repeat one browser mode with the same media generator.
+
+### 4K Main10 BT.709 SDR replay
+
+```sh
+uv run --script qa/server/main10.py --browser "$(command -v chromium)"
+uv run --script qa/server/main10.py --rust-only --vaapi-device /dev/dri/renderD128 --browser "$(command -v chromium)"
+```
+
+Prism is a five-minute 3840×2160 HEVC Main10, 24 fps, limited-range BT.709 source with stereo AAC-LC. The ordinary 8 Mbps setting in Chromium Web selects 1920×1080 H.264 at the source cadence on pinned and Rust. The browser replays use real sliders, Stop and Continue Watching after restart. They decode the exact completed browser fragments for 8-bit output, color metadata, six YCbCr patches, matching AAC packets and flash-to-tone alignment. The HTTP sweep tests bitrate-dependent dimensions. The earlier 1080p59.94 fixture at 1.5 Mbps with an explicit 30 fps HLS cap now selects 1280×720 on both servers.
+
+The VA-API replay uses the same source file as the Rust software run and captures FFmpeg's P010 HEVC decode, hardware scaling to NV12 and H.264 EncSlice evidence. It cancels a live encoding and checks job cleanup. The Rust HTTP checks additionally exercise exact Main10 Direct Play bytes, both-stream copy, HLG rejection with a build that lacks `tonemapx`, and playback progress across the stock Web quality handoff.
+
+### 4K Main10 SDR high-cadence replay
+
+```sh
+uv run --script qa/server/uhd_cadence.py --browser "$(command -v chromium)" \
+  --vaapi-device /dev/dri/renderD128
+```
+
+Traverse is a 4K Main10 limited-range BT.709 source generated at 60000/1001 fps, with per-frame markers, visible motion and timed AAC-LC pulses. The stock Chromium Web 10 Mbps request has no frame-rate ceiling and selects 1080p at retained cadence. The separate `injected-30` mode adds an H.264 frame-rate ceiling to the PlaybackInfo profile, then chooses the same quality in Web. Pinned Jellyfin emits H.264 High level 5.1 in both browser modes. Rust selects level 4.2 at retained cadence and 4.0 at 30 fps. Playback uses 8-bit limited-range BT.709 H.264 and the source AAC packets. The replay reads two browser-delivered fragments at startup, after both slider seeks and after restart resume. It checks the decoded source-frame sequence, timestamps, flash-to-tone alignment, bounded worker windows and cancellation. It also records Chromium's frame counters and media clock during 18 seconds of playback at the selected quality.
+
+The retained-cadence VA-API job decodes P010, scales to NV12 and encodes H.264 on the device. An effective cadence reduction uses the software decoder, `fps` filter before presentation trimming, software scaling and libx264, including when a VA-API device is configured. A shorter 4K50 source exercises retained 50 fps on both Rust backends and a 25 fps software path over HTTP. Use `--mode`, `--reference-only` or `--rust-only --vaapi-only --vaapi-device` for a focused replay.
+
+### 4K Main10 HDR10 PQ replay
+
+```sh
+uv run --script qa/server/hdr10.py --settings-only --browser "$(command -v chromium)"
+uv run --script qa/server/hdr10.py --browser "$(command -v chromium)" \
+  --ffmpeg /usr/lib/jellyfin-ffmpeg/ffmpeg --vaapi-device /dev/dri/renderD128
+uv run --script qa/server/hdr10.py --http-without-tonemapx
+```
+
+Beaconlight is a five-minute 4K24 HEVC Main10 PQ source with 0.005–1000 nit mastering metadata, MaxCLL 1000 and MaxFALL 300. Its eight neutral steps span 0.1–1000 nits, and eight colored patches and a synchronized 880 Hz pulse and flash make the decoded output measurable. The ordinary stock Web 8 Mbps menu selection in SDR Chromium produces 1080p24 H.264 with AAC copy. The request's H.264 profile allows SDR and level 5.2. Its HEVC condition lists Main. The paired replay checks decoded limited-range BT.709 pixels and packet timing from the actual browser requests at startup, after both slider seeks and from Continue Watching after restart. It checks Rust's bounded fragment work and stops a held worker. Separate HTTP coverage checks an HDR10-capable profile with the original bytes and an SDR-only profile that needs the mapper. Run the missing-filter check with an FFmpeg build that lacks `tonemapx`.
+
+The Radeon RX 9070 XT replay uses the same fixture and CPU BT.2390 filter with VA-API decode, P010 scaling and H.264 encode. Native `tonemap_vaapi` reported that the driver lacked HDR support, and the tested VA-API to Vulkan interop graph failed with a device-lost error. The device replay checks the actual hybrid stages and cancels a worker while it is encoding.
+
+On the 4K24 Android 37 replay, passing packed P010 to CPU BT.2390 with four filter threads raised completed Radeon worker throughput from a saved median of 11.2 fps to 23.6 fps. Sampled native startup and deep-seek fragments retained all 16 decoded reference patches, limited BT.709 and copied AAC. An 18.13-second playback observation advanced 13.89 seconds, with repeated progress near fragment boundaries. The stage benchmark also tried OpenCL, but the installed driver could not derive an OpenCL context from VA-API.
+
+A matched four-thread Radeon component follow-up measured 29.8 fps with the same-size P010 scale filter and 28.6 fps with the filter removed. Both variants matched all 16 decoded chart patches. The same-size case follows FFmpeg's pass-through path on the measured device, as inferred from the filter trace and FFmpeg source. [FFmpeg VA-API scale pass-through](https://github.com/FFmpeg/FFmpeg/blob/n8.1.1/libavfilter/vf_scale_vaapi.c#L84-L95)
+
+For VA-API tone-mapped output above 1080p, Rust now uses up to six FFmpeg filter threads when the host's logical CPU count allows them across the four job slots. The prior two-to-four-thread choice still applies on smaller hosts. The [paired Android 37 replay](../qa/server/radeon_sustain.py) uses the same normal device profile, with a diagnostic-only Media3 buffer log. Four threads took a median 6.52 seconds to deliver six seconds of media to the relay. Its forwarding took under 1 ms. Media3 spent 2.08 of 29.76 sampled seconds buffering. Six threads reduced the fragment wait median to 5.99 seconds. Media3 advanced 29.84 of 29.92 sampled seconds without entering buffering in that window, with all 16 decoded chart patches unchanged and active stereo PCM. The first fragment took 8.36 seconds in that run, compared with 6.31 in the prior run. These observations cover one synthetic 4K24 source and GPU under host load. The first-fragment timing and sustained throughput can vary by source and host load.
+
+### 4K Main10 HLG replay
+
+```sh
+uv run --script qa/server/hdr10.py --hlg --settings-only
+uv run --script qa/server/hdr10.py --hlg \
+  --ffmpeg /usr/lib/jellyfin-ffmpeg/ffmpeg --vaapi-device /dev/dri/renderD128
+uv run --script qa/server/hdr10.py --hlg --http-without-tonemapx
+```
+
+Afterglow is a five-minute 4K24 HEVC Main10 source with limited-range BT.2020, ARIB STD-B67, eight known HLG signal steps and eight color patches. It carries stereo AAC-LC with an 880 Hz flash-synchronized pulse. In stock Chromium Web the normal 8 Mbps choice requests SDR H.264 HLS and selects the original AAC stream. The pinned software graph scales to 1080p and uses `tonemapx` BT.2390 to produce limited-range BT.709. Both admin toggle values produced the same software output. The replay compares decoded patch levels, AAC packet hashes and A/V timing at startup, both seeks and restart resume. The Radeon path uses the device for HEVC decode, P010 scaling and H.264 encode, with CPU mapping between download and upload. Separate HTTP checks exercise cancellation in an active encode and eligible HLG Direct Play with the original bytes. The tested HLG scope is separate from the PQ fixture and from Dolby Vision.
+
+### Dolby Vision Profile 8.1 replay
+
+```sh
+uv run --script qa/server/hdr10.py --dovi-tool /path/to/dovi_tool \
+  --ffmpeg /path/to/jellyfin-ffmpeg --vaapi-device /dev/dri/renderD128
+```
+
+Prism uses the HDR10 chart with a Profile 8.1 RPU on each picture. The generator uses `dovi_tool` to vary L1 metadata and L2 trims across three shots and checks the extracted metadata. Sunplate is the same coded base layer and AAC track without the RPU. Ordinary SDR Chromium Web negotiates H.264 HLS at Auto. The stock 8 Mbps setting makes the measured output 1080p24 on both servers.
+
+The decoded gray and color patch values matched the HDR10 control exactly across three sampled shots from pinned Web's 8 Mbps output. Local runs of the same Jellyfin FFmpeg filter on those three source frames also produced identical image hashes with RPU application enabled, disabled and with the RPU absent. The replay checks the first picture and advancing audio, deep seeks, Continue Watching after restart, A/V timing and AAC packet copy. The software graph uses BT.2390. The Radeon path uses HEVC hardware decode, P010 scaling and H.264 encode, with CPU tone mapping between download and upload. Rust bounds the fragment work and releases a cancelled worker. Explicit Direct Play and missing-filter checks use separate HTTP profiles. [dovi_tool generator](https://github.com/quietvoid/dovi_tool/blob/2.3.4/docs/generator.md)
+
+### Dolby Vision Profile 5 replay
+
+```sh
+uv run --script qa/server/dovi5.py --chart /path/to/dolby-profile5-chart.mp4 \
+  --dovi-tool /path/to/dovi_tool --ffmpeg /path/to/jellyfin-ffmpeg --vaapi-device /dev/dri/renderD128
+```
+
+Huewheel uses Dolby's 1920×1080 24 fps Profile 5 test chart. The replay verifies actual RPU records in the media-kit file and in the loop used for playback. The loop adds a corner flash copied from a white tile in the original IPTPQc2 picture and adds a synchronized AAC pulse. Stock SDR Chromium Web at Auto selects H.264 fMP4 HLS with AAC copy. Pinned produced full-range BT.709 for the marked input and Rust produced limited-range BT.709. Both decode to the expected neutral steps and color families. An independent mpv/libplacebo render of the original chart verified those characteristics. A component control that interpreted the same coded planes as HDR10 produced visibly different colors. [Dolby chart provenance](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/media/test/data/README.md)
+
+The replay verifies presented frames, advancing audio, decoded fragment joins, forward and backward seeks and Continue Watching after restart. The Rust paths verify the seek windows and cancellation. Radeon uses HEVC decode and H.264 encode at the source resolution, with CPU RPU reshaping and tone mapping. Explicit Direct Play and missing-mapper checks use separate HTTP profiles.
+
+### AV1 SDR replay
+
+```sh
+uv run --script qa/server/av1_transcode.py --browser "$(command -v chromium)" \
+  --vaapi-device /dev/dri/renderD128
+```
+
+Parallax is a five-minute 1920×1080, 24 fps, 8-bit BT.709 AV1 Main Matroska movie with stereo AAC-LC. At Auto, stock Chromium Web decodes the original AV1 and AAC using the MKV range route. Choosing **1.5 Mbps** in the ordinary Web Quality menu sends a lower streaming budget. Pinned and Rust then serve 1280×720 H.264 at 24 fps and copy AAC. Continue Watching after restart initially uses Auto again. The replay reselects the same quality at the resumed position and checks the actual HLS fragments received by Chromium there.
+
+The replay counts decoded frames and audio, samples limited-range BT.709 pixels, follows motion markers across joins, and compares output AAC packet hashes and flash-to-tone timing. It exercises forward and backward slider seeks, a bounded Rust FFmpeg work window per fragment, Stop, and cancellation of a worker during encoding. With a Radeon RX 9070 XT, the device replay checks server-launched AV1 VA surfaces, NV12 scaling and an H.264 EncSlice encode. A separate HTTP case with a 12 fps H.264 cap verifies cadence reduction on software when a VA-API device is configured. Use `--reference-only` or `--rust-only` to reuse the other pairing's captured reference.
+
+### Opt-in AV1 HLS output
+
+On pinned 12.4, the administrator's `AllowAv1Encoding` setting enables stock Chromium Web to receive AV1 fMP4 HLS with its ordinary 1.5 Mbps quality setting. Web's fMP4 profile lists `av1,h264,vp9` while its MPEG-TS profile lists H.264. Pinned uses libdav1d and libsvtav1 with hardware acceleration off. Parallax still plays directly at Auto. [Pinned Web profile](https://github.com/jellyfin/jellyfin-web/blob/v12.4/src/scripts/browserDeviceProfile.js#L640-L658) · [Pinned server setting](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Model/Configuration/EncodingOptions.cs#L259-L267)
+
+Rust enables the measured path with `serve --vaapi-device /dev/dri/renderD128 --allow-av1-encoding`. FFmpeg must expose native AV1 decode and `av1_vaapi`, and `vainfo` must report AV1 Main-profile decode and encode. With an AV1-first fMP4 HLS profile, the worker can re-encode a bitrate-constrained AV1 source or convert an HEVC source that needs video encoding. Both inputs are scoped to progressive 8-bit limited BT.709 Main profile through 1920×1080 at 30 fps. The HEVC path also requires native HEVC Main VA-API decode. Direct Play and eligible stream copy take precedence. The AV1 path preserves cadence, fits within the source size, and checks the client conditions against the output. It advertises AV1 Main tier level 4.0 and reserves bandwidth for audio and mux overhead. It uses the existing six-second fragment jobs with VA-API video surfaces and encode. [AV1 level limits](https://aomediacodec.github.io/av1-spec/av1-spec.pdf#page=652)
+
+Stock Web on the RX 9070 XT played the 1280×720, 24 fps output and copied stereo AAC through both seeks. The measured Rust payload was about 0.61 Mbps with a 0.849 Mbps video VBV limit, under a 1.5 Mbps offered bandwidth. Sampled fragments decoded independently and retained the limited BT.709 fields and consecutive motion markers. The replay checked normal Stop, and the HTTP control cancelled a separate active device encode after picture submission. HTTP controls also decoded the default H.264 fMP4 output and verified H.264-first and TS-only negotiation.
+
+With the SDR HEVC Main Survey fixture and the ordinary Chromium Auto profile, both servers report `VideoCodecNotSupported` and deliver 1920×1080 AV1 at 24 fps with copied AAC. Pinned decodes HEVC and encodes AV1 in software. Rust decodes HEVC on the Radeon and encodes AV1 from same-size NV12 surfaces. The source's 0.938 Mbps video rate produces a 4.688 Mbps encoder target on pinned after its low-rate normalization. Rust uses that number as the video VBV limit and measured about 3.21–3.22 Mbps of video payload. Stock Web on both servers played through both seeks. The captured Android 37 profile accepts AV1 for Direct Play and lists H.264 and HEVC for HLS. A separate HTTP check with that profile retained 144 source HEVC slices in one TS fragment. Native AV1 HLS and HDR output remain unverified. [Pinned bitrate calculation](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Controller/MediaEncoding/EncodingHelper.cs#L2465-L2566)
+
+### AV1 HDR10 PQ replay
+
+```sh
+uv run --script qa/server/av1_hdr10.py \
+  --ffmpeg /path/to/jellyfin-ffmpeg --vaapi-device /dev/dri/renderD128
+```
+
+Photonic encodes the existing 4K24 PQ chart as 10-bit AV1 Main. The replay inspects its elementary AV1 bitstream for BT.2020/PQ signaling, 0.005–1000 nit mastering metadata and MaxCLL/MaxFALL of 1000/300. It adds a moving grain strip below the measured patches to make the stock bandwidth cap effective. The matched HEVC control uses the same chart, marker and AAC packets.
+
+Stock Chromium Web at Auto presents the original AV1 and AAC using the MKV range route. The ordinary 8 Mbps setting selects 1080p24 SDR H.264 fMP4 with copied AAC. The replay measures the decoded limited-range BT.709 steps and color patches from browser-delivered fragments, compares them with pinned AV1 and HEVC controls, and checks joins, both seeks, stop and restart resume. A separate HTTP-only rate cap exercises software fallback on a configured Radeon and checks actual input reads at a deep seek. [SVT-AV1 HDR metadata options](https://gitlab.com/AOMediaCodec/SVT-AV1/-/blob/master/Docs/Parameters.md)
+
+### VP9 and Opus WebM replay
+
+```sh
+uv run --script qa/server/av1_transcode.py --vp9 --vaapi-device /dev/dri/renderD128
+```
+
+Tessera is a five-minute 1920×1080, 24 fps, 8-bit BT.709 VP9 Profile 0 WebM movie with stereo 48 kHz Opus. Stock Chromium Web at Auto plays the original WebM by byte range. Choosing **1.5 Mbps** requests fMP4 HLS and the player reports Transcode. Both servers encode 1280×720 H.264 at 24 fps and copy the selected Opus packets. Stock Web's fMP4 profile includes Opus and the pinned HLS container supports it. A separate HTTP-only profile offering H.264 with AAC requests both conversions and delivers stereo AAC-LC. [Pinned fMP4 and MPEG-TS codec lists](https://raw.githubusercontent.com/jellyfin/jellyfin/v12.4/MediaBrowser.Model/Dlna/StreamBuilder.cs)
+
+The replay checks presented picture and decoded audio at startup, both slider seeks, and Continue Watching after restart. Fresh Web resumes using Auto, then the replay selects 1.5 Mbps again at the saved position. Captured browser fragments preserve the source color tags and sampled patches, advance the motion marker once per frame at each join, and carry contiguous audio timestamps. The recorded Opus header retains 312 samples of pre-skip. FFmpeg decoding each captured pair applies that delay once at the start of the pair. No audio timestamp gap appears within a pair. Rust checks the FFmpeg range around each requested fragment and stops a paced, active worker via ActiveEncodings. The Radeon replay verifies VP9 hardware decode, hardware NV12 scaling and H.264 EncSlice encode. An injected HTTP-only cadence cap exercises the software fallback.
+
+### VP9 Profile 2 HDR10 and Opus replay
+
+```sh
+uv run --script qa/server/vp9_hdr10.py \
+  --ffmpeg /path/to/jellyfin-ffmpeg --vaapi-device /dev/dri/renderD128
+```
+
+Halation is a five-minute 4K24 VP9 Profile 2 WebM with stereo 48 kHz Opus and the PQ chart and synchronized flash/tone markers. The fixture generator uses a host FFmpeg with libvpx, libopus, `-mastering_display` and `-content_light`. An IVF extract confirms coded 10-bit 4:2:0, BT.2020 matrix and limited range. The WebM track also signals PQ, BT.2020 primaries, 0.005–1000 nit mastering and MaxCLL/MaxFALL of 1000/300. Stock Chromium Web Direct Plays the WebM at Auto. The stock 8 Mbps setting negotiates 1080p24 H.264 in fMP4 with Opus copy.
+
+The replay compares decoded limited-range BT.709 pixels against pinned VP9 and matched HEVC PQ, verifies Opus payloads and 312-sample pre-skip, and checks decoded picture and audio at startup, both deep seeks, and Continue Watching after restart. Independently decoded fragments join with continuous sampled video and Opus timestamps. Rust measures bounded worker windows after the packet scan and cancels an active encode. The Radeon trace shows VP9 decode, P010 scaling and H.264 encode on the device, with CPU tone mapping.
+
+### Interlaced MPEG-2 replay
+
+```sh
+uv run --script qa/server/deinterlace.py --vaapi-device /dev/dri/renderD128
+```
+
+Fieldline is a five-minute 1080i Matroska movie with top-field-first 8-bit MPEG-2 and stereo AAC-LC. The generator weaves distinct 60000/1001 fps pictures into 30000/1001 fps frames. Decoded source rows show alternating field IDs and a combed moving edge. The stock Chromium Web replays cover first picture, two slider seeks, Stop and Continue Watching after restart. The browser-delivered fragments decode to progressive H.264 at 30000/1001 fps with the first temporal field retained from each pair, continuous marker order at the joins, a straight sampled moving edge, and source-matching AAC packets. An HTTP-only bottom-field-first control tests parity using a differently woven source.
+
+The Rust replay bounds each job near its requested position and cancels an active worker. The Radeon replay captures native MPEG-2 software decode, YADIF, NV12 upload and an actual H.264 hardware encode. Use `--reference-only` or `--rust-only` to reuse the other pairing's capture. `--rust-only --vaapi-only --vaapi-device` isolates the hybrid path.
+
+### Completed MPEG-TS recording replay
+
+```sh
+uv run --script qa/server/deinterlace.py --transport-stream --vaapi-device /dev/dri/renderD128
+```
+
+Aircheck places the same interlaced picture and stereo AAC in a single-program MPEG-TS file with a 37.229-second packet clock origin and a 300.354-second catalogue runtime. Stock Web discovers a movie and negotiates fMP4 HLS with its ordinary Chromium profile. Pinned 12.4 lists container, video and audio direct-play incompatibilities, then transcodes only MPEG-2 and copies the selected AAC. Rust's offer reports the video codec incompatibility for the same playback path. Pinned keeps the original clock in the fragments. Rust delivers recording-relative fragment timestamps. Web shows the same recording-relative timeline on both.
+
+The replay checks the displayed elapsed and remaining time against the presented frame and the recording-relative timestamps at startup, both deep seeks, and Continue Watching after restart. It checks the decoded field markers and moving edge, packet hashes, cadence and flash-to-audio timing across adjacent fragments. Each sampled deep-seek worker read about 3.0 MB of the 42.2 MB source, with a maximum command window of about seven seconds including input preroll. This measures the fragment workers after the shared packet index scan. The Rust path also checks cancellation of an active worker and cleanup. Separate HTTP checks exclude a two-program file from the catalogue and verify authenticated byte-range delivery for a profile that accepts the original transport stream.
+
+### Growing MPEG-TS recording replay
+
+```sh
+cargo build -p jellyfin-server --locked --offline
+uv run --offline --script qa/server/growing_ts.py --evidence .private/server-qa/growing-ts
+```
+
+Use the pinned Docker image for stock Web assets and an isolated PulseAudio-compatible sink for Chromium. An FFmpeg producer seeds about 24 seconds of Aircheck, then writes the remainder at real-time input rate while Rust discovers and plays the recording. Stock Web reloads its fMP4 media playlist and renders new footage with the producer still running. The check seeks the browser media element within its seekable range. Removing the marker after the producer exits finalizes the current playlist. The replay checks backward seek, the finalized tail and EOF cleanup, plus decoded field markers and flash/audio timing.
+
+HTTP checks count zero VOD scans while the producer is active and verify index and fragment reuse after finalizing and restarting. A second recording joins two TS spans with a backward source clock reset and different audio tones. Fresh VOD exposes the combined duration and delivers the correct tone on each side of the join. The sampled VOD join keeps AAC timestamps contiguous and preserves the second span's 21 ms video lead-in offset. The replay checks restart reuse of the exact index and fragment bytes and actual stock Web slider seeks after the restart. A progressive AVC/AAC copy control negotiates MPEG-TS HLS, advances the media sequence and evicts expired segments. The checks also cover offer ownership, active cancellation and same-path replacement.
+
+### Local TCP feed reconnect replay
+
+```sh
+uv run --offline --script qa/server/live_tcp.py --evidence .private/server-qa/live-tcp
+```
+
+Use the pinned Docker image for stock Web assets, FFmpeg, Chromium, `ss` and an isolated PulseAudio-compatible sink. The replay starts an Aircheck TCP publisher for the startup probe and a single-connection publisher for two independently authenticated Chromium viewers. The second joins after the first has rendered picture and audio. The publisher is interrupted and replaced with a reset clock and a distinct audio tone. Each Web player continues on its original fMP4 HLS offer through the shared reconnect. The replay checks audio cues, sampled frame and audio timestamps, and TCP connection counts. It stops the later viewer, rejoins, then stops the initiating viewer. The last Stop releases the worker and closes the upstream connection. HTTP checks reject nonloopback configuration, original file delivery and cross-viewer session reuse, and cancel an offer waiting for the offline feed.
+
+The saved late-viewer baseline repeated field marker 118 across three decoded frames. A controlled mid-GOP input showed that FFmpeg's automatic frame pacing duplicated the first available picture to fill audio preceding it. Live H.264 workers now preserve the filtered picture timestamps on a 90 kHz clock. The late-viewer replay started with markers 60, 62 and 64. Its first fragment contained 204 ms of original audio before the first decoded picture. The browser presented picture and advancing audio, and sampled video and AAC timestamps stayed contiguous across the reconnect join. The replay checks motion in the initial fragments and after reconnect.
+
+### Interlaced AVC and AC-3 recording replay
+
+```sh
+uv run --script qa/server/broadcast_avc.py --vaapi-device /dev/dri/renderD128
+```
+
+Switchyard is a completed single-program MPEG-TS recording with interlaced H.264 High, top-field-first 1920×1080 video at 30000/1001 frames per second, and 48 kHz AC-3 5.1(side). Its format clock begins at 37.244667 seconds. Stock Chromium Web at Auto requests fMP4 HLS and stereo audio. Pinned converts both streams using YADIF, libx264 and libfdk_aac. Rust uses the same single-rate filter and the existing native AAC downmix, with either libx264 or Radeon H.264 encode. Eligible progressive H.264 can still take the copy path.
+
+The replay follows real Web frames and audio through startup, forward and backward slider seeks, and Continue Watching after restart. It checks decoded temporal field IDs and the moving edge across joins, fixture-relative positions, AAC packet cadence, stereo gains for six labeled source channels and center-tone timing against a video flash. The sampled AAC packet clocks were contiguous. A 20 ms stereo measurement at 228.224 s shows a roughly 13% right-surround-band dip in the delivered AAC. At the same clock position the continuous pre-AAC stereo mix shows the same dip. The isolated surround signal stays steady. The center cue enters the measurement window and contributes energy at the surround test frequency. The separate TrueHD seek phase offset still reproduces. Rust also measures fragment-worker reads near the seek and cancels an active worker.
+
+### Resolution limits replay
+
+```sh
+uv run --script qa/server/scaling.py --browser "$(command -v chromium)"
+uv run --script qa/server/scaling.py --browser "$(command -v chromium)" --h264
+```
+
+Lookout is a six-minute 960×720 4:3 Matroska fixture. The replay uses stock Web's 1.5 Mbps choice with the normal profile and measures the resulting picture. In a separate browser pass, the harness adds a 640×360 cap to the H.264 codec profile in PlaybackInfo. It checks the 480×360 encoded picture and 4:3 display aspect through deep seeks and restart resume. HTTP cases exercise width-only and height-only caps with odd limits and a 320×240 source that already fits. The replay reads decoded fragments for size and timing and verifies that Rust encodes bounded windows near the selected positions. Use `--rust-only` to reuse a pinned reference capture.
+
+The H.264 input replay uses an MP4 at the same size. Stock Web starts in Direct Play, then requests an encode after the 1.5 Mbps choice. The injected profile pass exercises scaled HLS playback, seeks, and resume separately. HTTP-only cases distinguish height conditions, PlaybackInfo fields, and explicit HLS parameters, including height alone at the low bitrate and at a budget above the source bitrate.
+
+### Source index reuse replay
+
+```sh
+uv run --script qa/server/index_cache.py --browser "$(command -v chromium)"
+uv run --script qa/server/index_cache.py --browser "$(command -v chromium)" --restart
+python qa/server/index_cache.py --http-only
+```
+
+The browser replay uses stock pinned Web in Chromium against Rust. A wrapper counts real FFprobe packet scans for the same 42-minute source across two distinct playback sessions. The first session starts and seeks in both directions. The second opens Continue Watching at the saved position and seeks again. The restart variant shuts down the server between sessions and also checks that the second playback uses the single completed packet scan. The HTTP-only replay verifies retry after a failed scan, separate playlist durations for different selected audio tracks, and separate copy and encode cuts for a B-frame source. It refreshes an edited and a replaced file with size and mtime preserved, holding the old packet scan until the replacement has been indexed. It checks the replacement's timeline and fragment after restart and verifies recovery after a corrupted cached payload.
+
+### Same-path catalogue refresh replay
+
+```sh
+python qa/server/catalog_refresh.py
+uv run --script qa/server/catalog_refresh.py --browser "$(command -v chromium)"
+```
+
+The paired browser replay stops Relay partway through, replaces its FLV file at the same path, and uses the item's default refresh action on each running server. A fresh Web session opens Continue Watching with the same item and saved ticks, presents the new picture, and seeks using the updated duration. The replay records the actual Web request, the refreshed details and PlaybackInfo, playlist length, and decoded H.264/AAC fragment descriptors.
+
+The Rust HTTP check covers refresh permission and migration of a viewer account, retained descriptors after a truncated file and a failed probe, retry on the same version, and rejection of an older result after a newer version is published. It keeps size and mtime constant across the valid replacements on the tested Btrfs filesystem. Stale HLS URLs return 409, Direct Play ranges serve the new bytes after refresh, and selecting either audio track gives the right fragment. An episode refresh preserves its series and season IDs.
+
+### Explicit item refresh notifications replay
+
+```sh
+uv run --script qa/server/item_refresh_events.py --browser "$(command -v chromium)"
+uv run --script qa/server/item_refresh_events.py --failure-only
+```
+
+The paired Web replay opens Relay on the administrator and viewer browsers, replaces its FLV at the same path, and submits **Scan for new and updated files**. It records detail publication via HTTP, the scoped socket frame, the live runtime and network requests beyond the grid's debounce interval, and the runtime in a fresh Web session. It repeats the refresh twice with the source unchanged. Playback from the original page uses the new HLS timeline, and decoded fragments confirm the new picture size and audio track.
+
+The Rust HTTP and raw-socket replay rejects a failed probe and an older probe held across file replacement. It watches a full notification window before publishing a valid retry twice and checking for one update.
+
+### Movie NFO replay
+
+```sh
+uv run --script qa/server/movie_nfo.py --browser "$(command -v chromium)"
+uv run --script qa/server/movie_nfo.py --fields-only
+```
+
+The paired stock Web replay uses an unchanged synthetic MP4 with competing sidecar names. It captures the default refresh operation, catalogue publication, the update-only frame, open and fresh details, the Movies grid, and resumed Direct Play. The Rust replay counts real FFprobe metadata calls and checks that no calls are added by the sidecar edit. The HTTP and raw-socket matrix tests malformed XML, a valid retry, omitted and blank tags, and filename fallback. The pinned HTTP matrix advances only the sidecar mtime to isolate those field cases. The paired Web replay waits for the normal timestamp check with unmodified file times.
+
+### Movie poster replay
+
+```sh
+uv run --script qa/server/movie_poster.py --browser "$(command -v chromium)"
+```
+
+The stock Web replay replaces a red poster with a blue one and invokes the default item refresh. It records the scope and timing of WebSocket frames, actual item and image requests, browser cache status on normal reload, and screenshot pixels in existing and freshly opened details and Movies views. HTTP checks verify the decoded image, conditional responses, unchanged refresh, fallback, and removal. Rust counts the real media descriptor probes and checks that the holder of a denied or missing session cannot use the image tag as a credential.
+
+### Movie backdrop replay
+
+```sh
+uv run --script qa/server/movie_backdrop.py --browser "$(command -v chromium)"
+uv run --script qa/server/movie_backdrop.py --order-only
+```
+
+The paired browser replay starts with red and blue backdrops, replaces red with lime, and removes the files one by one through stock Web. It records rendered backdrop pixels, actual requests and scoped socket frames in the open and freshly loaded views. HTTP checks decode both indexes, compare the survivor before and after reindexing, and exercise current and stale validators, missing indexes and a restricted account. The separate HTTP and socket replay covers appending a lower-numbered filename and verifies the resulting notification.
+
+### Artwork width replay
+
+```sh
+uv run --script qa/server/artwork_size.py --browser "$(command -v chromium)"
+```
+
+The paired replay decodes the actual Chromium response bodies from stock Web on both servers and samples screenshots of the Movies cards and details. The HTTP matrix checks both width caps and formats, the original and an already-small backdrop, stale validators after resize, replacement and reindexing, extreme widths, and access denial. The Rust run also rejects a source beyond its side limit and verifies a subsequent valid response.
+
+### Primary fill replay
+
+```sh
+uv run --script qa/server/artwork_fill.py --browser "$(command -v chromium)"
+```
+
+The replay binds the visible Movies card and details poster to their real stock Web requests and decodes the Chromium response bodies. Screenshot samples confirm that each client rendered the poster and its off-center marker. The HTTP cases check wide, tall and matching boxes, single axes, small sources, mixed width caps, format and geometry validators, and a same-path replacement. The Rust run also verifies access denial and recovery after an oversized source.
+
+### Embedded PGS replay
+
+```sh
+uv run --offline --script qa/server/pgs.py --reference-only
+uv run --offline --script qa/server/pgs.py --rust-only --vaapi-device /dev/dri/renderD128
+```
+
+Harbor is a 1080p H.264/AAC Matroska movie with English forced and French unforced PGS tracks. The unmodified Chromium Web replay checks decoded video pixels for the opening cue, the gap, a seek deep into an active cue, clearing, and cold resume. Selecting Off fetches the original MKV by byte range. Explicit selection switches the bitmap drawn into the video, with a visibly distinct track. Browser-delivered fMP4 checks compare copied AAC hashes and flash-to-tone alignment. Focused HTTP checks sample the composited placement and cue boundaries at 960×540, recover a late first cue without indexed canvas dimensions, and cancel an active subtitle copy and a running video encode.
+
+### Embedded ASS replay
+
+```sh
+uv run --script qa/server/styled_ass.py
+```
+
+Waymarks is a 306-second 1080p24 H.264/AAC Matroska movie with one forced English ASS track. The two cues use different colors and positions and glyphs from the repository's Apache-licensed Material Icons attachment. The pinned Auto check observes ASS and font requests from the stock Web worker and captures its separate overlay. The burn-in replay uses the actual Web setting on both servers, reads pixels from the video element and uses the ordinary 1.5 Mbps quality option to verify normalized placement at 720p. It samples browser-delivered adjacent fMP4 fragments, checks copied AAC and A/V timing, seeks into and past a long cue, resumes after restart and turns subtitles Off. Rust HTTP checks isolate font selection and a no-attachment control, exercise cancellation during extraction and encoding, and verify that stopping or revoking one offer respects other sessions.
+
+### External movie SRT replay
+
+```sh
+cargo build --locked --offline -p jellyfin-server
+uv run --offline --script qa/server/movie_srt.py --browser "$(command -v chromium)"
+uv run --offline --script qa/server/movie_srt.py --browser "$(command -v chromium)" --apk /path/to/x86_64-media3.apk
+```
+
+The replay builds a six-minute synthetic Signal MP4 with two timed English SRT cues. It checks stream discovery, SRT and VTT responses, and exact JSON cue ticks. Both stock Web sessions enable the first cue, seek into the second, switch captions off, and save their position while using original MP4 byte ranges. The replay saves screenshots and collects the active browser cues and playback requests. The optional Android run uses the disposable emulator and Tesseract to compare seeking inside an active cue and playing across the start of the cue. The HTTP refresh check removes and re-adds the sidecar, counts Rust's media probes, and checks per-library access and unchanged saved progress.
+
+### External episode SRT replay
+
+```sh
+uv run --offline --script qa/server/episode_srt.py --browser "$(command -v chromium)"
+uv run --offline --script qa/server/episode_srt.py --android-only --apk /path/to/x86_64-media3.apk
+```
+
+The Night Shift replay enables a caption in Arrival and uses the real Next control to play Departure. The two files contain distinct cues at the same times. Stock Web asserts the requested index and delivered track for the new episode. The Android replay uses the existing APK and seeks just before each later cue, then samples the rendered screens as playback crosses the cue starts. The movie replay covers the APK's separate seek-into-active-cue behavior. HTTP checks verify same-token access changes, an invalid episode and source pair, item refresh, scan, unchanged probes, and preserved IDs, episode position and Next Up.
+
+### Marked SRT selection replay
+
+```sh
+uv run --offline --script qa/server/subtitle_selection.py --browser "$(command -v chromium)"
+uv run --offline --script qa/server/subtitle_selection.py --apk /path/to/x86_64-media3.apk
+```
+
+The HTTP matrix checks flags, the account mode and language preferences, recommended stream indices, explicit choices, scoped writes and preference persistence after restart. Stock Web tests separate the independent recommendation, the actual client request and the visible cue. The existing Android APK is tested for an initial forced recommendation and the in-player Off and explicit choices. The dual-audio preference matrix is HTTP coverage. In an additional reference-only Web probe, selecting the alternate French audio switched the dual-audio source to HLS.
+
+### Manual library scan replay
+
+```sh
+python qa/server/library_scan.py
+uv run --script qa/server/library_scan.py --browser "$(command -v chromium)"
+```
+
+The HTTP replay counts real FFprobe metadata calls. It holds a completed probe during duplicate scheduled Starts, replaces the Shows root with an empty directory, takes Movies offline, and scans a genuinely empty but healthy Movies root. It checks that duplicate scheduled Starts leave the held pass alone. It also checks stable IDs and viewer progress, the removed episode's lookup, updated Next Up, and shutdown cleanup.
+
+The paired browser replay uses the stock Libraries dashboard action and an ordinary viewer account on each running server. It adds Foxtrot and a Night Shift episode, removes Return, and reloads the viewer's open season. Both pinned upstream and Rust update fresh season requests and preserve Signal's saved progress. The offline pinned fixture displays the added episode under its filename with no episode number and an empty Next Up. Rust uses the locally supplied episode title and number and offers Aftermath in Next Up. The browser replay also checks actual Direct Play through the new entries.
+
+### Scheduled task replay
+
+```sh
+python qa/server/scan_outcomes.py
+uv run --script qa/server/scan_outcomes.py --browser "$(command -v chromium)"
+```
+
+The browser replay starts an unchanged scan from stock Web's Scheduled Tasks page and checks live task updates. It repeats with one unavailable root and a bad-file probe, checks Completed on both servers, verifies the associated server diagnostics, and restarts both servers to check the task record. Rust also keeps the unavailable root's prior item IDs and publishes an addition from the healthy root. The HTTP replay holds real FFprobe results during overlapping requests, checks that Cancelled is visible during the replacement, and verifies that graceful shutdown saves Aborted and discards unpublished work.
+
+### Manual scan Stop replay
+
+```sh
+python qa/server/scan_stop.py
+uv run --script qa/server/scan_stop.py --browser "$(command -v chromium)"
+```
+
+The stock Web replay holds the launcher after a real FFprobe run so the scan remains active. It records the Stop request, task state transitions, visible label, catalogue and probe lifetime, and persisted cancellation result on both servers. It also checks a queued follow-up and retries an addition on Rust. The HTTP-only replay cancels a pass waiting for a media refresh and verifies that the independent refresh keeps its probe and finishes.
+
+### Overlapping scan replay
+
+```sh
+uv run --script qa/server/scan_overlap.py --browser "$(command -v chromium)"
+```
+
+With unrelated upstream scheduled triggers disabled, the replay uses stock Web's Start and Stop controls and sends repeated scheduled Starts and library Refresh requests over HTTP. It holds real probes, counts traversal starts, and checks the task record through the transition from Cancelled to a Completed replacement. An ordinary viewer range-reads the earlier newly indexed movie before and after Stop. On Rust the replay also checks immediate probe reaping, stale metadata rejection after same-path replacement, retained contents if a root becomes unavailable mid-pass, and successful retry. The Rust HTTP-only check supersedes a scan waiting for a separately running item refresh. Rust unit tests cover repeated requests in the Cancelling phase, which can be brief on the live server.
+
+### LibraryChanged replay
+
+```sh
+uv run --script qa/server/library_changed.py --browser "$(command -v chromium)"
+```
+
+The replay keeps stock Web open on Movies as an ordinary viewer and on Scheduled Tasks as an administrator in separate Chromium profiles. It observes a no-change scan after the pinned startup batch has drained, then batches two additions and a removal. It records the socket frame, the cards at receipt, the automatic Movies request and visible update, and the result in a fresh browser profile. Raw sockets check unauthorized upgrades on both servers, the Shows-only viewer on pinned, and delivery after token revocation on Rust. The held-probe scenario checks notification of a published movie through Stop and a replacement pass.
+
+### Library access replay
+
+```sh
+uv run --script qa/server/library_access.py --browser "$(command -v chromium)"
+```
+
+The replay saves Shows-only access through the stock dashboard while an earlier socket and HLS offer are open. It checks a mixed-root scan already queued for notification, fresh stock Web navigation and playback on each account, direct HTTP lookups and media requests, and saved watch progress when Movies access returns. Rust checks policy persistence after restart and upgrade from accounts without a library policy. Pinned still returned the denied item from a known-ID query, served a direct byte range and anonymous artwork, and accepted the older HLS master request. Rust requires current access for those paths.

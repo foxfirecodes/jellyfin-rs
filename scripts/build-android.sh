@@ -79,11 +79,15 @@ if [[ $# -eq 0 ]]; then set -- arm64-v8a x86_64; fi
 for abi in "$@"; do
     case "$abi" in
         arm64-v8a) triple=aarch64-linux-android ;;
+        armeabi-v7a) triple=armv7-linux-androideabi ;;
         x86_64) triple=x86_64-linux-android ;;
         *) echo "Unsupported ABI: $abi" >&2; exit 1 ;;
     esac
     cargo_triple=${triple//-/_}
     linker="$llvm/${triple}26-clang"
+    if [[ $abi == armeabi-v7a ]]; then
+        linker="$llvm/armv7a-linux-androideabi26-clang"
+    fi
     target_env=$(printf '%s' "$cargo_triple" | tr '[:lower:]' '[:upper:]')
     mkdir -p "$stage/lib/$abi"
     env "CARGO_TARGET_${target_env}_LINKER=$linker" "CC_$cargo_triple=$linker" "AR_$cargo_triple=$llvm/llvm-ar" \

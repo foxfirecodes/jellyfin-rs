@@ -28,7 +28,7 @@ from zipfile import ZipFile
 from PIL import Image, ImageChops
 
 import fixture
-from cleanup import cleanup_on_signal
+from cleanup import cleanup_on_signal, stop_process_group
 
 ROOT = fixture.ROOT
 WORK = ROOT / "target/visual/android"
@@ -70,29 +70,31 @@ def emulator(run):
             probe.settimeout(0.5)
             if probe.connect_ex(("127.0.0.1", port)) == 0:
                 raise RuntimeError(f"Emulator port {port} is in use")
-    avds = WORK / "avds"
-    avd = avds / "JellyfinLifecycle.avd"
-    avd.mkdir(parents=True, exist_ok=True)
-    (avds / "JellyfinLifecycle.ini").write_text(
-        f"avd.ini.encoding=UTF-8\npath={avd}\ntarget=android-37.0\n")
-    (avd / "config.ini").write_text(
-        f"AvdId=JellyfinLifecycle\nimage.sysdir.1={IMAGE}/\n"
-        "abi.type=x86_64\nhw.cpu.arch=x86_64\nhw.cpu.ncore=4\n"
-        "tag.id=google_apis_playstore_ps16k\nPlayStore.enabled=true\n"
-        "hw.lcd.width=1080\nhw.lcd.height=2424\nhw.lcd.density=420\n"
-        "hw.keyboard=yes\nhw.mainKeys=no\nhw.accelerometer=yes\nhw.gyroscope=yes\n"
-        "hw.gpu.enabled=yes\nvm.heapSize=228\ndisk.dataPartition.size=6442450944\n")
+    WORK.mkdir(parents=True, exist_ok=True)
     with (
         TemporaryDirectory(prefix="emulator-", dir=WORK) as scratch,
         (run / "emulator.log").open("wb") as log,
     ):
+        avds = Path(scratch) / "avds"
+        avd = avds / "JellyfinLifecycle.avd"
+        avd.mkdir(parents=True)
+        (avds / "JellyfinLifecycle.ini").write_text(
+            f"avd.ini.encoding=UTF-8\npath={avd}\ntarget=android-37.0\n")
+        (avd / "config.ini").write_text(
+            f"AvdId=JellyfinLifecycle\nimage.sysdir.1={IMAGE}/\n"
+            "abi.type=x86_64\nhw.cpu.arch=x86_64\nhw.cpu.ncore=4\n"
+            "tag.id=google_apis_playstore_ps16k\nPlayStore.enabled=true\n"
+            "hw.lcd.width=1080\nhw.lcd.height=2424\nhw.lcd.density=420\n"
+            "hw.keyboard=yes\nhw.mainKeys=no\nhw.accelerometer=yes\nhw.gyroscope=yes\n"
+            "hw.gpu.enabled=yes\nvm.heapSize=228\ndisk.dataPartition.size=6442450944\n")
         process = subprocess.Popen([
             SDK / "emulator/emulator", "-avd", "JellyfinLifecycle", "-port", str(PORT),
             "-memory", "4096", "-no-window", "-gpu", "swiftshader", "-no-audio",
             "-no-boot-anim", "-no-snapshot", "-camera-back", "none", "-camera-front", "none",
-        ], stdout=log, stderr=subprocess.STDOUT,
+            "-crash-report-mode", "disabled",
+        ], stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
            env={**os.environ, "ANDROID_AVD_HOME": str(avds), "ANDROID_SDK_ROOT": str(SDK),
-                "TMPDIR": scratch})
+                "TMPDIR": scratch, "TMP": scratch, "TEMP": scratch})
         device = Device(run)
         try:
             def booted():
@@ -107,7 +109,22 @@ def emulator(run):
             require(device.adb("emu", "avd", "name").splitlines()[0] == b"JellyfinLifecycle",
                     "Device on the QA port is not the disposable emulator")
             device.shell("wm", "size", "864x1776")
-            device.shell("wm", "density", "420")
+            # WindowManager can reject a second display override while applying the first on cold boot.
+            density_error = ""
+
+            def density_set():
+                nonlocal density_error
+                try:
+                    device.shell("wm", "density", "420", timeout=5)
+                    return True
+                except subprocess.CalledProcessError as error:
+                    density_error = (error.stderr or error.stdout).decode(errors="replace").strip()
+                    return False
+
+            try:
+                until("Android did not apply the display density", density_set)
+            except AssertionError as error:
+                raise AssertionError(f"{error}: {density_error}") from error
             device.shell("settings", "put", "secure", "show_ime_with_hard_keyboard", "0")
             device.shell("settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
             device.shell("settings", "put", "system", "screen_off_timeout", "900000")
@@ -116,12 +133,7 @@ def emulator(run):
             device.shell("input", "keyevent", "82")
             yield device
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=12)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            stop_process_group(process, timeout=12)
 
 
 class Device:
@@ -238,8 +250,8 @@ class Device:
             self.shell("wm", "fixed-to-user-rotation", "default")
         until("Android did not keep the browse screen in portrait", lambda: not self.landscape())
 
-    def login(self, port, home_requested=None):
-        for _ in range(1 if home_requested is None else 2):
+    def login(self, port, ready=None):
+        for _ in range(1 if ready is None else 2):
             self.launch_portrait()
             time.sleep(1.2)
             self.tap(432, 733)
@@ -251,9 +263,10 @@ class Device:
                 self.shell("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
                 self.text(value)
             self.click(self.control("Connect", widget="android.widget.Button"))
-            if home_requested is None or home_requested.wait(12):
+            home = True if ready is None else ready()
+            if home:
                 time.sleep(2.5)
-                return
+                return home
         raise AssertionError("Sign-in did not load the fixture Home page")
 
     def open(self, title, *, wait_for_playback=True):
@@ -849,7 +862,7 @@ def run_suite(args, run):
                             server.call(f"/UserItems/{item['Id']}/UserData",
                                         {"PlaybackPositionTicks": position * 10_000, "Played": False, "PlayCount": 0})
                         resume_requested.clear()
-                        device.login(port, resume_requested)
+                        device.login(port, lambda: resume_requested.wait(12))
                         if flow == "initial-resume":
                             result.update(initial_resume(device, server, stream_requested))
                         elif flow == "background-refresh":

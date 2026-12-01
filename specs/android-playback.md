@@ -13,11 +13,19 @@
 | Resize video playback with text captions visible, including entering or leaving PiP | Center text captions within 80% of the fitted video width. Use up to 18 sp, capped at 9% of the fitted video height, and recompute the size as the window changes. |
 | Report an audio gap shortly after play or resume | The optional playback trace includes the last output format, play and pause requests, when the audio clock advanced, and any Media3 underruns and buffered durations. These records use relative timing and persist with the other diagnostics across app restarts. |
 
+Media3 advertises MPEG-TS first and fragmented MP4 second for HLS video transcoding. Pinned Jellyfin and Rust select MPEG-TS for Tenfold with this order and with the earlier TS-only profile. Direct Play uses the container, codec and bit-depth capabilities reported by the Android device and its audio decoders. [Media3 HLS container support](https://developer.android.com/media/media3/exoplayer/hls)
+
+On Android 13 or newer, the app queries the media playback route for 48 kHz PCM. It requests up to six HLS audio channels when the routed devices advertise a compatible surround mask. Stereo is the default when that route information is unavailable or any selected device lacks surround support. Encoded passthrough capabilities are tracked separately. The Google TV Streamer replay used six-channel AAC-LC and advanced six-channel PCM through a seek on pinned 12.4 and Rust. [Android media routing API](https://developer.android.com/reference/android/media/AudioManager#getAudioDevicesForAttributes(android.media.AudioAttributes))
+
 ## Verification
 
 Choose the [Android lifecycle replay](../qa/visual/README.md#android-playback-lifecycle-replays) that matches the change. Capture the reported build once when you need a baseline. Run subsequent iterations against the candidate. For episode changes, run `mise run visual:android -- --flow episode-handoff`. It checks the original window and orientation across Next and Previous in portrait and fullscreen, then verifies natural advance and cancellation with Back in fullscreen. The fixture delays the stop report and rejects one destination's direct stream to exercise the transcode retry.
 
 Run `initial-resume` and `audio-focus-start` for startup and `background-wake` and `pip-dismiss-resume` for lifecycle changes. Also verify the paused fullscreen app-switch case with a real app-switch gesture. The deep-idle replay covers a different path.
+
+The [native Android server replay](media-server.md#native-android-media3-transcode-replay) checks the app's ordinary PlaybackInfo profile, actual decoded picture and audio, seeks, and restart resume against pinned Jellyfin and Rust.
+
+The native HDR10 replays check 4K Main10 Direct Play and MPEG-TS HLS with HEVC copy and stereo AAC conversion on the physical Google TV Streamer. The separate Android 37 emulator pairing checks 4K H.264 SDR HLS from the same HDR chart at Auto. Use the device ABI reported by ADB when building for physical Android TV. [Native HDR10 replays](media-server.md#native-android-4k-hdr10-replay)
 
 Run `mise run visual:android -- --flow pip-transition` for resize and orientation changes. Review both recordings frame by frame for still-visible video, stable framing, and no placeholders. The replay also checks Android's source rectangle diagnostics. Run `--flow pip-episode-handoff` for queue changes while pinned.
 

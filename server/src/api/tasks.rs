@@ -1,0 +1,210 @@
+use super::{ApiError, ApiResult, NOT_FOUND, Scope, State, key};
+use crate::catalog::{ScanOutcome, ScanStart, ScanState};
+use axum::{
+    Json,
+    extract::{Path, State as ExtractState, WebSocketUpgrade, ws::Message},
+    http::StatusCode,
+    response::Response,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
+
+// The pinned Jellyfin task ID is derived from the upstream task's type name.
+const SCAN_TASK_ID: &str = "7738148ffcd07979c7ceb148e06b3aed";
+const SCAN_TASK_KEY: &str = "RefreshLibrary";
+const SCAN_TASK_NAME: &str = "Scan Media Library";
+
+pub(super) async fn start_library_scan(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    state.0.catalog.queue_scan(ScanStart::Refresh);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn start_scan_task(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    check_task_id(&id)?;
+    state.0.catalog.queue_scan(ScanStart::Scheduled);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn stop_scan_task(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    check_task_id(&id)?;
+    if !state.0.catalog.cancel_scan() {
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn scheduled_tasks(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<[Value; 1]>> {
+    scope.require_admin()?;
+    Ok(Json([task_dto(&state.0.catalog.scan_state())]))
+}
+
+pub(super) async fn scheduled_task(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    scope.require_admin()?;
+    check_task_id(&id)?;
+    Ok(Json(task_dto(&state.0.catalog.scan_state())))
+}
+
+fn check_task_id(id: &str) -> ApiResult<()> {
+    if key(id).as_deref() == Some(SCAN_TASK_ID) {
+        Ok(())
+    } else {
+        Err(NOT_FOUND)
+    }
+}
+
+fn task_dto(state: &ScanState) -> Value {
+    let mut task = json!({
+        "Id": SCAN_TASK_ID,
+        "Key": SCAN_TASK_KEY,
+        "Name": SCAN_TASK_NAME,
+        "Description": "Scans the configured libraries for new, updated, and removed media.",
+        "Category": "Library",
+        "State": if state.cancelling() { "Cancelling" } else if state.running() { "Running" } else { "Idle" },
+        "IsHidden": false,
+        "Triggers": [],
+    });
+    if let Some(run) = &state.last {
+        let status = match &run.outcome {
+            ScanOutcome::Completed => "Completed",
+            ScanOutcome::Failed(_) => "Failed",
+            ScanOutcome::Cancelled => "Cancelled",
+            ScanOutcome::Aborted => "Aborted",
+        };
+        let mut result = json!({
+            "StartTimeUtc": run.start,
+            "EndTimeUtc": run.end,
+            "Status": status,
+            "Name": SCAN_TASK_NAME,
+            "Key": SCAN_TASK_KEY,
+            "Id": SCAN_TASK_ID,
+        });
+        if let ScanOutcome::Failed(details) = &run.outcome {
+            result["ErrorMessage"] = json!("Library scan finished with errors.");
+            result["LongErrorMessage"] = json!(details.join("\n"));
+        }
+        task["LastExecutionResult"] = result;
+    }
+    task
+}
+
+#[derive(Deserialize)]
+struct SocketRequest {
+    #[serde(rename = "MessageType")]
+    kind: String,
+}
+
+pub(super) async fn socket(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let administrator = scope.session.account.administrator;
+    let token = scope.token;
+    ws.on_upgrade(move |mut socket| async move {
+        let mut updates = state.0.catalog.subscribe_scan();
+        let mut library = state.0.catalog.subscribe_library();
+        let mut subscribed = false;
+        loop {
+            let change = tokio::select! {
+                incoming = socket.recv() => match incoming {
+                    Some(Ok(Message::Text(text))) if administrator => {
+                        let Ok(request) = serde_json::from_str::<SocketRequest>(&text) else {
+                            continue;
+                        };
+                        match request.kind.as_str() {
+                            "ScheduledTasksInfoStart" => subscribed = true,
+                            "ScheduledTasksInfoStop" => {
+                                subscribed = false;
+                                continue;
+                            }
+                            _ => continue,
+                        }
+                        None
+                    }
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                    _ => continue,
+                },
+                changed = updates.changed(), if subscribed => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    None
+                },
+                changed = library.recv() => match changed {
+                    Ok(change) => Some(change),
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                }
+            };
+            let Ok(Some(session)) = state.0.store.authorize(&token) else {
+                break;
+            };
+            let message = match change {
+                Some(batch) => {
+                    let access = &session.account.libraries;
+                    let Some(change) = batch.visible_to(access) else {
+                        continue;
+                    };
+                    let catalog = state.0.catalog.snapshot();
+                    let collections: Vec<_> =
+                        if change.items_added.is_empty() && change.items_removed.is_empty() {
+                            Vec::new()
+                        } else {
+                            catalog
+                                .libraries()
+                                .filter(|root| access.allows(&root.id))
+                                .map(|root| &root.id)
+                                .collect()
+                        };
+                    json!({
+                    "MessageId": super::new_id(),
+                    "MessageType": "LibraryChanged",
+                    "Data": {
+                        "FoldersAddedTo": change.folders_added_to,
+                        "FoldersRemovedFrom": change.folders_removed_from,
+                        "ItemsAdded": change.items_added,
+                        "ItemsRemoved": change.items_removed,
+                        "ItemsUpdated": change.items_updated,
+                        "CollectionFolders": collections,
+                        "IsEmpty": false,
+                    },
+                    })
+                }
+                None if session.account.administrator => {
+                    let task = task_dto(&updates.borrow_and_update());
+                    json!({"MessageType": "ScheduledTasksInfo", "Data": [task]})
+                }
+                None => break,
+            };
+            if socket
+                .send(Message::Text(message.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+}

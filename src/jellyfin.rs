@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
+pub use jellyfin_protocol::PlayMethod;
+use jellyfin_protocol::{PlaybackReport, TICKS_PER_MS};
 use reqwest::{StatusCode, Url, blocking as http};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -10,7 +12,6 @@ pub mod home;
 pub mod syncplay;
 
 pub const PAGE_SIZE: usize = 48;
-const TICKS_PER_MS: i64 = 10_000;
 
 #[derive(Clone)]
 pub struct Client {
@@ -496,13 +497,6 @@ struct PlaybackMediaStream {
     profile: Option<String>,
     channels: Option<u32>,
     sample_rate: Option<u32>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum PlayMethod {
-    DirectPlay,
-    DirectStream,
-    Transcode,
 }
 
 pub struct Stream {
@@ -1222,16 +1216,17 @@ impl Client {
         send(
             self.post(
                 route,
-                &json!({
-                    "ItemId": item_id,
-                    "MediaSourceId": source.media_source_id,
-                    "PlaySessionId": source.play_session_id,
-                    "LiveStreamId": source.live_stream_id,
-                    "PositionTicks": position.millis.saturating_mul(TICKS_PER_MS),
-                    "IsPaused": position.paused,
-                    "CanSeek": true,
-                    "PlayMethod": source.method,
-                }),
+                &PlaybackReport {
+                    item_id,
+                    media_source_id: Some(source.media_source_id.as_str()),
+                    play_session_id: Some(source.play_session_id.as_str()),
+                    live_stream_id: source.live_stream_id.as_deref(),
+                    position_ticks: Some(position.millis.saturating_mul(TICKS_PER_MS)),
+                    is_paused: Some(position.paused),
+                    can_seek: Some(true),
+                    play_method: Some(source.method),
+                    failed: None,
+                },
             )
             .timeout(Duration::from_secs(3)),
         )?;
@@ -1272,7 +1267,7 @@ impl Client {
             .header(reqwest::header::AUTHORIZATION, &self.authorization)
     }
 
-    fn post(&self, path: &[&str], body: &Value) -> http::RequestBuilder {
+    fn post(&self, path: &[&str], body: &impl Serialize) -> http::RequestBuilder {
         self.http
             .post(self.url(path))
             .header(reqwest::header::AUTHORIZATION, &self.authorization)

@@ -13,3 +13,5 @@
 Run the shared timing tests with `cargo test --locked --lib app::syncplay::tests`. Run the [SyncPlay replay](../qa/visual/README.md#syncplay-interoperability) with the pinned official Desktop build and 250 ms round-trip delay. Follow that runbook for Android pairings, rotation, and stalled media transfer. Record the clients, start direction, and official Android player setting with the outcome.
 
 The runbook records an official Android remote-start stall and a successful run when official Android initiated playback. Keep those cases separate when checking interoperability.
+
+The [shared HLS encode proposal](media-server.md#future-work-shared-hls-encodes) covers server-side reuse when watch-party viewers request the same rendition and segment.

@@ -1,0 +1,2483 @@
+mod artwork;
+mod hls;
+mod library;
+mod tasks;
+
+use self::library::{
+    ancestors, empty_admin_page, empty_item_page, empty_page, episodes, filters, item, items,
+    language_filters, latest, media_folders, next_up, no_features, refresh_item, resume, seasons,
+    set_favorite, set_played, theme_media, user_intros, user_item, views, virtual_folders,
+};
+use crate::{
+    catalog::{
+        Artwork, Catalog, CatalogState, EmbeddedSubtitle, FrameSize, Item, Kind, SubtitleFormat,
+        Track, Video, cultures,
+    },
+    files,
+    remux::{
+        AAC_SAMPLE_RATE, AV1_LEVEL, AV1_MAX_BITRATE, AacMix, Av1Input, CopiedAudio, CopiedVideo,
+        H264_PROFILE, H264Sizing, HlsAudio, HlsContainer, HlsVideo, OfferOwner, Plan, Remux,
+        SizeLimits, TextAsset, aac_bitrate, bitrate_width, h264_level, low_bitrate_boost,
+    },
+    store::{
+        Account, LibraryAccess, PlaybackEvent, PlaybackPreferences, Session, Store, new_id,
+        stable_id,
+    },
+};
+use axum::{
+    Json, Router,
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, RawQuery, State as ExtractState,
+    },
+    http::{HeaderMap, Method, Request, StatusCode, Uri, header, request::Parts},
+    response::{IntoResponse, Redirect, Response},
+    routing::{delete, get, post},
+};
+use jellyfin_protocol::PlaybackReport;
+use serde::{Deserialize, Deserializer, de};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, HashMap},
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::Semaphore;
+use tower::ServiceBuilder;
+use tower_http::cors::{Any, CorsLayer};
+use uuid::Uuid;
+
+const COMPAT_VERSION: &str = "12.4.0";
+
+#[derive(Clone)]
+pub struct State(Arc<Server>);
+
+struct Server {
+    store: Arc<Store>,
+    catalog: Arc<CatalogState>,
+    web: Option<PathBuf>,
+    name: String,
+    password_checks: Arc<Semaphore>,
+    artwork_workers: Arc<Semaphore>,
+    remux: Option<Arc<Remux>>,
+    playback_access: Mutex<()>,
+}
+
+impl State {
+    pub fn new(
+        store: Arc<Store>,
+        catalog: Catalog,
+        web: Option<PathBuf>,
+        name: String,
+        remux: Option<Arc<Remux>>,
+    ) -> Self {
+        let catalog = Arc::new(CatalogState::new(catalog, store.clone(), remux.clone()));
+        Self(Arc::new(Server {
+            store,
+            catalog,
+            web,
+            name,
+            password_checks: Arc::new(Semaphore::new(4)),
+            artwork_workers: Arc::new(Semaphore::new(2)),
+            remux,
+            playback_access: Mutex::new(()),
+        }))
+    }
+
+    pub fn stop_catalog(&self) {
+        self.0.catalog.stop();
+    }
+
+    pub async fn drain_catalog(&self) {
+        self.0.catalog.drained().await;
+    }
+}
+
+pub fn router(state: State) -> Router {
+    let api = Router::new()
+        .route("/system/info/public", get(public_info))
+        .route("/system/info", get(system_info))
+        .route("/system/endpoint", get(endpoint))
+        .route(
+            "/system/configuration/encoding",
+            get(|_: Scope| async { Json(json!({ "EnableFallbackFont": false })) }),
+        )
+        .route("/users/public", get(public_users))
+        .route("/users/authenticatebyname", post(sign_in))
+        .route("/users/me", get(me))
+        .route("/users", get(users))
+        .route("/users/{user}", get(user))
+        .route("/users/configuration", post(save_playback_preferences))
+        .route(
+            "/users/{user}/configuration",
+            post(save_playback_preferences),
+        )
+        .route("/users/{user}/policy", post(save_library_access))
+        .route(
+            "/localization/cultures",
+            get(|_: Scope| async { Json(cultures()) }),
+        )
+        .route("/users/{user}/items/{id}", get(user_item))
+        .route("/users/{user}/items/{id}/intros", get(user_intros))
+        .route("/userviews", get(views))
+        .route("/items", get(items))
+        .route("/items/latest", get(latest))
+        .route("/items/filters", get(filters))
+        .route("/items/filters2", get(language_filters))
+        .route("/items/{id}", get(item))
+        .route(
+            "/userfavoriteitems/{id}",
+            post(set_favorite).delete(set_favorite),
+        )
+        .route("/userplayeditems/{id}", post(set_played).delete(set_played))
+        .route("/items/{id}/refresh", post(refresh_item))
+        .route("/library/refresh", post(tasks::start_library_scan))
+        .route("/library/virtualfolders", get(virtual_folders))
+        .route("/library/mediafolders", get(media_folders))
+        .route("/channels", get(empty_admin_page))
+        .route("/devices", get(empty_admin_page))
+        .route("/scheduledtasks", get(tasks::scheduled_tasks))
+        .route("/scheduledtasks/{id}", get(tasks::scheduled_task))
+        .route(
+            "/scheduledtasks/running/{id}",
+            post(tasks::start_scan_task).delete(tasks::stop_scan_task),
+        )
+        .route("/items/{id}/images/{kind}", get(image))
+        .route("/items/{id}/images/{kind}/{index}", get(indexed_image))
+        .route("/items/{id}/ancestors", get(ancestors))
+        .route("/items/{id}/collections", get(empty_item_page))
+        .route("/items/{id}/similar", get(empty_item_page))
+        .route("/items/{id}/specialfeatures", get(no_features))
+        .route("/items/{id}/intros", get(empty_item_page))
+        .route("/items/{id}/thememedia", get(theme_media))
+        .route("/useritems/resume", get(resume))
+        .route("/shows/nextup", get(next_up))
+        .route("/shows/{id}/seasons", get(seasons))
+        .route("/shows/{id}/episodes", get(episodes))
+        .route("/studios", get(empty_page))
+        .route(
+            "/syncplay/list",
+            get(|_: Scope| async { Json(Vec::<Value>::new()) }),
+        )
+        .route(
+            "/displaypreferences/{id}",
+            get(preference).post(save_preference),
+        )
+        .route(
+            "/items/{id}/playbackinfo",
+            get(playback_info_get).post(playback_info_post),
+        )
+        .route("/videos/{id}/master.m3u8", get(hls::master))
+        .route("/videos/{id}/main.m3u8", get(hls::main))
+        .route("/videos/{id}/hls1/main/{file}", get(hls::media))
+        .route("/videos/activeencodings", delete(hls::stop_encoding))
+        .route("/videos/{id}/{file}", get(video))
+        .route(
+            "/videos/{id}/{source}/subtitles/{index}/{file}",
+            get(subtitle),
+        )
+        .route(
+            "/videos/{id}/{source}/subtitles/{index}/0/{file}",
+            get(subtitle),
+        )
+        .route(
+            "/videos/{id}/{source}/attachments/{index}",
+            get(font_attachment),
+        )
+        .route("/playback/bitratetest", get(bitrate_test))
+        .route("/sessions/playing", post(started))
+        .route("/sessions/playing/progress", post(progress))
+        .route("/sessions/playing/stopped", post(stopped))
+        .route("/sessions/capabilities", post(capabilities))
+        .route("/sessions/capabilities/full", post(capabilities))
+        .route("/sessions/logout", post(logout))
+        .route("/socket", get(tasks::socket))
+        .route("/branding/configuration", get(branding))
+        .route(
+            "/branding/css",
+            get(|| async { ([(header::CONTENT_TYPE, "text/css")], "") }),
+        )
+        .route("/quickconnect/enabled", get(|| async { Json(false) }))
+        .with_state(state.clone());
+    Router::new()
+        .route("/", get(web_redirect))
+        .route("/web", get(web_redirect))
+        .route("/web/", get(web_index))
+        .route("/web/{*path}", get(web_asset))
+        .fallback_service(
+            ServiceBuilder::new()
+                .map_request(lowercase_api_path)
+                .service(api),
+        )
+        .layer(DefaultBodyLimit::max(512 * 1024))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_headers(Any)
+                .allow_methods([
+                    Method::HEAD,
+                    Method::GET,
+                    Method::POST,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ]),
+        )
+        .with_state(state)
+}
+
+// Jellyfin's API routes are case-insensitive. Stock Web assets retain their original paths.
+fn lowercase_api_path(mut request: Request<axum::body::Body>) -> Request<axum::body::Body> {
+    let uri = request.uri();
+    if uri.path().bytes().any(|byte| byte.is_ascii_uppercase()) {
+        let mut path = uri.path().to_ascii_lowercase();
+        if let Some(query) = uri.query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        let mut parts = uri.clone().into_parts();
+        parts.path_and_query = Some(
+            path.parse()
+                .expect("ASCII case folding preserves a URI path"),
+        );
+        *request.uri_mut() = Uri::from_parts(parts).expect("original URI with a case-folded path");
+    }
+    request
+}
+
+struct ApiError(StatusCode);
+type ApiResult<T> = Result<T, ApiError>;
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        self.0.into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        eprintln!("{error:#}");
+        Self(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+const FORBIDDEN: ApiError = ApiError(StatusCode::FORBIDDEN);
+const NOT_FOUND: ApiError = ApiError(StatusCode::NOT_FOUND);
+const BAD_REQUEST: ApiError = ApiError(StatusCode::BAD_REQUEST);
+const UNAUTHORIZED: ApiError = ApiError(StatusCode::UNAUTHORIZED);
+
+#[derive(Default)]
+struct Options(HashMap<String, String>);
+
+impl Options {
+    fn parse(query: Option<&str>) -> Self {
+        Self(
+            url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+                .map(|(key, value)| (key.to_ascii_lowercase(), value.into_owned()))
+                .collect(),
+        )
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0
+            .get(key)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    }
+
+    fn list(&self, key: &str) -> impl Iterator<Item = &str> {
+        self.get(key)
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+    }
+
+    fn flag(&self, key: &str) -> Option<bool> {
+        self.get(key)
+            .and_then(|value| match value.to_ascii_lowercase().as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            })
+    }
+
+    fn number(&self, key: &str) -> Option<usize> {
+        self.get(key).and_then(|value| value.parse().ok())
+    }
+}
+
+struct Scope {
+    catalog: Arc<Catalog>,
+    session: Session,
+    query: Options,
+    token: String,
+    web_request: bool,
+}
+
+impl FromRequestParts<State> for Scope {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &State) -> ApiResult<Self> {
+        let query = Options::parse(parts.uri.query());
+        let token = access_token(&parts.headers, &query)?.to_owned();
+        let session = state.0.store.authorize(&token)?.ok_or(UNAUTHORIZED)?;
+        if let Some(user) = query.get("userid") {
+            check_user(user, &session.account)?;
+        }
+        Ok(Self {
+            catalog: state.0.catalog.snapshot(),
+            session,
+            query,
+            token,
+            web_request: state.0.web.is_some()
+                && parts
+                    .headers
+                    .get("sec-fetch-site")
+                    .is_some_and(|site| site == "same-origin"),
+        })
+    }
+}
+
+impl Scope {
+    fn require_admin(&self) -> ApiResult<()> {
+        if self.session.account.administrator {
+            Ok(())
+        } else {
+            Err(FORBIDDEN)
+        }
+    }
+
+    fn visible(&self, item: &Item) -> bool {
+        self.session
+            .account
+            .libraries
+            .allows(&self.catalog.library_of(item).id)
+    }
+
+    fn item(&self, id: &str) -> ApiResult<&Item> {
+        let item = self.catalog.item(id)?;
+        if !self.visible(item) {
+            return Err(NOT_FOUND);
+        }
+        Ok(item)
+    }
+
+    fn visible_items(&self) -> impl Iterator<Item = &Item> {
+        self.catalog
+            .items
+            .values()
+            .map(Arc::as_ref)
+            .filter(|item| self.visible(item))
+    }
+
+    fn artwork_cookie(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if self.web_request {
+            // Images use the session digest as an artwork-only credential. It cannot
+            // authenticate an API request, which hashes the original bearer token.
+            let digest: String = self
+                .session
+                .token_hash
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let cookie = format!("jf_art={digest}; Path=/; HttpOnly; SameSite=Strict");
+            headers.insert(
+                header::SET_COOKIE,
+                cookie.parse().expect("hex session digest cookie"),
+            );
+        }
+        headers
+    }
+}
+
+fn authorize(store: &Store, headers: &HeaderMap, query: &Options) -> ApiResult<Session> {
+    store
+        .authorize(access_token(headers, query)?)?
+        .ok_or(UNAUTHORIZED)
+}
+
+fn access_token<'a>(headers: &'a HeaderMap, query: &'a Options) -> ApiResult<&'a str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .or_else(|| headers.get("x-emby-authorization"))
+        .and_then(|value| value.to_str().ok())
+        .and_then(media_browser_token)
+        .or_else(|| {
+            headers
+                .get("x-emby-token")
+                .and_then(|value| value.to_str().ok())
+        })
+        .or_else(|| query.get("api_key").or_else(|| query.get("apikey")))
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or(UNAUTHORIZED)
+}
+
+fn media_browser_token(value: &str) -> Option<&str> {
+    let (scheme, parameters) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("MediaBrowser") && !scheme.eq_ignore_ascii_case("Emby") {
+        return None;
+    }
+    // Jellyfin clients quote parameters. Only a Token parameter outside another quoted value is a credential.
+    let mut quoted = false;
+    let mut escaped = false;
+    for field in parameters.split_inclusive(',') {
+        if !quoted
+            && let Some((key, value)) = field.trim_end_matches(',').trim().split_once('=')
+            && key.trim().eq_ignore_ascii_case("token")
+        {
+            let value = value.trim();
+            return Some(
+                value
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+                    .unwrap_or(value),
+            );
+        }
+        for character in field.chars() {
+            if escaped {
+                escaped = false;
+            } else if quoted && character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                quoted = !quoted;
+            }
+        }
+    }
+    None
+}
+
+fn key(value: &str) -> Option<String> {
+    Uuid::parse_str(value)
+        .ok()
+        .map(|id| id.simple().to_string())
+}
+
+fn check_user(id: &str, account: &Account) -> ApiResult<()> {
+    if key(id).as_deref() == Some(&account.id) {
+        Ok(())
+    } else {
+        Err(FORBIDDEN)
+    }
+}
+
+fn public_dto(server: &Server) -> Value {
+    json!({
+        "Id": server.store.server_id, "ServerName": server.name, "Version": COMPAT_VERSION,
+        "ProductName": "Jellyfin Server", "OperatingSystem": std::env::consts::OS,
+        "StartupWizardCompleted": true,
+    })
+}
+
+async fn public_info(ExtractState(state): ExtractState<State>) -> Json<Value> {
+    Json(public_dto(&state.0))
+}
+
+async fn system_info(ExtractState(state): ExtractState<State>, _: Scope) -> Json<Value> {
+    Json(public_dto(&state.0))
+}
+
+async fn endpoint(ConnectInfo(peer): ConnectInfo<SocketAddr>, _: Scope) -> Json<Value> {
+    let local = peer.ip().is_loopback();
+    let in_network = local
+        || match peer.ip() {
+            IpAddr::V4(ip) => ip.is_private(),
+            IpAddr::V6(ip) => ip.is_unique_local(),
+        };
+    Json(json!({ "IsLocal": local, "IsInNetwork": in_network }))
+}
+
+async fn bitrate_test(scope: Scope) -> impl IntoResponse {
+    let size = scope
+        .query
+        .number("size")
+        .unwrap_or(1_000_000)
+        .clamp(32, 4_000_000);
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "no-store, no-transform"),
+        ],
+        vec![0_u8; size],
+    )
+}
+
+async fn public_users() -> Json<Value> {
+    Json(json!([]))
+}
+
+async fn branding() -> Json<Value> {
+    Json(json!({ "LoginDisclaimer": "", "CustomCss": "", "SplashscreenEnabled": false }))
+}
+
+fn user_dto(server: &Server, user: &Account) -> Value {
+    let enabled_folders = match &user.libraries {
+        LibraryAccess::All => None,
+        LibraryAccess::Only(folders) => Some(folders),
+    };
+    json!({
+        "Id": user.id, "Name": user.name, "ServerId": server.store.server_id,
+        "HasPassword": true, "HasConfiguredPassword": true, "HasConfiguredEasyPassword": false,
+        "EnableAutoLogin": false,
+        "Policy": {
+            "IsAdministrator": user.administrator, "IsHidden": true, "IsDisabled": false, "EnableMediaPlayback": true,
+            "EnableRemoteAccess": true, "EnableUserPreferenceAccess": true,
+            "EnableAllFolders": enabled_folders.is_none(),
+            "EnabledFolders": enabled_folders.cloned().unwrap_or_default(),
+            "EnableAllDevices": true, "EnabledDevices": [],
+            "EnableAllChannels": true, "EnabledChannels": [],
+            "EnableLiveTvAccess": false, "EnableAudioPlaybackTranscoding": false,
+            "EnableVideoPlaybackTranscoding": server.remux.as_ref().is_some_and(|remux| remux.software_h264),
+            "EnablePlaybackRemuxing": server.remux.is_some(),
+            "EnableContentDownloading": false, "EnableContentDeletion": false, "SyncPlayAccess": "None"
+        },
+        "Configuration": {
+            "PlayDefaultAudioTrack": user.playback.play_default_audio_track,
+            "AudioLanguagePreference": user.playback.audio_language_preference,
+            "SubtitleLanguagePreference": user.playback.subtitle_language_preference.as_deref().unwrap_or_default(),
+            "SubtitleMode": user.playback.subtitle_mode, "EnableNextEpisodeAutoPlay": false,
+            "RememberSubtitleSelections": user.playback.remember_subtitle_selections,
+            "OrderedViews": [], "GroupedFolders": [], "LatestItemsExcludes": [], "MyMediaExcludes": [],
+            "HidePlayedInLatest": true
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Credentials {
+    username: String,
+    pw: String,
+}
+
+async fn sign_in(
+    ExtractState(state): ExtractState<State>,
+    Json(body): Json<Credentials>,
+) -> ApiResult<Json<Value>> {
+    let permit = state
+        .0
+        .password_checks
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE))?;
+    let worker = state.clone();
+    let (account, token) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        worker.0.store.sign_in(&body.username, &body.pw)
+    })
+    .await
+    .map_err(anyhow::Error::from)??
+    .ok_or(UNAUTHORIZED)?;
+    Ok(Json(json!({
+        "User": user_dto(&state.0, &account),
+        "AccessToken": token, "ServerId": state.0.store.server_id,
+        "SessionInfo": {
+            "Id": stable_id(&state.0.store.server_id, token.as_bytes()), "UserId": account.id,
+            "UserName": account.name, "ServerId": state.0.store.server_id
+        }
+    })))
+}
+
+async fn me(ExtractState(state): ExtractState<State>, scope: Scope) -> (HeaderMap, Json<Value>) {
+    (
+        scope.artwork_cookie(),
+        Json(user_dto(&state.0, &scope.session.account)),
+    )
+}
+
+async fn user(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<(HeaderMap, Json<Value>)> {
+    if key(&id).as_deref() == Some(&scope.session.account.id) {
+        return Ok((
+            scope.artwork_cookie(),
+            Json(user_dto(&state.0, &scope.session.account)),
+        ));
+    }
+    scope.require_admin()?;
+    let account = state
+        .0
+        .store
+        .account(&key(&id).ok_or(NOT_FOUND)?)?
+        .ok_or(NOT_FOUND)?;
+    Ok((HeaderMap::new(), Json(user_dto(&state.0, &account))))
+}
+
+async fn users(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Vec<Value>>> {
+    scope.require_admin()?;
+    Ok(Json(
+        state
+            .0
+            .store
+            .accounts()?
+            .iter()
+            .map(|user| user_dto(&state.0, user))
+            .collect(),
+    ))
+}
+
+async fn save_playback_preferences(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    path: Option<Path<String>>,
+    Json(preferences): Json<PlaybackPreferences>,
+) -> ApiResult<StatusCode> {
+    let account = &scope.session.account;
+    let id = path
+        .as_ref()
+        .map(|Path(id)| id.as_str())
+        .or_else(|| scope.query.get("userid"));
+    let id = match id {
+        Some(id) => key(id).ok_or(NOT_FOUND)?,
+        None => account.id.clone(),
+    };
+    if id != account.id {
+        scope.require_admin()?;
+    }
+    if !state.0.store.set_playback_preferences(&id, &preferences)? {
+        return Err(NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct LibraryPolicy {
+    enable_all_folders: bool,
+    #[serde(default)]
+    enabled_folders: Vec<String>,
+}
+
+async fn save_library_access(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+    Json(policy): Json<LibraryPolicy>,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    let id = key(&id).ok_or(NOT_FOUND)?;
+    let access = if policy.enable_all_folders {
+        LibraryAccess::All
+    } else {
+        let folders = policy
+            .enabled_folders
+            .iter()
+            .map(|folder| {
+                let id = key(folder).ok_or(BAD_REQUEST)?;
+                scope
+                    .catalog
+                    .libraries()
+                    .any(|root| root.id == id)
+                    .then_some(id)
+                    .ok_or(BAD_REQUEST)
+            })
+            .collect::<ApiResult<BTreeSet<_>>>()?;
+        LibraryAccess::Only(folders)
+    };
+    let _offers = state.0.playback_access.lock().expect("playback access");
+    if !state.0.store.set_library_access(&id, &access)? {
+        return Err(NOT_FOUND);
+    }
+    if let Some(remux) = &state.0.remux {
+        remux.stop_inaccessible(&id, &access);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn logout(ExtractState(state): ExtractState<State>, scope: Scope) -> ApiResult<StatusCode> {
+    state.0.store.logout(&scope.session)?;
+    if let Some(remux) = &state.0.remux {
+        remux.stop(&scope.session.token_hash, None, None);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn capabilities(_: Scope) -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+fn default_preference(id: &str, client: &str) -> Value {
+    json!({
+        "Id": id, "Client": client, "SortBy": "SortName", "SortOrder": "Ascending", "ShowBackdrop": true,
+        "PrimaryImageHeight": 250, "PrimaryImageWidth": 250, "ScrollDirection": "Horizontal",
+        "CustomPrefs": { "homesection0": "smalllibrarytiles", "homesection1": "resume",
+                         "homesection2": "nextup", "homesection3": "latestmedia",
+                         "homesection4": "none", "homesection5": "none", "homesection6": "none",
+                         "homesection7": "none", "homesection8": "none", "homesection9": "none" }
+    })
+}
+
+async fn preference(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let client = scope.query.get("client").unwrap_or("emby");
+    let default = || default_preference(&id, client);
+    Ok(Json(
+        state
+            .0
+            .store
+            .preference(&scope.session.account.id, &id, client)?
+            .unwrap_or_else(default),
+    ))
+}
+
+async fn save_preference(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+    Json(mut data): Json<Value>,
+) -> ApiResult<StatusCode> {
+    if id.len() > 128 {
+        return Err(BAD_REQUEST);
+    }
+    let client = scope.query.get("client").unwrap_or("emby");
+    if client.len() > 128 {
+        return Err(BAD_REQUEST);
+    }
+    let values = data.as_object_mut().ok_or(BAD_REQUEST)?;
+    values.insert("Id".into(), json!(id));
+    values.insert("Client".into(), json!(client));
+    state
+        .0
+        .store
+        .save_preference(&scope.session.account.id, &id, client, &data)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn video_item<'a>(scope: &'a Scope, id: &str) -> ApiResult<(&'a Item, Arc<Video>)> {
+    let item = scope.item(id)?;
+    Ok((item, item.video().ok_or(NOT_FOUND)?))
+}
+
+async fn web_redirect() -> Redirect {
+    Redirect::temporary("/web/")
+}
+
+async fn web_index(
+    ExtractState(state): ExtractState<State>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let Some(root) = &state.0.web else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    files::serve(root, root.join("index.html"), method, headers).await
+}
+
+async fn web_asset(
+    ExtractState(state): ExtractState<State>,
+    Path(path): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let Some(root) = &state.0.web else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    files::serve(root, root.join(path), method, headers).await
+}
+
+async fn image(
+    state: ExtractState<State>,
+    Path((id, kind)): Path<(String, String)>,
+    query: RawQuery,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    art(state.0, id, kind, 0, query, method, headers).await
+}
+
+async fn indexed_image(
+    state: ExtractState<State>,
+    Path((id, kind, index)): Path<(String, String, i32)>,
+    query: RawQuery,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let index = usize::try_from(index).map_err(|_| NOT_FOUND)?;
+    art(state.0, id, kind, index, query, method, headers).await
+}
+
+async fn art(
+    state: State,
+    id: String,
+    kind: String,
+    index: usize,
+    RawQuery(query): RawQuery,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let server = &state.0;
+    let query = Options::parse(query.as_deref());
+    let session = if [
+        header::AUTHORIZATION.as_str(),
+        "x-emby-authorization",
+        "x-emby-token",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+        || query
+            .get("api_key")
+            .or_else(|| query.get("apikey"))
+            .is_some()
+    {
+        authorize(&server.store, &headers, &query).map_err(|_| NOT_FOUND)?
+    } else {
+        let digest = artwork_digest(&headers).ok_or(NOT_FOUND)?;
+        server.store.session_by_hash(&digest)?.ok_or(NOT_FOUND)?
+    };
+    let catalog = server.catalog.snapshot();
+    let item = catalog.item(&id)?;
+    let library = &catalog.library_of(item).id;
+    if !session.account.libraries.allows(library) {
+        return Err(NOT_FOUND);
+    }
+    let artwork = match kind.as_str() {
+        "primary" if index == 0 => item.primary.as_ref(),
+        "backdrop" => item.backdrops.get(index),
+        "thumb" if index == 0 => item.thumb.as_ref(),
+        _ => None,
+    }
+    .ok_or(NOT_FOUND)?;
+    if matches!(kind.as_str(), "primary" | "backdrop") && matches!(item.kind, Kind::Movie(_)) {
+        let resize = artwork::Resize::from_query(&query, &headers, kind == "primary")?;
+        let resize = if let Some(resize) = resize {
+            // Stock Web requests a grid of posters together. Keep the waiting
+            // requests outside the decoding budget and recheck current access.
+            let permit = server
+                .artwork_workers
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE))?;
+            let current = server.store.session_by_hash(&session.token_hash)?;
+            if !current.is_some_and(|session| session.account.libraries.allows(library)) {
+                return Err(NOT_FOUND);
+            }
+            Some((resize, permit))
+        } else {
+            None
+        };
+        let source = files::Source::open(&artwork.path).map_err(|_| NOT_FOUND)?;
+        if !source.path.starts_with(catalog.root(item)) {
+            return Err(NOT_FOUND);
+        }
+        let tag = Artwork::source_tag(&item.id, &source);
+        return artwork::serve(source, tag, method, headers, resize).await;
+    }
+    let mut response =
+        files::serve(catalog.root(item), artwork.path.clone(), method, headers).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
+}
+
+fn artwork_digest(headers: &HeaderMap) -> Option<[u8; 32]> {
+    let value = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|line| line.split(';'))
+        .find_map(|entry| entry.trim().strip_prefix("jf_art="))?;
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
+async fn video(
+    scope: Scope,
+    Path((id, file)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let (item, video) = video_item(&scope, &id)?;
+    let source = video.source.file().ok_or(NOT_FOUND)?;
+    if video.discontinuous()
+        || video.growing()
+        || (cfg!(unix)
+            && video.container == "ts"
+            && source
+                .recording_marker()
+                .await
+                .map_err(anyhow::Error::from)?)
+        || scope.query.flag("static") != Some(true)
+        || !(file.eq_ignore_ascii_case("stream")
+            || file.split_once('.').is_some_and(|(name, ext)| {
+                name.eq_ignore_ascii_case("stream") && ext.eq_ignore_ascii_case(video.container)
+            }))
+        || scope
+            .query
+            .get("mediasourceid")
+            .is_some_and(|source| key(source).as_deref() != Some(&item.id))
+    {
+        return Err(NOT_FOUND);
+    }
+    Ok(source.serve(method, headers).await)
+}
+
+async fn subtitle(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path((id, source, index, file)): Path<(String, String, usize, String)>,
+) -> ApiResult<Response> {
+    let (item, video) = video_item(&scope, &id)?;
+    if key(&source).as_deref() != Some(&item.id) {
+        return Err(NOT_FOUND);
+    }
+    if scope
+        .query
+        .get("startpositionticks")
+        .is_some_and(|start| start != "0")
+        || scope.query.get("endpositionticks").is_some()
+        || scope.query.flag("addvtttimemap") == Some(true)
+    {
+        return Err(BAD_REQUEST);
+    }
+    let input = video.source.file().ok_or(NOT_FOUND)?;
+    if !input.is_current().await {
+        return Err(ApiError(StatusCode::CONFLICT));
+    }
+    if file.eq_ignore_ascii_case("Stream.ass")
+        && let Some((track, _)) = item.embedded_subtitles(&video).find(|(track, codec)| {
+            *codec == EmbeddedSubtitle::Ass && item.wire_stream_index(track.index) as usize == index
+        })
+    {
+        let remux = state.0.remux.as_ref().ok_or(NOT_FOUND)?;
+        let bytes = remux.text_asset(input, TextAsset::Ass(track.index)).await?;
+        return Ok(subtitle_response("text/x-ssa", bytes));
+    }
+    let track = item.subtitles.get(index).ok_or(NOT_FOUND)?.clone();
+    let format = file
+        .to_ascii_lowercase()
+        .strip_prefix("stream.")
+        .and_then(SubtitleFormat::from_extension)
+        .ok_or(NOT_FOUND)?;
+    let bytes = tokio::task::spawn_blocking(move || track.read(format))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(|_| ApiError(StatusCode::UNPROCESSABLE_ENTITY))?
+        .ok_or(NOT_FOUND)?;
+    Ok(subtitle_response(format.content_type(), bytes))
+}
+
+fn subtitle_response(mime: &str, bytes: Vec<u8>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn font_attachment(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path((id, source, index)): Path<(String, String, i32)>,
+) -> ApiResult<Response> {
+    let (item, video) = video_item(&scope, &id)?;
+    if key(&source).as_deref() != Some(&item.id) {
+        return Err(NOT_FOUND);
+    }
+    let font = video
+        .fonts
+        .iter()
+        .find(|font| item.wire_stream_index(font.index) == index)
+        .ok_or(NOT_FOUND)?;
+    let remux = state.0.remux.as_ref().ok_or(NOT_FOUND)?;
+    let bytes = remux
+        .text_asset(
+            video.source.file().ok_or(NOT_FOUND)?,
+            TextAsset::Font {
+                index: font.index,
+                size: font.size,
+            },
+        )
+        .await?;
+    Ok(subtitle_response(&font.mime, bytes))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PlaybackRequest {
+    user_id: Option<String>,
+    media_source_id: Option<String>,
+    enable_direct_play: Option<bool>,
+    enable_direct_stream: Option<bool>,
+    enable_transcoding: Option<bool>,
+    allow_video_stream_copy: Option<bool>,
+    allow_audio_stream_copy: Option<bool>,
+    #[serde(default, deserialize_with = "optional_number")]
+    start_time_ticks: Option<i64>,
+    #[serde(default, deserialize_with = "optional_number")]
+    subtitle_stream_index: Option<i32>,
+    #[serde(default, deserialize_with = "optional_number")]
+    audio_stream_index: Option<i32>,
+    #[serde(default, deserialize_with = "optional_number")]
+    max_streaming_bitrate: Option<u64>,
+    device_profile: Option<DeviceProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DeviceProfile {
+    #[serde(default, deserialize_with = "optional_number")]
+    max_streaming_bitrate: Option<u64>,
+    #[serde(default)]
+    direct_play_profiles: Vec<DirectPlayProfile>,
+    #[serde(default)]
+    transcoding_profiles: Vec<HlsProfile>,
+    #[serde(default)]
+    codec_profiles: Vec<CodecProfile>,
+    #[serde(default)]
+    subtitle_profiles: Vec<SubtitleProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SubtitleProfile {
+    format: String,
+    method: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DirectPlayProfile {
+    #[serde(rename = "Type")]
+    kind: String,
+    container: Option<String>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HlsProfile {
+    #[serde(rename = "Type")]
+    kind: String,
+    protocol: Option<String>,
+    context: Option<String>,
+    container: Option<String>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+    #[serde(default, deserialize_with = "optional_number")]
+    max_audio_channels: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CodecProfile {
+    #[serde(rename = "Type")]
+    kind: String,
+    codec: Option<String>,
+    #[serde(default)]
+    conditions: Vec<Condition>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Condition {
+    condition: String,
+    property: String,
+    value: Option<String>,
+    #[serde(default)]
+    is_required: bool,
+}
+
+impl Condition {
+    fn matches(&self, actual: Option<String>) -> bool {
+        let Some((actual, expected)) = actual.zip(self.value.as_deref()) else {
+            return !self.is_required;
+        };
+        match self.condition.as_str() {
+            "Equals" => actual.eq_ignore_ascii_case(expected),
+            "NotEquals" => !actual.eq_ignore_ascii_case(expected),
+            "EqualsAny" => expected
+                .split('|')
+                .any(|value| actual.eq_ignore_ascii_case(value)),
+            "LessThanEqual" | "GreaterThanEqual" => actual
+                .parse::<f64>()
+                .ok()
+                .zip(expected.parse::<f64>().ok())
+                .is_some_and(|(actual, expected)| {
+                    if self.condition == "LessThanEqual" {
+                        actual <= expected
+                    } else {
+                        actual >= expected
+                    }
+                }),
+            _ => !self.is_required,
+        }
+    }
+}
+
+impl DeviceProfile {
+    fn accepts_external_ass(&self) -> bool {
+        self.subtitle_profiles.iter().any(|entry| {
+            entry.method.eq_ignore_ascii_case("External")
+                && entry.format.eq_ignore_ascii_case("ass")
+        })
+    }
+
+    fn external_subtitle_format(&self) -> Option<SubtitleFormat> {
+        self.subtitle_profiles
+            .iter()
+            .filter(|entry| entry.method.eq_ignore_ascii_case("External"))
+            .find_map(|entry| SubtitleFormat::from_extension(&entry.format.to_ascii_lowercase()))
+    }
+
+    fn codec_conditions<'a>(
+        &'a self,
+        kind: &'a str,
+        codec: &'a str,
+    ) -> impl Iterator<Item = &'a Condition> {
+        self.codec_profiles
+            .iter()
+            .filter(move |entry| {
+                entry.kind.eq_ignore_ascii_case(kind)
+                    && profile_contains(entry.codec.as_deref(), codec)
+            })
+            .flat_map(|entry| &entry.conditions)
+    }
+
+    fn permits_codec(
+        &self,
+        kind: &str,
+        codec: &str,
+        capability: impl Fn(&str) -> Option<String>,
+    ) -> bool {
+        self.codec_conditions(kind, codec)
+            .all(|condition| condition.matches(capability(&condition.property)))
+    }
+
+    fn permits_resolution(&self, codec: &str, track: &Track) -> bool {
+        self.codec_conditions("Video", codec)
+            .filter(|condition| matches!(condition.property.as_str(), "Width" | "Height"))
+            .all(|condition| condition.matches(track.capability(&condition.property)))
+    }
+
+    fn permits_video_property(&self, codec: &str, track: &Track, property: &str) -> bool {
+        self.codec_conditions("Video", codec)
+            .filter(|condition| condition.property == property)
+            .all(|condition| condition.matches(track.capability(property)))
+    }
+
+    fn advertises_hdr10_hevc(&self) -> bool {
+        self.codec_conditions("Video", "hevc").any(|condition| {
+            condition.property == "VideoRangeType"
+                && matches!(condition.condition.as_str(), "Equals" | "EqualsAny")
+                && condition.matches(Some("HDR10".into()))
+        })
+    }
+
+    fn h264_maximum(&self, property: &str) -> Option<f64> {
+        self.video_maximum("h264", property)
+    }
+
+    fn video_maximum(&self, codec: &str, property: &str) -> Option<f64> {
+        self.codec_conditions("Video", codec)
+            .filter(|condition| {
+                condition.condition == "LessThanEqual" && condition.property == property
+            })
+            .filter_map(|condition| {
+                let value = condition.value.as_deref()?.parse::<f64>().ok()?;
+                value.is_finite().then_some(value)
+            })
+            .min_by(f64::total_cmp)
+    }
+
+    fn hevc_hdr10_encode(
+        &self,
+        picture: &Track,
+        audio: Option<&Track>,
+        output_audio: HlsAudio,
+        max_bitrate: u64,
+    ) -> Option<HlsVideo> {
+        if !picture.is_hevc_hdr10() || !self.advertises_hdr10_hevc() {
+            return None;
+        }
+        let (_, source) = picture.h264_input()?;
+        let frame_rate = picture.frame_rate()?;
+        let nominal_audio = output_audio.nominal_bitrate(audio);
+        let cap = |property| self.video_maximum("hevc", property);
+        let video_cap = cap("VideoBitrate").map_or(u64::MAX, |value| value as u64);
+        let requested_video = max_bitrate.saturating_sub(nominal_audio).min(video_cap);
+        // Container and selected audio overhead alone must not select HDR video encoding.
+        if picture.bitrate()? <= requested_video {
+            return None;
+        }
+        let max_level = cap("VideoLevel").map_or(150, |value| value as u32);
+        let (width, height) = match max_level {
+            150.. => (3840, 2160),
+            120.. => (1920, 1080),
+            93.. => (1280, 720),
+            _ => return None,
+        };
+        let limits = SizeLimits {
+            width: cap("Width").map(|value| value as u32),
+            height: cap("Height").map(|value| value as u32),
+        };
+        let bounded = limits.tighten(SizeLimits {
+            width: Some(
+                bitrate_width(requested_video, frame_rate)
+                    .unwrap_or(width)
+                    .min(width),
+            ),
+            height: Some(height),
+        });
+        let size = bounded.fit(source)?;
+        if size.width < 16 || size.height < 16 {
+            return None;
+        }
+        let (level, level_peak) = match (size.width, size.height) {
+            (..=1280, ..=720) => (93, 10_000_000),
+            (..=1920, ..=1080) => (120, 12_000_000),
+            _ => (150, 25_000_000),
+        };
+        let audio_peak = output_audio.peak_bitrate(audio)?;
+        let bitrate = (max_bitrate.saturating_mul(95) / 100)
+            .saturating_sub(audio_peak)
+            .min(video_cap)
+            .min(level_peak);
+        if bitrate < 128_000
+            || !self.permits_codec("Video", "hevc", |property| match property {
+                "VideoProfile" => Some("Main 10".into()),
+                "VideoLevel" => Some(level.to_string()),
+                "VideoBitrate" => Some(bitrate.to_string()),
+                "Width" => Some(size.width.to_string()),
+                "Height" => Some(size.height.to_string()),
+                property => picture.capability(property),
+            })
+        {
+            return None;
+        }
+        Some(HlsVideo::HevcHdr10 {
+            index: picture.index,
+            source,
+            size,
+            frame_rate,
+            level,
+            bitrate,
+            bandwidth: ((bitrate + audio_peak) * 100).div_ceil(95),
+        })
+    }
+
+    fn av1_encode(
+        &self,
+        picture: &Track,
+        (input, source): (Av1Input, FrameSize),
+        audio: Option<&Track>,
+        output_audio: HlsAudio,
+        budget: u64,
+    ) -> Option<HlsVideo> {
+        let frame_rate = picture.frame_rate().filter(|rate| *rate <= 30.0)?;
+        let nominal_audio = output_audio.nominal_bitrate(audio);
+        let cap = |property| self.video_maximum("av1", property);
+        let video_cap = cap("VideoBitrate")
+            .map_or(AV1_MAX_BITRATE, |value| (value as u64).min(AV1_MAX_BITRATE));
+        let requested_video = budget.saturating_sub(nominal_audio).min(video_cap);
+        let source_bitrate = picture.bitrate();
+        let bitrate_needs_reduction = source_bitrate.is_none_or(|rate| requested_video < rate);
+        if input == Av1Input::Av1 && !bitrate_needs_reduction {
+            return None;
+        }
+        let size = SizeLimits {
+            width: bitrate_needs_reduction
+                .then(|| bitrate_width(requested_video, frame_rate))
+                .flatten(),
+            height: None,
+        }
+        .tighten(SizeLimits {
+            width: cap("Width").map(|value| value as u32),
+            height: cap("Height").map(|value| value as u32),
+        })
+        .fit(source)?;
+        let audio_peak = output_audio.peak_bitrate(audio)?;
+        // Pinned allows extra headroom for low-rate sources during codec conversion.
+        let source_cap = match (input, source_bitrate) {
+            (Av1Input::Hevc, Some(rate)) => {
+                let base = match rate {
+                    ..=2_000_000 => (rate as f64 * 2.5).round_ties_even() as u64,
+                    2_000_001..=3_000_000 => 2 * rate,
+                    _ => rate,
+                }
+                .min(requested_video);
+                (base as f64 * low_bitrate_boost(base)).round_ties_even() as u64
+            }
+            _ => AV1_MAX_BITRATE,
+        };
+        let bitrate = (budget.saturating_mul(95) / 100)
+            .saturating_sub(audio_peak)
+            .min(source_cap)
+            .min(video_cap);
+        if bitrate < 128_000
+            || size.width < 16
+            || size.height < 16
+            || !self.permits_codec("Video", "av1", |property| match property {
+                "VideoLevel" => Some(AV1_LEVEL.to_string()),
+                "VideoBitrate" => Some(bitrate.to_string()),
+                "Width" => Some(size.width.to_string()),
+                "Height" => Some(size.height.to_string()),
+                property => picture.capability(property),
+            })
+        {
+            return None;
+        }
+        Some(HlsVideo::Av1 {
+            index: picture.index,
+            input,
+            size,
+            frame_rate,
+            bitrate,
+            bandwidth: ((bitrate + audio_peak) * 100).div_ceil(95),
+        })
+    }
+
+    fn hls_format(
+        &self,
+        audio: Option<&Track>,
+        source_container: &str,
+        allow_audio_copy: bool,
+        video_codec: &str,
+        allow_unspecified_video: bool,
+        max_bitrate: Option<u64>,
+    ) -> Option<(HlsContainer, HlsAudio)> {
+        let mut offers = self
+            .transcoding_profiles
+            .iter()
+            .filter(|entry| {
+                entry.kind.eq_ignore_ascii_case("Video")
+                    && entry
+                        .protocol
+                        .as_deref()
+                        .is_some_and(|value| value.eq_ignore_ascii_case("hls"))
+                    && entry
+                        .context
+                        .as_deref()
+                        .is_none_or(|value| value.eq_ignore_ascii_case("Streaming"))
+                    && (allow_unspecified_video
+                        || entry
+                            .video_codec
+                            .as_deref()
+                            .is_some_and(|codecs| !codecs.trim().is_empty()))
+                    && profile_contains(entry.video_codec.as_deref(), video_codec)
+                    && (video_codec != "av1"
+                        || entry
+                            .video_codec
+                            .as_deref()
+                            .and_then(|codecs| codecs.split(',').next())
+                            .is_some_and(|codec| codec.trim().eq_ignore_ascii_case("av1")))
+            })
+            .flat_map(|entry| {
+                entry
+                    .container
+                    .as_deref()
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(move |name| {
+                        HlsContainer::from_profile(name.trim()).map(|container| (container, entry))
+                    })
+            })
+            .filter(|(container, _)| video_codec != "av1" || *container == HlsContainer::Fmp4);
+        let Some(track) = audio else {
+            return offers
+                .next()
+                .map(|(container, _)| (container, HlsAudio::Silent));
+        };
+        let codec = track.codec_name.as_deref()?;
+        let channels = track.channels();
+        if track.hls_copy_compatible()
+            && self.permits_codec("VideoAudio", codec, |property| track.capability(property))
+            && let Some((container, _)) = offers.clone().find(|(container, entry)| {
+                (*container == HlsContainer::Fmp4 || codec == "aac")
+                    && profile_contains(entry.audio_codec.as_deref(), codec)
+                    && entry
+                        .max_audio_channels
+                        .is_none_or(|max| channels.is_some_and(|channels| channels <= max))
+            })
+        {
+            return allow_audio_copy.then_some((
+                container,
+                HlsAudio::Copy {
+                    index: track.index,
+                    codec: if codec == "aac" {
+                        CopiedAudio::Aac {
+                            adts: source_container == "ts",
+                        }
+                    } else {
+                        CopiedAudio::Opus
+                    },
+                },
+            ));
+        }
+
+        let input_channels = channels.filter(|channels| *channels > 0)?;
+        offers.find_map(|(container, entry)| {
+            let codecs = entry
+                .audio_codec
+                .as_deref()
+                .filter(|codecs| !codecs.is_empty())?;
+            if !profile_contains(Some(codecs), "aac") {
+                return None;
+            }
+            let max = entry.max_audio_channels.unwrap_or(2).min(input_channels);
+            let surround = [("5.1", AacMix::Preserve), ("5.1(side)", AacMix::SideToBack)]
+                .into_iter()
+                .find_map(|(layout, mix)| {
+                    (input_channels == 6 && track.channel_layout() == Some(layout)).then_some(mix)
+                })
+                .filter(|mix| {
+                    let output = HlsAudio::Aac {
+                        index: track.index,
+                        channels: 6,
+                        mix: *mix,
+                    };
+                    max_bitrate.is_none_or(|limit| {
+                        output
+                            .peak_bitrate(Some(track))
+                            .is_some_and(|peak| limit.saturating_mul(95) / 100 >= peak + 128_000)
+                    })
+                });
+            [
+                (6, surround),
+                (
+                    2,
+                    Some(if input_channels > 2 {
+                        AacMix::StereoDownmix
+                    } else {
+                        AacMix::Preserve
+                    }),
+                ),
+                (1, Some(AacMix::Preserve)),
+            ]
+            .into_iter()
+            .filter_map(|(channels, mix)| mix.map(|mix| (channels, mix)))
+            .filter(|(channels, _)| *channels <= max)
+            .find(|(channels, _)| {
+                self.permits_codec("VideoAudio", "aac", |property| match property {
+                    "AudioProfile" => Some("LC".into()),
+                    "AudioChannels" => Some(channels.to_string()),
+                    "AudioSampleRate" => Some(AAC_SAMPLE_RATE.to_string()),
+                    "AudioBitrate" => Some(aac_bitrate(*channels).to_string()),
+                    _ => None,
+                })
+            })
+            .map(|(channels, mix)| {
+                (
+                    container,
+                    HlsAudio::Aac {
+                        index: track.index,
+                        channels,
+                        mix,
+                    },
+                )
+            })
+        })
+    }
+}
+
+// The upstream JSON API accepts quoted numbers. Web sends its selected track index as a string.
+fn optional_number<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Number<T> {
+        Literal(T),
+        Quoted(String),
+    }
+    Option::<Number<T>>::deserialize(deserializer)?
+        .map(|number| match number {
+            Number::Literal(value) => Ok(value),
+            Number::Quoted(value) => value.parse().map_err(de::Error::custom),
+        })
+        .transpose()
+}
+
+fn profile_contains(list: Option<&str>, value: &str) -> bool {
+    list.is_none_or(|list| {
+        list.is_empty()
+            || list
+                .split(',')
+                .any(|entry| entry.trim().eq_ignore_ascii_case(value))
+    })
+}
+
+async fn get_playback_info(
+    server: &Server,
+    scope: &Scope,
+    id: &str,
+    request: PlaybackRequest,
+) -> ApiResult<Json<Value>> {
+    let (item, video) = video_item(scope, id)?;
+    if let Some(user) = &request.user_id {
+        check_user(user, &scope.session.account)?;
+    }
+    let source = request
+        .media_source_id
+        .as_deref()
+        .or_else(|| scope.query.get("mediasourceid"));
+    if source.is_some_and(|source| key(source).as_deref() != Some(&item.id)) {
+        return Err(NOT_FOUND);
+    }
+    let (live, recording) = if let Some(file) = video.source.file() {
+        let growing = cfg!(unix)
+            && video.container == "ts"
+            && file.recording_marker().await.map_err(anyhow::Error::from)?;
+        let current = file
+            .snapshot()
+            .await
+            .ok_or(ApiError(StatusCode::CONFLICT))?;
+        if growing && file.accepts_append(&current) {
+            (true, Some(current))
+        } else if !growing && !video.growing() && &current == file {
+            (false, None)
+        } else {
+            return Err(ApiError(StatusCode::CONFLICT));
+        }
+    } else {
+        (true, None)
+    };
+    let selected_audio = request.audio_stream_index.or_else(|| {
+        scope
+            .query
+            .get("audiostreamindex")
+            .and_then(|value| value.parse().ok())
+    });
+    let audio = match selected_audio {
+        Some(index) if index >= 0 => Some(
+            video
+                .tracks
+                .iter()
+                .find(|track| {
+                    track.codec_type == "audio" && item.wire_stream_index(track.index) == index
+                })
+                .ok_or(BAD_REQUEST)?,
+        ),
+        _ => video.default_audio(&scope.session.account.playback),
+    };
+    let picture = video
+        .tracks
+        .iter()
+        .find(|track| track.codec_type == "video");
+    let direct = !live
+        && !video.discontinuous()
+        && request
+            .enable_direct_play
+            .or_else(|| scope.query.flag("enabledirectplay"))
+            != Some(false)
+        && request.device_profile.as_ref().is_none_or(|profile| {
+            profile.direct_play_profiles.iter().any(|entry| {
+                entry.kind.eq_ignore_ascii_case("video")
+                    && profile_contains(entry.container.as_deref(), video.container)
+                    && picture.is_some_and(|track| {
+                        track.codec_name.as_deref().is_some_and(|codec| {
+                            profile_contains(entry.video_codec.as_deref(), codec)
+                                && profile.permits_resolution(codec, track)
+                                && profile.permits_video_property(codec, track, "VideoFramerate")
+                                && profile.permits_video_property(codec, track, "VideoLevel")
+                                && profile.permits_video_property(codec, track, "VideoBitDepth")
+                                && profile.permits_video_property(codec, track, "VideoRangeType")
+                                && profile.permits_video_property(codec, track, "IsInterlaced")
+                        })
+                    })
+                    && audio.is_none_or(|track| {
+                        track.codec_name.as_deref().is_some_and(|codec| {
+                            profile_contains(entry.audio_codec.as_deref(), codec)
+                        })
+                    })
+            })
+        });
+    let max_bitrate = request
+        .max_streaming_bitrate
+        .or_else(|| {
+            scope
+                .query
+                .get("maxstreamingbitrate")
+                .and_then(|value| value.parse().ok())
+        })
+        .or_else(|| {
+            request
+                .device_profile
+                .as_ref()
+                .and_then(|profile| profile.max_streaming_bitrate)
+        })
+        .filter(|value| *value > 0);
+    let exceeds_bitrate = max_bitrate
+        .zip(video.bitrate)
+        .is_some_and(|(max, actual)| actual > max);
+    let no_stream = || Json(json!({ "MediaSources": [], "ErrorCode": "NoCompatibleStream" }));
+    let subtitle = request.subtitle_stream_index.or_else(|| {
+        scope
+            .query
+            .get("subtitlestreamindex")
+            .and_then(|value| value.parse().ok())
+    });
+    let preferences = &scope.session.account.playback;
+    let selected_subtitle = subtitle.or_else(|| item.recommended_subtitle(&video, preferences));
+    let external_format = request
+        .device_profile
+        .as_ref()
+        .and_then(|profile| profile.external_subtitle_format());
+    let external_ass = server.remux.is_some()
+        && request
+            .device_profile
+            .as_ref()
+            .is_some_and(DeviceProfile::accepts_external_ass);
+    let external_sidecar = selected_subtitle
+        .and_then(|index| usize::try_from(index).ok())
+        .is_some_and(|index| index < item.subtitles.len() && external_format.is_some());
+    let embedded = selected_subtitle.and_then(|selected| {
+        item.embedded_subtitles(&video)
+            .find(|(track, _)| item.wire_stream_index(track.index) == selected)
+            .map(|(track, codec)| (track.index, codec))
+    });
+    let external_embedded = external_ass && matches!(embedded, Some((_, EmbeddedSubtitle::Ass)));
+    let external_subtitle = external_sidecar || external_embedded;
+    let burn_in = embedded.filter(|_| request.device_profile.is_some() && !external_embedded);
+    let asset_auth = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("ApiKey", &scope.token)
+        .finish();
+    let asset_base = format!("/Videos/{0}/{0}", item.id);
+    let subtitle_url = |index: i32, extension: &str| {
+        format!("{asset_base}/Subtitles/{index}/0/Stream.{extension}?{asset_auth}")
+    };
+    let media_source = |direct| {
+        let mut dto = item.media_source(&video, direct, preferences);
+        if live {
+            dto["IsInfiniteStream"] = json!(true);
+            dto["RunTimeTicks"] = Value::Null;
+        }
+        if let Some(format) = external_format {
+            for index in 0..item.subtitles.len() {
+                let track = &mut dto["MediaStreams"][index];
+                track["DeliveryMethod"] = json!("External");
+                track["DeliveryUrl"] = json!(subtitle_url(index as i32, format.extension()));
+            }
+        }
+        if request.device_profile.is_some()
+            && let Some(remux) = server.remux.as_ref()
+        {
+            let mut has_external_ass = false;
+            for (track, codec) in item.embedded_subtitles(&video) {
+                let index = item.wire_stream_index(track.index);
+                let Some(stream) = dto["MediaStreams"]
+                    .as_array_mut()
+                    .and_then(|streams| streams.iter_mut().find(|dto| dto["Index"] == index))
+                else {
+                    continue;
+                };
+                if codec == EmbeddedSubtitle::Ass && external_ass {
+                    has_external_ass = true;
+                    stream["SupportsExternalStream"] = json!(true);
+                    stream["DeliveryMethod"] = json!("External");
+                    stream["DeliveryUrl"] = json!(subtitle_url(index, "ass"));
+                } else if remux.can_burn_in(codec)
+                    && picture.is_some_and(Track::hls_copy_compatible)
+                {
+                    stream["DeliveryMethod"] = json!("Encode");
+                }
+            }
+            if has_external_ass {
+                dto["MediaAttachments"] = json!(
+                    video
+                        .fonts
+                        .iter()
+                        .map(|font| {
+                            let index = item.wire_stream_index(font.index);
+                            json!({
+                                "Index": index,
+                                "FileName": font.filename,
+                                "MimeType": font.mime,
+                                "DeliveryUrl": format!("{asset_base}/Attachments/{index}?{asset_auth}"),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        dto
+    };
+    let play = new_id();
+    if (live || video.discontinuous()) && request.device_profile.is_none() {
+        return Ok(Json(
+            json!({ "MediaSources": [media_source(false)], "PlaySessionId": play }),
+        ));
+    }
+    let allows =
+        |value: Option<bool>, query| value.or_else(|| scope.query.flag(query)) != Some(false);
+    if direct && !exceeds_bitrate && burn_in.is_none() {
+        let mut dto = media_source(true);
+        dto["DefaultAudioStreamIndex"] =
+            json!(audio.map(|track| item.wire_stream_index(track.index)));
+        let external_index = subtitle
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|index| *index < item.subtitles.len());
+        if external_index.is_some() && request.device_profile.is_some() && external_format.is_none()
+        {
+            return Ok(no_stream());
+        }
+        if subtitle.is_some() {
+            dto["DefaultSubtitleStreamIndex"] = json!(
+                subtitle
+                    .filter(|&index| index == -1 || external_index.is_some() || external_embedded)
+            );
+        } else if request.device_profile.is_some() && !external_subtitle {
+            dto["DefaultSubtitleStreamIndex"] = Value::Null;
+        }
+        // Web uses this capability to offer a lower streaming quality from Direct Play.
+        dto["SupportsTranscoding"] = json!(
+            allows(request.enable_transcoding, "enabletranscoding")
+                && server
+                    .remux
+                    .as_ref()
+                    .zip(picture)
+                    .is_some_and(|(remux, track)| remux.h264_input(track).is_some())
+                && audio.is_none_or(Track::hls_copy_compatible)
+        );
+        return Ok(Json(
+            json!({ "MediaSources": [dto], "PlaySessionId": play }),
+        ));
+    }
+    let (Some(remux), Some(picture), Some(profile)) =
+        (&server.remux, picture, &request.device_profile)
+    else {
+        return Ok(no_stream());
+    };
+    if !allows(request.enable_transcoding, "enabletranscoding")
+        || (burn_in.is_none() && !external_subtitle && subtitle.is_some_and(|index| index >= 0))
+        || burn_in
+            .is_some_and(|(_, codec)| !remux.can_burn_in(codec) || !picture.hls_copy_compatible())
+    {
+        return Ok(no_stream());
+    }
+    let limits = SizeLimits {
+        width: profile.h264_maximum("Width").map(|cap| cap.floor() as u32),
+        height: profile.h264_maximum("Height").map(|cap| cap.floor() as u32),
+    };
+    let source_h264 = picture.codec_name.as_deref() == Some("h264");
+    let interlaced_h264 = source_h264 && picture.is_interlaced();
+    let exceeds_size = source_h264 && !profile.permits_resolution("h264", picture);
+    let exceeds_rate =
+        source_h264 && !profile.permits_video_property("h264", picture, "VideoFramerate");
+    let exceeds_level =
+        source_h264 && !profile.permits_video_property("h264", picture, "VideoLevel");
+    let force_encode = !allows(request.enable_direct_play, "enabledirectplay")
+        && !allows(request.enable_direct_stream, "enabledirectstream");
+    let allow_video_copy = burn_in.is_none()
+        && !exceeds_bitrate
+        && allows(request.enable_direct_stream, "enabledirectstream")
+        && allows(request.allow_video_stream_copy, "allowvideostreamcopy");
+    // Upstream requires a known elementary-stream rate to allow HEVC copy under a bitrate cap.
+    let hevc_bitrate_fits =
+        || max_bitrate.is_none_or(|max| picture.bitrate().is_some_and(|rate| rate <= max));
+    let copy_candidate = if source_h264 && picture.hls_copy_compatible() {
+        Some(CopiedVideo::H264)
+    } else if picture.hevc_hls_copy_compatible() && hevc_bitrate_fits() {
+        Some(CopiedVideo::Hevc)
+    } else if picture.is_hevc_hdr10() && profile.advertises_hdr10_hevc() && hevc_bitrate_fits() {
+        Some(CopiedVideo::HevcHdr10)
+    } else {
+        None
+    };
+    let hls_format = |codec, allow_unspecified| {
+        profile.hls_format(
+            audio,
+            video.container,
+            allows(request.allow_audio_stream_copy, "allowaudiostreamcopy"),
+            codec,
+            allow_unspecified,
+            max_bitrate,
+        )
+    };
+    let copy_offer = copy_candidate
+        .filter(|codec| {
+            allow_video_copy
+                && profile.permits_codec("Video", codec.codec(), |property| {
+                    picture.capability(property)
+                })
+        })
+        .and_then(|codec| {
+            hls_format(codec.codec(), codec == CopiedVideo::H264).map(|format| {
+                (
+                    Some(HlsVideo::Copy {
+                        index: picture.index,
+                        codec,
+                    }),
+                    format,
+                )
+            })
+        });
+    let hdr_encode_offer = || {
+        if !remux.software_hevc || burn_in.is_some() || !picture.is_hevc_hdr10() {
+            return None;
+        }
+        let format = hls_format("hevc", false)?;
+        let output = profile.hevc_hdr10_encode(picture, audio, format.1, max_bitrate?)?;
+        Some((Some(output), format))
+    };
+    let av1_encode_offer = || {
+        let input = remux.av1_input(picture)?;
+        if burn_in.is_some() || (input.0 == Av1Input::Av1 && !exceeds_bitrate) {
+            return None;
+        }
+        let format = hls_format("av1", false)?;
+        let output = profile.av1_encode(picture, input, audio, format.1, max_bitrate?)?;
+        Some((Some(output), format))
+    };
+    let Some((negotiated_video, (hls_container, hls_audio))) = copy_offer
+        .or_else(hdr_encode_offer)
+        .or_else(av1_encode_offer)
+        .or_else(|| hls_format("h264", false).map(|format| (None, format)))
+    else {
+        return Ok(no_stream());
+    };
+    if matches!(hls_audio, HlsAudio::Aac { .. }) && !remux.software_aac {
+        return Ok(no_stream());
+    }
+    let output = if let Some(output) = negotiated_video {
+        output
+    } else if (!source_h264
+        || interlaced_h264
+        || exceeds_bitrate
+        || exceeds_size
+        || exceeds_rate
+        || exceeds_level
+        || burn_in.is_some()
+        || force_encode)
+        && let Some((input, original_size)) = remux.h264_input(picture)
+        && let Some(source_rate) = picture.frame_rate()
+    {
+        // Reserve bandwidth for audio and mux overhead before applying the VBV cap.
+        let Some(audio_peak) = hls_audio.peak_bitrate(audio) else {
+            return Ok(no_stream());
+        };
+        let frame_rate = profile
+            .h264_maximum("VideoFramerate")
+            .map_or(source_rate, |cap| cap.min(source_rate));
+        if frame_rate < 1.0 && frame_rate < source_rate {
+            return Ok(no_stream());
+        }
+        let nominal_audio = hls_audio.nominal_bitrate(audio);
+        // The measured UHD encode is progressive HEVC HDR10 converted to SDR.
+        let allow_uhd =
+            picture.is_hevc_hdr10() && (original_size.width > 1920 || original_size.height > 1080);
+        let max_level = profile
+            .h264_maximum("VideoLevel")
+            .map_or(if allow_uhd { 51 } else { 42 }, |cap| cap.floor() as u32);
+        let video_cap = if allow_uhd {
+            profile
+                .h264_maximum("VideoBitrate")
+                .map_or(u64::MAX, |cap| cap.floor() as u64)
+        } else {
+            u64::MAX
+        };
+        let requested_video = max_bitrate
+            .unwrap_or(8_000_000)
+            .saturating_sub(nominal_audio)
+            .min(video_cap);
+        let sizing = H264Sizing {
+            source: original_size,
+            profile: limits,
+            normalization_bitrate: (allow_uhd
+                || picture
+                    .bitrate()
+                    .is_none_or(|input| requested_video < input))
+            .then_some(requested_video),
+            input,
+            allow_uhd,
+            allow_smaller: profile.codec_conditions("Video", "h264").all(|condition| {
+                !matches!(condition.property.as_str(), "Width" | "Height")
+                    || condition.condition == "LessThanEqual"
+            }),
+            source_rate,
+            frame_rate,
+            allow_slower: profile.codec_conditions("Video", "h264").all(|condition| {
+                condition.property != "VideoFramerate" || condition.condition == "LessThanEqual"
+            }),
+        };
+        let normalized = sizing.limits(SizeLimits::default(), frame_rate);
+        let Some(size) = sizing.fit(normalized, max_level) else {
+            return Ok(no_stream());
+        };
+        let Some(level) = h264_level(size, frame_rate).filter(|level| *level <= max_level) else {
+            return Ok(no_stream());
+        };
+        let budget = max_bitrate.unwrap_or(3_000_000);
+        let bitrate = if allow_uhd && (size.width > 1920 || size.height > 1080) {
+            (budget.saturating_mul(95) / 100)
+                .saturating_sub(audio_peak)
+                .min(50_000_000)
+        } else {
+            (budget.min(3_000_000) * 95 / 100)
+                .saturating_sub(audio_peak)
+                .min(2_000_000)
+        }
+        .min(video_cap);
+        let permits_output = profile
+            .codec_conditions("Video", "h264")
+            .filter(|condition| {
+                !(limits.height.is_some()
+                    && normalized.height.is_none()
+                    && condition.property == "Height"
+                    && condition.condition == "LessThanEqual")
+            })
+            .all(|condition| {
+                condition.matches(match condition.property.as_str() {
+                    "VideoProfile" => Some(H264_PROFILE.into()),
+                    "VideoLevel" => Some(level.to_string()),
+                    "VideoBitrate" => Some(bitrate.to_string()),
+                    "VideoBitDepth" => Some("8".into()),
+                    "VideoRangeType" => Some("SDR".into()),
+                    "IsInterlaced" => Some("false".into()),
+                    "VideoFramerate" => Some(frame_rate.to_string()),
+                    "Width" => Some(size.width.to_string()),
+                    "Height" => Some(size.height.to_string()),
+                    property => picture.capability(property),
+                })
+            });
+        if bitrate < 128_000 || !permits_output {
+            return Ok(no_stream());
+        }
+        let max_level = if profile.codec_conditions("Video", "h264").all(|condition| {
+            condition.property != "VideoLevel" || condition.condition == "LessThanEqual"
+        }) {
+            max_level
+        } else {
+            level
+        };
+        HlsVideo::H264 {
+            index: picture.index,
+            bitrate,
+            bandwidth: ((bitrate + audio_peak) * 100).div_ceil(95),
+            level,
+            max_level,
+            sizing,
+        }
+    } else {
+        return Ok(no_stream());
+    };
+    if live
+        && (selected_subtitle.is_some_and(|index| index >= 0)
+            || !Plan::supports_live(output, hls_audio))
+    {
+        return Ok(no_stream());
+    }
+    let start_ticks = request
+        .start_time_ticks
+        .or_else(|| {
+            scope
+                .query
+                .get("starttimeticks")
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or(0);
+    {
+        // Policy updates and offer creation share this gate. An old request
+        // cannot register a plan after the policy has withdrawn access.
+        let _offers = server.playback_access.lock().expect("playback access");
+        let session = server.store.authorize(&scope.token)?.ok_or(UNAUTHORIZED)?;
+        let library = &scope.catalog.library_of(item).id;
+        if !session.account.libraries.allows(library) {
+            return Err(NOT_FOUND);
+        }
+        let owner = OfferOwner {
+            library_id: library.clone(),
+            user_id: session.account.id,
+            token_hash: session.token_hash,
+        };
+        let plan = Plan::new(
+            item.id.clone(),
+            &video,
+            output,
+            (hls_container, hls_audio),
+            owner,
+            start_ticks,
+            burn_in,
+        );
+        let plan = if let Some(source) = recording {
+            plan.follow_recording(source)
+        } else {
+            plan
+        };
+        if !remux.insert(&play, plan) {
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE));
+        }
+    }
+    let auth = hls::playlist_auth(&play, &scope.token);
+    let source = &item.id;
+    let mut reasons = Vec::new();
+    let video_options = match output {
+        HlsVideo::Copy { .. } => String::new(),
+        HlsVideo::Av1 {
+            input,
+            size,
+            frame_rate,
+            bitrate,
+            ..
+        } => {
+            if input == Av1Input::Hevc && !direct {
+                reasons.push("VideoCodecNotSupported");
+            }
+            if exceeds_bitrate {
+                reasons.push("ContainerBitrateExceedsLimit");
+            }
+            if reasons.is_empty() {
+                reasons.push("DirectPlayError");
+            }
+            format!(
+                "&VideoBitrate={bitrate}&MaxWidth={}&MaxHeight={}&MaxFramerate={frame_rate}&av1-level={AV1_LEVEL}",
+                size.width, size.height
+            )
+        }
+        HlsVideo::HevcHdr10 {
+            size,
+            frame_rate,
+            level,
+            bitrate,
+            ..
+        } => {
+            reasons.push("VideoBitrateNotSupported");
+            format!(
+                "&VideoBitrate={bitrate}&MaxWidth={}&MaxHeight={}&MaxFramerate={frame_rate}&hevc-level={level}&hevc-videobitdepth=10",
+                size.width, size.height
+            )
+        }
+        HlsVideo::H264 {
+            bitrate, sizing, ..
+        } => {
+            if burn_in.is_some() {
+                reasons.push("SubtitleCodecNotSupported");
+            }
+            if !source_h264 && !direct {
+                reasons.push("VideoCodecNotSupported");
+            }
+            if exceeds_bitrate {
+                reasons.push("ContainerBitrateExceedsLimit");
+            } else if exceeds_size {
+                reasons.push("VideoResolutionNotSupported");
+            }
+            if exceeds_rate {
+                reasons.push("VideoFramerateNotSupported");
+            }
+            if exceeds_level {
+                reasons.push("VideoLevelNotSupported");
+            }
+            if interlaced_h264 {
+                reasons.push("InterlacedVideoNotSupported");
+            }
+            if reasons.is_empty() {
+                reasons.push("DirectPlayError");
+            }
+            let mut options = format!("&VideoBitrate={bitrate}&MaxFramerate={}", sizing.frame_rate);
+            for (property, limit) in [("MaxWidth", limits.width), ("MaxHeight", limits.height)] {
+                if let Some(limit) = limit {
+                    options.push_str(&format!("&{property}={limit}"));
+                }
+            }
+            options
+        }
+    };
+    let audio_options = match hls_audio {
+        HlsAudio::Silent => String::new(),
+        HlsAudio::Copy { index, .. } => {
+            let codec = if output.encodes() {
+                audio
+                    .and_then(|track| track.codec_name.as_deref())
+                    .unwrap_or("copy")
+            } else {
+                "copy"
+            };
+            let index = item.wire_stream_index(index);
+            format!("&AudioStreamIndex={index}&AudioCodec={codec}")
+        }
+        HlsAudio::Aac {
+            index, channels, ..
+        } => {
+            let bitrate = aac_bitrate(channels);
+            let index = item.wire_stream_index(index);
+            if audio.is_some_and(|track| track.codec_name.as_deref() != Some("aac")) {
+                reasons.push("AudioCodecNotSupported");
+            }
+            format!(
+                "&AudioStreamIndex={index}&AudioCodec=aac&AudioBitrate={bitrate}&TranscodingMaxAudioChannels={channels}"
+            )
+        }
+    };
+    let segment_container = hls_container.extension();
+    let video_codec = output.codec();
+    let mut url = format!(
+        "/videos/{source}/master.m3u8?{auth}&MediaSourceId={source}&VideoCodec={video_codec}&SegmentContainer={segment_container}{video_options}{audio_options}"
+    );
+    if let Some((subtitle, _)) = burn_in {
+        let index = item.wire_stream_index(subtitle);
+        url.push_str(&format!(
+            "&SubtitleStreamIndex={index}&SubtitleMethod=Encode"
+        ));
+    }
+    if !reasons.is_empty() {
+        url.push_str("&TranscodeReasons=");
+        url.push_str(&reasons.join(","));
+    }
+    let mut dto = media_source(false);
+    // Stock Web follows the HLS URL and reports Transcode for these HLS URLs.
+    dto["SupportsTranscoding"] = json!(true);
+    dto["TranscodingSubProtocol"] = json!("hls");
+    dto["TranscodingContainer"] = json!(segment_container);
+    dto["TranscodingUrl"] = json!(url);
+    dto["DefaultAudioStreamIndex"] = json!(audio.map(|track| item.wire_stream_index(track.index)));
+    if let Some((subtitle, _)) = burn_in {
+        dto["DefaultSubtitleStreamIndex"] = json!(item.wire_stream_index(subtitle));
+    } else if external_subtitle || subtitle == Some(-1) {
+        dto["DefaultSubtitleStreamIndex"] = json!(selected_subtitle);
+    }
+    Ok(Json(
+        json!({ "MediaSources": [dto], "PlaySessionId": play }),
+    ))
+}
+
+async fn playback_info_get(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    get_playback_info(&state.0, &scope, &id, PlaybackRequest::default()).await
+}
+
+async fn playback_info_post(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+    body: Option<Json<PlaybackRequest>>,
+) -> ApiResult<Json<Value>> {
+    get_playback_info(
+        &state.0,
+        &scope,
+        &id,
+        body.map(|Json(body)| body).unwrap_or_default(),
+    )
+    .await
+}
+
+fn report(
+    server: &Server,
+    scope: Scope,
+    report: PlaybackReport,
+    event: PlaybackEvent,
+) -> ApiResult<StatusCode> {
+    let (item, video) = video_item(&scope, &report.item_id)?;
+    if report
+        .media_source_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .is_some_and(|id| key(id).as_deref() != Some(&item.id))
+        || report
+            .play_session_id
+            .as_ref()
+            .is_some_and(|id| id.len() > 128)
+        || report.position_ticks.is_some_and(|position| position < 0)
+    {
+        return Err(BAD_REQUEST);
+    }
+    let active_offer = server
+        .remux
+        .as_ref()
+        .zip(report.play_session_id.as_deref().and_then(key));
+    let plan = active_offer
+        .as_ref()
+        .and_then(|(remux, play)| remux.find(play, &scope.session.token_hash, &item.id));
+    let initialized = plan.as_ref().is_some_and(|plan| plan.initialized());
+    let duration = if plan.is_some_and(|plan| plan.is_live()) {
+        None
+    } else {
+        video.duration_ticks()
+    };
+    if let Some((remux, play)) = active_offer.as_ref()
+        && event == PlaybackEvent::Stop
+    {
+        remux.stop(&scope.session.token_hash, Some(play), Some(&item.id));
+    }
+    server.store.playback(
+        &scope.session,
+        &item.id,
+        duration,
+        &report,
+        event,
+        |previous| {
+            // Web changes its HLS session when it changes quality and continues reporting
+            // progress without sending another Start. Only an initialized, owned offer can
+            // replace the prior session after Web has retired its encoding.
+            initialized
+                && active_offer.as_ref().is_some_and(|(remux, _)| {
+                    previous.strip_prefix("id:").is_none_or(|old| {
+                        remux
+                            .find(old, &scope.session.token_hash, &item.id)
+                            .is_none()
+                    })
+                })
+        },
+    )?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn started(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Json(body): Json<PlaybackReport>,
+) -> ApiResult<StatusCode> {
+    report(&state.0, scope, body, PlaybackEvent::Start)
+}
+
+async fn progress(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Json(body): Json<PlaybackReport>,
+) -> ApiResult<StatusCode> {
+    report(&state.0, scope, body, PlaybackEvent::Progress)
+}
+
+async fn stopped(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Json(body): Json<PlaybackReport>,
+) -> ApiResult<StatusCode> {
+    report(&state.0, scope, body, PlaybackEvent::Stop)
+}
+
+#[cfg(test)]
+mod hls_audio_tests {
+    use super::*;
+
+    #[test]
+    fn aac_surround_requires_a_known_layout_and_an_explicit_channel_budget() {
+        let picture_profile = |limit| {
+            serde_json::from_value::<DeviceProfile>(json!({
+                "TranscodingProfiles": [{
+                    "Type": "Video", "Protocol": "hls", "Container": "ts",
+                    "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": limit
+                }]
+            }))
+            .unwrap()
+        };
+        for (limit, layout, channels, bitrate, expected) in [
+            (Some(6), Some("5.1(side)"), 6, None, 6),
+            (Some(6), Some("5.1"), 6, Some(8_000_000), 6),
+            (Some(6), Some("5.1(side)"), 6, Some(1_500_000), 2),
+            (None, Some("5.1(side)"), 6, None, 2),
+            (Some(2), Some("5.1(side)"), 6, None, 2),
+            (Some(6), None, 6, None, 2),
+            (Some(6), Some("7.1"), 8, None, 2),
+            (Some(6), Some("stereo"), 2, None, 2),
+        ] {
+            let audio: Track = serde_json::from_value(json!({
+                "index": 1, "codec_type": "audio", "codec_name": "wavpack",
+                "channels": channels, "channel_layout": layout,
+            }))
+            .unwrap();
+            let (_, format) = picture_profile(limit)
+                .hls_format(Some(&audio), "mkv", true, "h264", false, bitrate)
+                .unwrap();
+            assert!(matches!(format, HlsAudio::Aac { channels, .. } if channels == expected));
+        }
+    }
+}
+
+#[cfg(test)]
+mod av1_encode_tests {
+    use super::*;
+
+    #[test]
+    fn av1_output_needs_an_av1_first_fmp4_offer() {
+        for (container, codecs, expected) in [
+            ("mp4", "av1,h264,vp9", true),
+            ("ts,mp4", "av1,h264", true),
+            ("ts", "av1,h264", false),
+            ("mp4", "h264,av1", false),
+            ("mp4", "h264", false),
+        ] {
+            let device: DeviceProfile = serde_json::from_value(json!({
+                "TranscodingProfiles": [{
+                    "Type": "Video", "Protocol": "hls", "Container": container,
+                    "VideoCodec": codecs, "AudioCodec": "aac"
+                }]
+            }))
+            .unwrap();
+            let output = device.hls_format(None, "mkv", true, "av1", false, Some(1_500_000));
+            assert_eq!(matches!(output, Some((HlsContainer::Fmp4, _))), expected);
+        }
+    }
+
+    #[test]
+    fn av1_output_checks_client_level_and_real_video_budget() {
+        let picture = |bps: u64| -> Track {
+            serde_json::from_value(json!({
+                "index": 0, "codec_type": "video", "codec_name": "av1",
+                "profile": "Main", "field_order": "progressive", "pix_fmt": "yuv420p",
+                "color_range": "tv", "color_space": "bt709",
+                "color_transfer": "bt709", "color_primaries": "bt709",
+                "width": 1920, "height": 1080, "avg_frame_rate": "24/1",
+                "tags": { "BPS": bps.to_string() }
+            }))
+            .unwrap()
+        };
+        let device = |level: u32| -> DeviceProfile {
+            serde_json::from_value(json!({
+                "CodecProfiles": [{
+                    "Type": "Video", "Codec": "av1", "Conditions": [
+                        {"Property": "VideoLevel", "Condition": "LessThanEqual", "Value": level.to_string()},
+                        {"Property": "Height", "Condition": "LessThanEqual", "Value": "720"}
+                    ]
+                }]
+            }))
+            .unwrap()
+        };
+        let audio = HlsAudio::Aac {
+            index: 1,
+            channels: 2,
+            mix: AacMix::Preserve,
+        };
+        let encode = |profile: DeviceProfile, bps| {
+            let track = picture(bps);
+            profile.av1_encode(
+                &track,
+                Av1Input::from_track(&track)?,
+                None,
+                audio,
+                1_500_000,
+            )
+        };
+        assert!(matches!(
+            encode(device(19), 5_000_000),
+            Some(HlsVideo::Av1 { size, bitrate: 849_000, bandwidth: 1_500_000, .. })
+                if size.width == 1280 && size.height == 720
+        ));
+        assert!(encode(device(5), 5_000_000).is_none());
+        assert!(encode(device(19), 1_000_000).is_none());
+    }
+
+    #[test]
+    fn hevc_to_av1_keeps_geometry_when_the_video_fits_the_budget() {
+        let stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc",
+            "profile": "Main", "field_order": "progressive", "pix_fmt": "yuv420p",
+            "color_range": "tv", "color_space": "bt709",
+            "color_transfer": "bt709", "color_primaries": "bt709",
+            "width": 1920, "height": 1080, "avg_frame_rate": "24/1",
+            "tags": { "BPS": "937528" }
+        });
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        let device: DeviceProfile = serde_json::from_value(json!({})).unwrap();
+        assert!(matches!(
+            device.av1_encode(&track, Av1Input::from_track(&track).unwrap(), None, HlsAudio::Silent, 120_000_000),
+            Some(HlsVideo::Av1 { input: Av1Input::Hevc, size, bitrate: 4_687_640, .. })
+                if size.width == 1920 && size.height == 1080
+        ));
+        let mut hdr = stream;
+        hdr["color_transfer"] = json!("smpte2084");
+        let hdr: Track = serde_json::from_value(hdr).unwrap();
+        assert!(Av1Input::from_track(&hdr).is_none());
+    }
+}
+
+#[cfg(test)]
+mod hdr_encode_tests {
+    use super::*;
+
+    fn track(bps: u64) -> Track {
+        serde_json::from_value(json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc",
+            "profile": "Main 10", "field_order": "progressive", "pix_fmt": "yuv420p10le",
+            "color_range": "tv", "color_space": "bt2020nc",
+            "color_transfer": "smpte2084", "color_primaries": "bt2020",
+            "width": 3840, "height": 2160, "avg_frame_rate": "24/1",
+            "tags": { "BPS": bps.to_string() },
+        }))
+        .unwrap()
+    }
+
+    fn profile(range: &str, level: u32) -> DeviceProfile {
+        serde_json::from_value(json!({
+            "CodecProfiles": [{
+                "Type": "Video", "Codec": "hevc",
+                "Conditions": [
+                    { "Property": "VideoRangeType", "Condition": "EqualsAny", "Value": range },
+                    { "Property": "VideoLevel", "Condition": "LessThanEqual", "Value": level.to_string() },
+                ],
+            }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn hdr_encoding_requires_video_to_exceed_the_budget_after_selected_audio() {
+        let device = profile("SDR|HDR10", 153);
+        assert!(matches!(
+            device.hevc_hdr10_encode(&track(166_000_000), None, HlsAudio::Silent, 120_000_000),
+            Some(HlsVideo::HevcHdr10 { size, level: 150, bitrate: 25_000_000, .. })
+                if size.width == 3840 && size.height == 2160
+        ));
+        let stereo = HlsAudio::Aac {
+            index: 1,
+            channels: 2,
+            mix: AacMix::StereoDownmix,
+        };
+        // The original container can exceed 1 Mbps even though the video and new AAC fit.
+        assert!(
+            device
+                .hevc_hdr10_encode(&track(700_000), None, stereo, 1_000_000)
+                .is_none()
+        );
+        assert!(
+            device
+                .hevc_hdr10_encode(&track(900_000), None, stereo, 1_000_000)
+                .is_some()
+        );
+        assert!(
+            device
+                .hevc_hdr10_encode(&track(0), None, stereo, 1_000_000)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hdr_encoding_respects_client_level_size_and_range() {
+        let picture = track(166_000_000);
+        for (budget, max_level, dimensions, level) in [
+            (120_000_000, 120, (1920, 1080), 120),
+            (8_000_000, 153, (1920, 1080), 120),
+            (1_500_000, 153, (1280, 720), 93),
+        ] {
+            let output = profile("HDR10", max_level).hevc_hdr10_encode(
+                &picture,
+                None,
+                HlsAudio::Silent,
+                budget,
+            );
+            assert!(
+                matches!(output, Some(HlsVideo::HevcHdr10 { size, level: actual, bandwidth, .. })
+                if (size.width, size.height) == dimensions && actual == level && bandwidth <= budget)
+            );
+        }
+        assert!(
+            profile("SDR", 153)
+                .hevc_hdr10_encode(&picture, None, HlsAudio::Silent, 120_000_000)
+                .is_none()
+        );
+    }
+}

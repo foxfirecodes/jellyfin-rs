@@ -2,8 +2,10 @@ package dev.foxfirecodes.jellyfinrs;
 
 import android.app.Activity;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioProfile;
 import android.media.AudioTrack;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -15,6 +17,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.json.JSONArray;
@@ -89,11 +92,35 @@ final class Media3DeviceProfile {
         addPassthrough(audio, attributes, "dts", AudioFormat.ENCODING_DTS);
         addPassthrough(audio, attributes, "truehd", AudioFormat.ENCODING_DOLBY_TRUEHD);
 
-        Log.i("JellyfinMedia3", "Profile audio " + audio + ", display HDR " + hdr);
-        return buildProfile(profiles, hdr, audio);
+        int hlsChannels = hlsAudioChannels(activity.getSystemService(AudioManager.class), attributes);
+        Log.i("JellyfinMedia3", "Profile audio " + audio + ", HLS channels " + hlsChannels + ", display HDR " + hdr);
+        return buildProfile(profiles, hdr, audio, hlsChannels);
     }
 
-    static String buildProfile(Map<String, Set<Integer>> profiles, Set<Integer> hdr, Set<String> audio) {
+    private static int hlsAudioChannels(AudioManager manager, AudioAttributes attributes) {
+        if (Build.VERSION.SDK_INT < 33 || manager == null) return 2;
+        List<AudioDeviceInfo> devices = manager.getAudioDevicesForAttributes(attributes);
+        // Only advertise a routed 48 kHz PCM bed. Encoded passthrough support alone
+        // says nothing about the PCM produced by the AAC decoder.
+        if (devices.isEmpty()) return 2;
+        for (AudioDeviceInfo device : devices) {
+            boolean surround = false;
+            for (AudioProfile profile : device.getAudioProfiles()) {
+                if (profile.getFormat() != AudioFormat.ENCODING_PCM_16BIT) continue;
+                for (int rate : profile.getSampleRates()) {
+                    if (rate != 48000) continue;
+                    for (int mask : profile.getChannelMasks()) {
+                        if (mask == AudioFormat.CHANNEL_OUT_5POINT1
+                                || mask == AudioFormat.CHANNEL_OUT_7POINT1_SURROUND) surround = true;
+                    }
+                }
+            }
+            if (!surround) return 2;
+        }
+        return 6;
+    }
+
+    static String buildProfile(Map<String, Set<Integer>> profiles, Set<Integer> hdr, Set<String> audio, int hlsChannels) {
         try {
             Set<String> video = new HashSet<>();
             JSONArray codecProfiles = new JSONArray();
@@ -163,12 +190,16 @@ final class Media3DeviceProfile {
                 subtitles.put(subtitle(codec, "Embed"));
             }
 
-            JSONArray transcode = new JSONArray()
-                .put(new JSONObject().put("Type", "Video").put("Context", "Streaming")
-                    .put("Protocol", "hls").put("Container", "ts").put("AudioCodec", "aac")
-                    .put("VideoCodec", video.contains("hevc") ? "h264,hevc" : "h264").put("MaxAudioChannels", "2"))
-                .put(new JSONObject().put("Type", "Audio").put("Context", "Streaming")
-                    .put("Protocol", "http").put("Container", "mp3").put("AudioCodec", "mp3").put("MaxAudioChannels", "2"));
+            JSONArray transcode = new JSONArray();
+            String hlsVideoCodecs = video.contains("hevc") ? "h264,hevc" : "h264";
+            // Keep upstream's TS path first. Media3 1.11.1 can reject fMP4 with negative decode times.
+            for (String container : new String[] {"ts", "mp4"}) {
+                transcode.put(new JSONObject().put("Type", "Video").put("Context", "Streaming")
+                    .put("Protocol", "hls").put("Container", container).put("AudioCodec", "aac")
+                    .put("VideoCodec", hlsVideoCodecs).put("MaxAudioChannels", Integer.toString(hlsChannels)));
+            }
+            transcode.put(new JSONObject().put("Type", "Audio").put("Context", "Streaming")
+                .put("Protocol", "http").put("Container", "mp3").put("AudioCodec", "mp3").put("MaxAudioChannels", "2"));
             return new JSONObject().put("Name", "Jellyfin Rust Media3")
                 .put("MaxStreamingBitrate", 120_000_000).put("MaxStaticBitrate", 200_000_000)
                 .put("DirectPlayProfiles", direct).put("CodecProfiles", codecProfiles)

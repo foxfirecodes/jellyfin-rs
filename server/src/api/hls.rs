@@ -1,0 +1,270 @@
+use std::fmt::Write;
+
+use super::{ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, key};
+use crate::{
+    files,
+    remux::{HlsContainer, Plan, RemuxError, SizeLimits},
+};
+use axum::{
+    extract::{Path, State as ExtractState},
+    http::{HeaderMap, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+
+pub(super) fn playlist_auth(play: &str, token: &str) -> String {
+    format!("PlaySessionId={play}&ApiKey={token}")
+}
+
+fn select_output(plan: &Plan, scope: &Scope) -> ApiResult<String> {
+    let mut query = String::new();
+    let mut number = |key: &str, name: &str| -> ApiResult<Option<u32>> {
+        scope
+            .query
+            .get(key)
+            .map(|value| {
+                let value = value.parse::<u32>().map_err(|_| BAD_REQUEST)?;
+                write!(query, "&{name}={value}").expect("writing to a string");
+                Ok(value)
+            })
+            .transpose()
+    };
+    let width = number("maxwidth", "MaxWidth")?;
+    let height = number("maxheight", "MaxHeight")?
+        .into_iter()
+        .chain(number("height", "Height")?)
+        .min();
+    let max_framerate = scope
+        .query
+        .get("maxframerate")
+        .map(|value| {
+            let rate = value.parse::<f64>().map_err(|_| BAD_REQUEST)?;
+            if !rate.is_finite() || rate <= 0.0 {
+                return Err(BAD_REQUEST);
+            }
+            write!(query, "&MaxFramerate={rate}").expect("writing to a string");
+            Ok(rate)
+        })
+        .transpose()?;
+    if !plan.select_output(SizeLimits { width, height }, max_framerate) {
+        return Err(BAD_REQUEST);
+    }
+    Ok(query)
+}
+
+fn playlist(body: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/vnd.apple.mpegurl"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+pub(super) async fn hls_playlist(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+    kind: Playlist,
+) -> ApiResult<Response> {
+    let item = scope.item(&id)?;
+    let play = scope
+        .query
+        .get("playsessionid")
+        .and_then(key)
+        .ok_or(NOT_FOUND)?;
+    let remux = state.0.remux.as_ref().ok_or(NOT_FOUND)?;
+    let plan = remux
+        .find(&play, &scope.session.token_hash, &item.id)
+        .ok_or(NOT_FOUND)?;
+    let auth = playlist_auth(&play, &scope.token) + &select_output(&plan, &scope)?;
+    match kind {
+        Playlist::Master => {
+            plan.verify_source().await?;
+            let bandwidth = plan
+                .bandwidth()
+                .filter(|rate| *rate > 0)
+                .unwrap_or(2_000_000);
+            let video_range = plan
+                .video_range()
+                .map_or_else(String::new, |range| format!(",VIDEO-RANGE={range}"));
+            let codecs = plan
+                .av1_codec_string()
+                .map_or_else(String::new, |codecs| format!(",CODECS=\"{codecs}\""));
+            Ok(playlist(format!(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}{video_range}{codecs}\nmain.m3u8?{auth}\n"
+            )))
+        }
+        Playlist::Media => {
+            if plan.is_live() {
+                let output = remux.live_output(&plan).await?;
+                let manifest = output.playlist(&plan).await?;
+                return Ok(playlist(live_manifest(&manifest, plan.container, &auth)));
+            }
+            let segments = remux.timeline(&plan).await?;
+            let target = segments
+                .iter()
+                .map(|segment| segment.duration.ceil() as u64)
+                .max()
+                .unwrap_or(1);
+            let version = if plan.container == HlsContainer::Fmp4 {
+                7
+            } else {
+                6
+            };
+            let mut manifest = format!(
+                "#EXTM3U\n#EXT-X-VERSION:{version}\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n"
+            );
+            if plan.container == HlsContainer::Fmp4 {
+                writeln!(manifest, "#EXT-X-MAP:URI=\"hls1/main/-1.mp4?{auth}\"")
+                    .expect("writing to a string");
+            }
+            let ext = plan.container.extension();
+            for (ordinal, segment) in segments.iter().enumerate() {
+                writeln!(
+                    manifest,
+                    "#EXTINF:{:.6},\nhls1/main/{ordinal}.{ext}?{auth}",
+                    segment.duration
+                )
+                .expect("writing to a string");
+            }
+            manifest.push_str("#EXT-X-ENDLIST\n");
+            Ok(playlist(manifest))
+        }
+    }
+}
+
+fn live_manifest(manifest: &str, container: HlsContainer, auth: &str) -> String {
+    let mut body = String::with_capacity(manifest.len());
+    let suffix = format!(".{}", container.extension());
+    for line in manifest.lines() {
+        if line == "#EXT-X-MAP:URI=\"init.mp4\"" {
+            writeln!(body, "#EXT-X-MAP:URI=\"hls1/main/-1.mp4?{auth}\"").expect("write playlist");
+        } else if let Some(number) = line
+            .strip_prefix("segment-")
+            .and_then(|file| file.strip_suffix(&suffix))
+            && let Ok(ordinal) = number.parse::<usize>()
+        {
+            writeln!(body, "hls1/main/{ordinal}{suffix}?{auth}").expect("write playlist");
+        } else if line.starts_with('#') {
+            writeln!(body, "{line}").expect("write playlist");
+        }
+    }
+    body
+}
+
+pub(super) enum Playlist {
+    Master,
+    Media,
+}
+
+pub(super) async fn master(
+    state: ExtractState<State>,
+    scope: Scope,
+    id: Path<String>,
+) -> ApiResult<Response> {
+    hls_playlist(state, scope, id, Playlist::Master).await
+}
+
+pub(super) async fn main(
+    state: ExtractState<State>,
+    scope: Scope,
+    id: Path<String>,
+) -> ApiResult<Response> {
+    hls_playlist(state, scope, id, Playlist::Media).await
+}
+
+pub(super) async fn media(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path((id, file)): Path<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let item = scope.item(&id)?;
+    let play = scope
+        .query
+        .get("playsessionid")
+        .and_then(key)
+        .ok_or(NOT_FOUND)?;
+    let remux = state.0.remux.as_ref().ok_or(NOT_FOUND)?;
+    let plan = remux
+        .find(&play, &scope.session.token_hash, &item.id)
+        .ok_or(NOT_FOUND)?;
+    select_output(&plan, &scope)?;
+    if !plan.encoder_accepts_size() {
+        // An effective odd height fails the upstream encoder before it can serve media.
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+    if plan.is_live() {
+        let output = remux.live_output(&plan).await?;
+        let asset = if file == "-1.mp4" && plan.container == HlsContainer::Fmp4 {
+            "init.mp4".to_owned()
+        } else {
+            let (ordinal, suffix) = file.split_once('.').ok_or(NOT_FOUND)?;
+            let ordinal = ordinal.parse::<usize>().map_err(|_| NOT_FOUND)?;
+            if suffix != plan.container.extension() {
+                return Err(NOT_FOUND);
+            }
+            format!("segment-{ordinal}.{suffix}")
+        };
+        let directory = output.directory();
+        let reply = files::serve(directory, directory.join(asset), method, headers).await;
+        plan.verify_source().await?;
+        return Ok(reply);
+    }
+    if file == "-1.mp4" && plan.container == HlsContainer::Fmp4 {
+        let init = remux.init(&plan).await?;
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "video/mp4"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ],
+            init,
+        )
+            .into_response());
+    }
+    let ext = plan.container.extension();
+    let ordinal = file
+        .split_once('.')
+        .filter(|(_, suffix)| *suffix == ext)
+        .map(|(number, _)| number)
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or(NOT_FOUND)?;
+    let fragment = remux.segment(&plan, ordinal).await?;
+    let directory = fragment.directory();
+    Ok(files::serve(
+        directory,
+        directory.join(format!("segment-0.{ext}")),
+        method,
+        headers,
+    )
+    .await)
+}
+
+pub(super) async fn stop_encoding(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> StatusCode {
+    if let Some(remux) = &state.0.remux
+        && let Some(play) = scope.query.get("playsessionid").and_then(key)
+    {
+        remux.stop(&scope.session.token_hash, Some(&play), None);
+    }
+    StatusCode::NO_CONTENT
+}
+
+impl From<RemuxError> for ApiError {
+    fn from(error: RemuxError) -> Self {
+        match error {
+            RemuxError::Busy => Self(StatusCode::SERVICE_UNAVAILABLE),
+            RemuxError::SourceChanged => Self(StatusCode::CONFLICT),
+            RemuxError::Cancelled | RemuxError::NoSuchSegment => NOT_FOUND,
+            RemuxError::Failed(error) => {
+                eprintln!("{error:#}");
+                Self(StatusCode::BAD_GATEWAY)
+            }
+        }
+    }
+}

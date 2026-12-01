@@ -3,6 +3,11 @@ name = "jellyfin-rs"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["crates/jellyfin-protocol", "server"]
+default-members = ["."]
+resolver = "3"
+
 [lib]
 crate-type = ["rlib", "cdylib"]
 
@@ -17,6 +22,7 @@ base64 = "0.22"
 eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "android-native-activity"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 jiff = { version = "0.2", features = ["serde"] }
+jellyfin-protocol = { path = "crates/jellyfin-protocol" }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

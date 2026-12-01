@@ -2,6 +2,8 @@
 
 A native Jellyfin client prototype for Android, Linux, and Windows. Connect with your Jellyfin server URL and account, then open a movie or browse a show by season and episode. Home, Favorites, and Search are available after sign-in. The client reports playback progress to Jellyfin so you can resume from another client.
 
+The workspace also contains a [headless media server](specs/media-server.md) for testing stock Jellyfin Web and the native client against a Rust backend.
+
 ## Run it
 
 | Platform | Build and run |
