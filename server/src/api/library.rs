@@ -160,6 +160,26 @@ pub(super) async fn set_played(
     updated_watch(&state, &scope, item)
 }
 
+pub(super) async fn set_favorite_legacy(
+    state: ExtractState<State>,
+    scope: Scope,
+    Path((user, id)): Path<(String, String)>,
+    method: Method,
+) -> ApiResult<Json<Value>> {
+    check_user(&user, &scope.session.account)?;
+    set_favorite(state, scope, Path(id), method).await
+}
+
+pub(super) async fn set_played_legacy(
+    state: ExtractState<State>,
+    scope: Scope,
+    Path((user, id)): Path<(String, String)>,
+    method: Method,
+) -> ApiResult<Json<Value>> {
+    check_user(&user, &scope.session.account)?;
+    set_played(state, scope, Path(id), method).await
+}
+
 fn dto(
     catalog: &Catalog,
     server_id: &str,
@@ -487,6 +507,15 @@ fn matching<'a>(
                 })
         })
         .collect())
+}
+
+pub(super) async fn user_items(
+    state: ExtractState<State>,
+    scope: Scope,
+    Path(user): Path<String>,
+) -> ApiResult<Json<Value>> {
+    check_user(&user, &scope.session.account)?;
+    items(state, scope).await
 }
 
 pub(super) async fn items(

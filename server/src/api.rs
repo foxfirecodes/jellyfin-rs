@@ -6,7 +6,8 @@ mod tasks;
 use self::library::{
     ancestors, empty_admin_page, empty_item_page, empty_page, episodes, filters, item, items,
     language_filters, latest, media_folders, next_up, no_features, refresh_item, resume, seasons,
-    set_favorite, set_played, theme_media, user_intros, user_item, views, virtual_folders,
+    set_favorite, set_favorite_legacy, set_played, set_played_legacy, theme_media, user_intros,
+    user_item, views, virtual_folders,
 };
 use crate::{
     catalog::{
@@ -117,6 +118,7 @@ pub fn router(state: State) -> Router {
             "/localization/cultures",
             get(|_: Scope| async { Json(cultures()) }),
         )
+        .route("/users/{user}/items", get(library::user_items))
         .route("/users/{user}/items/{id}", get(user_item))
         .route("/users/{user}/items/{id}/intros", get(user_intros))
         .route("/userviews", get(views))
@@ -130,6 +132,14 @@ pub fn router(state: State) -> Router {
             post(set_favorite).delete(set_favorite),
         )
         .route("/userplayeditems/{id}", post(set_played).delete(set_played))
+        .route(
+            "/users/{user}/favoriteitems/{id}",
+            post(set_favorite_legacy).delete(set_favorite_legacy),
+        )
+        .route(
+            "/users/{user}/playeditems/{id}",
+            post(set_played_legacy).delete(set_played_legacy),
+        )
         .route("/items/{id}/refresh", post(refresh_item))
         .route("/library/refresh", post(tasks::start_library_scan))
         .route("/library/virtualfolders", get(virtual_folders))
@@ -155,6 +165,8 @@ pub fn router(state: State) -> Router {
         .route("/shows/{id}/seasons", get(seasons))
         .route("/shows/{id}/episodes", get(episodes))
         .route("/studios", get(empty_page))
+        .route("/artists", get(empty_page))
+        .route("/persons", get(empty_page))
         .route(
             "/syncplay/list",
             get(|_: Scope| async { Json(Vec::<Value>::new()) }),

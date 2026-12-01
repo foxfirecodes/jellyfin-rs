@@ -37,6 +37,12 @@ The current policy applies to existing tokens, including requests from a browser
 
 Saving a restriction cancels that account's HLS plans for the denied roots. An older offer stays invalid when access is restored. Other viewers' offers remain usable. A request already authorized and streaming bytes can finish. A fresh stock Web session reads the new library list. A browser may retain cards or bytes it already received. The policy never clears watch history, so a restored library exposes the earlier saved position.
 
+### Favorites and manual watched state
+
+Stock Web sends the favorite and watched actions to the account-scoped `/Users/{userId}/FavoriteItems/{itemId}` and `/Users/{userId}/PlayedItems/{itemId}` routes. The native client uses the corresponding `/UserFavoriteItems` and `/UserPlayedItems` routes. POST marks and DELETE clears. Both return the signed-in account's updated state. Favorites lists honor the saved flag, and the flag has no effect on resume ticks. Marking a movie or episode watched clears its resume position and updates play history. Marking unwatched resets the item's play count, date and position. Marking an entire series or season updates its episodes in one transaction. Scoped reads and writes check library access and the authenticated user.
+
+Run `uv run --offline --script qa/server/user_data.py --evidence .private/server-qa/user-data-actions` with Chromium and the pinned fixture available. The paired replay uses Signal and Night Shift, observes the actual Web controls and response payloads, and checks a separate viewer, Continue Watching, Next Up, and persisted state after restart. Pinned also sends account-scoped `UserDataChanged` updates. Rust's initiating client and fresh reads reflect the writes. Passive Web sessions refresh their user data on navigation.
+
 ### Refresh an existing file
 
 Create an operator with `add-user --data /path/to/server-data --admin operator`, supplying the password on standard input as above. In stock Web, open a movie or episode and choose **Refresh metadata → Scan for new and updated files**. Web posts `/Items/{id}/Refresh` with both refresh modes set to `Default`. On both pinned Jellyfin and Rust, HTTP 204 acknowledges the background refresh. The Rust route requires an administrator and refreshes the media descriptors of an indexed movie or episode.
