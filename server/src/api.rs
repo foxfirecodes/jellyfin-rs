@@ -1,6 +1,7 @@
 mod artwork;
 mod hls;
 mod library;
+mod library_admin;
 mod syncplay;
 mod tasks;
 
@@ -121,6 +122,10 @@ pub fn router(state: State) -> Router {
             "/localization/cultures",
             get(|_: Scope| async { Json(cultures()) }),
         )
+        .route(
+            "/localization/countries",
+            get(|_: Scope| async { Json(Vec::<Value>::new()) }),
+        )
         .route("/users/{user}/items", get(library::user_items))
         .route("/users/{user}/items/{id}", get(user_item))
         .route("/users/{user}/items/{id}/intros", get(user_intros))
@@ -145,7 +150,30 @@ pub fn router(state: State) -> Router {
         )
         .route("/items/{id}/refresh", post(refresh_item))
         .route("/library/refresh", post(tasks::start_library_scan))
-        .route("/library/virtualfolders", get(virtual_folders))
+        .route(
+            "/library/virtualfolders",
+            get(virtual_folders)
+                .post(library_admin::add)
+                .delete(library_admin::remove),
+        )
+        .route(
+            "/libraries/availableoptions",
+            get(library_admin::available_options),
+        )
+        .route("/environment/drives", get(library_admin::drives))
+        .route(
+            "/environment/defaultdirectorybrowser",
+            get(library_admin::default_directory_browser),
+        )
+        .route(
+            "/environment/directorycontents",
+            get(library_admin::directories),
+        )
+        .route("/environment/parentpath", get(library_admin::parent_path))
+        .route(
+            "/environment/validatepath",
+            post(library_admin::validate_path),
+        )
         .route("/library/mediafolders", get(media_folders))
         .route("/channels", get(empty_admin_page))
         .route("/devices", get(empty_admin_page))
@@ -2021,7 +2049,9 @@ async fn get_playback_info(
         let _offers = server.playback_access.lock().expect("playback access");
         let session = server.store.authorize(&scope.token)?.ok_or(UNAUTHORIZED)?;
         let library = &scope.catalog.library_of(item).id;
-        if !session.account.libraries.allows(library) {
+        if !session.account.libraries.allows(library)
+            || !server.catalog.snapshot().items.contains_key(&item.id)
+        {
             return Err(NOT_FOUND);
         }
         let owner = OfferOwner {

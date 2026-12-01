@@ -36,9 +36,9 @@ enum Action {
     Serve {
         #[arg(long)]
         data: PathBuf,
-        #[arg(long, required_unless_present = "shows")]
+        #[arg(long)]
         movies: Option<PathBuf>,
-        #[arg(long, required_unless_present = "movies")]
+        #[arg(long)]
         shows: Option<PathBuf>,
         /// Directory containing an already built Jellyfin Web distribution.
         #[arg(long)]
@@ -105,12 +105,16 @@ fn main() -> Result<()> {
             let mut catalog = runtime.block_on(catalog::Catalog::scan(
                 movies.as_deref(),
                 shows.as_deref(),
+                store.libraries()?,
                 &store.server_id,
                 remux.as_deref(),
             ))?;
             if let Some(address) = live_ts {
                 ensure!(remux.is_some(), "--live-ts requires FFmpeg");
-                runtime.block_on(catalog.add_live_feed(address))?;
+                runtime.block_on(catalog.add_live_feed(
+                    address,
+                    movies.as_deref().expect("live feed requires --movies"),
+                ))?;
             }
             let web = web.map(|dir| dir.canonicalize()).transpose()?;
             if let Some(dir) = &web {

@@ -1,4 +1,4 @@
-use crate::catalog::ScanExecution;
+use crate::catalog::{LibrarySpec, ScanExecution};
 use anyhow::{Context, Result, anyhow, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use jellyfin_protocol::PlaybackReport;
@@ -145,6 +145,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS library_scan (
                 slot INTEGER PRIMARY KEY CHECK (slot = 1), result TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS managed_libraries (
+                name TEXT PRIMARY KEY COLLATE NOCASE, spec TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS packet_indexes (
                 key TEXT NOT NULL UNIQUE, payload BLOB NOT NULL
              );",
@@ -194,6 +197,30 @@ impl Store {
         self.db
             .lock()
             .map_err(|_| anyhow!("server database lock was poisoned"))
+    }
+
+    pub fn libraries(&self) -> Result<Vec<LibrarySpec>> {
+        let db = self.db()?;
+        let mut query = db.prepare("SELECT spec FROM managed_libraries ORDER BY name")?;
+        query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect()
+    }
+
+    pub fn add_library(&self, spec: &LibrarySpec) -> Result<()> {
+        self.db()?.execute(
+            "INSERT INTO managed_libraries (name, spec) VALUES (?, ?)",
+            params![spec.name, serde_json::to_string(spec)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_library(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .db()?
+            .execute("DELETE FROM managed_libraries WHERE name = ?", [name])?
+            != 0)
     }
 
     pub fn last_library_scan(&self) -> Result<Option<ScanExecution>> {

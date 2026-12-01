@@ -209,6 +209,43 @@ impl CatalogState {
         self.changes.record(&previous, removals);
     }
 
+    pub fn add_library(&self, spec: LibrarySpec) -> Result<(), LibraryError> {
+        let _slots = self
+            .refreshes
+            .try_acquire_many(METADATA_WORKERS)
+            .map_err(|_| LibraryError::Busy)?;
+        let mut next = (*self.snapshot()).clone();
+        let view = next.library_view(&spec, &self.store.server_id, true)?;
+        self.store.add_library(&spec)?;
+        next.insert(Arc::new(view));
+        self.publish_catalogue(next);
+        Ok(())
+    }
+
+    pub fn remove_library(&self, name: &str) -> Result<(), LibraryError> {
+        let _slots = self
+            .refreshes
+            .try_acquire_many(METADATA_WORKERS)
+            .map_err(|_| LibraryError::Busy)?;
+        let current = self.snapshot();
+        let view = current
+            .libraries()
+            .find(|view| view.name.eq_ignore_ascii_case(name))
+            .ok_or(LibraryError::Missing)?;
+        let mut next = Catalog::default();
+        for library in current.libraries().filter(|library| library.id != view.id) {
+            current.copy_subtree(library, &mut next);
+        }
+        if !self.store.remove_library(&view.name)? {
+            return Err(LibraryError::StartupRoot);
+        }
+        if let Some(remux) = &self.remux {
+            remux.stop_library(&view.id);
+        }
+        self.publish_catalogue(next);
+        Ok(())
+    }
+
     pub fn queue_item_refresh(self: &Arc<Self>, id: &str) -> Result<(), RefreshError> {
         let slot = self
             .refreshes
@@ -525,10 +562,35 @@ impl LibraryRoot {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Library {
+    #[serde(rename = "movies")]
     Movies,
+    #[serde(rename = "tvshows")]
     Shows,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct LibrarySpec {
+    pub name: String,
+    pub kind: Library,
+    pub path: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum LibraryError {
+    Busy,
+    Duplicate,
+    InvalidPath,
+    Missing,
+    StartupRoot,
+    Store(anyhow::Error),
+}
+
+impl From<anyhow::Error> for LibraryError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Store(error)
+    }
 }
 
 impl Library {
@@ -1007,10 +1069,11 @@ struct Format {
 }
 
 impl Catalog {
-    pub async fn add_live_feed(&mut self, address: SocketAddr) -> Result<()> {
+    pub async fn add_live_feed(&mut self, address: SocketAddr, movies: &Path) -> Result<()> {
+        let movies = movies.canonicalize()?;
         let library = self
             .libraries()
-            .find(|item| matches!(item.kind, Kind::Library(Library::Movies, _)))
+            .find(|item| self.root(item.as_ref()) == movies)
             .context("--live-ts needs a Movies root")?;
         let video = Video::probe_tcp(address).await?;
         let id = stable_id(&library.id, format!("live-mpegts\0{address}").as_bytes());
@@ -1026,9 +1089,50 @@ impl Catalog {
         Ok(())
     }
 
+    fn library_view(
+        &self,
+        spec: &LibrarySpec,
+        server_id: &str,
+        managed: bool,
+    ) -> Result<Item, LibraryError> {
+        let root = spec
+            .path
+            .canonicalize()
+            .map_err(|_| LibraryError::InvalidPath)?;
+        if self
+            .libraries()
+            .any(|view| view.name.eq_ignore_ascii_case(&spec.name))
+            || self
+                .roots()
+                .any(|existing| existing.starts_with(&root) || root.starts_with(existing))
+        {
+            return Err(LibraryError::Duplicate);
+        }
+        let id = if managed {
+            stable_id(
+                server_id,
+                format!("managed-library\0{}\0{}", spec.name, root.display()).as_bytes(),
+            )
+        } else {
+            stable_id(server_id, root.as_os_str().as_encoded_bytes())
+        };
+        let location = LibraryRoot::open(root.clone()).map_err(|_| LibraryError::InvalidPath)?;
+        let mut view = Item::new(
+            id.clone(),
+            None,
+            Kind::Library(spec.kind, location),
+            &root,
+            &spec.name,
+            Nfo::default(),
+        );
+        view.primary = Artwork::find(&id, &root, &["folder", "poster"]);
+        Ok(view)
+    }
+
     pub async fn scan(
         movies: Option<&Path>,
         shows: Option<&Path>,
+        managed: Vec<LibrarySpec>,
         server_id: &str,
         remux: Option<&Remux>,
     ) -> Result<Self> {
@@ -1040,30 +1144,28 @@ impl Catalog {
         let mut catalog = Self::default();
         let empty = Self::default();
         let startup = CancellationToken::new();
-        for (library, path) in [(Library::Movies, movies), (Library::Shows, shows)] {
-            let Some(path) = path else {
-                continue;
-            };
-            let root = path
-                .canonicalize()
-                .with_context(|| format!("open {} library {}", library.name(), path.display()))?;
-            ensure!(
-                catalog
-                    .roots()
-                    .all(|existing| !existing.starts_with(&root) && !root.starts_with(existing)),
-                "library roots must be separate directories"
-            );
-            let id = stable_id(server_id, root.as_os_str().as_encoded_bytes());
-            let location = LibraryRoot::open(root.clone())?;
-            let mut view = Item::new(
-                id.clone(),
-                None,
-                Kind::Library(library, location),
-                &root,
-                library.name(),
-                Nfo::default(),
-            );
-            view.primary = Artwork::find(&id, &root, &["folder", "poster"]);
+        let cli = [(Library::Movies, movies), (Library::Shows, shows)]
+            .into_iter()
+            .filter_map(|(kind, path)| {
+                Some(LibrarySpec {
+                    name: kind.name().into(),
+                    kind,
+                    path: path?.to_owned(),
+                })
+            });
+        for (spec, managed) in cli
+            .map(|spec| (spec, false))
+            .chain(managed.into_iter().map(|spec| (spec, true)))
+        {
+            let view = catalog
+                .library_view(&spec, server_id, managed)
+                .map_err(|error| {
+                    anyhow!(
+                        "Invalid {} library {}: {error:?}",
+                        spec.name,
+                        spec.path.display()
+                    )
+                })?;
             let mut scanned = empty
                 .scan_library(Arc::new(view), &startup, None, remux)
                 .await?;

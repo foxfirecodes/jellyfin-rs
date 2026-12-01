@@ -822,6 +822,10 @@ impl Remux {
         });
     }
 
+    pub fn stop_library(&self, library: &str) {
+        self.remove(|_, entry| entry.plan.owner.library_id == library);
+    }
+
     pub fn stop_all(&self) {
         let mut registry = self.registry.lock().expect("remux registry");
         registry.closed = true;
