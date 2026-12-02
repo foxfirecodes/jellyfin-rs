@@ -2176,7 +2176,9 @@ async fn package_fragment(
                 "23",
             ]);
         }
-        if bt709_output {
+        // tonemap_vaapi supplies the output color tags on its hardware frames.
+        // Reapplying them through FFmpeg's output options inserts a software filter.
+        if bt709_output && !native_tonemap {
             command.args([
                 "-color_range",
                 "tv",
