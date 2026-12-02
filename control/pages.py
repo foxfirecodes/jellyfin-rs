@@ -1,36 +1,16 @@
 from html import escape
 import json
+from pathlib import Path
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from common import KINDS, LINUX_DOWNLOAD_PATH, STATUSES
+from common import KINDS, LINUX_DOWNLOAD_PATH, PRIORITIES, PROJECTS, STATUSES
 
 
-CSS = """
-* {box-sizing:border-box}
-:root {color-scheme:dark; font:16px/1.5 system-ui,sans-serif; background:#11141d; color:#edf1f9}
-body {max-width:760px; margin:auto; padding:0 18px 40px}
-header {display:flex; align-items:center; flex-wrap:wrap; gap:10px 20px; padding:20px 0; border-bottom:1px solid #343b4e}
-header strong {margin-right:auto}
-a {color:#8ed3ff}
-h1 {font-size:1.65rem; line-height:1.2; overflow-wrap:anywhere}
-.actions {display:flex; gap:10px 16px; flex-wrap:wrap; align-items:center}
-.button, button {display:inline-flex; padding:9px 15px; border:0; border-radius:7px;
-  background:#95d6ff; color:#0e2432; text-decoration:none; font:inherit; font-weight:650; cursor:pointer}
-.card {display:block; border:1px solid #343b4e; border-radius:9px; background:#191e2a; margin:12px 0; padding:14px}
-.card > a {display:block; font-weight:650; margin-bottom:4px; overflow-wrap:anywhere}
-.meta {color:#b5c3d7; font-size:.9rem; overflow-wrap:anywhere}
-.copy {white-space:pre-wrap; overflow-wrap:anywhere}
-pre {white-space:pre-wrap; overflow-wrap:anywhere}
-form {display:grid; gap:14px}
-label {display:grid; gap:4px; font-weight:600}
-input, select, textarea {width:100%; border:1px solid #46516a; border-radius:6px; padding:8px;
-  color:inherit; background:#11141d; font:inherit}
-input[type=file] {background:transparent}
-textarea {resize:vertical}
-img {max-width:100%; max-height:640px; object-fit:contain; border:1px solid #343b4e; border-radius:6px}
-.error {color:#ffc1bd}
-"""
+CSS = Path(__file__).with_name("style.css").read_text(encoding="utf-8")
+TAILWIND_URL = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.0/dist/index.global.js"
+TAILWIND_INTEGRITY = "sha384-nWTzRTCY/9V4Bo352ehygr1c4cnst4XN6lMR3fipakEQrhVpc0hEM5Dii3Amz0sT"
+PRIORITY_OPTIONS = (("", "Unassigned"), *((priority, priority.upper()) for priority in PRIORITIES))
 
 
 def link(path, build="", **query):
@@ -39,16 +19,22 @@ def link(path, build="", **query):
     return escape(path + ("?" + urlencode(query) if query else ""), quote=True)
 
 
-def layout(title, body, build=""):
+def layout(title, body, build="", *, wide=False):
     return f"""<!doctype html>
-<html lang="en"><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape(title)} · Jellyfin Rust</title>
 <link rel="stylesheet" href="/style.css">
-<header><strong>Jellyfin Rust</strong><a href="{link('/', build)}">Tickets</a>
-<a href="/android">Android APK</a><a href="{LINUX_DOWNLOAD_PATH}">Linux AppImage</a></header>
-<main>{body}</main>
-</html>"""
+<script defer src="{TAILWIND_URL}" integrity="{TAILWIND_INTEGRITY}" crossorigin="anonymous"
+    referrerpolicy="no-referrer"></script></head>
+<body><header class="site-header px-4 sm:px-8">
+<div class="header-inner flex flex-wrap items-center justify-between gap-3">
+<div class="brand flex items-center gap-3"><span class="brand-mark" aria-hidden="true"></span>
+<strong>Jellyfin Rust</strong><a href="{link('/', build)}">Tickets</a></div>
+<nav aria-label="Downloads" class="downloads flex flex-wrap gap-2">
+<a href="/android">Android APK</a><a href="{LINUX_DOWNLOAD_PATH}">Linux AppImage</a></nav>
+</div></header>
+<main class="page {'page-wide' if wide else ''} px-4 sm:px-8 py-8 sm:py-10">{body}</main></body></html>"""
 
 
 def options(items, selected=None):
@@ -56,22 +42,93 @@ def options(items, selected=None):
                    for key, label in items)
 
 
-def inbox(data, status, build=""):
-    nav = " ".join(f'<a href="{link("/", build, status=state)}">{state.capitalize()}</a>' for state in STATUSES)
-    rows = "".join(
-        f'<article class="card"><a href="{link("/tickets/{}".format(t["id"]), build)}">#{t["id"]} · {escape(t["title"])}</a>'
-        f'<div class="meta">{KINDS[t["kind"]]} · {t["status"].capitalize()}'
-        + (f' · Shipped in {escape(t["shipped_in"])}' if t["shipped_in"] else "")
-        + "</div></article>" for t in data["tickets"]
+def scope(project):
+    return {"project": project} if project else {}
+
+
+def tab(label, active, build, **query):
+    selected = ' aria-current="page"' if active else ""
+    return f'<a href="{link("/", build, **query)}"{selected}>{label}</a>'
+
+
+def ticket_toolbar(project, view, build, status=None):
+    filter_query = {"status": status} if status else {}
+    view_query = {"view": "board"} if view == "board" else filter_query
+    projects = "".join(
+        tab(label, project == key, build, **view_query, **scope(key))
+        for key, label in ((None, "All projects"), *PROJECTS.items())
     )
+    views = (tab("List", view == "list", build, **scope(project))
+             + tab("Board", view == "board", build, view="board", **scope(project)))
+    return f"""<div class="page-heading flex flex-wrap items-center justify-between gap-3">
+<h1>Tickets</h1><a class="button" href="{link('/new', build, **scope(project))}">New report</a></div>
+<div class="toolbar flex flex-wrap items-center justify-between gap-3">
+<nav class="tabs" aria-label="Projects">{projects}</nav>
+<nav class="tabs view-tabs" aria-label="Ticket view">{views}</nav></div>"""
+
+
+def ticket_tags(ticket, *, show_status):
+    project = ticket["project"]
+    tags = [f'<span class="tag project-{project}">{PROJECTS[project]}</span>']
+    if priority := ticket["priority"]:
+        tags.append(f'<span class="tag priority-{priority}">{priority.upper()}</span>')
+    if show_status:
+        status = ticket["status"]
+        tags.append(f'<span class="tag state-{status}">{status.capitalize()}</span>')
+    tags.append(f'<span class="meta">{KINDS[ticket["kind"]]}</span>')
+    if shipped := ticket["shipped_in"]:
+        tags.append(f'<span class="meta">Shipped in {escape(shipped)}</span>')
+    return "".join(tags)
+
+
+def ticket_card(ticket, build, *, move_from=None):
+    number = ticket["id"]
+    destination = f"/tickets/{number}"
+    move = ""
+    if move_from is not None:
+        choices = options(((key, key.capitalize()) for key in STATUSES), ticket["status"])
+        move = f"""<details class="move"><summary>Move</summary>
+<form method="post" action="{destination}" class="move-form">
+<input type="hidden" name="board" value="{move_from}">
+<input type="hidden" name="client_build" value="{escape(build)}">
+<select name="status" aria-label="New status for #{number}">{choices}</select>
+<button class="button-secondary" type="submit">Move</button></form></details>"""
+    return f"""<article class="ticket transition-colors duration-150">
+<a class="ticket-title" href="{link(destination, build)}"><span class="ticket-id">#{number}</span>
+ {escape(ticket["title"])}</a>
+<div class="tags">{ticket_tags(ticket, show_status=move_from is None)}</div>{move}</article>"""
+
+
+def inbox(data, status, build="", *, project=None):
+    toolbar = ticket_toolbar(project, "list", build, status)
+    statuses = "".join(
+        tab(label, status == key, build, **scope(project), **({"status": key} if key else {}))
+        for key, label in ((None, "All statuses"), *((key, key.capitalize()) for key in STATUSES))
+    )
+    rows = "".join(ticket_card(ticket, build) for ticket in data["tickets"])
     older = ""
     if data["before"]:
-        href = link("/", build, before=data["before"], **({"status": status} if status else {}))
-        older = f'<a href="{href}">Older tickets</a>'
-    body = f"""<h1>{status.capitalize() if status else 'All tickets'}</h1>
-<div class="actions"><a class="button" href="{link('/new', build)}">New report</a><a href="{link('/', build)}">All</a>{nav}</div>
-{rows or '<p class="meta">No tickets here.</p>'}{older}"""
-    return layout("Tickets", body, build)
+        query = {"status": status} if status else {}
+        older = f'<a class="page-next" href="{link("/", build, before=data["before"], **query, **scope(project))}">Older tickets</a>'
+    body = f"""{toolbar}<nav class="tabs status-tabs" aria-label="Status">{statuses}</nav>
+<div class="ticket-list grid gap-2">{rows or '<p class="empty">No tickets here.</p>'}</div>{older}"""
+    return layout("Tickets", body, build, wide=True)
+
+
+def board(lanes, project, build=""):
+    columns = []
+    for status, tickets in lanes.items():
+        total = tickets[0]["total"] if tickets else 0
+        rows = "".join(ticket_card(ticket, build, move_from=project or "all") for ticket in tickets)
+        more = (f'<a class="page-next" href="{link("/", build, status=status, **scope(project))}">View all {total}</a>'
+                if total > len(tickets) else "")
+        columns.append(f"""<section class="lane" aria-labelledby="lane-{status}">
+<h2 id="lane-{status}"><span class="lane-dot state-{status}" aria-hidden="true"></span>
+{status.capitalize()}<span class="lane-count">{total}</span></h2>
+<div class="grid gap-2">{rows or '<p class="empty">No tickets</p>'}</div>{more}</section>""")
+    return layout("Board", ticket_toolbar(project, "board", build)
+                  + f'<div class="board grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{"".join(columns)}</div>',
+                  build, wide=True)
 
 
 def new_report(values=None, warning=""):
@@ -79,10 +136,13 @@ def new_report(values=None, warning=""):
     build = data.get("client_build", "")
     message = f'<p class="error" role="alert">{escape(warning)}</p>' if warning else ""
     return layout("New report", f"""<h1>New report</h1>{message}
-<form method="post" action="/new" enctype="multipart/form-data">
+<form class="panel shadow-lg shadow-black/20" method="post" action="/new" enctype="multipart/form-data">
 <input type="hidden" name="submission" value="{escape(data.get('submission') or str(uuid4()))}">
 <input type="hidden" name="client_build" value="{escape(build)}">
+<div class="form-grid grid gap-4 sm:grid-cols-3">
+<label>Project<select name="project" required>{options(PROJECTS.items(), data.get('project'))}</select></label>
 <label>Type<select name="kind">{options(KINDS.items(), data.get('kind'))}</select></label>
+<label>Priority<select name="priority">{options(PRIORITY_OPTIONS, data.get('priority') or '')}</select></label></div>
 <label>Title<input name="title" maxlength="140" value="{escape(data.get('title', ''))}" required></label>
 <label>Description<textarea name="description" maxlength="8000" rows="5">{escape(data.get('description', ''))}</textarea></label>
 <label>Screenshot <span class="meta">Optional · PNG or JPEG · up to 5 MB</span>
@@ -97,7 +157,7 @@ def details(ticket, saved=False, *, build="", reply=None, warning=""):
     context = " · ".join(escape(ticket[key]) for key in ("client_build", "device", "screen") if ticket[key])
     status = options(((s, s.capitalize()) for s in STATUSES), ticket["status"])
     labels = {"triage": "Triage", "reply": "Reply", "reopened": "Still happens", "release": "Release"}
-    notes = "".join(f'<div class="card"><span class="meta">{labels[n["kind"]]} · {n["created"]} UTC'
+    notes = "".join(f'<div class="note"><span class="meta">{labels[n["kind"]]} · {n["created"]} UTC'
                     + (f' · {escape(n["client_build"])}' if n["client_build"] else "") + '</span>'
                     f'<div class="copy">{escape(n["body"])}</div></div>' for n in ticket["notes"])
     screenshot = ""
@@ -110,21 +170,25 @@ def details(ticket, saved=False, *, build="", reply=None, warning=""):
     reopen = ('<button name="reopen" value="1">Still happens</button>'
               if ticket["status"] == "closed" and ticket["shipped_in"] else "")
     reply = reply or {}
-    return layout(title, f"""<h1>#{number} · {escape(title)}</h1>
-<p class="meta">{KINDS[ticket['kind']]} · {ticket['status'].capitalize()} · {ticket['created']} UTC</p>
+    return layout(title, f"""<a class="breadcrumb" href="{link('/', build, project=ticket['project'])}">{PROJECTS[ticket['project']]} tickets</a>
+<h1><span class="ticket-id">#{number}</span> {escape(title)}</h1>
+<div class="tags">{ticket_tags(ticket, show_status=True)}<span class="meta">{ticket['created']} UTC</span></div>
 {f'<p class="meta">{context}</p>' if context else ''}
 <p class="copy">{escape(ticket['description'])}</p>{screenshot}{trace}
-<h2>Activity</h2>{result}{error}{notes}
-<form action="/tickets/{number}/reply" method="post">
+<h2 class="section-title">Activity</h2>{result}{error}{notes}
+<form class="panel" action="/tickets/{number}/reply" method="post">
 <input type="hidden" name="submission" value="{escape(reply.get('submission') or str(uuid4()))}">
 <label>Current build<input name="client_build" maxlength="120" value="{escape(build)}"></label>
 <label>Reply<textarea name="note" maxlength="8000" rows="2">{escape(reply.get('note', ''))}</textarea></label>
 <div class="actions"><button>Send reply</button>{reopen}</div>
 </form>
-<h2>Triage</h2>
-<form action="/tickets/{number}" method="post">
+<h2 class="section-title">Triage</h2>
+<form class="panel" action="/tickets/{number}" method="post">
 <input type="hidden" name="client_build" value="{escape(build)}">
+<div class="form-grid grid gap-4 sm:grid-cols-3">
+<label>Project<select name="project">{options(PROJECTS.items(), ticket['project'])}</select></label>
 <label>Status<select name="status">{status}</select></label>
+<label>Priority<select name="priority">{options(PRIORITY_OPTIONS, ticket['priority'] or '')}</select></label></div>
 <label>Shipped in<input name="shipped_in" maxlength="60" value="{escape(ticket['shipped_in'] or '')}"></label>
 <label>Note<textarea name="note" maxlength="8000" rows="3"></textarea></label>
 <div><button>Save</button></div>

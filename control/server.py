@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from common import LINUX_APPIMAGE, LINUX_DOWNLOAD_PATH, MAX_SCREENSHOT, data_dir, origin
 import pages
-from store import Invalid, Missing, Store, event_cursor, field, positive_id
+from store import Invalid, Missing, Store, event_cursor, field, legacy_project, positive_id, project_key
 
 
 MAX_BODY = (MAX_SCREENSHOT + 2) // 3 * 4 + 65536
@@ -47,9 +47,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'self'; img-src 'self'; "
-                         "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        presentation = (
+            f"script-src '{pages.TAILWIND_INTEGRITY}'; style-src 'self' 'unsafe-inline'; "
+            if mime.startswith("text/html") else "style-src 'self'; "
+        )
+        self.send_header("Content-Security-Policy", "default-src 'none'; " + presentation
+                         + "img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 
     def send(self, status, data=b"", mime="application/json"):
         if isinstance(data, str):
@@ -125,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
             name = part.get_param("name", header="content-disposition")
             if name == "screenshot":
                 screenshot = part.get_payload(decode=True)
-            elif name in ("submission", "kind", "title", "description", "client_build"):
+            elif name in ("submission", "project", "priority", "kind", "title", "description", "client_build"):
                 fields[name] = part.get_payload(decode=True).decode("utf-8", errors="replace")
         return fields, screenshot
 
@@ -151,24 +154,32 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(target.query, max_num_fields=8)
             since = query.get("since", [None])[-1]
             after = query.get("after", ["0"])[-1]
-            self.json(store.inbox(event_cursor(since) if since is not None else None, event_cursor(after)))
+            project = query.get("project", [None])[-1]
+            self.json(store.inbox(event_cursor(since) if since is not None else None, event_cursor(after), project))
         elif path in ("/", "/api/tickets") and not post:
             query = parse_qs(target.query, max_num_fields=8)
             status = query.get("status", [None])[-1]
             before = query.get("before", [None])[-1]
-            tickets = store.list(status, positive_id(before) if before is not None else None)
-            if path == "/":
+            project = query.get("project", [None])[-1]
+            view = query.get("view", ["list"])[-1]
+            if path == "/" and view == "board":
                 build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
-                self.document(pages.inbox(tickets, status, build))
+                self.document(pages.board(store.board(project), project, build))
             else:
-                self.json(tickets)
+                tickets = store.list(status, positive_id(before) if before is not None else None, project)
+                if path == "/":
+                    build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
+                    self.document(pages.inbox(tickets, status, build, project=project))
+                else:
+                    self.json(tickets)
         elif path == "/style.css" and not post:
             self.send(200, pages.CSS, "text/css; charset=utf-8")
         elif path == "/new":
             if not post:
                 query = parse_qs(target.query, max_num_fields=8)
                 build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
-                self.document(pages.new_report({"client_build": build}))
+                project = project_key(query.get("project", [legacy_project("", build)])[-1])
+                self.document(pages.new_report({"client_build": build, "project": project}))
                 return
             fields, screenshot = self.form()
             try:
@@ -216,8 +227,16 @@ class Handler(BaseHTTPRequestHandler):
             elif post:
                 data, _ = self.form()
                 build = field(data, "client_build", 120)
-                store.update(ticket_id, data)
-                self.redirect(f"/tickets/{ticket_id}?" + urlencode({"saved": 1, "client_build": build}))
+                if "board" in data:
+                    scope = data["board"]
+                    query = {} if scope == "all" else {"project": project_key(scope)}
+                    store.update(ticket_id, {"status": field(data, "status", 12, required=True)})
+                    if build:
+                        query["client_build"] = build
+                    self.redirect("/?" + urlencode({"view": "board", **query}))
+                else:
+                    store.update(ticket_id, data)
+                    self.redirect(f"/tickets/{ticket_id}?" + urlencode({"saved": 1, "client_build": build}))
             elif api:
                 self.json(store.get(ticket_id))
             else:

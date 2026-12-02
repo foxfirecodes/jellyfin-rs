@@ -18,6 +18,12 @@ The default data directory is `$XDG_DATA_HOME/jellyfin-rs-control`, with `~/.loc
 
 ## File and triage reports
 
+Use **Desktop**, **Android**, or **Server** to filter the tracker. **List** adds a status filter. **Board** shows status columns with the highest-priority tickets first. Use **Move** on a board card to update its status.
+
+Choose a project and optionally assign **P0** through **P3** when filing a browser report. The **Triage** form can change the project or priority, or clear the priority with **Unassigned**. Existing reports keep their IDs, attachments, and history. The migration uses existing client metadata to route them, with Desktop as the fallback when the platform is unknown.
+
+The tracker loads a pinned, integrity-checked [Tailwind Play CDN](https://tailwindcss.com/docs/installation/play-cdn) script in the browser and serves its own base stylesheet. The tracker forms also work if the CDN is unavailable.
+
 Pick **Report a problem** in the Android menu or use the report button in the player. The form collects the report type, title, and description. It includes the installed build, Android version and model, and a screen name. The preview shows the app window and adds the video frame when Android can capture the player surface. Choose **Attach screenshot** or pick an image from the device. The browser **New report** form accepts a PNG or JPEG up to 5 MB and works if the app cannot open. The app shows a ticket number after the private server saves the report.
 
 In Android reports, **Preview trace** shows startup checkpoints, playback events, and the most recent three previous app processes with checkpoints from the past 24 hours. Choose **Attach playback trace** to send it. After a startup freeze, reopen the app and attach the trace when it responds again. The app saves the trace in app-private storage and snapshots it before the report button pauses playback. Each run stores up to 32 startup checkpoints, 64 playback and lifecycle events from the two minutes before the last save, and the last known player state and background duration. The trace uses relative times and fixed state codes. It excludes titles, library IDs, media positions, URLs, credentials, and freeform log messages.
@@ -35,12 +41,14 @@ Start triage with the compact inbox. Keep its cursor in the private handoff and 
 ```sh
 export JELLYFIN_CONTROL_URL=http://your-tailnet-host:8787
 mise run tickets -- inbox
+mise run tickets -- inbox --project server
 mise run tickets -- inbox --since 128
 mise run tickets -- show 42
 mise run tickets -- trace 42
 mise run tickets -- screenshot 42 /tmp/jellyfin-ticket-42.png
 mise run tickets -- update 42 --status triaged --note-file /tmp/jellyfin-triage.txt
 mise run tickets -- update 42 --status blocked --note "Waiting for a reproduction on the affected device"
+mise run tickets -- update 42 --project server --priority P1
 ```
 
 Keep report data and screenshots on the private service. Use the disposable Jellyfin fixture for test artifacts and scrub private setup details from commits, PRs, and release notes.

@@ -9,6 +9,8 @@ LINUX_DOWNLOAD_PATH = f"/downloads/linux/{LINUX_APPIMAGE}"
 MAX_APK = 160 * 1024 * 1024
 MAX_SCREENSHOT = 5 * 1024 * 1024
 KINDS = {"bug": "Bug", "parity": "Parity gap", "request": "Feature request"}
+PROJECTS = {"desktop": "Desktop", "android": "Android", "server": "Server"}
+PRIORITIES = ("p0", "p1", "p2", "p3")
 STATUSES = ("new", "triaged", "blocked", "closed")
 
 

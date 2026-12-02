@@ -6,7 +6,7 @@ import re
 import sqlite3
 from uuid import UUID
 
-from common import KINDS, MAX_SCREENSHOT, STATUSES
+from common import KINDS, MAX_SCREENSHOT, PRIORITIES, PROJECTS, STATUSES
 from evidence import valid_trace
 
 
@@ -47,6 +47,31 @@ def submission_id(data):
         raise Invalid("Invalid submission ID") from error
 
 
+def project_key(value):
+    if not isinstance(value, str) or value not in PROJECTS:
+        raise Invalid("Choose a project")
+    return value
+
+
+def legacy_project(device, build):
+    device = device.lower()
+    if device in ("linux", "windows", "macos"):
+        return "desktop"
+    if device == "server":
+        return "server"
+    if re.search(r"\bandroid\b", device) or re.search(r"\(\d+\)(?:\s+·\s+\S+)?$", build):
+        return "android"
+    return "desktop"
+
+
+def priority_key(value):
+    if value in (None, ""):
+        return None
+    if value not in PRIORITIES:
+        raise Invalid("Choose P0, P1, P2, P3, or Unassigned")
+    return value
+
+
 class Store:
     def __init__(self, directory):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -57,30 +82,50 @@ class Store:
             db.execute("PRAGMA foreign_keys=OFF")
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 2:
+            if version == 3:
                 return
-            if version not in (0, 1):
+            if version not in (0, 1, 2):
                 raise RuntimeError(f"Unsupported ticket database version {version}")
             if version == 0:
                 self.migrate_status(db)
-            db.execute("ALTER TABLE tickets ADD COLUMN trace TEXT")
-            db.execute("ALTER TABLE notes ADD COLUMN kind TEXT NOT NULL DEFAULT 'triage'")
-            db.execute("ALTER TABLE notes ADD COLUMN client_build TEXT NOT NULL DEFAULT ''")
-            db.execute("ALTER TABLE notes ADD COLUMN submission TEXT")
-            db.execute("CREATE UNIQUE INDEX notes_submission ON notes(submission)")
-            db.execute("""
-                CREATE TABLE ticket_events (
-                    id INTEGER PRIMARY KEY,
-                    ticket_id INTEGER NOT NULL REFERENCES tickets(id),
-                    kind TEXT NOT NULL,
-                    note_id INTEGER REFERENCES notes(id)
-                )
-            """)
-            db.execute("CREATE INDEX ticket_events_ticket ON ticket_events(ticket_id, id)")
-            db.execute("INSERT INTO ticket_events (ticket_id, kind) SELECT id, 'report' FROM tickets ORDER BY id")
+            if version < 2:
+                self.migrate_events(db)
+            self.migrate_projects(db)
             if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 raise RuntimeError("Ticket database contains invalid note references")
-            db.execute("PRAGMA user_version=2")
+            db.execute("PRAGMA user_version=3")
+
+    @staticmethod
+    def migrate_events(db):
+        db.execute("ALTER TABLE tickets ADD COLUMN trace TEXT")
+        db.execute("ALTER TABLE notes ADD COLUMN kind TEXT NOT NULL DEFAULT 'triage'")
+        db.execute("ALTER TABLE notes ADD COLUMN client_build TEXT NOT NULL DEFAULT ''")
+        db.execute("ALTER TABLE notes ADD COLUMN submission TEXT")
+        db.execute("CREATE UNIQUE INDEX notes_submission ON notes(submission)")
+        db.execute("""
+            CREATE TABLE ticket_events (
+                id INTEGER PRIMARY KEY,
+                ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+                kind TEXT NOT NULL,
+                note_id INTEGER REFERENCES notes(id)
+            )
+        """)
+        db.execute("CREATE INDEX ticket_events_ticket ON ticket_events(ticket_id, id)")
+        db.execute("INSERT INTO ticket_events (ticket_id, kind) SELECT id, 'report' FROM tickets ORDER BY id")
+
+    @staticmethod
+    def migrate_projects(db):
+        projects = ", ".join(f"'{key}'" for key in PROJECTS)
+        priorities = ", ".join(f"'{key}'" for key in PRIORITIES)
+        db.execute(f"""
+            ALTER TABLE tickets ADD COLUMN project TEXT NOT NULL DEFAULT 'desktop'
+                CHECK (project IN ({projects}))
+        """)
+        db.execute(f"ALTER TABLE tickets ADD COLUMN priority TEXT CHECK (priority IN ({priorities}))")
+        rows = db.execute("SELECT id, device, client_build FROM tickets").fetchall()
+        db.executemany("UPDATE tickets SET project=? WHERE id=?", (
+            (legacy_project(row["device"], row["client_build"]), row["id"]) for row in rows
+        ))
 
     @staticmethod
     def migrate_status(db):
@@ -143,6 +188,8 @@ class Store:
         build = field(data, "client_build", 120)
         device = field(data, "device", 160)
         screen = field(data, "screen", 50)
+        project = project_key(data["project"]) if "project" in data else legacy_project(device, build)
+        priority = priority_key(data.get("priority"))
         trace = None
         if "trace" in data:
             if not valid_trace(data["trace"]):
@@ -160,33 +207,58 @@ class Store:
         with self.connect() as db:
             inserted = db.execute("""
                 INSERT INTO tickets (submission, kind, title, description, client_build, device,
-                                     screen, screenshot, screenshot_type, trace)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(submission) DO NOTHING
-            """, (submission, kind, title, description, build, device, screen, screenshot, screenshot_type, trace))
+                                     screen, screenshot, screenshot_type, trace, project, priority)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(submission) DO NOTHING
+            """, (submission, kind, title, description, build, device, screen, screenshot, screenshot_type, trace,
+                  project, priority))
             if inserted.rowcount:
                 self.event(db, inserted.lastrowid, "report")
             return db.execute("SELECT id FROM tickets WHERE submission=?", (submission,)).fetchone()["id"]
 
-    def list(self, status=None, before=None):
+    def list(self, status=None, before=None, project=None):
         if status is not None and status not in STATUSES:
             raise Invalid("Unknown ticket status")
+        if project is not None:
+            project_key(project)
         with self.connect() as db:
             rows = db.execute("""
-                SELECT id, kind, status, title, client_build, shipped_in, created,
+                SELECT id, project, priority, kind, status, title, client_build, shipped_in, created,
                        screenshot_type IS NOT NULL AS has_screenshot, trace IS NOT NULL AS has_trace
                 FROM tickets WHERE (? IS NULL OR status=?) AND (? IS NULL OR id < ?)
+                    AND (? IS NULL OR project=?)
                 ORDER BY id DESC LIMIT 51
-            """, (status, status, before, before)).fetchall()
+            """, (status, status, before, before, project, project)).fetchall()
             return {
                 "tickets": [dict(row) for row in rows[:50]],
                 "before": rows[49]["id"] if len(rows) > 50 else None,
             }
 
-    def inbox(self, since=None, after=0):
+    def board(self, project=None):
+        if project is not None:
+            project_key(project)
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT id, project, priority, kind, status, title, shipped_in, total FROM (
+                    SELECT id, project, priority, kind, status, title, shipped_in,
+                        count(*) OVER (PARTITION BY status) AS total,
+                        row_number() OVER (
+                            PARTITION BY status ORDER BY priority IS NULL, priority, id DESC
+                        ) AS position
+                    FROM tickets WHERE (? IS NULL OR project=?)
+                ) WHERE position <= 20 ORDER BY position
+            """, (project, project))
+            lanes = {status: [] for status in STATUSES}
+            for row in rows:
+                lanes[row["status"]].append(dict(row))
+            return lanes
+
+    def inbox(self, since=None, after=0, project=None):
+        if project is not None:
+            project_key(project)
         with self.connect() as db:
             db.execute("BEGIN")
             rows = db.execute("""
-                SELECT t.id, t.title, t.kind, t.status, t.client_build, t.shipped_in,
+                SELECT t.id, t.title, t.project, t.priority, t.kind, t.status, t.client_build, t.shipped_in,
                        t.trace IS NOT NULL AS has_trace, t.screenshot_type IS NOT NULL AS has_screenshot,
                        e.id AS revision, e.kind AS activity, substr(n.body, 1, 240) AS note,
                        n.kind AS note_kind, n.client_build AS note_build
@@ -200,8 +272,9 @@ class Store:
                 )
                 WHERE e.id=(SELECT max(id) FROM ticket_events WHERE ticket_id=t.id)
                     AND e.id > ? AND (? IS NOT NULL OR t.status!='closed')
+                    AND (? IS NULL OR t.project=?)
                 ORDER BY e.id LIMIT 51
-            """, (since or 0, max(since or 0, after), since)).fetchall()
+            """, (since or 0, max(since or 0, after), since, project, project)).fetchall()
             more = len(rows) > 50
             cursor = (rows[49]["revision"] if more else
                       max(since or 0, after, db.execute("SELECT COALESCE(max(id), 0) FROM ticket_events").fetchone()[0]))
@@ -210,7 +283,7 @@ class Store:
     def get(self, ticket_id):
         with self.connect() as db:
             row = db.execute("""
-                SELECT id, kind, status, title, description, client_build, device, screen,
+                SELECT id, project, priority, kind, status, title, description, client_build, device, screen,
                        shipped_in, created, screenshot_type IS NOT NULL AS has_screenshot,
                        trace IS NOT NULL AS has_trace,
                        (SELECT max(id) FROM ticket_events WHERE ticket_id=tickets.id) AS revision
@@ -234,19 +307,23 @@ class Store:
                    (ticket_id, kind, note_id))
 
     def update(self, ticket_id, data):
+        project = project_key(data["project"]) if "project" in data else None
+        set_priority = "priority" in data
+        priority = priority_key(data.get("priority"))
         status = field(data, "status", 12) if "status" in data else None
         if status is not None and status not in STATUSES:
             raise Invalid("Unknown ticket status")
         shipped = field(data, "shipped_in", 60) if "shipped_in" in data else None
         note = field(data, "note", 8000)
-        if status is None and shipped is None and not note:
+        if project is None and not set_priority and status is None and shipped is None and not note:
             raise Invalid("Enter a change or a note")
         with self.connect() as db:
             result = db.execute("""
-                UPDATE tickets SET status=COALESCE(?, status),
+                UPDATE tickets SET project=COALESCE(?, project), status=COALESCE(?, status),
+                    priority=CASE WHEN ? THEN ? ELSE priority END,
                     shipped_in=CASE WHEN ? IS NULL THEN shipped_in ELSE NULLIF(?, '') END
                 WHERE id=?
-            """, (status, shipped, shipped, ticket_id))
+            """, (project, status, set_priority, priority, shipped, shipped, ticket_id))
             if not result.rowcount:
                 raise Missing("Ticket not found")
             note_id = (db.execute("INSERT INTO notes (ticket_id, body) VALUES (?, ?)",
@@ -305,7 +382,7 @@ class Store:
                     continue
                 match = db.execute("""
                     UPDATE tickets SET status='closed', shipped_in=?
-                    WHERE id=? AND status IN ('new', 'triaged', 'blocked')
+                    WHERE id=? AND project='android' AND status IN ('new', 'triaged', 'blocked')
                         AND ?=(SELECT max(id) FROM ticket_events WHERE ticket_id=tickets.id)
                 """, (version, ticket_id, ticket["revision"]))
                 if not match.rowcount:

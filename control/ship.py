@@ -44,6 +44,12 @@ def ticket_revisions(args):
             error.close()
             print(f"Ticket #{ticket_id} no longer exists", file=sys.stderr)
             continue
+        if ticket.get("project", "android") != "android":
+            message = f"Ticket #{ticket_id} belongs to {ticket['project']}."
+            if not args.from_commit:
+                raise ValueError(message)
+            print(message + " Leaving it out of this Android build.", file=sys.stderr)
+            continue
         if args.from_commit and ticket["status"] in ("blocked", "closed"):
             print(f"Ticket #{ticket_id} is {ticket['status']}. Leaving it out of this build.", file=sys.stderr)
             continue
@@ -187,7 +193,7 @@ def record_failure(args, ticket_ids, error):
         path = f"/api/tickets/{ticket_id}"
         try:
             ticket = tracker(args.url, path)
-            if ticket["status"] not in ("closed", "blocked") and not any(
+            if ticket.get("project", "android") == "android" and ticket["status"] not in ("closed", "blocked") and not any(
                 entry["body"] == note for entry in ticket["notes"]
             ):
                 tracker(args.url, path, {"note": note})

@@ -94,6 +94,50 @@ class ControlServerTest(unittest.TestCase):
         return self.json("/api/reports", {"submission": str(uuid4()), "kind": "bug",
                                          "title": "Playback freezes", **fields})["id"]
 
+    def test_project_and_priority_follow_browser_reports_into_the_list_and_board(self):
+        with self.open("/new?project=server") as page:
+            self.assertIn(b'<option value="server" selected>Server</option>', page.read())
+        fields = {"submission": str(uuid4()), "kind": "bug", "title": "Fixture server report",
+                  "project": "server", "priority": "p0"}
+        body = bytearray()
+        for name, value in fields.items():
+            body.extend(f'--form\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+        body.extend(b"--form--\r\n")
+        with self.open("/new", bytes(body), **{"Origin": self.url,
+                       "Content-Type": "multipart/form-data; boundary=form"}) as page:
+            self.assertIn(b'<option value="p0" selected>P0</option>', page.read())
+        android = self.report(device="Fixture device · Android 16", client_build="0.3.2 (11)", title="Phone report")
+        self.report(project="server", title="Unassigned report")
+        (ticket, _) = self.json("/api/tickets?project=server")["tickets"][::-1]
+        self.assertEqual((ticket["project"], ticket["priority"]), ("server", "p0"))
+        self.assertEqual([t["id"] for t in inbox(self.url, None, "android")["tickets"]], [android])
+        with self.open("/?project=server&view=board") as page:
+            board = page.read()
+            self.assertIn(b'id="lane-blocked"', board)
+            self.assertNotIn(b"Phone report", board)
+            self.assertLess(board.index(b"Fixture server report"), board.index(b"Unassigned report"))
+            self.assertIn(b"script-src 'sha384-", page.headers["Content-Security-Policy"].encode())
+        number = ticket["id"]
+        form = {"Origin": self.url, "Content-Type": "application/x-www-form-urlencoded"}
+        with self.open(f"/tickets/{number}", b"board=server&status=triaged", **form) as page:
+            self.assertIn("view=board&project=server", page.url)
+        with self.open(f"/tickets/{number}", b"project=desktop&status=blocked&priority=p2", **form) as page:
+            self.assertIn(b'<option value="desktop" selected>Desktop</option>', page.read())
+        moved = self.json(f"/api/tickets/{number}")
+        self.assertEqual((moved["project"], moved["status"], moved["priority"]), ("desktop", "blocked", "p2"))
+        self.assertIsNone(self.json(f"/api/tickets/{number}", {"priority": None})["priority"])
+
+    def test_project_and_priority_validation_preserves_legacy_submission_retries(self):
+        id_ = self.report(client_build="0.3.2 (11) · 123456789abc")
+        self.assertEqual(self.json(f"/api/tickets/{id_}")["project"], "android")
+        self.assertEqual(self.json(f"/api/tickets/{self.report()}")["project"], "desktop")
+        for fields in ({"project": "other"}, {"project": None}, {"priority": "p4"}, {"priority": []}):
+            with self.assertRaises(HTTPError) as error:
+                self.report(**fields)
+            with error.exception as response:
+                self.assertEqual(response.code, 400)
+        self.assertEqual(len(self.json("/api/tickets")["tickets"]), 2)
+
     def test_phone_trace_is_optional_and_rejects_fields_outside_the_allowlist(self):
         plain = self.report()
         trace = {"version": 1, "current": {"surface": 1, "playing": 0}, "last_background_ms": 160_000,
@@ -203,13 +247,13 @@ class ControlServerTest(unittest.TestCase):
         self.assertEqual(inbox(self.url, changed["cursor"])["tickets"], [])
 
     def test_recording_release_skips_concurrent_replies_and_is_safe_to_retry(self):
-        fixed, changed = self.report(), self.report()
+        fixed, changed, server = self.report(project="android"), self.report(project="android"), self.report(project="server")
         revisions = [{"id": ticket, "revision": self.json(f"/api/tickets/{ticket}")["revision"]}
-                     for ticket in (fixed, changed)]
+                     for ticket in (fixed, changed, server)]
         reply = {"submission": str(uuid4()), "client_build": "0.3.12 (24)", "note": "More details"}
         self.json(f"/api/tickets/{changed}/reply", reply)
         body = {"tickets": revisions, "version": "0.3.13 (25)", "note": "Passed the Android deep idle replay."}
-        result = {"recorded": [fixed], "conflicts": [changed]}
+        result = {"recorded": [fixed], "conflicts": [changed, server]}
         self.assertEqual(self.json("/api/tickets/record-release", body), result)
         self.assertEqual(self.json("/api/tickets/record-release", body), result)
         shipped = self.json(f"/api/tickets/{fixed}")
@@ -217,21 +261,23 @@ class ControlServerTest(unittest.TestCase):
         self.assertEqual(shipped["shipped_in"], "0.3.13 (25)")
         self.assertEqual([note["kind"] for note in shipped["notes"]], ["release"])
         self.assertEqual(self.json(f"/api/tickets/{changed}")["status"], "new")
+        self.assertEqual(self.json(f"/api/tickets/{server}")["status"], "new")
         self.json(f"/api/tickets/{fixed}/reply", {**reply, "submission": str(uuid4()), "reopen": True})
         self.assertEqual(self.json("/api/tickets/record-release", body), result)
         self.assertEqual(self.json(f"/api/tickets/{fixed}")["status"], "new")
 
     def test_automatic_release_keeps_other_eligible_fixes_when_a_ticket_is_blocked_or_missing(self):
-        fixed, blocked, closed = self.report(), self.report(), self.report()
+        fixed, blocked, closed = (self.report(project="android") for _ in range(3))
+        server = self.report(project="server")
         self.json(f"/api/tickets/{blocked}", {"status": "blocked"})
         self.json(f"/api/tickets/{closed}", {"status": "closed"})
-        args = SimpleNamespace(url=self.url, from_commit="123456789abc", ticket=[blocked, 999, fixed, closed])
+        args = SimpleNamespace(url=self.url, from_commit="123456789abc", ticket=[blocked, 999, fixed, closed, server])
         self.assertEqual(ticket_revisions(args), [
             {"id": fixed, "revision": self.json(f"/api/tickets/{fixed}")["revision"]},
         ])
 
     def test_automatic_release_failure_records_the_check_once_without_closing_the_ticket(self):
-        fixed, blocked = self.report(), self.report()
+        fixed, blocked = self.report(project="android"), self.report(project="android")
         self.json(f"/api/tickets/{fixed}", {"status": "triaged"})
         self.json(f"/api/tickets/{blocked}", {"status": "blocked"})
         args = SimpleNamespace(url=self.url, from_commit="123456789abc")

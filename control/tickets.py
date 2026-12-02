@@ -7,7 +7,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from common import STATUSES, origin
+from common import PRIORITIES, PROJECTS, STATUSES, origin
 
 
 def request(server, path, data=None):
@@ -16,8 +16,10 @@ def request(server, path, data=None):
     return urlopen(Request(server + path, data=body, headers=headers), timeout=10)
 
 
-def inbox(server, since):
+def inbox(server, since, project=None):
     query = {} if since is None else {"since": since}
+    if project is not None:
+        query["project"] = project
     tickets = {}
     while True:
         with request(server, "/api/inbox?" + urlencode(query)) as response:
@@ -33,7 +35,7 @@ def run(args, parser):
     if args.command == "inbox":
         if args.since is not None and args.since < 0:
             parser.error("The inbox cursor must be nonnegative")
-        result = inbox(args.url, args.since)
+        result = inbox(args.url, args.since, args.project)
         if args.json:
             print(json.dumps(result, indent=2))
         else:
@@ -42,13 +44,15 @@ def run(args, parser):
                 title = " ".join(ticket["title"].split())
                 evidence = "".join(f" [{kind}]" for kind in ("screenshot", "trace") if ticket[f"has_{kind}"])
                 build = ticket["note_build"] or ticket["client_build"]
-                print(f'#{ticket["id"]} {ticket["status"]} · {ticket["activity"]} · {title}{evidence}'
+                priority = f' · {ticket["priority"].upper()}' if ticket.get("priority") else ""
+                print(f'#{ticket["id"]} {ticket["status"]} · {ticket.get("project", "desktop")}{priority}'
+                      f' · {ticket["activity"]} · {title}{evidence}'
                       + (f" · {build}" if build else "")
                       + (f' · {ticket["note_kind"]} {note}' if note else ''))
             print(f'Cursor {result["cursor"]}')
         return
     if args.command == "list":
-        query = {key: val for key in ("status", "before") if (val := getattr(args, key)) is not None}
+        query = {key: val for key in ("project", "status", "before") if (val := getattr(args, key)) is not None}
         path = "/api/tickets?" + urlencode(query)
     else:
         if args.id < 1:
@@ -68,8 +72,10 @@ def run(args, parser):
         data = {"submission": args.submission or str(uuid4()), "note": args.note,
                 "client_build": args.build, "reopen": args.reopen}
     elif args.command == "update":
-        data = {key: value for key in ("status", "shipped_in", "note")
+        data = {key: value for key in ("project", "status", "shipped_in", "note")
                 if (value := getattr(args, key)) is not None}
+        if args.priority is not None:
+            data["priority"] = None if args.priority == "unassigned" else args.priority
         if args.note_file:
             data["note"] = args.note_file.read_text()
         if not data:
@@ -84,9 +90,11 @@ def main():
                         default=os.environ.get("JELLYFIN_CONTROL_URL", "http://127.0.0.1:8787"))
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list")
+    listing.add_argument("--project", choices=PROJECTS)
     listing.add_argument("--status", choices=STATUSES)
     listing.add_argument("--before", type=int)
     incoming = commands.add_parser("inbox")
+    incoming.add_argument("--project", choices=PROJECTS)
     incoming.add_argument("--since", type=int)
     incoming.add_argument("--json", action="store_true")
     commands.add_parser("show").add_argument("id", type=int)
@@ -102,6 +110,8 @@ def main():
     screenshot.add_argument("output", type=Path)
     update = commands.add_parser("update")
     update.add_argument("id", type=int)
+    update.add_argument("--project", choices=PROJECTS)
+    update.add_argument("--priority", type=str.lower, choices=(*PRIORITIES, "unassigned"))
     update.add_argument("--status", choices=STATUSES)
     update.add_argument("--shipped-in")
     notes = update.add_mutually_exclusive_group()
