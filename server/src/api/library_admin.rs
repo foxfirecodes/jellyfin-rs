@@ -77,7 +77,7 @@ pub(super) async fn add(
         .catalog
         .add_library(LibrarySpec { name, kind, path })?;
     if scope.query.flag("refreshlibrary") == Some(true) {
-        state.0.catalog.queue_scan(ScanStart::Refresh);
+        state.0.catalog.queue_scan(ScanStart::LibraryAdded);
     }
     Ok(StatusCode::NO_CONTENT)
 }

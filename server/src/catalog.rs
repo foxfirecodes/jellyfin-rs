@@ -21,7 +21,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, RwLockWriteGuard},
     time::Duration,
 };
 pub use subtitles::{Subtitle, SubtitleFormat, cultures};
@@ -89,6 +89,7 @@ enum ScanStop {
 pub enum ScanStart {
     Scheduled,
     Refresh,
+    LibraryAdded,
 }
 
 #[derive(Clone, Default)]
@@ -107,12 +108,11 @@ impl ScanState {
             }
             (Some(_), ScanStart::Scheduled) => false,
             (Some(request), ScanStart::Refresh) => {
-                if request.follow_up {
-                    return false;
-                }
-                request.follow_up = true;
-                self.request_stop(ScanStop::User);
-                true
+                let queued = !std::mem::replace(&mut request.follow_up, true);
+                self.request_stop(ScanStop::User) || queued
+            }
+            (Some(request), ScanStart::LibraryAdded) => {
+                !std::mem::replace(&mut request.follow_up, true)
             }
         }
     }
@@ -186,12 +186,9 @@ impl CatalogState {
         Ok(true)
     }
 
-    fn publish_catalogue(&self, next: Catalog) {
+    fn publish_catalogue(&self, next: Catalog, mut current: RwLockWriteGuard<'_, Arc<Catalog>>) {
         let next = Arc::new(next);
-        let previous = std::mem::replace(
-            &mut *self.current.write().expect("published catalogue"),
-            next.clone(),
-        );
+        let previous = std::mem::replace(&mut *current, next.clone());
         let updates = next
             .items
             .values()
@@ -210,15 +207,11 @@ impl CatalogState {
     }
 
     pub fn add_library(&self, spec: LibrarySpec) -> Result<(), LibraryError> {
-        let _slots = self
-            .refreshes
-            .try_acquire_many(METADATA_WORKERS)
-            .map_err(|_| LibraryError::Busy)?;
-        let mut next = (*self.snapshot()).clone();
-        let view = next.library_view(&spec, &self.store.server_id, true)?;
+        let mut current = self.current.write().expect("published catalogue");
+        let view = Arc::new(current.library_view(&spec, &self.store.server_id, true)?);
         self.store.add_library(&spec)?;
-        next.insert(Arc::new(view));
-        self.publish_catalogue(next);
+        Arc::make_mut(&mut current).insert(view.clone());
+        self.changes.record(&current, [Published::Added(&view)]);
         Ok(())
     }
 
@@ -227,7 +220,7 @@ impl CatalogState {
             .refreshes
             .try_acquire_many(METADATA_WORKERS)
             .map_err(|_| LibraryError::Busy)?;
-        let current = self.snapshot();
+        let current = self.current.write().expect("published catalogue");
         let view = current
             .libraries()
             .find(|view| view.name.eq_ignore_ascii_case(name))
@@ -242,7 +235,7 @@ impl CatalogState {
         if let Some(remux) = &self.remux {
             remux.stop_library(&view.id);
         }
-        self.publish_catalogue(next);
+        self.publish_catalogue(next, current);
         Ok(())
     }
 
@@ -453,9 +446,16 @@ impl CatalogState {
                     (Some(ScanStop::User), _) => ScanOutcome::Cancelled,
                     (Some(ScanStop::Shutdown), Some(_)) => ScanOutcome::Aborted,
                     (_, None) => return,
-                    (None, Some(Ok(next))) => {
+                    (None, Some(Ok(mut next))) => {
+                        let current = self.current.write().expect("published catalogue");
+                        // The worker only saw the roots that existed when it obtained its snapshot.
+                        for view in current.libraries() {
+                            if !next.items.contains_key(&view.id) {
+                                current.copy_subtree(view, &mut next);
+                            }
+                        }
                         let count = next.items.len();
-                        self.publish_catalogue(next);
+                        self.publish_catalogue(next, current);
                         eprintln!("Library scan complete: {count} item(s)");
                         ScanOutcome::Completed
                     }
@@ -524,6 +524,21 @@ mod scan_tests {
         assert!(scan.request_start(ScanStart::Refresh));
         assert!(!scan.request_start(ScanStart::Refresh));
         assert!(scan.request.unwrap().follow_up);
+    }
+
+    #[test]
+    fn additions_share_a_follow_up_without_cancelling_the_active_scan() {
+        let mut scan = ScanState {
+            request: None,
+            last: None,
+        };
+        assert!(scan.request_start(ScanStart::Scheduled));
+        assert!(scan.request_start(ScanStart::LibraryAdded));
+        assert!(!scan.request_start(ScanStart::LibraryAdded));
+        assert!(!scan.cancelling());
+        assert!(scan.request_start(ScanStart::Refresh));
+        assert!(scan.cancelling());
+        assert!(!scan.request_start(ScanStart::Refresh));
     }
 }
 

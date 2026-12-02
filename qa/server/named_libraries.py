@@ -8,12 +8,19 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
+from contextlib import closing
+from urllib.parse import urlencode
 
 from episodes import detail, items, report_stop, tree
 from growing_ts import stage_web
+from index_cache import ScanProbe
 from library_changed import sign_in_client
 from library_scan import task
+from remux import read
+from scan_outcomes import assert_status, outcome
+from scan_stop import check_reaped, release_local, stage_copy
 from smoke import (
     OBSERVER, OBSERVER_PASSWORD, ROOT, SIGNAL, WORK, chromium, cleanup_on_signal,
     create_accounts, expect_status, listen_port, rust_server, signal_item, until, web_login,
@@ -182,11 +189,91 @@ def exercise(args, work, evidence, start, media):
     (evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
+def add_during_scan(args, work, media, web, data, port, evidence):
+    movies, shows = media / "Movies", media / "Shows"
+    probe = ScanProbe(work, probe_flag="-show_streams")
+
+    def start():
+        return rust_server(args.binary, port, data, movies, web, evidence, env=probe.env)
+
+    def add_url(name, root):
+        return "/Library/VirtualFolders?" + urlencode({
+            "name": name, "collectionType": "tvshows", "paths": str(root), "refreshLibrary": "true",
+        })
+
+    with start() as admin:
+        admin.sign_in()
+        viewer, _ = sign_in_client(admin, OBSERVER, OBSERVER_PASSWORD)
+        original = library_views(viewer)["Movies"]["Id"]
+        movie = signal_item(admin)["Id"]
+        report_stop(admin, movie, 1_200_000_000)
+        previous = task(admin).get("LastExecutionResult")
+        with chromium(args.chromium, work, evidence, admin.origin) as browser:
+            dashboard(browser, admin)
+            stage_copy(movies, "Busy Add Gate.mp4")
+            probe.hold.write_text("Busy Add Gate.mp4")
+            control(browser, "Scan All Libraries")
+            first = until("Movies scan did not stop at its probe gate", probe.stopped_worker)
+            try:
+                expect_status(403, viewer.call, add_url("Shows", shows), {}, method="POST")
+                add_from_web(browser, shows, name="Shows")
+                assert task(admin)["State"] == "Running" and probe.stopped_worker() == first
+                view = library_views(viewer)["Shows"]["Id"]
+                assert not episode(viewer, view, 1)
+                expect_status(409, admin.call, add_url("shows", movies), {}, method="POST")
+                expect_status(409, admin.call, add_url("Same Path", shows), {}, method="POST")
+                browser.snap(evidence / "shows-added-while-movies-probe-held.png")
+                probe.hold.write_text("Night Shift S01E01.mp4")
+            finally:
+                release_local(probe, first)
+            second = until("The queued scan did not reach Shows", lambda: (
+                pid if (pid := probe.stopped_worker()) and pid != first else None))
+            try:
+                scanning = task(admin)
+                first_result = scanning["LastExecutionResult"]
+                assert scanning["State"] == "Running" and first_result != previous
+                assert_status(first_result, "Completed")
+                check_reaped(first)
+                assert library_views(viewer)["Shows"]["Id"] == view
+                assert any(row["Name"] == "Busy Add Gate" for row in items(viewer,
+                           f"/Items?ParentId={original}"))
+            finally:
+                release_local(probe, second)
+            finished = until("The automatic follow-up did not finish", lambda: outcome(admin, first_result))
+            assert_status(finished, "Completed")
+            check_reaped(second)
+            added = episode(viewer, view, 1)["Id"]
+
+    with start() as admin:
+        admin.sign_in()
+        assert library_views(viewer)["Shows"]["Id"] == view
+        assert library_views(viewer)["Movies"]["Id"] == original
+        assert signal_item(admin)["Id"] == movie and detail(admin, movie)["UserData"]["PlaybackPositionTicks"] == 1_200_000_000
+        assert episode(viewer, view, 1)["Id"] == added
+        for item, path in (
+            (movie, next(movies.rglob("Signal*.mp4"))),
+            (added, shows / "Night Shift/Season 01/Night Shift S01E01.mp4"),
+        ):
+            source, = viewer.call(f"/Items/{item}/PlaybackInfo")["MediaSources"]
+            assert source["SupportsDirectPlay"]
+            uri = f"{viewer.origin}/Videos/{item}/stream.mp4?Static=true"
+            with path.open("rb") as file:
+                assert read(uri, Authorization=viewer.auth, Range="bytes=0-63") == file.read(64)
+    with closing(sqlite3.connect(data / "server.db")) as db:
+        assert db.execute("SELECT name FROM managed_libraries").fetchall() == [("Shows",)]
+    log = (evidence / "rust-server.log").read_text()
+    assert log.count("Validating media library") == 2
+    result = {"movie": movie, "movies": original, "shows": view, "first_episode": added,
+              "passes": [first_result, finished], "startup_after_restart": True}
+    (evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chromium", default="chromium")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/jellyfin-server")
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--during-scan", action="store_true")
     args = parser.parse_args()
     evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
@@ -198,6 +285,10 @@ def main():
         web = stage_web(work)
         data, port = work / "db", listen_port()
         create_accounts(args.binary, data, admin=True)
+
+        if args.during_scan:
+            add_during_scan(args, work, media, web, data, port, evidence)
+            return
 
         def start():
             return rust_server(args.binary, port, data, media / "Movies", web, evidence, shows=media / "Shows")

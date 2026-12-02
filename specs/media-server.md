@@ -35,9 +35,11 @@ On Linux, `serve --vaapi-device /dev/dri/renderD128` enables VA-API stages for s
 
 An administrator can use **Dashboard → Libraries → Add Media Library** and choose **Movies** or **Shows**, enter a display name and select one separate local folder. For example, a library named Anime with content type Shows indexes series and episodes using the same rules as Shows. Each named library has its own stable ID and can be assigned independently on a user's Access tab. Dashboard-created libraries are stored in the server database and loaded at startup alongside any `--movies` and `--shows` roots.
 
-**Scan All Libraries** discovers added or removed media in every configured root. Use the library card's **Remove** action and confirm **Delete** to unregister a dashboard-created library. The server removes its catalogue subtree and HLS offers. Files stay on disk, and other libraries keep their IDs and saved watch state. Configuration changes share the scan and item refresh gate and return a conflict while that gate is busy. Startup roots are managed by the serve arguments. This dashboard scope covers single-folder Movies and Shows libraries, with on-demand scans.
+**Scan All Libraries** discovers added or removed media in every configured root. Adding a distinct library registers it immediately. If Web requests indexing while a scan is running, the current pass finishes and one follow-up indexes the new root. Requests with `refreshLibrary=false` register the root for a later scan. Use the library card's **Remove** action and confirm **Delete** to unregister a dashboard-created library. Removal waits for an idle scan and item refresh gate. It returns a conflict while that gate is busy. The server removes the catalogue subtree and HLS offers. Files stay on disk, and other libraries keep their IDs and saved watch state. Startup roots are managed by the serve arguments. This dashboard scope covers single-folder Movies and Shows libraries, with on-demand scans.
 
 Run `uv run --offline --script qa/server/named_libraries.py --evidence .private/server-qa/named-libraries` with Chromium and the pinned Web distribution available. It exercises Add, Scan All Libraries, playback as a restricted viewer, restart, and Remove with a synthetic Anime library beside the startup roots.
+
+Add `--during-scan` and use a fresh evidence directory to hold a Movies probe while adding Shows in Web. The replay checks the original scan completes, one automatic follow-up indexes Shows, and a restart preserves both libraries and watch data.
 
 ### Account management
 
