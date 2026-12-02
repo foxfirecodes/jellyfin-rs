@@ -6,7 +6,7 @@ const TS_DISCONTINUITY_SECONDS: f64 = 2.0;
 use crate::{
     catalog::{
         EmbeddedSubtitle, ExplicitVideoDecoder, FrameSize, H264Input, Main10Codec, Main10Color,
-        Track, Video, VideoSource,
+        Sdr8Color, Sdr8Decoder, Track, Video, VideoSource,
     },
     files::Source,
     store::Store,
@@ -75,7 +75,8 @@ pub struct Remux {
     vaapi_device: Option<VaapiDevice>,
     av1_decoder: Option<&'static str>,
     av1_vaapi: bool,
-    hevc_main_vaapi: bool,
+    sdr8_vaapi: Vec<Sdr8Decoder>,
+    hevc_main10_vaapi: bool,
     vp9_decoder: bool,
     vp9_vaapi: bool,
     vp9_hdr_vaapi: bool,
@@ -210,13 +211,12 @@ impl Av1Input {
         let decoder = match input {
             H264Input::Profile0 {
                 decoder: ExplicitVideoDecoder::Av1,
-                bt709_limited: true,
+                color: Sdr8Color::Bt709,
             } => Self::Av1,
-            H264Input::Sdr8
-                if track.codec_name.as_deref() == Some("hevc") && track.is_limited_bt709() =>
-            {
-                Self::Hevc
-            }
+            H264Input::Sdr8 {
+                decoder: Some(Sdr8Decoder::HevcMain),
+                color: Sdr8Color::Bt709,
+            } => Self::Hevc,
             _ => return None,
         };
         Some((decoder, size))
@@ -736,7 +736,21 @@ impl Remux {
             vaapi_device,
             av1_decoder,
             av1_vaapi,
-            hevc_main_vaapi: has_decoder("hevc") && vaapi_decodes("VAProfileHEVCMain"),
+            sdr8_vaapi: [
+                (
+                    Sdr8Decoder::AvcBaseline,
+                    "h264",
+                    "VAProfileH264ConstrainedBaseline",
+                ),
+                (Sdr8Decoder::AvcMain, "h264", "VAProfileH264Main"),
+                (Sdr8Decoder::AvcHigh, "h264", "VAProfileH264High"),
+                (Sdr8Decoder::HevcMain, "hevc", "VAProfileHEVCMain"),
+            ]
+            .into_iter()
+            .filter(|(_, decoder, profile)| has_decoder(decoder) && vaapi_decodes(profile))
+            .map(|(codec, _, _)| codec)
+            .collect(),
+            hevc_main10_vaapi: has_decoder("hevc") && vaapi_decodes("VAProfileHEVCMain10"),
             vp9_decoder,
             vp9_vaapi: vp9_decoder && vaapi_decodes("VAProfileVP9Profile0"),
             vp9_hdr_vaapi: vp9_decoder && vaapi_decodes("VAProfileVP9Profile2"),
@@ -748,7 +762,8 @@ impl Remux {
             return None;
         }
         let input = Av1Input::from_track(track)?;
-        (input.0 != Av1Input::Hevc || self.hevc_main_vaapi).then_some(input)
+        (input.0 != Av1Input::Hevc || self.sdr8_vaapi.contains(&Sdr8Decoder::HevcMain))
+            .then_some(input)
     }
 
     pub fn can_burn_in(&self, codec: EmbeddedSubtitle) -> bool {
@@ -958,7 +973,11 @@ impl Remux {
         let segments = if let Some(segments) = plan.timeline.get() {
             segments
         } else if let Some(segments) = plan.fixed_duration.and_then(|duration| {
-            encoded_segments(duration, plan.short_intro().then_some(plan.resume_seconds))
+            encoded_segments(
+                duration,
+                plan.short_intro().then_some(plan.resume_seconds),
+                self.native_hdr10_timeline(plan),
+            )
         }) {
             plan.timeline
                 .get_or_init(|| async {
@@ -995,6 +1014,7 @@ impl Remux {
         self.vaapi_device
             .as_ref()
             .is_some_and(|device| device.hdr10_tonemap)
+            && self.hevc_main10_vaapi
             && plan.short_intro()
     }
 
@@ -1216,7 +1236,7 @@ impl Remux {
         let cancel = plan.cancel.child_token();
         let (flight, send) = Flight::new(&cancel);
         let plan = Arc::clone(plan);
-        let (software_decoder, vaapi_allowed) = match plan.video {
+        let (software_decoder, device_decode) = match plan.video {
             HlsVideo::H264 { sizing, .. } => match sizing.input.explicit_decoder() {
                 Some(ExplicitVideoDecoder::Av1) => (self.av1_decoder, self.av1_vaapi),
                 Some(ExplicitVideoDecoder::Vp9) => {
@@ -1227,13 +1247,26 @@ impl Remux {
                     };
                     (Some("vp9"), available)
                 }
-                None => (None, true),
+                None => (
+                    None,
+                    match sizing.input {
+                        H264Input::Main10 {
+                            codec: Main10Codec::Hevc,
+                            ..
+                        } => self.hevc_main10_vaapi,
+                        H264Input::Sdr8 {
+                            decoder: Some(decoder),
+                            ..
+                        } => self.sdr8_vaapi.contains(&decoder),
+                        _ => false,
+                    },
+                ),
             },
             HlsVideo::HevcHdr10 { .. } => (None, self.hevc_hdr10_vaapi),
             HlsVideo::Av1 { .. } => (None, self.allow_av1_encoding),
-            HlsVideo::Copy { .. } => (None, true),
+            HlsVideo::Copy { .. } => (None, false),
         };
-        let vaapi_device = self.vaapi_device.clone().filter(|_| vaapi_allowed);
+        let vaapi_device = self.vaapi_device.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let result = async {
@@ -1243,7 +1276,7 @@ impl Remux {
                     segment,
                     directory.path(),
                     &cancel,
-                    vaapi_device.as_ref(),
+                    (vaapi_device.as_ref(), device_decode),
                     subtitle.as_ref().map(|directory| directory.path()),
                     software_decoder,
                 )
@@ -1604,7 +1637,11 @@ impl Timeline {
 
 // Encoded tracks can use presentation-time cuts. FFmpeg seeks to the preceding
 // keyframe and trims both outputs, so the VOD manifest needs only the indexed runtime.
-fn encoded_segments(duration_ticks: i64, short_start_at: Option<f64>) -> Option<Vec<Segment>> {
+fn encoded_segments(
+    duration_ticks: i64,
+    short_start_at: Option<f64>,
+    bridge_startup: bool,
+) -> Option<Vec<Segment>> {
     let second = 1000 * TICKS_PER_MS;
     let span = SEGMENT_SECONDS as i64 * second;
     if duration_ticks <= 0 || duration_ticks > MAX_FIXED_SEGMENTS * span {
@@ -1625,12 +1662,17 @@ fn encoded_segments(duration_ticks: i64, short_start_at: Option<f64>) -> Option<
     loop {
         // Resume waits for the fragment containing its saved position, just like
         // a fresh start waits for segment zero. Keep both windows quick to encode.
-        let length = if resume_window
-            .is_some_and(|resume| start < span || (resume..resume + span).contains(&start))
-        {
-            2 * second
-        } else {
-            span
+        let length = match resume_window {
+            Some(resume) if start < span || (resume..resume + span).contains(&start) => 2 * second,
+            Some(resume)
+                if bridge_startup
+                    && (start < 2 * span
+                        || (resume + span..resume + 2 * span).contains(&start)) =>
+            {
+                // Give the player more media before the first full-length encode.
+                3 * second
+            }
+            _ => span,
         };
         if duration_ticks - start < length + second {
             break;
@@ -1657,7 +1699,7 @@ mod timeline_tests {
 
     #[test]
     fn encoded_timeline_keeps_the_short_tail_with_the_last_fragment() {
-        let segments = encoded_segments(18_250 * TICKS_PER_MS, None).unwrap();
+        let segments = encoded_segments(18_250 * TICKS_PER_MS, None, false).unwrap();
         assert_eq!(segments.len(), 3);
         assert_eq!(segments[0].start, None);
         assert_eq!(segments[0].end, Some(6.0));
@@ -1674,7 +1716,7 @@ mod timeline_tests {
 
     #[test]
     fn short_intro_reaches_the_same_six_second_grid() {
-        let segments = encoded_segments(18_250 * TICKS_PER_MS, Some(0.0)).unwrap();
+        let segments = encoded_segments(18_250 * TICKS_PER_MS, Some(0.0), false).unwrap();
         assert_eq!(segments.len(), 5);
         assert_eq!(segments[0].end, Some(2.0));
         assert_eq!(segments[1].start, Some(2.0));
@@ -1687,7 +1729,7 @@ mod timeline_tests {
 
     #[test]
     fn short_resume_only_splits_its_saved_window() {
-        let segments = encoded_segments(42_250 * TICKS_PER_MS, Some(26.5)).unwrap();
+        let segments = encoded_segments(42_250 * TICKS_PER_MS, Some(26.5), false).unwrap();
         let boundaries = segments
             .iter()
             .map(|segment| segment.end.unwrap())
@@ -1698,14 +1740,29 @@ mod timeline_tests {
                 2.0, 4.0, 6.0, 12.0, 18.0, 24.0, 26.0, 28.0, 30.0, 36.0, 42.25
             ]
         );
-        let segments = encoded_segments(42_250 * TICKS_PER_MS, Some(42.1)).unwrap();
+        let segments = encoded_segments(42_250 * TICKS_PER_MS, Some(42.1), false).unwrap();
         assert_eq!(segments.last().unwrap().start, Some(40.0));
     }
 
     #[test]
+    fn native_startup_builds_buffer_before_requesting_full_fragments() {
+        let segments = encoded_segments(48_250 * TICKS_PER_MS, Some(25.1), true).unwrap();
+        let boundaries = segments
+            .iter()
+            .map(|segment| segment.end.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            boundaries,
+            [
+                2.0, 4.0, 6.0, 9.0, 12.0, 18.0, 24.0, 26.0, 28.0, 30.0, 33.0, 36.0, 42.0, 48.25
+            ]
+        );
+    }
+
+    #[test]
     fn encoded_timeline_does_not_allocate_from_an_unbounded_header_duration() {
-        assert!(encoded_segments(0, None).is_none());
-        assert!(encoded_segments(i64::MAX, Some(7.0)).is_none());
+        assert!(encoded_segments(0, None, false).is_none());
+        assert!(encoded_segments(i64::MAX, Some(7.0), true).is_none());
     }
 }
 
@@ -1893,7 +1950,7 @@ async fn package_fragment(
     segment: Segment,
     directory: &Path,
     cancel: &CancellationToken,
-    vaapi_device: Option<&VaapiDevice>,
+    (vaapi_device, device_decode): (Option<&VaapiDevice>, bool),
     subtitle: Option<&Path>,
     software_decoder: Option<&str>,
 ) -> Result<()> {
@@ -1918,27 +1975,27 @@ async fn package_fragment(
     let dovi5 = main10_color == Some(Main10Color::DolbyVision5);
     let deinterlace = matches!(input, Some(H264Input::Interlaced));
     let explicit_decoder = input.and_then(H264Input::explicit_decoder);
-    let bt709_profile0 = matches!(
-        input,
-        Some(H264Input::Profile0 {
-            bt709_limited: true,
-            ..
-        })
-    );
-    // Untagged SDR keeps its unspecified color properties through the software filter graph.
-    let bt709_output =
-        main10_color.is_some_and(|color| color != Main10Color::UnspecifiedSdr) || bt709_profile0;
-    let vaapi = match plan.video {
-        HlsVideo::H264 { .. } if bt709_output => {
-            // Use the hardware surface pipeline when cadence can be retained. The software
-            // pipeline owns frame-rate conversion.
-            vaapi_device.filter(|_| subtitle.is_none() && plan.keeps_h264_cadence())
-        }
-        HlsVideo::HevcHdr10 { .. } => vaapi_device,
-        HlsVideo::Av1 { .. } => Some(vaapi_device.context("AV1 encoding requires VA-API")?),
+    let sdr8_color = match input {
+        Some(H264Input::Profile0 { color, .. } | H264Input::Sdr8 { color, .. }) => Some(color),
         _ => None,
     };
-    let upload_device = vaapi_device.filter(|_| deinterlace);
+    let bt709_sdr = sdr8_color == Some(Sdr8Color::Bt709);
+    // Untagged SDR keeps its unspecified color properties through the software filter graph.
+    let bt709_output =
+        main10_color.is_some_and(|color| color != Main10Color::UnspecifiedSdr) || bt709_sdr;
+    // The device path can drop individual color properties on partially tagged SDR.
+    let vaapi_device = vaapi_device.filter(|_| sdr8_color != Some(Sdr8Color::Other));
+    let decode_device = vaapi_device.filter(|_| device_decode);
+    let vaapi = match plan.video {
+        HlsVideo::H264 { .. } => {
+            // Deinterlacing, subtitle burn-in and cadence conversion use CPU frames.
+            decode_device.filter(|_| subtitle.is_none() && plan.keeps_h264_cadence())
+        }
+        HlsVideo::HevcHdr10 { .. } => decode_device,
+        HlsVideo::Av1 { .. } => Some(decode_device.context("AV1 encoding requires VA-API")?),
+        _ => None,
+    };
+    let upload_device = vaapi_device.filter(|_| vaapi.is_none() && input.is_some());
     let native_tonemap = plan.short_intro() && vaapi.is_some_and(|device| device.hdr10_tonemap);
     if let Some(device) = vaapi {
         command.args(["-hwaccel", "vaapi", "-hwaccel_device"]);
@@ -1989,7 +2046,7 @@ async fn package_fragment(
         command.args(["-threads:v", "2", "-filter_threads", filter_threads]);
     }
     if let Some(device) = upload_device {
-        // Decode and deinterlacing use CPU frames. Upload the progressive result.
+        // Upload the result of the CPU decode and filter graph.
         command.args([
             "-init_hw_device",
             &format!("vaapi=encode:{}", device.path.display()),
@@ -2232,12 +2289,18 @@ async fn package_fragment(
                 // tonemapx accepts packed P010. Converting to planar first costs
                 // another full-frame CPU pass over each downloaded surface.
                 filters.push_str(&format!(",scale_vaapi=w={}:h={}:format=p010le,hwdownload,format=p010le,{SDR_TONEMAP}:format=nv12,hwupload", size.width, size.height));
-            } else {
+            } else if bt709_output {
                 filters.push(',');
                 filters.push_str(&vaapi_bt709_scale(size));
+            } else if size != sizing.source || main10_color == Some(Main10Color::UnspecifiedSdr) {
+                // Retain the source's color properties while scaling or reducing bit depth.
+                filters.push_str(&format!(
+                    ",scale_vaapi=w={}:h={}:format=nv12",
+                    size.width, size.height
+                ));
             }
         } else {
-            if bt709_profile0 {
+            if bt709_sdr {
                 // The decoded frames can omit properties present in the source descriptor.
                 filters.push(',');
                 filters.push_str(BT709_PROPERTIES);
@@ -2265,7 +2328,7 @@ async fn package_fragment(
             let target = if sizing.allow_uhd && (size.width > 1920 || size.height > 1080) {
                 bitrate / 2
             } else {
-                bitrate
+                bitrate * 3 / 4
             };
             command.args(["-c:v", "h264_vaapi", "-b:v", &target.to_string()]);
         } else {

@@ -36,7 +36,8 @@ def assets(work, media, *, untagged=False, uhd=False, duration=38, long_gop=Fals
     fixture.render("-f", "lavfi", "-i", f"testsrc2=s={geometry}", "-t", clip_length,
                    "-vf", "format=yuv420p10le", "-filter_threads", "1", "-c:v", "libx265",
                    "-preset", "ultrafast", "-x265-params",
-                   f"pools=2:frame-threads=2:bframes=0:keyint={key_interval}:scenecut=0:open-gop=0:"
+                   f"pools=2:frame-threads=2:bframes=0:keyint={key_interval}:min-keyint={key_interval}:"
+                   "scenecut=0:open-gop=0:"
                    f"{vui}:log-level=error", *color, str(loop))
     stats = ()
     if untagged:
@@ -108,7 +109,12 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
     docker("run", "--rm", "-i", "--pull", "never", "--user", f"{os.getuid()}:{os.getgid()}",
            *mounts, args.image, "add-user", "--admin", fixture.USER, input=fixture.PASSWORD + "\n",
            stdout=subprocess.DEVNULL)
-    with running(args, mounts, "hdr10") as (server, _, _, _):
+    device_args = command = ()
+    if args.vaapi_device:
+        device = args.vaapi_device
+        device_args = ("--device", f"{device}:{device}", "--group-add", str(device.stat().st_gid))
+        command = ("serve", "--listen", "0.0.0.0:8096", "--vaapi-device", str(device))
+    with running(args, mounts, "hdr10", docker_args=device_args, command=command) as (server, _, _, _):
         add_library(server, "Movies", "movies")
         server.call("/Library/Refresh", method="POST")
         item = until("Synthetic Main10 movie not indexed", lambda: next(iter(
@@ -167,9 +173,9 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
             assert len(lengths) == len(segments)
             if args.uhd:
                 assert lengths[:4] == [2, 2, 2, 6]
-            first_ordinal = 6 if args.resume else 0
+            first_ordinal = next(i for i in range(len(lengths)) if sum(lengths[:i + 1]) > resume_at)
             if args.resume:
-                assert lengths[3:6] == [6, 6, 6]
+                assert sum(lengths[:first_ordinal]) == 24
                 assert lengths[first_ordinal:first_ordinal + 3] == [2, 2, 2]
             first_media = read(segments[first_ordinal])
             assert read(segments[first_ordinal]) == first_media
@@ -222,6 +228,7 @@ if __name__ == "__main__":
     variants.add_argument("--untagged", action="store_true")
     variants.add_argument("--uhd", action="store_true")
     parser.add_argument("--long-gop", action="store_true", help="check sparse source keyframes")
+    parser.add_argument("--vaapi-device", type=Path, help="pass a render node into the disposable server")
     parser.add_argument("--resume", action="store_true", help="check the short initialization window at a saved position")
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--expect-index", action="store_true")

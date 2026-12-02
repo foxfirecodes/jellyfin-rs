@@ -1363,16 +1363,34 @@ impl ExplicitVideoDecoder {
 
 #[derive(Clone, Copy)]
 pub enum H264Input {
-    Sdr8,
+    Sdr8 {
+        decoder: Option<Sdr8Decoder>,
+        color: Sdr8Color,
+    },
     Interlaced,
     Profile0 {
         decoder: ExplicitVideoDecoder,
-        bt709_limited: bool,
+        color: Sdr8Color,
     },
     Main10 {
         codec: Main10Codec,
         color: Main10Color,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sdr8Color {
+    Bt709,
+    Unspecified,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sdr8Decoder {
+    AvcBaseline,
+    AvcMain,
+    AvcHigh,
+    HevcMain,
 }
 
 impl H264Input {
@@ -2626,6 +2644,25 @@ impl Track {
             && self.color_space.as_deref() == Some("bt709")
     }
 
+    fn sdr8_color(&self) -> Sdr8Color {
+        if self.is_limited_bt709() {
+            Sdr8Color::Bt709
+        } else if self.pix_fmt.as_deref() == Some("yuv420p")
+            && self.color_range.as_deref() != Some("pc")
+            && [
+                &self.color_space,
+                &self.color_transfer,
+                &self.color_primaries,
+            ]
+            .into_iter()
+            .all(|value| !Self::has_color_value(value))
+        {
+            Sdr8Color::Unspecified
+        } else {
+            Sdr8Color::Other
+        }
+    }
+
     fn sdr_420(&self) -> bool {
         matches!(self.pix_fmt.as_deref(), Some("yuv420p" | "yuvj420p"))
             && !matches!(
@@ -2750,16 +2787,31 @@ impl Track {
         {
             H264Input::Interlaced
         } else if self.progressive_sdr_420() {
+            let color = self.sdr8_color();
             let decoder = match (self.codec_name.as_deref(), self.profile.as_deref()) {
                 (Some("mpeg4" | "h264"), _) | (Some("hevc"), Some("Main")) => None,
                 (Some("av1"), Some("Main")) => Some(ExplicitVideoDecoder::Av1),
                 (Some("vp9"), Some("Profile 0")) => Some(ExplicitVideoDecoder::Vp9),
                 _ => return None,
             };
-            decoder.map_or(H264Input::Sdr8, |decoder| H264Input::Profile0 {
-                decoder,
-                bt709_limited: self.is_limited_bt709(),
-            })
+            decoder.map_or_else(
+                || {
+                    let native = match (self.codec_name.as_deref(), self.profile.as_deref()) {
+                        (Some("h264"), Some("Constrained Baseline" | "Baseline")) => {
+                            Some(Sdr8Decoder::AvcBaseline)
+                        }
+                        (Some("h264"), Some("Main")) => Some(Sdr8Decoder::AvcMain),
+                        (Some("h264"), Some("High")) => Some(Sdr8Decoder::AvcHigh),
+                        (Some("hevc"), Some("Main")) => Some(Sdr8Decoder::HevcMain),
+                        _ => None,
+                    };
+                    H264Input::Sdr8 {
+                        decoder: native,
+                        color,
+                    }
+                },
+                |decoder| H264Input::Profile0 { decoder, color },
+            )
         } else {
             return None;
         };
@@ -2770,7 +2822,7 @@ impl Track {
             } => (3840, 2160, 60.0),
             H264Input::Main10 { .. } => (3840, 2160, 30.0),
             H264Input::Interlaced => (1920, 1080, 30.0),
-            H264Input::Sdr8 | H264Input::Profile0 { .. } => (1920, 1080, 60.0),
+            H264Input::Sdr8 { .. } | H264Input::Profile0 { .. } => (1920, 1080, 60.0),
         };
         (size.width > 0
             && size.width <= max_width
@@ -2930,7 +2982,7 @@ impl Track {
 
 #[cfg(test)]
 mod track_tests {
-    use super::{ExplicitVideoDecoder, H264Input, Track};
+    use super::{ExplicitVideoDecoder, H264Input, Sdr8Color, Track};
     use serde_json::json;
 
     #[test]
@@ -2957,7 +3009,16 @@ mod track_tests {
             assert_eq!(track.capability("IsInterlaced").as_deref(), Some("false"));
             if codec == "h264" {
                 assert!(track.hls_copy_compatible());
-                assert!(matches!(track.h264_input(), Some((H264Input::Sdr8, _))));
+                assert!(matches!(
+                    track.h264_input(),
+                    Some((
+                        H264Input::Sdr8 {
+                            decoder: Some(_),
+                            ..
+                        },
+                        _
+                    ))
+                ));
             } else {
                 assert!(track.h264_input().is_none());
             }
@@ -2978,7 +3039,7 @@ mod track_tests {
             Some((
                 H264Input::Profile0 {
                     decoder: ExplicitVideoDecoder::Vp9,
-                    bt709_limited: true,
+                    color: Sdr8Color::Bt709,
                 },
                 _
             ))
@@ -3017,7 +3078,7 @@ mod track_tests {
             Some((
                 H264Input::Profile0 {
                     decoder: ExplicitVideoDecoder::Av1,
-                    bt709_limited: true
+                    color: Sdr8Color::Bt709
                 },
                 _
             ))
@@ -3029,7 +3090,7 @@ mod track_tests {
             Some((
                 H264Input::Profile0 {
                     decoder: ExplicitVideoDecoder::Av1,
-                    bt709_limited: false
+                    color: Sdr8Color::Other
                 },
                 _
             ))

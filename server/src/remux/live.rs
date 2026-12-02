@@ -272,7 +272,7 @@ impl Plan {
                 ..
             } | HlsVideo::H264 {
                 sizing: super::H264Sizing {
-                    input: H264Input::Sdr8 | H264Input::Interlaced,
+                    input: H264Input::Sdr8 { .. } | H264Input::Interlaced,
                     ..
                 },
                 ..

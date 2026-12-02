@@ -54,13 +54,14 @@ def idle(admin):
 
 
 @contextmanager
-def running(args, mounts, label):
+def running(args, mounts, label, *, docker_args=(), command=()):
     name = f"jellyfin-startup-qa-{uuid4().hex[:10]}"
     before = time.monotonic()
     try:
         docker("run", "-d", "--pull", "never", "--name", name, "--user", f"{os.getuid()}:{os.getgid()}",
                "-e", "PATH=/qa/bin:/usr/lib/jellyfin-ffmpeg:/usr/bin:/bin",
-               "-p", "127.0.0.1::8096", *mounts, args.image, stdout=subprocess.DEVNULL)
+               "-p", "127.0.0.1::8096", *mounts, *docker_args, args.image, *command,
+               stdout=subprocess.DEVNULL)
         port = int(docker("port", name, "8096/tcp", capture_output=True).stdout.strip().rsplit(":", 1)[1])
         server = fixture.Server(port)
         info = until("HTTP did not respond", lambda: booting(server), timeout=25)

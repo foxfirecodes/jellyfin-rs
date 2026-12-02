@@ -56,6 +56,20 @@ docker compose logs --timestamps --tail=100 --follow jellyfin-rs
 
 Use your Compose service name in the command. The supplied example uses `jellyfin`. The logs include listener readiness, library scan counts and durations, and the shutdown signal and completion. To include filenames and media tool errors for a troubleshooting run, add `JELLYFIN_RS_LOG: debug` to the service's `environment` and recreate it. Treat debug logs as private.
 
+## Linux hardware transcoding
+
+The image can use a Linux render node for supported video transcodes, including Intel integrated graphics through VA-API. Get the node's group ID with `stat -c '%g' /dev/dri/renderD128` and add these settings to the service. Use that numeric group ID for `RENDER_GID`.
+
+```yaml
+devices:
+  - /dev/dri/renderD128:/dev/dri/renderD128
+group_add:
+  - "${RENDER_GID}"
+command: ["serve", "--listen", "0.0.0.0:8096", "--vaapi-device", "/dev/dri/renderD128"]
+```
+
+Retain any other required `serve` flags. The startup log shows whether VA-API initialized and native HDR tone mapping passed its probe. Direct Play and stream copy serve existing video. For video encoding, the server uses the device for supported stages and keeps AAC and muxing on the CPU. [Transcoding behavior](../specs/media-server.md)
+
 ## Online metadata
 
 To enable TMDB, save its **API Read Access Token** in a private file readable by the server UID. Mount it read-only using a Compose secret and add the following to the existing Compose file. [TMDB application authentication](https://developer.themoviedb.org/docs/authentication-application)
