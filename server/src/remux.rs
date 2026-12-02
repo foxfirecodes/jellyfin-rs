@@ -115,7 +115,26 @@ pub struct Plan {
     timeline: OnceCell<Timeline>,
     init: OnceCell<Initialization>,
     ts_started: AtomicBool,
-    pending: Mutex<HashMap<usize, Weak<Flight<Fragment>>>>,
+    pending: Mutex<PendingFragments>,
+}
+
+#[derive(Default)]
+struct PendingFragments {
+    requests: HashMap<usize, Weak<Flight<Fragment>>>,
+    last_requested: Option<usize>,
+    lookahead: Option<(usize, Arc<Flight<Fragment>>)>,
+}
+
+impl PendingFragments {
+    fn requested(&mut self, ordinal: usize) {
+        self.last_requested = Some(ordinal);
+        if self.lookahead.as_ref().is_some_and(|(next, flight)| {
+            !(*next == ordinal || *next == ordinal + 1)
+                || flight.result.borrow().as_ref().is_some_and(Result::is_err)
+        }) {
+            self.lookahead = None;
+        }
+    }
 }
 
 struct Initialization {
@@ -973,11 +992,15 @@ impl Remux {
     }
 
     fn fixed_timeline_duration(&self, plan: &Plan) -> Option<i64> {
-        plan.fixed_duration.filter(|_| {
-            self.vaapi_device
-                .as_ref()
-                .is_none_or(|device| device.hdr10_tonemap && plan.short_intro())
-        })
+        plan.fixed_duration
+            .filter(|_| self.vaapi_device.is_none() || self.native_hdr10_timeline(plan))
+    }
+
+    fn native_hdr10_timeline(&self, plan: &Plan) -> bool {
+        self.vaapi_device
+            .as_ref()
+            .is_some_and(|device| device.hdr10_tonemap)
+            && plan.short_intro()
     }
 
     pub async fn transport_runtime(
@@ -1009,7 +1032,7 @@ impl Remux {
                         remaining < 0.0
                     })
                     .unwrap_or(segments.len() - 1);
-                let fragment = self.segment(plan, ordinal).await?;
+                let fragment = self.get_segment(plan, ordinal, false).await?;
                 let bytes = tokio::fs::read(fragment.directory().join("init.mp4"))
                     .await
                     .context("read HLS initialization")
@@ -1035,36 +1058,88 @@ impl Remux {
         plan: &Arc<Plan>,
         ordinal: usize,
     ) -> Result<Arc<Fragment>, RemuxError> {
+        self.get_segment(plan, ordinal, true).await
+    }
+
+    async fn get_segment(
+        &self,
+        plan: &Arc<Plan>,
+        ordinal: usize,
+        requested: bool,
+    ) -> Result<Arc<Fragment>, RemuxError> {
         let segments = self.timeline(plan).await?;
         let segment = *segments.get(ordinal).ok_or(RemuxError::NoSuchSegment)?;
-        if let Some(init) = plan.init.get() {
+        let lookahead = requested && self.native_hdr10_timeline(plan) && plan.keeps_h264_cadence();
+        if lookahead {
+            plan.pending
+                .lock()
+                .expect("pending remux fragments")
+                .requested(ordinal);
+        }
+        let first = plan.init.get().and_then(|init| {
             let mut first = init.first_media.lock().expect("initial media fragment");
             if let Some((first_ordinal, fragment)) = first.as_ref()
                 && *first_ordinal == ordinal
             {
-                return Ok(Arc::clone(fragment));
+                return Some(Arc::clone(fragment));
             }
             *first = None;
-        }
-        let subtitle = self.prepare_subtitle(plan).await?;
-        let flight = {
-            let mut pending = plan.pending.lock().expect("pending remux fragments");
-            pending.retain(|_, flight| flight.strong_count() != 0);
-            if let Some(flight) = pending.get(&ordinal).and_then(Weak::upgrade) {
-                flight
-            } else {
-                let flight = self.start_fragment(plan, segment, subtitle)?;
-                pending.insert(ordinal, Arc::downgrade(&flight));
-                flight
+            None
+        });
+        let fragment = match first {
+            Some(fragment) => fragment,
+            None => {
+                let subtitle = self.prepare_subtitle(plan).await?;
+                let flight = {
+                    let mut pending = plan.pending.lock().expect("pending remux fragments");
+                    pending
+                        .requests
+                        .retain(|_, flight| flight.strong_count() != 0);
+                    if let Some(flight) = pending.requests.get(&ordinal).and_then(Weak::upgrade) {
+                        flight
+                    } else {
+                        let flight = self.start_fragment(plan, segment, subtitle, false)?;
+                        pending.requests.insert(ordinal, Arc::downgrade(&flight));
+                        flight
+                    }
+                };
+                flight.wait(&plan.cancel).await?
             }
         };
-        // The last waiting request owns cancellation of the packaging job.
-        let fragment = flight.wait(&plan.cancel).await?;
         plan.verify_source().await?;
+        if lookahead && let Some(next) = segments.get(ordinal + 1) {
+            self.look_ahead(plan, ordinal, *next);
+        }
         if plan.container == HlsContainer::MpegTs {
             plan.ts_started.store(true, Ordering::Relaxed);
         }
         Ok(fragment)
+    }
+
+    fn look_ahead(&self, plan: &Arc<Plan>, ordinal: usize, segment: Segment) {
+        let mut pending = plan.pending.lock().expect("pending remux fragments");
+        let next = ordinal + 1;
+        if pending.last_requested != Some(ordinal)
+            || plan.cancel.is_cancelled()
+            || pending
+                .lookahead
+                .as_ref()
+                .is_some_and(|(index, _)| *index == next)
+        {
+            return;
+        }
+        // Release the just-served lookahead. A seek also releases an obsolete job
+        // unless another request has already joined it.
+        pending.lookahead = None;
+        let flight = pending
+            .requests
+            .get(&next)
+            .and_then(Weak::upgrade)
+            .or_else(|| self.start_fragment(plan, segment, None, true).ok());
+        if let Some(flight) = flight {
+            pending.requests.insert(next, Arc::downgrade(&flight));
+            pending.lookahead = Some((next, flight));
+        }
     }
 
     async fn prepare_subtitle(&self, plan: &Arc<Plan>) -> Result<Option<Arc<TempDir>>, RemuxError> {
@@ -1129,12 +1204,17 @@ impl Remux {
         plan: &Arc<Plan>,
         segment: Segment,
         subtitle: Option<Arc<TempDir>>,
+        lookahead: bool,
     ) -> Result<Arc<Flight<Fragment>>, RemuxError> {
-        let slot = self
+        let mut slot = self
             .slots
             .clone()
-            .try_acquire_owned()
+            .try_acquire_many_owned(if lookahead { 2 } else { 1 })
             .map_err(|_| RemuxError::Busy)?;
+        if lookahead {
+            // Leave a worker available for a foreground request.
+            drop(slot.split(1));
+        }
         let directory = tempfile::tempdir_in(self.scratch.path())
             .context("create remux scratch")
             .map_err(RemuxError::failed)?;
@@ -1203,6 +1283,11 @@ fn worker_result<T>(cancel: &CancellationToken, result: Result<T>) -> Result<T, 
 }
 
 impl Plan {
+    fn keeps_h264_cadence(&self) -> bool {
+        matches!(self.video, HlsVideo::H264 { sizing, .. } if self.output.get()
+            .is_some_and(|output| output.frame_rate == sizing.source_rate))
+    }
+
     pub fn item_id(&self) -> &str {
         &self.item_id
     }
@@ -1629,6 +1714,38 @@ mod timeline_tests {
     }
 }
 
+#[cfg(test)]
+mod lookahead_tests {
+    use super::{CancellationToken, Flight, PendingFragments, RemuxError};
+
+    #[test]
+    fn repeated_reads_keep_the_next_job_and_a_seek_releases_it() {
+        let cancel = CancellationToken::new();
+        let (flight, _) = Flight::new(&cancel);
+        let mut pending = PendingFragments {
+            lookahead: Some((7, flight)),
+            ..Default::default()
+        };
+        pending.requested(6);
+        assert!(!cancel.is_cancelled());
+        pending.requested(26);
+        assert!(pending.lookahead.is_none() && cancel.is_cancelled());
+    }
+
+    #[test]
+    fn a_failed_lookahead_does_not_replace_a_foreground_retry() {
+        let cancel = CancellationToken::new();
+        let (flight, result) = Flight::new(&cancel);
+        result.send(Some(Err(RemuxError::Cancelled))).unwrap();
+        let mut pending = PendingFragments {
+            lookahead: Some((7, flight)),
+            ..Default::default()
+        };
+        pending.requested(7);
+        assert!(pending.lookahead.is_none());
+    }
+}
+
 fn segments_for(plan: &Plan, index: &PacketIndex) -> Result<Vec<Segment>> {
     let video = index
         .streams
@@ -1817,16 +1934,10 @@ async fn package_fragment(
     let bt709_output =
         main10_color.is_some_and(|color| color != Main10Color::UnspecifiedSdr) || bt709_profile0;
     let vaapi = match plan.video {
-        HlsVideo::H264 { sizing, .. } if bt709_output => {
+        HlsVideo::H264 { .. } if bt709_output => {
             // Use the hardware surface pipeline when cadence can be retained. The software
             // pipeline owns frame-rate conversion.
-            vaapi_device.filter(|_| {
-                subtitle.is_none()
-                    && plan
-                        .output
-                        .get()
-                        .is_some_and(|output| output.frame_rate == sizing.source_rate)
-            })
+            vaapi_device.filter(|_| subtitle.is_none() && plan.keeps_h264_cadence())
         }
         HlsVideo::HevcHdr10 { .. } => vaapi_device,
         HlsVideo::Av1 { .. } => Some(vaapi_device.context("AV1 encoding requires VA-API")?),
