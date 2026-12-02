@@ -584,14 +584,49 @@ async fn system_info(ExtractState(state): ExtractState<State>, _: Scope) -> Json
     Json(public_dto(&state.0))
 }
 
-async fn endpoint(ConnectInfo(peer): ConnectInfo<SocketAddr>, _: Scope) -> Json<Value> {
-    let local = peer.ip().is_loopback();
+async fn endpoint(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    _: Scope,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let (local, in_network) = endpoint_network(peer.ip(), &headers);
+    Json(json!({ "IsLocal": local, "IsInNetwork": in_network }))
+}
+
+fn endpoint_network(peer: IpAddr, headers: &HeaderMap) -> (bool, bool) {
+    // A reverse proxy's private peer address does not establish the viewer's network.
+    // Forwarding headers can only opt out of the LAN bitrate estimate.
+    if headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded") {
+        return (false, false);
+    }
+    let local = peer.is_loopback();
     let in_network = local
-        || match peer.ip() {
+        || match peer {
             IpAddr::V4(ip) => ip.is_private(),
             IpAddr::V6(ip) => ip.is_unique_local(),
         };
-    Json(json!({ "IsLocal": local, "IsInNetwork": in_network }))
+    (local, in_network)
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::{HeaderMap, endpoint_network};
+
+    #[test]
+    fn forwarded_viewers_do_not_inherit_the_proxy_lan_estimate() {
+        let lan = "192.168.1.10".parse().unwrap();
+        let loopback = "127.0.0.1".parse().unwrap();
+        let public = "203.0.113.10".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(endpoint_network(lan, &headers), (false, true));
+        assert_eq!(endpoint_network(loopback, &headers), (true, true));
+        assert_eq!(endpoint_network(public, &headers), (false, false));
+        headers.insert("x-forwarded-for", "192.168.1.15".parse().unwrap());
+        assert_eq!(endpoint_network(lan, &headers), (false, false));
+        headers.clear();
+        headers.insert("forwarded", "for=192.168.1.15".parse().unwrap());
+        assert_eq!(endpoint_network(loopback, &headers), (false, false));
+    }
 }
 
 async fn bitrate_test(scope: Scope) -> impl IntoResponse {
