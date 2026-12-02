@@ -2135,6 +2135,7 @@ dependencies = [
  "argon2",
  "axum",
  "clap",
+ "icu_normalizer",
  "image",
  "jellyfin-protocol",
  "jiff",

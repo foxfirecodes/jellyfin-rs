@@ -1,7 +1,37 @@
 //! Movie name cleanup follows Jellyfin 12.4's VideoResolver and NamingOptions
 //! for release years, common video release tags, and bracketed release groups.
 
-pub(super) fn parse(stem: &str) -> (&str, Option<u16>) {
+use super::dedicated_movie_directory;
+use std::path::Path;
+
+pub(super) struct MovieName {
+    pub file_title: String,
+    pub folder_title: Option<String>,
+    pub year: Option<u16>,
+}
+
+impl MovieName {
+    pub(super) fn read(root: &Path, path: &Path) -> Self {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let (file_title, file_year) = parse(&stem);
+        let (folder_title, folder_year) = if dedicated_movie_directory(root, path).unwrap_or(false)
+            && let Some(folder) = path.parent().and_then(Path::file_name)
+        {
+            let folder = folder.to_string_lossy();
+            let (title, year) = parse(&folder);
+            (Some(title.to_owned()), year)
+        } else {
+            (None, None)
+        };
+        Self {
+            file_title: file_title.to_owned(),
+            folder_title,
+            year: file_year.or(folder_year),
+        }
+    }
+}
+
+fn parse(stem: &str) -> (&str, Option<u16>) {
     if let Some((title, year)) = release_year(stem) {
         return (clean_release(title), Some(year));
     }

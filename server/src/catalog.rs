@@ -1,5 +1,6 @@
 mod changes;
 mod durable;
+mod movie_name;
 mod nfo;
 mod subtitles;
 mod tmdb;
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 pub use changes::LibraryBatch;
 use changes::{LibraryNotifications, Published};
 use jellyfin_protocol::TICKS_PER_MS;
+use movie_name::MovieName;
 use nfo::MovieNfo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -515,9 +517,15 @@ impl CatalogState {
             )
         };
         let path = &video.source.file().expect("refresh a local file").path;
-        let sidecar = matches!(item.kind, Kind::Movie(_))
-            .then(|| MovieNfo::read(root, path, &item.id))
-            .flatten();
+        let name = matches!(item.kind, Kind::Movie(_)).then(|| MovieName::read(root, path));
+        let sidecar = name
+            .as_ref()
+            .and_then(|_| MovieNfo::read(root, path, &item.id));
+        let year = sidecar
+            .as_ref()
+            .and_then(|sidecar| sidecar.metadata.year)
+            .or_else(|| name.as_ref().and_then(|name| name.year))
+            .or(item.year);
         // Explicit item refreshes can share one remote season record. Keep
         // their cache writes and catalogue publication in lookup order.
         let _provider_refresh = if let Some(provider) = &self.tmdb {
@@ -542,11 +550,9 @@ impl CatalogState {
                     {
                         current_artwork.backdrops = backdrops;
                     }
-                    current_artwork.year = sidecar
-                        .as_ref()
-                        .and_then(|sidecar| sidecar.metadata.year)
-                        .or(item.year);
-                    pass.movie(&current_artwork, root, path).await
+                    current_artwork.year = year;
+                    pass.movie(&current_artwork, name.as_ref().expect("indexed movie name"))
+                        .await
                 }
                 Kind::Episode(..) => {
                     let season = catalog.parent(item).context("episode has no season")?;
@@ -581,24 +587,32 @@ impl CatalogState {
             Kind::Movie(current) | Kind::Episode(_, current) => *current = video.clone(),
             _ => unreachable!("refresh an indexed video"),
         }
-        if let Some(online) = online.filter(|online| online.id.is_some()) {
-            updated.online = online;
-        }
-        if let Some(sidecar) = sidecar {
-            match sidecar.verify(root, path) {
-                Ok(()) => {
-                    if let Some(title) = sidecar.metadata.title {
-                        updated.name = title;
-                        updated.local_title = true;
-                    }
-                    if let Some(plot) = sidecar.metadata.plot {
-                        updated.overview = Some(plot);
-                    }
+        if let Some(error) = sidecar
+            .as_ref()
+            .and_then(|sidecar| sidecar.verify(root, path).err())
+        {
+            report::warn(
+                format_args!("Movie NFO for item={} was rejected", item.id),
+                format_args!("{error:#}"),
+            );
+        } else {
+            if let Some(online) = online.filter(|online| online.id.is_some()) {
+                updated.online = online;
+            }
+            if let Some(name) = name {
+                if !updated.local_title {
+                    updated.name = name.file_title;
                 }
-                Err(error) => report::warn(
-                    format_args!("Movie NFO for item={} was rejected", item.id),
-                    format_args!("{error:#}"),
-                ),
+                updated.year = year;
+            }
+            if let Some(sidecar) = sidecar {
+                if let Some(title) = sidecar.metadata.title {
+                    updated.name = title;
+                    updated.local_title = true;
+                }
+                if let Some(plot) = sidecar.metadata.plot {
+                    updated.overview = Some(plot);
+                }
             }
         }
         updated.discover_subtitles(path, Some(previous));
@@ -1174,7 +1188,11 @@ impl Item {
         name: &str,
         nfo: Nfo,
     ) -> Self {
-        let (title, year) = title_from_filename(name);
+        let (title, year) = if matches!(kind, Kind::Movie(_)) {
+            (name, None)
+        } else {
+            title_from_filename(name)
+        };
         let title_from_nfo = nfo.title.filter(|title| !title.trim().is_empty());
         let local_title = title_from_nfo.is_some();
         let added = fs::metadata(path)
@@ -1912,13 +1930,11 @@ impl Catalog {
             let Some(video) = previous.open_video(path, &id, cancel, remux).await else {
                 continue;
             };
-            let stem = path
-                .file_stem()
-                .context("movie filename")?
-                .to_string_lossy();
+            let name = MovieName::read(&root.path, path);
             let mut nfo = MovieNfo::read(&root.path, path, &id)
                 .map(|sidecar| sidecar.metadata)
                 .unwrap_or_default();
+            nfo.year = nfo.year.or(name.year);
             if let Some(old) = previous.items.get(&id) {
                 nfo.title = nfo
                     .title
@@ -1930,7 +1946,7 @@ impl Catalog {
                 Some(library),
                 Kind::Movie(video),
                 path,
-                &stem,
+                &name.file_title,
                 nfo,
             );
             movie.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
@@ -1960,7 +1976,7 @@ impl Catalog {
                     }
                 };
             if let Some(metadata) = metadata {
-                movie.online = metadata.movie(&movie, &root.path, path).await;
+                movie.online = metadata.movie(&movie, &name).await;
                 if movie.online.id.is_none()
                     && metadata.preserve_previous()
                     && let Some(old) = previous.items.get(&id)

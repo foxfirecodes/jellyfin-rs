@@ -25,6 +25,7 @@ struct Fixture {
     revision: AtomicUsize,
     overloaded: AtomicBool,
     calls: Mutex<Vec<String>>,
+    movie_results: HashMap<(&'static str, u16), Vec<Value>>,
 }
 
 const RELEASE: &str =
@@ -61,6 +62,15 @@ async fn provider(
     }
     if fixture.overloaded.load(Ordering::Relaxed) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    if path == "/3/search/movie"
+        && let Some(title) = query.get("query")
+        && let Some(year) = query
+            .get("primary_release_year")
+            .and_then(|year| year.parse().ok())
+        && let Some(results) = fixture.movie_results.get(&(title.as_str(), year))
+    {
+        return axum::Json(json!({"results": results})).into_response();
     }
     let revision = fixture.revision.load(Ordering::Relaxed);
     let body = match (path, query.get("query").map(String::as_str)) {
@@ -537,6 +547,356 @@ fn provider_artwork_paths_stay_on_the_image_cdn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn movie_release_evidence_survives_lookup_and_restart() {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
+    let work = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+    let data = work.path().join("data");
+    let movies = work.path().join("Movies");
+    fs::create_dir(&movies).unwrap();
+    let candidate = |id, title: &str, year| {
+        json!({
+            "id": id, "title": title, "release_date": format!("{year}-06-15"),
+            "overview": format!("Fixture overview {id}"), "poster_path": format!("/audit-{id}.png")
+        })
+    };
+    let fixture = Arc::new(Fixture {
+        movie_results: [
+            (
+                ("Harbor Signal After the Gale II", 2018),
+                vec![
+                    candidate(910001, "Harbor Signal: After the Gale II", 2020),
+                    candidate(910002, "Harbor Signal – After the Gale II", 2018),
+                    candidate(910003, "Harbor Signal: After the Gale II Retold", 2018),
+                ],
+            ),
+            (
+                ("Dusk Station Part 2", 2020),
+                vec![
+                    candidate(910004, "Dusk Station Part II", 2020),
+                    candidate(910005, "Dusk Station: Part 2", 2020),
+                ],
+            ),
+            (
+                ("Glass Horizon", 1996),
+                vec![
+                    candidate(910006, "Glass Horizon", 2016),
+                    candidate(910007, "Glass Horizon", 1996),
+                ],
+            ),
+            (
+                ("Amber Current", 2023),
+                vec![
+                    candidate(910008, "Amber Current", 2023),
+                    candidate(910009, "Amber Current", 2023),
+                ],
+            ),
+            (
+                ("Amber Current North Watch", 2023),
+                vec![
+                    candidate(910010, "Amber Current: North Watch", 2004),
+                    candidate(910011, "Amber Current: North Watch", 2023),
+                ],
+            ),
+            (
+                ("The Iris Channel", 2022),
+                vec![candidate(910012, "The Iris Channel", 2022)],
+            ),
+            (
+                ("Split Reef", 2019),
+                vec![
+                    candidate(910013, "Split Reef", 2019),
+                    candidate(910014, "Split Reef", 2019),
+                ],
+            ),
+            (
+                ("Quiet Circuit", 2021),
+                vec![candidate(910015, "Unrelated Orbit", 2021)],
+            ),
+            (
+                ("Café Cendre", 2017),
+                vec![
+                    candidate(910016, "Cafe Cendre", 2017),
+                    candidate(910017, "Café Cendre", 2017),
+                ],
+            ),
+        ]
+        .into(),
+        ..Fixture::default()
+    });
+    let movies_to_check = [
+        (
+            "Harbor.Signal - After_the Gale II (2018) [2160p WEB-DL DDP5.1 x265].mp4",
+            2018,
+            Some(910002),
+        ),
+        (
+            "Dusk.Station.Part.2.2020.1080p.BluRay.x265.mp4",
+            2020,
+            Some(910005),
+        ),
+        (
+            "Glass Horizon (1996)/Glass Horizon [1080p WEBRip].mp4",
+            1996,
+            Some(910007),
+        ),
+        (
+            "Amber Current (2023)/Amber Current - North Watch [1080p HEVC AAC].mp4",
+            2023,
+            Some(910011),
+        ),
+        (
+            "Iris Channel (2014)/The Iris Channel (2022) [1080p x265].mp4",
+            2022,
+            Some(910012),
+        ),
+        ("Split Reef (2019) [1080p BluRay].mp4", 2019, None),
+        ("Quiet Circuit (2021) [720p WEB-DL].mp4", 2021, None),
+        ("Cafe\u{301}.Cendre (2017) 1080p.mp4", 2017, Some(910017)),
+        ("Kept Signal (2003).mp4", 2003, Some(910018)),
+    ];
+    let clip = work.path().join("sample.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=64x48:r=8",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1"
+            ])
+            .arg(&clip)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (relative, ..) in movies_to_check {
+        let path = movies.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(&clip, &path).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let provider_app = Router::new().fallback(provider).with_state(fixture.clone());
+    tokio::spawn(async move { axum::serve(listener, provider_app).await.unwrap() });
+    let make_provider = || {
+        Tmdb::new(
+            &data,
+            "synthetic-test-read-token",
+            format!("{origin}/3/").parse().unwrap(),
+            format!("{origin}/images/").parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let store = Arc::new(Store::open(&data).unwrap());
+    store
+        .add_user("auditor", "synthetic-audit-password", true)
+        .unwrap();
+    let (account, token) = store
+        .sign_in("auditor", "synthetic-audit-password")
+        .unwrap()
+        .unwrap();
+    let provider = make_provider();
+    let v2 = |title, year| {
+        stable_id(
+            "tmdb-title-v2",
+            format!("movie\0{title}\0Some({year})").as_bytes(),
+        )
+    };
+    fs::write(
+        provider
+            .cache
+            .join(format!("{}.json", v2("dusk station part 2", 2020))),
+        "null",
+    )
+    .unwrap();
+    fs::write(
+        provider
+            .cache
+            .join(format!("{}.json", v2("kept signal", 2003))),
+        serde_json::to_vec(&candidate(910018, "Kept Signal", 2003)).unwrap(),
+    )
+    .unwrap();
+    let start = |provider: Tmdb| {
+        let catalog = Catalog::configured(
+            Some(&movies),
+            None,
+            Vec::new(),
+            &store,
+            None,
+            Some(&provider),
+        )
+        .unwrap();
+        api::State::new(
+            store.clone(),
+            catalog,
+            None,
+            "Movie matching fixture".into(),
+            None,
+            Some(provider),
+        )
+    };
+    let state = start(provider);
+    let app = api::router(state.clone());
+    state.start_catalog();
+    state.drain_catalog().await;
+    assert!(fixture.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        request(&app, "POST", "/Library/Refresh", &token)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    state.drain_catalog().await;
+    let movie_queries = || {
+        fixture
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|call| {
+                let url = Url::parse(&format!("{origin}{call}")).unwrap();
+                if url.path() != "/3/search/movie" {
+                    return None;
+                }
+                let fields: HashMap<_, _> = url.query_pairs().collect();
+                Some((
+                    fields["query"].to_string(),
+                    fields.get("primary_release_year").map(ToString::to_string),
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    let queries = movie_queries();
+    let actual: std::collections::BTreeSet<_> = queries.iter().cloned().collect();
+    let expected = fixture
+        .movie_results
+        .keys()
+        .copied()
+        .chain([("Iris Channel", 2022)])
+        .map(|(title, year)| (title.to_owned(), Some(year.to_string())))
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "the actual provider query and year for each attempt"
+    );
+    assert_eq!(
+        actual.len(),
+        queries.len(),
+        "only distinct evidence triggers a lookup"
+    );
+    let amber: Vec<_> = queries
+        .iter()
+        .filter(|(title, _)| title.starts_with("Amber Current"))
+        .collect();
+    assert_eq!(
+        amber
+            .iter()
+            .map(|(title, _)| title.as_str())
+            .collect::<Vec<_>>(),
+        ["Amber Current", "Amber Current North Watch"]
+    );
+
+    let views = read_json(&app, "/UserViews", &token).await;
+    let library = views["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let first_id = stable_id(&library, movies_to_check[0].0.as_bytes());
+    store.set_favorite(&account.id, &first_id, true).unwrap();
+    let verify = |app: Router| {
+        let token = &token;
+        let library = &library;
+        let first_id = &first_id;
+        async move {
+            for (relative, year, expected_id) in movies_to_check {
+                let id = stable_id(library, relative.as_bytes());
+                let row = detail(&app, &json!(id), token).await;
+                assert_eq!(row["ProductionYear"], year, "{relative}");
+                assert_eq!(
+                    row["ProviderIds"]["Tmdb"],
+                    json!(expected_id.map(|id| id.to_string())),
+                    "{relative}"
+                );
+                if let Some(provider_id) = expected_id {
+                    assert_eq!(
+                        row["Overview"],
+                        format!("Fixture overview {provider_id}"),
+                        "{relative}"
+                    );
+                    assert!(row["ImageTags"]["Primary"].is_string(), "{relative}");
+                } else {
+                    assert!(
+                        row["Overview"].is_null() && row["ImageTags"]["Primary"].is_null(),
+                        "{relative}"
+                    );
+                    assert_eq!(row["Name"], relative.split_once(" (").unwrap().0);
+                }
+                if &id == first_id {
+                    assert_eq!(row["UserData"]["IsFavorite"], true);
+                    let response =
+                        request(&app, "GET", &format!("/Items/{id}/Images/Primary"), token).await;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(
+                        &to_bytes(response.into_body(), IMAGE_BYTES).await.unwrap()[..],
+                        png([180, 30, 60])
+                    );
+                }
+            }
+        }
+    };
+    verify(app).await;
+    state.stop_catalog();
+    state.drain_catalog().await;
+    let reopened = start(make_provider());
+    verify(api::router(reopened.clone())).await;
+    reopened.start_catalog();
+    reopened.drain_catalog().await;
+    verify(api::router(reopened.clone())).await;
+    assert_eq!(movie_queries(), queries, "warm cache-only restart");
+    let amber_id = stable_id(&library, movies_to_check[3].0.as_bytes());
+    let app = api::router(reopened.clone());
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &format!("/Items/{amber_id}/Refresh?MetadataRefreshMode=FullRefresh"),
+            &token
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    let mut jobs = reopened.catalog_for_test().item_refreshes.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        jobs.wait_for(|jobs| jobs.pending.is_empty()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let rechecked = movie_queries();
+    assert_eq!(
+        &rechecked[queries.len()..],
+        [
+            ("Amber Current".to_owned(), Some("2023".to_owned())),
+            (
+                "Amber Current North Watch".to_owned(),
+                Some("2023".to_owned())
+            )
+        ],
+        "explicit refresh uses the same evidence after restart"
+    );
+    verify(app).await;
+    assert!(movies.join(movies_to_check[0].0).is_file());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names() {
     use crate::catalog::METADATA_WORKERS;
     use std::net::SocketAddr;
@@ -805,10 +1165,12 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
 #[test]
 fn movie_result_ranking_uses_pinned_title_comparison_with_conservative_ties() {
     use serde_json::from_value;
+    let match_movie =
+        |response, title, year| best_match(response, title, year, TitleForm::MovieMatch);
     let searches = |results| from_value(json!({"results": results})).unwrap();
     // Jellyfin v12.4 TmdbUtilsTests covers punctuation, unrelated prefixes and remakes.
     assert_eq!(
-        best_match(
+        match_movie(
             searches(json!([
                 {"id": 1, "title": "WALL Street", "release_date": "2008-06-01"},
                 {"id": 2, "title": "WALL·E", "release_date": "2008-06-01"}
@@ -820,7 +1182,7 @@ fn movie_result_ranking_uses_pinned_title_comparison_with_conservative_ties() {
         Ok(2)
     );
     assert_eq!(
-        best_match(
+        match_movie(
             searches(json!([
                 {"id": 1, "title": "Mulan", "release_date": "1998-01-01"},
                 {"id": 2, "title": "Mulan", "release_date": "2019-12-31"},
@@ -833,7 +1195,7 @@ fn movie_result_ranking_uses_pinned_title_comparison_with_conservative_ties() {
         Ok(3)
     );
     assert_eq!(
-        best_match(
+        match_movie(
             searches(json!([
                 {"id": 1, "title": "WALL Street", "release_date": "2008-06-01"},
             ])),
@@ -844,7 +1206,7 @@ fn movie_result_ranking_uses_pinned_title_comparison_with_conservative_ties() {
         Some("no-match")
     );
     assert_eq!(
-        best_match(
+        match_movie(
             searches(json!([
                 {"id": 1, "title": "Mulan", "release_date": "1998-01-01"},
                 {"id": 2, "title": "Mulan", "release_date": "2020-01-01"}
@@ -856,7 +1218,7 @@ fn movie_result_ranking_uses_pinned_title_comparison_with_conservative_ties() {
         Some("ambiguous")
     );
     assert_eq!(
-        best_match(
+        match_movie(
             searches(json!([
                 {"id": 1, "title": "Movie: The Return", "release_date": "2014-01-01"}
             ])),
