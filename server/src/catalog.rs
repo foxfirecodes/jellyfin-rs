@@ -806,6 +806,7 @@ impl Item {
 pub struct Video {
     pub source: VideoSource,
     duration: Option<i64>,
+    starts_at_zero: bool,
     pub container: &'static str,
     clock: TransportClock,
     pub bitrate: Option<u64>,
@@ -1065,6 +1066,7 @@ struct FrameColor {
 #[derive(Deserialize)]
 struct Format {
     duration: Option<String>,
+    start_time: Option<String>,
     bit_rate: Option<String>,
 }
 
@@ -1643,6 +1645,11 @@ impl Video {
         self.duration
     }
 
+    pub fn zero_based_matroska_duration(&self) -> Option<i64> {
+        self.duration
+            .filter(|_| self.container == "mkv" && self.starts_at_zero)
+    }
+
     async fn probe_tcp(address: SocketAddr) -> Result<Self> {
         let source = VideoSource::Tcp(address);
         let mut command = Self::ffprobe("ts");
@@ -1845,6 +1852,10 @@ impl Video {
         Ok(Self {
             source,
             duration,
+            starts_at_zero: format
+                .start_time
+                .and_then(|value| value.parse::<f64>().ok())
+                == Some(0.0),
             container,
             clock: TransportClock::Continuous,
             bitrate: format.bit_rate.and_then(|value| value.parse().ok()),

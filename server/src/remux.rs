@@ -39,6 +39,7 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const WORKER_SLOTS: u32 = 4;
 const SEGMENT_SECONDS: f64 = 6.0;
 const MAX_ENCODE_SEGMENT_SECONDS: f64 = 12.0;
+const MAX_FIXED_SEGMENTS: i64 = 65_536;
 pub const H264_PROFILE: &str = "high";
 pub const HEVC_HDR10_PROFILE: &str = "main10";
 // AV1 represents levels as sequence level indices. Index 8 is Main tier 4.0.
@@ -98,6 +99,7 @@ pub struct Plan {
     pub container: HlsContainer,
     audio: HlsAudio,
     subtitle: Option<BurnInSubtitle>,
+    fixed_duration: Option<i64>,
     resume_seconds: f64,
     cancel: CancellationToken,
     timeline: OnceCell<Timeline>,
@@ -873,6 +875,17 @@ impl Remux {
         plan.verify_source().await?;
         let segments = if let Some(segments) = plan.timeline.get() {
             segments
+        } else if self.vaapi_device.is_none()
+            && let Some(segments) = plan.fixed_duration.and_then(encoded_segments)
+        {
+            plan.timeline
+                .get_or_init(|| async {
+                    Timeline {
+                        segments,
+                        input: Vec::new(),
+                    }
+                })
+                .await
         } else {
             // Join the source flight before acquiring the session's timeline cell so another
             // request for this session can keep the scan alive if the first one disconnects.
@@ -1251,6 +1264,13 @@ impl Plan {
             output: OnceLock::new(),
             container,
             audio,
+            fixed_duration: (container == HlsContainer::Fmp4
+                && matches!(picture, HlsVideo::H264 { sizing, .. } if matches!(sizing.input, H264Input::Main10 {
+                    color: Main10Color::Bt709, ..
+                }))
+                && matches!(audio, HlsAudio::Aac { .. })
+                && subtitle.is_none())
+            .then(|| video.zero_based_matroska_duration()).flatten(),
             subtitle: subtitle.map(|(index, codec)| BurnInSubtitle {
                 index,
                 codec,
@@ -1346,6 +1366,62 @@ impl Timeline {
             "input.ffconcat",
         ]);
         Ok(())
+    }
+}
+
+// Encoded tracks can use presentation-time cuts. FFmpeg seeks to the preceding
+// keyframe and trims both outputs, so the VOD manifest needs only the indexed runtime.
+fn encoded_segments(duration_ticks: i64) -> Option<Vec<Segment>> {
+    let second = 1000 * TICKS_PER_MS;
+    let span = SEGMENT_SECONDS as i64 * second;
+    if duration_ticks <= 0 || duration_ticks > MAX_FIXED_SEGMENTS * span {
+        return None;
+    }
+    let mut start = 0;
+    let mut segments = Vec::new();
+    // Keep a sub-second tail with the preceding fragment.
+    while duration_ticks - start >= span + second {
+        let end = start + span;
+        segments.push(Segment {
+            duration: SEGMENT_SECONDS,
+            start: (start > 0).then_some(start as f64 / second as f64),
+            end: Some(end as f64 / second as f64),
+        });
+        start = end;
+    }
+    segments.push(Segment {
+        duration: (duration_ticks - start) as f64 / second as f64,
+        start: (start > 0).then_some(start as f64 / second as f64),
+        end: Some(duration_ticks as f64 / second as f64),
+    });
+    Some(segments)
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::{TICKS_PER_MS, encoded_segments};
+
+    #[test]
+    fn encoded_timeline_keeps_the_short_tail_with_the_last_fragment() {
+        let segments = encoded_segments(18_250 * TICKS_PER_MS).unwrap();
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].start, None);
+        assert_eq!(segments[0].end, Some(6.0));
+        assert_eq!(segments[1].start, Some(6.0));
+        assert_eq!(segments[1].end, Some(12.0));
+        assert_eq!(segments[2].start, Some(12.0));
+        assert_eq!(segments[2].end, Some(18.25));
+        assert_eq!(segments[2].duration, 6.25);
+        assert_eq!(
+            segments.iter().map(|segment| segment.duration).sum::<f64>(),
+            18.25
+        );
+    }
+
+    #[test]
+    fn encoded_timeline_does_not_allocate_from_an_unbounded_header_duration() {
+        assert!(encoded_segments(0).is_none());
+        assert!(encoded_segments(i64::MAX).is_none());
     }
 }
 
