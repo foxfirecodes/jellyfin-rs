@@ -212,15 +212,13 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
     let start = || async {
         let store = Arc::new(Store::open(&data).unwrap());
         let provider = tmdb();
-        let catalog = Catalog::scan(
+        let catalog = Catalog::configured(
             Some(&movies),
             None,
             store.libraries().unwrap(),
             &store.server_id,
             None,
-            Some(&provider),
         )
-        .await
         .unwrap();
         let state = api::State::new(
             store.clone(),
@@ -230,6 +228,8 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
             None,
             Some(provider),
         );
+        state.start_catalog();
+        state.drain_catalog().await;
         (store, state.clone(), api::router(state))
     };
     let store = Store::open(&data).unwrap();

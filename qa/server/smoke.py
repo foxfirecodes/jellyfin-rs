@@ -86,7 +86,8 @@ def create_accounts(binary, directory, *, admin=False):
 
 
 @contextmanager
-def rust_server(binary, port, data, movies, web, evidence, *, shows=None, env=None, serve_args=()):
+def rust_server(binary, port, data, movies, web, evidence, *, shows=None, env=None, serve_args=(),
+                wait_for_catalog=True):
     command = [binary, "serve", "--listen", f"127.0.0.1:{port}", "--data", data,
                "--name", "Rust Server QA"]
     if movies:
@@ -96,7 +97,11 @@ def rust_server(binary, port, data, movies, web, evidence, *, shows=None, env=No
     if web:
         command.extend(["--web", web])
     command.extend(serve_args)
-    with process(command, evidence / "rust-server.log", env=env) as child:
+    log = evidence / "rust-server.log"
+    offset = log.stat().st_size if log.exists() else 0
+    test_env = {**(os.environ if env is None else env)}
+    test_env.setdefault("JELLYFIN_RS_LOG", "debug")
+    with process(command, log, env=test_env) as child:
         server = fixture.Server(port)
 
         def ready():
@@ -107,6 +112,16 @@ def rust_server(binary, port, data, movies, web, evidence, *, shows=None, env=No
             except OSError:
                 return None
         until("Rust server did not start", ready)
+        if wait_for_catalog:
+            def initial_pass_finished():
+                if child.poll() is not None:
+                    raise AssertionError(f"Rust server exited. See {log}")
+                with log.open("rb") as output:
+                    output.seek(offset)
+                    state = output.read()
+                return (b"Initial library scan finished " in state or b"Initial library scan skipped " in state
+                        or any(line.startswith(b"Indexed ") for line in state.splitlines()))
+            until("Rust startup scan did not finish", initial_pass_finished, timeout=60)
         yield server
 
 

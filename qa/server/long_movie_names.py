@@ -64,12 +64,13 @@ def container(args, mounts, label, stopped):
     name = f"jellyfin-long-names-qa-{uuid4().hex[:10]}"
     try:
         docker("run", "-d", "--pull", "never", "--name", name, "--user", f"{os.getuid()}:{os.getgid()}",
-               "-p", "127.0.0.1::8096", *mounts, args.image,
+               "-p", "127.0.0.1::8096", "-e", "JELLYFIN_RS_LOG=debug", *mounts, args.image,
                "serve", "--listen", "0.0.0.0:8096", "--movies", "/library/Movies", stdout=subprocess.DEVNULL)
         port = int(docker("port", name, "8096/tcp", capture_output=True).stdout.strip().rsplit(":", 1)[1])
         server = fixture.Server(port)
         public = until("The image did not start", lambda: ready(server), timeout=25)
         server.sign_in()
+        until("The startup scan did not finish", lambda: task(server)["State"] == "Idle", timeout=60)
         yield server, name, public["Id"]
     finally:
         with (args.evidence / f"{label}.log").open("w") as log:

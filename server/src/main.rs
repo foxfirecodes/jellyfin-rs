@@ -1,7 +1,9 @@
 mod api;
 mod catalog;
 mod files;
+mod process;
 mod remux;
+mod report;
 mod store;
 
 use anyhow::{Context, Result, ensure};
@@ -11,6 +13,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
+    time::Instant,
 };
 use tokio::net::TcpListener;
 
@@ -90,6 +93,8 @@ fn main() -> Result<()> {
             listen,
             name,
         } => {
+            let started = Instant::now();
+            eprintln!("INFO Starting Jellyfin Rust; opening server database");
             ensure!(
                 live_ts.is_none_or(|address| address.ip().is_loopback() && address.port() != 0),
                 "--live-ts requires a loopback IP and nonzero port"
@@ -104,29 +109,13 @@ fn main() -> Result<()> {
                 Some(dir) => dir.canonicalize().context("open --transcode-dir")?,
                 None => data.clone(),
             };
-            let remux = remux::Remux::open(
-                &transcode_dir,
-                vaapi_device,
-                allow_av1_encoding,
-                store.clone(),
-                live_ts,
-            )?
-            .map(Arc::new);
-            let mut catalog = runtime.block_on(catalog::Catalog::scan(
+            let catalog = catalog::Catalog::configured(
                 movies.as_deref(),
                 shows.as_deref(),
                 store.libraries()?,
                 &store.server_id,
-                remux.as_deref(),
-                tmdb.as_ref(),
-            ))?;
-            if let Some(address) = live_ts {
-                ensure!(remux.is_some(), "--live-ts requires FFmpeg");
-                runtime.block_on(catalog.add_live_feed(
-                    address,
-                    movies.as_deref().expect("live feed requires --movies"),
-                ))?;
-            }
+                live_ts,
+            )?;
             let web = web.map(|dir| dir.canonicalize()).transpose()?;
             if let Some(dir) = &web {
                 ensure!(
@@ -140,14 +129,37 @@ fn main() -> Result<()> {
                     "data, transcode and library directories must be outside the public Web directory"
                 );
             }
-            eprintln!("Indexed {} library item(s)", catalog.items.len());
+            let libraries = catalog.libraries().count();
+            eprintln!(
+                "INFO Configuration loaded libraries={libraries} web={} tmdb={}; checking playback tools",
+                web.is_some(),
+                tmdb.is_some()
+            );
+            let remux = runtime
+                .block_on(remux::Remux::open(
+                    &transcode_dir,
+                    vaapi_device,
+                    allow_av1_encoding,
+                    store.clone(),
+                    live_ts,
+                ))?
+                .map(Arc::new);
+            ensure!(
+                live_ts.is_none() || remux.is_some(),
+                "--live-ts requires FFmpeg"
+            );
+            if remux.is_none() {
+                eprintln!("WARN FFmpeg unavailable; playback transcoding is disabled");
+            }
             let state = api::State::new(store, catalog, web, name, remux.clone(), tmdb);
             let app = api::router(state.clone());
             runtime.block_on(async {
                 let listener = TcpListener::bind(listen)
                     .await
                     .context("bind HTTP server")?;
-                eprintln!("Listening on http://{}", listener.local_addr()?);
+                let address = listener.local_addr()?;
+                eprintln!("INFO Listening address={address} startup_ms={}", started.elapsed().as_millis());
+                state.start_catalog();
                 if let Some(remux) = &remux {
                     tokio::spawn(remux.clone().reap());
                 }
@@ -158,7 +170,8 @@ fn main() -> Result<()> {
                     app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(async move {
-                    shutdown().await;
+                    let signal = shutdown().await;
+                    eprintln!("INFO Shutdown requested signal={signal}; stopping scan and playback workers");
                     stopping_state.stop_catalog();
                     if let Some(remux) = stopping_remux {
                         remux.stop_all();
@@ -169,6 +182,7 @@ fn main() -> Result<()> {
                 if let Some(remux) = remux {
                     remux.drained().await;
                 }
+                eprintln!("INFO Shutdown complete");
                 Ok::<_, anyhow::Error>(())
             })?;
         }
@@ -176,17 +190,17 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-async fn shutdown() {
+async fn shutdown() -> &'static str {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-            return;
+            return tokio::select! {
+                _ = terminate.recv() => "SIGTERM",
+                _ = tokio::signal::ctrl_c() => "Ctrl-C",
+            };
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+    "Ctrl-C"
 }

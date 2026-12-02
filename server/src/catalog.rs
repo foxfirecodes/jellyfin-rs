@@ -6,6 +6,7 @@ mod tmdb;
 use crate::{
     files::Source,
     remux::Remux,
+    report,
     store::{PlaybackPreferences, Store, stable_id},
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -17,18 +18,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::BTreeMap,
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     sync::{Arc, RwLock, RwLockWriteGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub use subtitles::{Subtitle, SubtitleFormat, cultures};
 pub use tmdb::Tmdb;
 use tmdb::{Lookup, Online, Pass};
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
@@ -38,6 +39,7 @@ const METADATA_WORKERS: u32 = 4;
 pub struct Catalog {
     pub items: BTreeMap<String, Arc<Item>>,
     children: BTreeMap<String, Vec<String>>,
+    live_ts: Option<SocketAddr>,
 }
 
 pub struct CatalogState {
@@ -84,33 +86,64 @@ pub enum ScanOutcome {
     Aborted,
 }
 
+impl ScanOutcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Failed(_) => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::Aborted => "Aborted",
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScanProgress {
+    checked: Cell<usize>,
+    ready: Cell<usize>,
+}
+
 #[derive(Clone, Copy)]
 enum ScanStop {
     User,
     Shutdown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ScanStart {
+    Startup,
     Scheduled,
     Refresh,
     LibraryAdded,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ScanRequest {
+    mode: ScanStart,
     cancel: CancellationToken,
     stop: Option<ScanStop>,
     follow_up: bool,
+}
+
+impl ScanRequest {
+    fn new(mode: ScanStart) -> Self {
+        Self {
+            mode,
+            cancel: CancellationToken::new(),
+            stop: None,
+            follow_up: false,
+        }
+    }
 }
 
 impl ScanState {
     fn request_start(&mut self, mode: ScanStart) -> bool {
         match (&mut self.request, mode) {
             (None, _) => {
-                self.request = Some(ScanRequest::default());
+                self.request = Some(ScanRequest::new(mode));
                 true
             }
-            (Some(_), ScanStart::Scheduled) => false,
+            (Some(_), ScanStart::Startup | ScanStart::Scheduled) => false,
             (Some(request), ScanStart::Refresh) => {
                 let queued = !std::mem::replace(&mut request.follow_up, true);
                 self.request_stop(ScanStop::User) || queued
@@ -148,7 +181,10 @@ impl CatalogState {
         tmdb: Option<Tmdb>,
     ) -> Self {
         let last = store.last_library_scan().unwrap_or_else(|error| {
-            eprintln!("Could not load library scan result: {error:#}");
+            report::warn(
+                format_args!("Could not load library scan result"),
+                format_args!("{error:#}"),
+            );
             None
         });
         Self {
@@ -184,9 +220,12 @@ impl CatalogState {
         ensure!(!cancel.is_cancelled(), "library scan cancelled");
         root.verify()?;
         if !Source::open(&file.path).is_ok_and(|source| video.accepts_snapshot(&source)) {
-            eprintln!(
-                "Skipping new movie changed during indexing: {}",
-                file.path.display()
+            report::warn(
+                format_args!(
+                    "Skipping new movie changed during indexing item={}",
+                    movie.id
+                ),
+                format_args!("{}", file.path.display()),
             );
             return Ok(false);
         }
@@ -235,7 +274,10 @@ impl CatalogState {
             .libraries()
             .find(|view| view.name.eq_ignore_ascii_case(name))
             .ok_or(LibraryError::Missing)?;
-        let mut next = Catalog::default();
+        let mut next = Catalog {
+            live_ts: current.live_ts,
+            ..Catalog::default()
+        };
         for library in current.libraries().filter(|library| library.id != view.id) {
             current.copy_subtree(library, &mut next);
         }
@@ -275,7 +317,10 @@ impl CatalogState {
             if let Err(error) = owner.refresh_item(&item, &root).await
                 && !owner.shutdown.is_cancelled()
             {
-                eprintln!("Media refresh for {}: {error:#}", item.id);
+                report::warn(
+                    format_args!("Media refresh failed item={}", item.id),
+                    format_args!("{error:#}"),
+                );
             }
         });
         Ok(())
@@ -299,7 +344,7 @@ impl CatalogState {
         };
         let path = &video.source.file().expect("refresh a local file").path;
         let sidecar = matches!(item.kind, Kind::Movie(_))
-            .then(|| MovieNfo::read(root, path))
+            .then(|| MovieNfo::read(root, path, &item.id))
             .flatten();
         // Explicit item refreshes can share one remote season record. Keep
         // their cache writes and catalogue publication in lookup order.
@@ -377,7 +422,10 @@ impl CatalogState {
                         updated.overview = Some(plot);
                     }
                 }
-                Err(error) => eprintln!("Movie NFO for {}: {error:#}", path.display()),
+                Err(error) => report::warn(
+                    format_args!("Movie NFO for item={} was rejected", item.id),
+                    format_args!("{error:#}"),
+                ),
             }
         }
         updated.discover_subtitles(path, Some(previous));
@@ -391,7 +439,10 @@ impl CatalogState {
                         != previous.primary.as_ref().map(|artwork| &artwork.path);
                     updated.primary = primary;
                 }
-                Err(error) => eprintln!("Movie poster for {}: {error:#}", path.display()),
+                Err(error) => report::warn(
+                    format_args!("Movie poster for item={} was rejected", item.id),
+                    format_args!("{error:#}"),
+                ),
             }
             match Artwork::movie_backdrops(&item.id, root, path, &previous.backdrops) {
                 Ok(backdrops) => {
@@ -402,7 +453,10 @@ impl CatalogState {
                         .any(|image| !previous.backdrops.iter().any(|old| old.path == image.path));
                     updated.backdrops = backdrops;
                 }
-                Err(error) => eprintln!("Movie backdrops for {}: {error:#}", path.display()),
+                Err(error) => report::warn(
+                    format_args!("Movie backdrops for item={} were rejected", item.id),
+                    format_args!("{error:#}"),
+                ),
             }
         }
         if !updated.same_metadata(previous) {
@@ -467,17 +521,19 @@ impl CatalogState {
             .await;
     }
 
+    pub async fn stopping(&self) {
+        self.shutdown.cancelled().await;
+    }
+
     async fn run_scans(self: Arc<Self>) {
         loop {
-            let cancel = self
-                .scan
-                .borrow()
-                .request
-                .as_ref()
-                .expect("active scan")
-                .cancel
-                .clone();
+            let (initial, cancel) = {
+                let state = self.scan.borrow();
+                let request = state.request.as_ref().expect("active scan");
+                (request.mode == ScanStart::Startup, request.cancel.clone())
+            };
             let requested = jiff::Timestamp::now();
+            let elapsed = Instant::now();
             let slots = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
@@ -489,8 +545,13 @@ impl CatalogState {
                 let runtime = tokio::runtime::Handle::current();
                 let owner = self.clone();
                 let built = tokio::task::spawn_blocking(move || {
-                    eprintln!("Validating media library");
-                    runtime.block_on(previous.rescan(&owner, &cancel))
+                    let count = previous.libraries().count();
+                    if initial {
+                        eprintln!("INFO Initial library scan started libraries={count} provider=cache-only");
+                    } else {
+                        eprintln!("INFO Validating media library libraries={count}");
+                    }
+                    runtime.block_on(previous.rescan(&owner, &cancel, initial))
                 })
                 .await;
                 (start, Some(built))
@@ -506,7 +567,7 @@ impl CatalogState {
                     (Some(ScanStop::User), _) => ScanOutcome::Cancelled,
                     (Some(ScanStop::Shutdown), Some(_)) => ScanOutcome::Aborted,
                     (_, None) => return,
-                    (None, Some(Ok(mut next))) => {
+                    (None, Some(Ok(Ok(mut next)))) => {
                         let current = self.current.write().expect("published catalogue");
                         // The worker only saw the roots that existed when it obtained its snapshot.
                         for view in current.libraries() {
@@ -516,11 +577,21 @@ impl CatalogState {
                         }
                         let count = next.items.len();
                         self.publish_catalogue(next, current);
-                        eprintln!("Library scan complete: {count} item(s)");
+                        if initial {
+                            eprintln!("INFO Initial catalogue published items={count}");
+                        } else {
+                            eprintln!("INFO Library scan complete: {count} item(s)");
+                        }
                         ScanOutcome::Completed
                     }
+                    (None, Some(Ok(Err(error)))) => {
+                        report::warn(format_args!("Library scan failed: verify FFprobe is installed and responds on PATH"), format_args!("{error:#}"));
+                        ScanOutcome::Failed(vec![
+                            "FFprobe did not pass its startup check. Verify it is installed and on PATH. Previous catalogue retained.".into(),
+                        ])
+                    }
                     (None, Some(Err(error))) => {
-                        eprintln!("Library scan failed: {error}");
+                        report::warn(format_args!("Library scan failed: scan worker did not finish"), format_args!("{error}"));
                         ScanOutcome::Failed(vec![
                             "Scan worker did not finish. Previous catalogue retained.".into(),
                         ])
@@ -531,14 +602,22 @@ impl CatalogState {
                     end: jiff::Timestamp::now().max(start),
                     outcome,
                 };
-                if let Err(error) = self.store.save_library_scan(&result) {
-                    eprintln!("Could not save library scan result: {error:#}");
+                let phase = if initial { "Initial library scan" } else { "Library scan" };
+                eprintln!(
+                    "INFO {phase} finished status={} elapsed_ms={}",
+                    result.outcome.label(), elapsed.elapsed().as_millis()
+                );
+                // Healthy restarts preserve the dashboard's last requested task result.
+                if !initial || !matches!(result.outcome, ScanOutcome::Completed) {
+                    if let Err(error) = self.store.save_library_scan(&result) {
+                        report::warn(format_args!("Could not save library scan result"), format_args!("{error:#}"));
+                    }
+                    state.last = Some(result);
                 }
                 drop(slots);
-                state.last = Some(result);
                 follow_up = request.follow_up && !self.shutdown.is_cancelled();
                 if follow_up {
-                    state.request = Some(ScanRequest::default());
+                    state.request = Some(ScanRequest::new(ScanStart::Scheduled));
                 }
             });
             if !follow_up {
@@ -770,7 +849,10 @@ impl Item {
         self.subtitles = match Subtitle::discover(path) {
             Ok(subtitles) => subtitles,
             Err(error) => {
-                eprintln!("Local subtitles for {}: {error:#}", path.display());
+                report::warn(
+                    format_args!("Local subtitles for item={} were rejected", self.id),
+                    format_args!("{error:#}"),
+                );
                 previous.map_or_else(Vec::new, |item| item.subtitles.clone())
             }
         };
@@ -1187,14 +1269,22 @@ struct Format {
 }
 
 impl Catalog {
-    pub async fn add_live_feed(&mut self, address: SocketAddr, movies: &Path) -> Result<()> {
-        let movies = movies.canonicalize()?;
+    async fn add_live_feed(
+        &mut self,
+        address: SocketAddr,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let library = self
             .libraries()
-            .find(|item| self.root(item.as_ref()) == movies)
+            .find(|item| {
+                matches!(item.kind, Kind::Library(Library::Movies, _)) && item.name == "Movies"
+            })
             .context("--live-ts needs a Movies root")?;
-        let video = Video::probe_tcp(address).await?;
         let id = stable_id(&library.id, format!("live-mpegts\0{address}").as_bytes());
+        if self.items.contains_key(&id) {
+            return Ok(());
+        }
+        let video = Video::probe_tcp(address, cancel).await?;
         let item = Item::new(
             id,
             Some(&library.id),
@@ -1235,35 +1325,27 @@ impl Catalog {
             stable_id(server_id, root.as_os_str().as_encoded_bytes())
         };
         let location = LibraryRoot::open(root.clone()).map_err(|_| LibraryError::InvalidPath)?;
-        let mut view = Item::new(
+        Ok(Item::new(
             id.clone(),
             None,
             Kind::Library(spec.kind, location),
             &root,
             &spec.name,
             Nfo::default(),
-        );
-        view.primary = Artwork::find(&id, &root, &["folder", "poster"]);
-        Ok(view)
+        ))
     }
 
-    pub async fn scan(
+    pub fn configured(
         movies: Option<&Path>,
         shows: Option<&Path>,
         managed: Vec<LibrarySpec>,
         server_id: &str,
-        remux: Option<&Remux>,
-        tmdb: Option<&Tmdb>,
+        live_ts: Option<SocketAddr>,
     ) -> Result<Self> {
-        let probe = Command::new("ffprobe")
-            .arg("-version")
-            .output()
-            .context("start ffprobe to index the libraries")?;
-        ensure!(probe.status.success(), "ffprobe -version failed");
-        let mut catalog = Self::default();
-        let empty = Self::default();
-        let startup = CancellationToken::new();
-        let metadata = tmdb.map(|provider| provider.pass(Lookup::Cached, &startup));
+        let mut catalog = Self {
+            live_ts,
+            ..Self::default()
+        };
         let cli = [(Library::Movies, movies), (Library::Shows, shows)]
             .into_iter()
             .filter_map(|(kind, path)| {
@@ -1286,31 +1368,91 @@ impl Catalog {
                         spec.path.display()
                     )
                 })?;
-            let mut scanned = empty
-                .scan_library(Arc::new(view), &startup, None, remux, metadata.as_ref())
-                .await?;
-            catalog.items.append(&mut scanned.items);
-            catalog.children.append(&mut scanned.children);
+            catalog.insert(Arc::new(view));
         }
         Ok(catalog)
     }
 
-    async fn rescan(&self, owner: &CatalogState, cancel: &CancellationToken) -> Self {
-        let mut next = Self::default();
+    async fn rescan(
+        &self,
+        owner: &CatalogState,
+        cancel: &CancellationToken,
+        initial: bool,
+    ) -> Result<Self> {
+        let mut next = Self {
+            live_ts: self.live_ts,
+            ..Self::default()
+        };
+        if self.libraries().next().is_none() {
+            return Ok(next);
+        }
+        let mut command = Command::new("ffprobe");
+        command.arg("-version");
+        let probe = crate::process::output(command, Duration::from_secs(3), cancel)
+            .await
+            .context("run ffprobe -version")?;
+        ensure!(
+            probe.status.success(),
+            "ffprobe -version failed: {}",
+            probe.status
+        );
+        let lookup = if initial { Lookup::Cached } else { Lookup::Due };
         let metadata = owner
             .tmdb
             .as_ref()
-            .map(|provider| provider.pass(Lookup::Due, cancel));
+            .map(|provider| provider.pass(lookup, cancel));
         for view in self.libraries() {
-            let scanned = self
-                .scan_library(
-                    view.clone(),
-                    cancel,
-                    Some(owner),
-                    owner.remux.as_deref(),
-                    metadata.as_ref(),
-                )
-                .await;
+            if cancel.is_cancelled() {
+                break;
+            }
+            let progress = ScanProgress::default();
+            let started = Instant::now();
+            let Kind::Library(kind, _) = &view.kind else {
+                unreachable!("scan a library")
+            };
+            eprintln!(
+                "INFO Library scan started library={:?} item_id={} type={}",
+                view.name,
+                view.id,
+                kind.collection_type()
+            );
+            let scanning = self.scan_library(
+                view.clone(),
+                cancel,
+                owner,
+                owner.remux.as_deref(),
+                metadata.as_ref(),
+                &progress,
+            );
+            tokio::pin!(scanning);
+            let period = Duration::from_secs(10);
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let scanned = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut scanning => break result,
+                    _ = interval.tick() => eprintln!(
+                        "INFO Library scan progress library={:?} checked={} ready={} elapsed_ms={}",
+                        view.name, progress.checked.get(), progress.ready.get(), started.elapsed().as_millis()
+                    ),
+                }
+            };
+            let status = if cancel.is_cancelled() {
+                "Cancelled"
+            } else if scanned.is_ok() {
+                "Completed"
+            } else {
+                "Retained"
+            };
+            eprintln!(
+                "INFO Library scan finished library={:?} status={status} checked={} ready={} elapsed_ms={}",
+                view.name,
+                progress.checked.get(),
+                progress.ready.get(),
+                started.elapsed().as_millis()
+            );
             if cancel.is_cancelled() {
                 break;
             }
@@ -1320,21 +1462,35 @@ impl Catalog {
                     next.children.append(&mut scanned.children);
                 }
                 Err(error) => {
-                    eprintln!("Library scan kept {}: {error:#}", view.name);
+                    report::warn(
+                        format_args!("Library scan kept {}", view.name),
+                        format_args!("{error:#}"),
+                    );
                     owner.snapshot().copy_subtree(view, &mut next);
                 }
             }
         }
-        next
+        if !cancel.is_cancelled()
+            && let Some(address) = next.live_ts
+            && let Err(error) = next.add_live_feed(address, cancel).await
+            && !cancel.is_cancelled()
+        {
+            report::warn(
+                format_args!("Live MPEG-TS feed unavailable; a later library scan can retry"),
+                format_args!("{error:#}"),
+            );
+        }
+        Ok(next)
     }
 
     async fn scan_library(
         &self,
         view: Arc<Item>,
         cancel: &CancellationToken,
-        owner: Option<&CatalogState>,
+        owner: &CatalogState,
         remux: Option<&Remux>,
         metadata: Option<&Pass<'_>>,
+        progress: &ScanProgress,
     ) -> Result<Self> {
         let Kind::Library(library, root) = &view.kind else {
             unreachable!("scan a library view");
@@ -1344,12 +1500,16 @@ impl Catalog {
         match library {
             Library::Movies => {
                 scanned
-                    .scan_movies(&view.id, root, self, cancel, owner, remux, metadata)
+                    .scan_movies(
+                        &view.id, root, self, cancel, owner, remux, metadata, progress,
+                    )
                     .await?
             }
             Library::Shows => {
                 scanned
-                    .scan_shows(&view.id, &root.path, self, cancel, remux, metadata)
+                    .scan_shows(
+                        &view.id, &root.path, self, cancel, remux, metadata, progress,
+                    )
                     .await?
             }
         }
@@ -1362,8 +1522,10 @@ impl Catalog {
                 scanned.insert(item.clone());
             }
         }
+        let mut view = (*view).clone();
+        view.primary = Artwork::find(&view.id, &root.path, &["folder", "poster"]);
         root.verify()?;
-        scanned.insert(view);
+        scanned.insert(Arc::new(view));
         Ok(scanned)
     }
 
@@ -1437,9 +1599,10 @@ impl Catalog {
         root: &LibraryRoot,
         previous: &Self,
         cancel: &CancellationToken,
-        owner: Option<&CatalogState>,
+        owner: &CatalogState,
         remux: Option<&Remux>,
         metadata: Option<&Pass<'_>>,
+        progress: &ScanProgress,
     ) -> Result<()> {
         for entry in WalkDir::new(&root.path)
             .follow_links(false)
@@ -1452,6 +1615,10 @@ impl Catalog {
                 continue;
             }
             let path = entry.path();
+            if container(path).is_none() {
+                continue;
+            }
+            progress.checked.set(progress.checked.get() + 1);
             let id = stable_id(
                 library,
                 path.strip_prefix(&root.path)?
@@ -1465,7 +1632,7 @@ impl Catalog {
                 .file_stem()
                 .context("movie filename")?
                 .to_string_lossy();
-            let mut nfo = MovieNfo::read(&root.path, path)
+            let mut nfo = MovieNfo::read(&root.path, path, &id)
                 .map(|sidecar| sidecar.metadata)
                 .unwrap_or_default();
             if let Some(old) = previous.items.get(&id) {
@@ -1486,7 +1653,10 @@ impl Catalog {
             movie.primary = match Artwork::movie_primary(&id, path) {
                 Ok(primary) => primary,
                 Err(error) => {
-                    eprintln!("Movie poster for {}: {error:#}", path.display());
+                    report::warn(
+                        format_args!("Movie poster for item={id} was rejected"),
+                        format_args!("{error:#}"),
+                    );
                     previous.items.get(&id).and_then(|old| old.primary.clone())
                 }
             };
@@ -1498,7 +1668,10 @@ impl Catalog {
                 match Artwork::movie_backdrops(&id, &root.path, path, previous_backdrops) {
                     Ok(backdrops) => backdrops,
                     Err(error) => {
-                        eprintln!("Movie backdrops for {}: {error:#}", path.display());
+                        report::warn(
+                            format_args!("Movie backdrops for item={id} were rejected"),
+                            format_args!("{error:#}"),
+                        );
                         previous_backdrops.to_vec()
                     }
                 };
@@ -1506,13 +1679,11 @@ impl Catalog {
                 movie.online = metadata.title(&movie, &stem).await;
             }
             let movie = Arc::new(movie);
-            if let Some(owner) = owner
-                && !previous.items.contains_key(&id)
-                && !owner.publish_movie(root, cancel, &movie)?
-            {
+            if !previous.items.contains_key(&id) && !owner.publish_movie(root, cancel, &movie)? {
                 continue;
             }
             self.insert(movie);
+            progress.ready.set(progress.ready.get() + 1);
         }
         Ok(())
     }
@@ -1525,6 +1696,7 @@ impl Catalog {
         cancel: &CancellationToken,
         remux: Option<&Remux>,
         metadata: Option<&Pass<'_>>,
+        progress: &ScanProgress,
     ) -> Result<()> {
         for entry in WalkDir::new(root)
             .min_depth(1)
@@ -1536,8 +1708,16 @@ impl Catalog {
             ensure!(!cancel.is_cancelled(), "library scan cancelled");
             let entry = entry?;
             if entry.file_type().is_dir() {
-                self.scan_series(library, entry.path(), previous, cancel, remux, metadata)
-                    .await?;
+                self.scan_series(
+                    library,
+                    entry.path(),
+                    previous,
+                    cancel,
+                    remux,
+                    metadata,
+                    progress,
+                )
+                .await?;
             }
         }
         Ok(())
@@ -1551,6 +1731,7 @@ impl Catalog {
         cancel: &CancellationToken,
         remux: Option<&Remux>,
         metadata: Option<&Pass<'_>>,
+        progress: &ScanProgress,
     ) -> Result<()> {
         let name = root.file_name().context("series directory name")?;
         let series_id = stable_id(library, name.as_encoded_bytes());
@@ -1567,6 +1748,7 @@ impl Catalog {
                 continue;
             }
             let path = entry.path();
+            progress.checked.set(progress.checked.get() + 1);
             let stem = path
                 .file_stem()
                 .context("episode filename")?
@@ -1619,6 +1801,7 @@ impl Catalog {
                 &[&format!("{stem}-thumb"), &format!("{stem}-poster"), &stem],
             );
             episodes.push(item);
+            progress.ready.set(progress.ready.get() + 1);
         }
         if seasons.is_empty() {
             return Ok(());
@@ -1699,9 +1882,9 @@ impl Catalog {
                     } else {
                         "skipped new file"
                     };
-                    eprintln!(
-                        "Could not read video {} ({action}): {error:#}",
-                        path.display()
+                    report::warn(
+                        format_args!("Could not read video item={id} ({action})"),
+                        format_args!("{error:#}"),
                     );
                 }
                 previous
@@ -1799,7 +1982,7 @@ impl Video {
             .filter(|_| self.container == "mkv" && self.starts_at_zero)
     }
 
-    async fn probe_tcp(address: SocketAddr) -> Result<Self> {
+    async fn probe_tcp(address: SocketAddr, cancel: &CancellationToken) -> Result<Self> {
         let source = VideoSource::Tcp(address);
         let mut command = Self::ffprobe("ts");
         command.args([
@@ -1820,7 +2003,7 @@ impl Video {
         let output = Self::run_probe(
             command,
             Path::new(source.label().as_ref()),
-            &CancellationToken::new(),
+            cancel,
             Duration::from_secs(8),
         )
         .await?;
@@ -1866,9 +2049,9 @@ impl Video {
             match frames {
                 Ok(Some(color)) => track.fill_frame_color(color),
                 Ok(None) => {}
-                Err(error) => eprintln!(
-                    "Could not read coded color metadata for {}: {error:#}",
-                    file.path.display()
+                Err(error) => report::warn(
+                    format_args!("Could not read coded color metadata"),
+                    format_args!("{error:#}"),
                 ),
             }
         }
@@ -1916,29 +2099,9 @@ impl Video {
     ) -> Result<Output> {
         ensure!(!cancel.is_cancelled(), "media probe cancelled");
         command.args(["-of", "json"]).arg(path);
-        let mut child = tokio::process::Command::from(command)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("start ffprobe {}", path.display()))?;
-        let mut stdout = child.stdout.take().expect("piped FFprobe stdout");
-        let mut stderr = child.stderr.take().expect("piped FFprobe stderr");
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let output = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(anyhow!("media probe cancelled")),
-            _ = tokio::time::sleep(timeout) => Err(anyhow!("media probe timed out")),
-            output = async { tokio::try_join!(child.wait(), stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)) } => {
-                output.map(|(status, _, _)| Output { status, stdout: out, stderr: err }).map_err(Into::into)
-            }
-        };
-        if output.is_err() {
-            child.kill().await.context("stop and reap FFprobe")?;
-        }
-        output.with_context(|| format!("ffprobe {}", path.display()))
+        crate::process::output(command, timeout, cancel)
+            .await
+            .with_context(|| format!("ffprobe {}", path.display()))
     }
 
     fn ffprobe(container: &str) -> Command {

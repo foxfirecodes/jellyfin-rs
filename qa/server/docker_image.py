@@ -198,6 +198,7 @@ def replay(args, work, stack):
     assert not job_root.exists(), job_root
     assert until("Recreated server did not come back", ready, timeout=25)["Id"] == public["Id"]
     assert admin.sign_in() == user
+    until("The recreated server's startup scan did not finish", lambda: task(admin)["State"] == "Idle", timeout=60)
     assert {name: row["Id"] for name, row in library_views(admin).items()} == views
     assert signal_item(admin)["Id"] == item and resume_position(admin, item) == saved
     assert snapshot(media) == original

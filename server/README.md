@@ -46,6 +46,16 @@ Sign in at `https://jellyfin-rs.example.test/web/`. In **Dashboard → Libraries
 
 Use **Dashboard → Users → Add User** to create additional accounts and select their libraries. The same dashboard manages their passwords, administrator role, disabled status and SyncPlay access. [Account behavior](../specs/media-server.md#account-management)
 
+## Startup and logs
+
+HTTP and sign-in become available while configured libraries are indexing. Open **Dashboard → Scheduled Tasks → Scan Media Library** to see whether the catalogue is still being rebuilt. Library folders are visible during this pass and can temporarily be empty.
+
+```sh
+docker compose logs --timestamps --tail=100 --follow jellyfin-rs
+```
+
+Use your Compose service name in the command. The supplied example uses `jellyfin`. The logs include listener readiness, library scan counts and durations, and the shutdown signal and completion. To include filenames and media tool errors for a troubleshooting run, add `JELLYFIN_RS_LOG: debug` to the service's `environment` and recreate it. Treat debug logs as private.
+
 ## Online metadata
 
 To enable TMDB, save its **API Read Access Token** in a private file readable by the server UID. Mount it read-only using a Compose secret and add the following to the existing Compose file. [TMDB application authentication](https://developer.themoviedb.org/docs/authentication-application)
@@ -74,6 +84,8 @@ uv run --script qa/server/docker_image.py "$image" --evidence .private/server-qa
 ```
 
 The test uses disposable media and a loopback HTTPS proxy with Traefik's file provider. It checks stock Web administration and playback, WebSocket delivery, the read-only media mount, transcode scratch cleanup, and library IDs and watch state across container recreation.
+
+Run `uv run --script qa/server/async_startup.py "$image" --evidence .private/server-qa/async-startup` to measure HTTP and stock Web readiness during a held FFprobe, check scan progress and graceful shutdown, and verify media access and saved state after a restart.
 
 ## Credits
 

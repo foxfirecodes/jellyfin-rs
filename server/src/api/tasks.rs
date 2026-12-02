@@ -86,16 +86,10 @@ fn task_dto(state: &ScanState) -> Value {
         "Triggers": [],
     });
     if let Some(run) = &state.last {
-        let status = match &run.outcome {
-            ScanOutcome::Completed => "Completed",
-            ScanOutcome::Failed(_) => "Failed",
-            ScanOutcome::Cancelled => "Cancelled",
-            ScanOutcome::Aborted => "Aborted",
-        };
         let mut result = json!({
             "StartTimeUtc": run.start,
             "EndTimeUtc": run.end,
-            "Status": status,
+            "Status": run.outcome.label(),
             "Name": SCAN_TASK_NAME,
             "Key": SCAN_TASK_KEY,
             "Id": SCAN_TASK_ID,
@@ -140,6 +134,7 @@ pub(super) async fn socket(
         let mut subscribed = false;
         loop {
             let change = tokio::select! {
+                _ = state.0.catalog.stopping() => break,
                 incoming = socket.recv() => match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let Ok(request) = serde_json::from_str::<SocketRequest>(&text) else {

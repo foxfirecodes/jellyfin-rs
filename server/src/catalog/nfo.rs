@@ -16,11 +16,14 @@ pub(super) struct MovieNfo {
 }
 
 impl MovieNfo {
-    pub fn read(root: &Path, movie: &Path) -> Option<Self> {
+    pub fn read(root: &Path, movie: &Path, id: &str) -> Option<Self> {
         match Self::load(root, movie) {
             Ok(metadata) => metadata,
             Err(error) => {
-                eprintln!("Movie NFO for {}: {error:#}", movie.display());
+                crate::report::warn(
+                    format_args!("Movie NFO for item={id} was rejected"),
+                    format_args!("{error:#}"),
+                );
                 None
             }
         }

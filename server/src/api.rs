@@ -97,6 +97,16 @@ impl State {
         self.0.catalog.stop();
     }
 
+    pub fn start_catalog(&self) {
+        if self.0.catalog.snapshot().libraries().next().is_some() {
+            self.0
+                .catalog
+                .queue_scan(crate::catalog::ScanStart::Startup);
+        } else {
+            eprintln!("INFO Initial library scan skipped libraries=0");
+        }
+    }
+
     pub async fn drain_catalog(&self) {
         self.0.catalog.drained().await;
     }

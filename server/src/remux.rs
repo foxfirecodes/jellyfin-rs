@@ -513,84 +513,93 @@ pub enum TextAsset {
 }
 
 impl Remux {
-    pub fn open(
+    pub async fn open(
         transcode_dir: &Path,
         vaapi_device: Option<PathBuf>,
         allow_av1_encoding: bool,
         store: Arc<Store>,
         live_ts: Option<SocketAddr>,
     ) -> Result<Option<Self>> {
-        let available = std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        let cancel = CancellationToken::new();
+        async fn ffmpeg(args: &[&str], cancel: &CancellationToken) -> Option<String> {
+            let mut command = std::process::Command::new("ffmpeg");
+            command.args(args);
+            crate::process::output(command, Duration::from_secs(2), cancel)
+                .await
+                .ok()
+                .filter(|output| output.status.success())
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        let available = ffmpeg(&["-version"], &cancel).await.is_some();
         if !available {
             ensure!(vaapi_device.is_none(), "VA-API requires FFmpeg in PATH");
             return Ok(None);
         }
-        let features = |option| {
-            let listing = std::process::Command::new("ffmpeg")
-                .args(["-hide_banner", option])
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .filter(|output| output.status.success());
-            move |name| {
-                listing.as_ref().is_some_and(|output| {
-                    String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .any(|line| line.split_whitespace().nth(1) == Some(name))
-                })
-            }
+        let (encoders, filters, decoders) = tokio::join!(
+            ffmpeg(&["-hide_banner", "-encoders"], &cancel),
+            ffmpeg(&["-hide_banner", "-filters"], &cancel),
+            ffmpeg(&["-hide_banner", "-decoders"], &cancel),
+        );
+        ensure!(
+            encoders.is_some() && filters.is_some() && decoders.is_some(),
+            "could not read FFmpeg capabilities within the startup deadline"
+        );
+        let has = |listing: &Option<String>, name| {
+            listing.as_ref().is_some_and(|text| {
+                text.lines()
+                    .any(|line| line.split_whitespace().nth(1) == Some(name))
+            })
         };
-        let has_encoder = features("-encoders");
-        let has_filter = features("-filters");
-        let has_decoder = features("-decoders");
+        let has_encoder = |name| has(&encoders, name);
+        let has_filter = |name| has(&filters, name);
+        let has_decoder = |name| has(&decoders, name);
+        let software_tonemap = has_filter("tonemapx");
+        let (x265, tone_options, vaapi_profiles) = tokio::join!(
+            async {
+                if has_encoder("libx265") && has_decoder("hevc") {
+                    ffmpeg(&["-hide_banner", "-h", "encoder=libx265"], &cancel).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if software_tonemap {
+                    ffmpeg(&["-hide_banner", "-h", "filter=tonemapx"], &cancel).await
+                } else {
+                    None
+                }
+            },
+            async {
+                let device = vaapi_device.as_ref()?;
+                let mut command = std::process::Command::new("vainfo");
+                command.args(["--display", "drm", "--device"]).arg(device);
+                crate::process::output(command, Duration::from_secs(2), &cancel)
+                    .await
+                    .ok()
+                    .filter(|output| output.status.success())
+            },
+        );
         let software_hevc = has_encoder("libx265")
             && has_decoder("hevc")
-            && std::process::Command::new("ffmpeg")
-                .args(["-hide_banner", "-h", "encoder=libx265"])
-                .stderr(Stdio::null())
-                .output()
-                .is_ok_and(|output| {
-                    output.status.success()
-                        && String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-                            line.trim()
-                                .strip_prefix("Supported pixel formats:")
-                                .is_some_and(|formats| {
-                                    formats
-                                        .split_whitespace()
-                                        .any(|format| format == "yuv420p10le")
-                                })
+            && x265.is_some_and(|text| {
+                text.lines().any(|line| {
+                    line.trim()
+                        .strip_prefix("Supported pixel formats:")
+                        .is_some_and(|formats| {
+                            formats
+                                .split_whitespace()
+                                .any(|format| format == "yuv420p10le")
                         })
-                });
-        let software_tonemap = has_filter("tonemapx");
-        let dovi_tonemap = software_tonemap
-            && std::process::Command::new("ffmpeg")
-                .args(["-hide_banner", "-h", "filter=tonemapx"])
-                .stderr(Stdio::null())
-                .output()
-                .is_ok_and(|output| {
-                    output.status.success()
-                        && String::from_utf8_lossy(&output.stdout)
-                            .lines()
-                            .any(|line| line.split_whitespace().next() == Some("apply_dovi"))
-                });
+                })
+            });
+        let dovi_tonemap = tone_options.is_some_and(|text| {
+            text.lines()
+                .any(|line| line.split_whitespace().next() == Some("apply_dovi"))
+        });
         let av1_decoder = ["libdav1d", "libaom-av1"]
             .into_iter()
             .find(|name| has_decoder(name));
         let vp9_decoder = has_decoder("vp9");
-        let vaapi_profiles = vaapi_device.as_ref().and_then(|device| {
-            std::process::Command::new("vainfo")
-                .args(["--display", "drm", "--device"])
-                .arg(device)
-                .stderr(Stdio::null())
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-        });
         let vaapi_supports = |name, entrypoint| {
             vaapi_profiles.as_ref().is_some_and(|output| {
                 String::from_utf8_lossy(&output.stdout)
@@ -619,7 +628,8 @@ impl Remux {
                 has_encoder("libx264") && has_encoder("h264_vaapi"),
                 "VA-API mode requires FFmpeg with libx264 and h264_vaapi"
             );
-            let status = std::process::Command::new("ffmpeg")
+            let mut command = std::process::Command::new("ffmpeg");
+            command
                 .args(["-v", "error", "-nostdin", "-vaapi_device"])
                 .arg(device)
                 .args([
@@ -636,15 +646,15 @@ impl Remux {
                     "-f",
                     "null",
                     "-",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .status()
+                ]);
+            let output = crate::process::output(command, Duration::from_secs(3), &cancel)
+                .await
                 .context("check the configured VA-API device")?;
             ensure!(
-                status.success(),
-                "VA-API scale and H.264 encode failed on {}",
-                device.display()
+                output.status.success(),
+                "VA-API scale and H.264 encode failed on {}: {}",
+                device.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
             );
         }
         Ok(Some(Self {
