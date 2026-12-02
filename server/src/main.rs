@@ -25,26 +25,26 @@ struct Command {
 enum Action {
     /// Create a local account. Read the password from standard input.
     AddUser {
-        #[arg(long)]
+        #[arg(long, env = "JELLYFIN_RS_DATA_DIR")]
         data: PathBuf,
-        /// Allow this account to scan libraries and refresh media metadata.
+        /// Grant server administration privileges.
         #[arg(long)]
         admin: bool,
         username: String,
     },
     /// Index movie and show libraries and serve them.
     Serve {
-        #[arg(long)]
+        #[arg(long, env = "JELLYFIN_RS_DATA_DIR")]
         data: PathBuf,
         #[arg(long)]
         movies: Option<PathBuf>,
         #[arg(long)]
         shows: Option<PathBuf>,
         /// Directory containing an already built Jellyfin Web distribution.
-        #[arg(long)]
+        #[arg(long, env = "JELLYFIN_RS_WEB_DIR")]
         web: Option<PathBuf>,
         /// Existing writable directory for temporary transcodes. Defaults to the data directory.
-        #[arg(long)]
+        #[arg(long, env = "JELLYFIN_RS_TRANSCODE_DIR")]
         transcode_dir: Option<PathBuf>,
         /// Use this VA-API render device for supported HEVC Main10, AV1 and VP9 conversion.
         #[arg(long, value_name = "RENDER_NODE")]

@@ -30,6 +30,8 @@ pub struct Account {
     pub id: String,
     pub name: String,
     pub administrator: bool,
+    pub disabled: bool,
+    pub has_password: bool,
     pub libraries: LibraryAccess,
     pub playback: PlaybackPreferences,
     pub sync_play: SyncPlayAccess,
@@ -93,6 +95,32 @@ pub struct Session {
     pub account: Account,
     pub token_hash: Vec<u8>,
 }
+
+#[derive(Debug)]
+pub enum UserError {
+    Invalid,
+    Missing,
+    Forbidden,
+    Unauthorized,
+}
+
+impl std::fmt::Display for UserError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?} account operation")
+    }
+}
+
+impl std::error::Error for UserError {}
+
+#[derive(Default)]
+pub struct UserPolicyUpdate {
+    pub libraries: Option<LibraryAccess>,
+    pub sync_play: Option<SyncPlayAccess>,
+    pub administrator: Option<bool>,
+    pub disabled: Option<bool>,
+}
+
+const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> ''";
 
 #[derive(Default)]
 pub struct Watch {
@@ -182,6 +210,12 @@ impl Store {
             schema.execute_batch(
                 "ALTER TABLE users ADD COLUMN sync_play TEXT NOT NULL DEFAULT '\"CreateAndJoinGroups\"';
                  PRAGMA user_version = 5;",
+            )?;
+        }
+        if version < 6 {
+            schema.execute_batch(
+                "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0;
+                 PRAGMA user_version = 6;",
             )?;
         }
         schema.commit()?;
@@ -275,67 +309,71 @@ impl Store {
 
     pub fn add_user(&self, name: &str, password: &str, administrator: bool) -> Result<()> {
         ensure!(
-            !name.trim().is_empty() && name.len() <= 128,
-            "username must be 1–128 bytes"
+            !password.trim().is_empty(),
+            "CLI accounts require a password"
         );
-        ensure!(
-            !password.is_empty() && password.len() <= 1024,
-            "password must be 1–1024 bytes"
-        );
-        let mut salt = [0; 16];
-        SystemRandom::new()
-            .fill(&mut salt)
-            .map_err(|_| anyhow!("generate password salt"))?;
-        let salt = SaltString::encode_b64(&salt)
-            .map_err(|error| anyhow!("encode password salt: {error}"))?;
-        let password = Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .map_err(|error| anyhow!("hash password: {error}"))?;
-        self.db()?
-            .execute(
-                "INSERT INTO users (id, name, password, administrator) VALUES (?, ?, ?, ?)",
-                params![new_id(), name, password.to_string(), administrator],
-            )
-            .context("create user")?;
+        self.create_user(name, password, administrator, None)?;
         Ok(())
+    }
+
+    pub fn create_user(
+        &self,
+        name: &str,
+        password: &str,
+        administrator: bool,
+        actor: Option<&Session>,
+    ) -> Result<Account> {
+        validate_name(name)?;
+        let password = hash_password(password)?;
+        let db = self.db()?;
+        if let Some(actor) = actor {
+            authorize_user_write(&db, actor, None)?;
+        }
+        let id = new_id();
+        db.execute(
+            "INSERT INTO users (id, name, password, administrator) VALUES (?, ?, ?, ?)",
+            params![id, name, password, administrator],
+        )
+        .map_err(user_write_error)?;
+        read_account_by_id(&db, &id)
     }
 
     pub fn sign_in(&self, name: &str, password: &str) -> Result<Option<(Account, String)>> {
         if name.len() > 128 || password.len() > 1024 {
             return Ok(None);
         }
-        let user: Option<(Account, String)> = self
+        let user: Option<(String, String, bool)> = self
             .db()?
             .query_row(
-                "SELECT id, name, administrator, library_folders, playback_preferences, sync_play, password FROM users WHERE name = ?",
+                "SELECT id, password, disabled FROM users WHERE name = ?",
                 [name],
-                |row| Ok((read_account(row)?, row.get(6)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        // Do comparable work for an unknown username.
-        const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$cGxhY2Vob2xkZXJzYWx0MA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-        let hash = user.as_ref().map_or(DUMMY_HASH, |(_, hash)| hash);
-        let hash =
-            PasswordHash::new(hash).map_err(|error| anyhow!("read password hash: {error}"))?;
-        if Argon2::default()
-            .verify_password(password.as_bytes(), &hash)
-            .is_err()
-        {
+        let hash = user.as_ref().map_or(DUMMY_HASH, |(_, hash, _)| hash);
+        if !verify_password(password, hash)? {
             return Ok(None);
         }
-        let Some((account, _)) = user else {
+        let Some((id, hash, disabled)) = user else {
             return Ok(None);
         };
+        if disabled {
+            return Err(UserError::Forbidden.into());
+        }
         let mut secret = [0; 32];
         SystemRandom::new()
             .fill(&mut secret)
             .map_err(|_| anyhow!("generate access token"))?;
         let token: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
-        self.db()?.execute(
-            "INSERT INTO tokens VALUES (?, ?)",
-            params![token_hash(&token), account.id],
-        )?;
-        Ok(Some((account, token)))
+        let db = self.db()?;
+        // Password verification runs outside the DB lock. Recheck before issuing a token.
+        if db.execute(
+            "INSERT INTO tokens SELECT ?, id FROM users WHERE id = ? AND NOT disabled AND password = ?",
+            params![token_hash(&token), id, hash],
+        )? == 0 {
+            return Ok(None);
+        }
+        Ok(Some((read_account_by_id(&db, &id)?, token)))
     }
 
     pub fn authorize(&self, token: &str) -> Result<Option<Session>> {
@@ -344,7 +382,7 @@ impl Store {
 
     pub fn session_by_hash(&self, token_hash: &[u8]) -> Result<Option<Session>> {
         let account = self.db()?.query_row(
-            "SELECT u.id, u.name, u.administrator, u.library_folders, u.playback_preferences, u.sync_play FROM users u JOIN tokens t ON t.user_id = u.id WHERE t.hash = ?",
+            &format!("SELECT {ACCOUNT_FIELDS} FROM users WHERE NOT disabled AND id = (SELECT user_id FROM tokens WHERE hash = ?)"),
             [token_hash], read_account,
         ).optional()?;
         Ok(account.map(|account| Session {
@@ -354,10 +392,10 @@ impl Store {
     }
 
     pub fn account(&self, id: &str) -> Result<Option<Account>> {
-        Ok(self
-            .db()?
+        let db = self.db()?;
+        Ok(db
             .query_row(
-                "SELECT id, name, administrator, library_folders, playback_preferences, sync_play FROM users WHERE id = ?",
+                &format!("SELECT {ACCOUNT_FIELDS} FROM users WHERE id = ?"),
                 [id],
                 read_account,
             )
@@ -366,35 +404,139 @@ impl Store {
 
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let db = self.db()?;
-        let mut query =
-            db.prepare("SELECT id, name, administrator, library_folders, playback_preferences, sync_play FROM users ORDER BY name")?;
+        let mut query = db.prepare(&format!("SELECT {ACCOUNT_FIELDS} FROM users ORDER BY name"))?;
         Ok(query
             .query_map([], read_account)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn update_user(
+        &self,
+        actor: &Session,
+        id: &str,
+        name: &str,
+        preferences: Option<&PlaybackPreferences>,
+    ) -> Result<()> {
+        validate_name(name)?;
+        let preferences = preferences.map(serde_json::to_string).transpose()?;
+        let db = self.db()?;
+        authorize_user_write(&db, actor, Some(id))?;
+        if db.execute(
+            "UPDATE users SET name = ?, playback_preferences = COALESCE(?, playback_preferences) WHERE id = ?",
+            params![name, preferences, id],
+        ).map_err(user_write_error)? == 0 {
+            return Err(UserError::Missing.into());
+        }
+        Ok(())
+    }
+
     pub fn set_user_policy(
         &self,
+        actor: &Session,
         id: &str,
-        access: Option<&LibraryAccess>,
-        sync_play: Option<SyncPlayAccess>,
-    ) -> Result<bool> {
-        let folders = match access {
+        policy: &UserPolicyUpdate,
+    ) -> Result<Vec<Vec<u8>>> {
+        let folders = match &policy.libraries {
             Some(LibraryAccess::Only(folders)) => Some(serde_json::to_string(folders)?),
             _ => None,
         };
-        Ok(self.db()?.execute(
+        let sync_play = policy
+            .sync_play
+            .map(|access| serde_json::to_string(&access))
+            .transpose()?;
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authorize_user_write(&write, actor, None)?;
+        let user = read_account_by_id(&write, id)?;
+        let disabled = policy.disabled.unwrap_or(user.disabled);
+        let administrator = policy.administrator.unwrap_or(user.administrator);
+        if (disabled && (administrator || user.administrator))
+            || (administrator && !user.has_password)
+        {
+            return Err(UserError::Forbidden.into());
+        }
+        if user.administrator && !administrator && !has_another_admin(&write, id)? {
+            return Err(UserError::Forbidden.into());
+        }
+        write.execute(
             "UPDATE users SET library_folders = CASE WHEN ? THEN ? ELSE library_folders END,
-                sync_play = COALESCE(?, sync_play) WHERE id = ?",
+                sync_play = COALESCE(?, sync_play), administrator = ?, disabled = ? WHERE id = ?",
             params![
-                access.is_some(),
+                policy.libraries.is_some(),
                 folders,
-                sync_play
-                    .map(|access| serde_json::to_string(&access))
-                    .transpose()?,
+                sync_play,
+                administrator,
+                disabled,
                 id
             ],
-        )? != 0)
+        )?;
+        let revoked = if disabled {
+            revoke_tokens(&write, id, None)?
+        } else {
+            Vec::new()
+        };
+        write.commit()?;
+        Ok(revoked)
+    }
+
+    pub fn set_password(
+        &self,
+        actor: &Session,
+        id: &str,
+        current: &str,
+        replacement: &str,
+        reset: bool,
+    ) -> Result<Vec<Vec<u8>>> {
+        let self_change = actor.account.id == id;
+        let old = {
+            let db = self.db()?;
+            authorize_user_write(&db, actor, Some(id))?;
+            read_password(&db, id)?
+        };
+        if self_change && !reset && !verify_password(current, &old)? {
+            return Err(UserError::Forbidden.into());
+        }
+        let password = hash_password(replacement)?;
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authorize_user_write(&write, actor, Some(id))?;
+        let target = read_account_by_id(&write, id)?;
+        if (target.administrator && replacement.trim().is_empty())
+            || (self_change && !reset && read_password(&write, id)? != old)
+        {
+            return Err(UserError::Forbidden.into());
+        }
+        write.execute(
+            "UPDATE users SET password = ? WHERE id = ?",
+            params![password, id],
+        )?;
+        let revoked = if reset {
+            Vec::new()
+        } else {
+            revoke_tokens(
+                &write,
+                id,
+                self_change.then_some(actor.token_hash.as_slice()),
+            )?
+        };
+        write.commit()?;
+        Ok(revoked)
+    }
+
+    pub fn delete_user(&self, actor: &Session, id: &str) -> Result<Vec<Vec<u8>>> {
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authorize_user_write(&write, actor, None)?;
+        let user = read_account_by_id(&write, id)?;
+        if user.administrator && !has_another_admin(&write, id)? {
+            return Err(UserError::Invalid.into());
+        }
+        let revoked = revoke_tokens(&write, id, None)?;
+        write.execute("DELETE FROM watch WHERE user_id = ?", [id])?;
+        write.execute("DELETE FROM preferences WHERE user_id = ?", [id])?;
+        write.execute("DELETE FROM users WHERE id = ?", [id])?;
+        write.commit()?;
+        Ok(revoked)
     }
 
     pub fn set_playback_preferences(&self, id: &str, prefs: &PlaybackPreferences) -> Result<bool> {
@@ -583,6 +725,107 @@ impl Store {
     }
 }
 
+const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$cGxhY2Vob2xkZXJzYWx0MA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+fn validate_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(UserError::Invalid.into());
+    }
+    Ok(())
+}
+
+fn hash_password(password: &str) -> Result<String> {
+    if password.len() > 1024 {
+        return Err(UserError::Invalid.into());
+    }
+    if password.is_empty() {
+        return Ok(String::new()); // A viewer deliberately configured without a password.
+    }
+    let mut salt = [0; 16];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| anyhow!("generate password salt"))?;
+    let salt =
+        SaltString::encode_b64(&salt).map_err(|error| anyhow!("encode password salt: {error}"))?;
+    Ok(Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|error| anyhow!("hash password: {error}"))?
+        .to_string())
+}
+
+fn verify_password(password: &str, hash: &str) -> Result<bool> {
+    if password.len() > 1024 {
+        return Ok(false);
+    }
+    if hash.is_empty() {
+        return Ok(password.is_empty());
+    }
+    let hash = PasswordHash::new(hash).map_err(|error| anyhow!("read password hash: {error}"))?;
+    Ok(Argon2::default()
+        .verify_password(password.as_bytes(), &hash)
+        .is_ok())
+}
+
+fn authorize_user_write(db: &Connection, actor: &Session, own_target: Option<&str>) -> Result<()> {
+    let admin: Option<bool> = db
+        .query_row(
+            "SELECT administrator FROM users JOIN tokens ON tokens.user_id = users.id
+             WHERE users.id = ? AND tokens.hash = ? AND NOT disabled",
+            params![actor.account.id, actor.token_hash],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if !admin.ok_or(UserError::Unauthorized)? && own_target != Some(actor.account.id.as_str()) {
+        return Err(UserError::Forbidden.into());
+    }
+    Ok(())
+}
+
+fn read_account_by_id(db: &Connection, id: &str) -> Result<Account> {
+    Ok(db
+        .query_row(
+            &format!("SELECT {ACCOUNT_FIELDS} FROM users WHERE id = ?"),
+            [id],
+            read_account,
+        )
+        .optional()?
+        .ok_or(UserError::Missing)?)
+}
+
+fn read_password(db: &Connection, id: &str) -> Result<String> {
+    Ok(db
+        .query_row("SELECT password FROM users WHERE id = ?", [id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .ok_or(UserError::Missing)?)
+}
+
+fn user_write_error(error: rusqlite::Error) -> anyhow::Error {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+        UserError::Invalid.into()
+    } else {
+        error.into()
+    }
+}
+
+fn has_another_admin(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id <> ? AND administrator AND NOT disabled AND password <> '')",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
+fn revoke_tokens(db: &Connection, id: &str, keep: Option<&[u8]>) -> Result<Vec<Vec<u8>>> {
+    let mut delete = db.prepare(
+        "DELETE FROM tokens WHERE user_id = ? AND (? IS NULL OR hash <> ?) RETURNING hash",
+    )?;
+    Ok(delete
+        .query_map(params![id, keep, keep], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 fn read_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     let libraries = match row.get::<_, Option<String>>(3)? {
         None => LibraryAccess::All,
@@ -600,6 +843,8 @@ fn read_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         id: row.get(0)?,
         name: row.get(1)?,
         administrator: row.get(2)?,
+        disabled: row.get(6)?,
+        has_password: row.get(7)?,
         libraries,
         playback,
         sync_play: serde_json::from_str(&row.get::<_, String>(5)?).map_err(|error| {

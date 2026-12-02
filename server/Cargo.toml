@@ -7,7 +7,7 @@ edition = "2024"
 anyhow = "1"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["ws"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 jellyfin-protocol = { path = "../crates/jellyfin-protocol" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 jiff = { version = "0.2", features = ["serde"] }

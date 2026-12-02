@@ -1,6 +1,6 @@
 # Run Jellyfin Rust in Docker
 
-The Linux amd64 image listens on port 8096. It includes stock Jellyfin Web 12.4 and Jellyfin FFmpeg and FFprobe 8.1.3 from the pinned reference image. It runs as UID/GID 1000 by default and uses software transcoding.
+The Linux amd64 image listens on port 8096. It includes stock Jellyfin Web 12.4 and Jellyfin FFmpeg and FFprobe 8.1.3 from the pinned reference image. It runs as UID/GID 1000 by default and uses software transcoding. The image sets `JELLYFIN_RS_DATA_DIR=/data` for both commands, and `JELLYFIN_RS_WEB_DIR=/usr/share/jellyfin/web` and `JELLYFIN_RS_TRANSCODE_DIR=/transcodes` for `serve`. Set the environment variables to override the image defaults. CLI flags take precedence over the environment.
 
 ## Build and tag
 
@@ -37,12 +37,14 @@ Create the first admin and start the service from the deployment directory.
 read -rs -p 'Jellyfin admin password: ' jellyfin_password
 printf '\n'
 printf '%s\n' "$jellyfin_password" | docker compose run --rm --no-deps -T jellyfin \
-  add-user --data /data --admin admin
+  add-user --admin admin
 unset jellyfin_password
 docker compose up -d jellyfin
 ```
 
 Sign in at `https://jellyfin-rs.example.test/web/`. In **Dashboard → Libraries → Add Media Library**, add each folder by its container path. For example, use **Movies** for `/media/Movies` and **Shows** for `/media/Shows` and `/media/Anime`. Give each library its own name. Use **Scan All Libraries** to discover changes. For a deployment that binds media at `/library`, use the matching `/library/…` paths. [Server behavior](../specs/media-server.md#named-libraries)
+
+Use **Dashboard → Users → Add User** to create additional accounts and select their libraries. The same dashboard manages their passwords, administrator role, disabled status and SyncPlay access. [Account behavior](../specs/media-server.md#account-management)
 
 ## Smoke test a local image
 

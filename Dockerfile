@@ -26,7 +26,8 @@ COPY --from=jellyfin /jellyfin/jellyfin-web/ /usr/share/jellyfin/web/
 COPY --from=jellyfin /usr/lib/jellyfin-ffmpeg/ /usr/lib/jellyfin-ffmpeg/
 COPY --from=jellyfin /usr/share/doc/jellyfin-ffmpeg8/ /usr/share/doc/jellyfin-ffmpeg8/
 COPY --from=build /source/target/release/jellyfin-server /usr/local/bin/jellyfin-server
-ENV PATH="/usr/lib/jellyfin-ffmpeg:${PATH}" TMPDIR=/transcodes
+ENV PATH="/usr/lib/jellyfin-ffmpeg:${PATH}" TMPDIR=/transcodes \
+    JELLYFIN_RS_DATA_DIR=/data JELLYFIN_RS_WEB_DIR=/usr/share/jellyfin/web JELLYFIN_RS_TRANSCODE_DIR=/transcodes
 RUN ffmpeg -version && ffprobe -version && jellyfin-server --help
 ARG REVISION=unknown
 LABEL org.opencontainers.image.title="Jellyfin Rust Media Server" \
@@ -35,4 +36,4 @@ LABEL org.opencontainers.image.title="Jellyfin Rust Media Server" \
 USER 1000:1000
 EXPOSE 8096/tcp
 ENTRYPOINT ["/usr/local/bin/jellyfin-server"]
-CMD ["serve", "--listen", "0.0.0.0:8096", "--data", "/data", "--web", "/usr/share/jellyfin/web", "--transcode-dir", "/transcodes"]
+CMD ["serve", "--listen", "0.0.0.0:8096"]

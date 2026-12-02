@@ -1,3 +1,4 @@
+mod accounts;
 mod artwork;
 mod hls;
 mod library;
@@ -22,10 +23,7 @@ use crate::{
         H264_PROFILE, H264Sizing, HlsAudio, HlsContainer, HlsVideo, OfferOwner, Plan, Remux,
         SizeLimits, TextAsset, aac_bitrate, bitrate_width, h264_level, low_bitrate_boost,
     },
-    store::{
-        Account, LibraryAccess, PlaybackEvent, PlaybackPreferences, Session, Store, new_id,
-        stable_id,
-    },
+    store::{Account, PlaybackEvent, Session, Store, UserError, new_id, stable_id},
 };
 use axum::{
     Json, Router,
@@ -107,17 +105,37 @@ pub fn router(state: State) -> Router {
             "/system/configuration/encoding",
             get(|_: Scope| async { Json(json!({ "EnableFallbackFont": false })) }),
         )
-        .route("/users/public", get(public_users))
-        .route("/users/authenticatebyname", post(sign_in))
-        .route("/users/me", get(me))
-        .route("/users", get(users))
-        .route("/users/{user}", get(user))
-        .route("/users/configuration", post(save_playback_preferences))
+        .route("/users/public", get(accounts::public_users))
+        .route("/users/authenticatebyname", post(accounts::sign_in))
+        .route("/users/me", get(accounts::me))
+        .route("/users/new", post(accounts::create))
+        .route("/users", get(accounts::users).post(accounts::update))
+        .route(
+            "/users/{user}",
+            get(accounts::user)
+                .post(accounts::update)
+                .delete(accounts::remove),
+        )
+        .route("/users/password", post(accounts::password))
+        .route("/users/{user}/password", post(accounts::password))
+        .route(
+            "/users/configuration",
+            post(accounts::save_playback_preferences),
+        )
         .route(
             "/users/{user}/configuration",
-            post(save_playback_preferences),
+            post(accounts::save_playback_preferences),
         )
-        .route("/users/{user}/policy", post(save_library_access))
+        .route("/users/{user}/policy", post(accounts::save_policy))
+        .route("/auth/providers", get(accounts::auth_providers))
+        .route(
+            "/auth/passwordresetproviders",
+            get(accounts::password_reset_providers),
+        )
+        .route(
+            "/system/configuration/network",
+            get(accounts::network_config),
+        )
         .route(
             "/localization/cultures",
             get(|_: Scope| async { Json(cultures()) }),
@@ -235,7 +253,7 @@ pub fn router(state: State) -> Router {
         .route("/sessions/playing/stopped", post(stopped))
         .route("/sessions/capabilities", post(capabilities))
         .route("/sessions/capabilities/full", post(capabilities))
-        .route("/sessions/logout", post(logout))
+        .route("/sessions/logout", post(accounts::logout))
         .route("/socket", get(tasks::socket))
         .route("/branding/configuration", get(branding))
         .route(
@@ -300,6 +318,14 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
+        if let Some(error) = error.downcast_ref::<UserError>() {
+            return match error {
+                UserError::Invalid => BAD_REQUEST,
+                UserError::Missing => NOT_FOUND,
+                UserError::Forbidden => FORBIDDEN,
+                UserError::Unauthorized => UNAUTHORIZED,
+            };
+        }
         eprintln!("{error:#}");
         Self(StatusCode::INTERNAL_SERVER_ERROR)
     }
@@ -365,7 +391,13 @@ impl FromRequestParts<State> for Scope {
         let query = Options::parse(parts.uri.query());
         let token = access_token(&parts.headers, &query)?.to_owned();
         let session = state.0.store.authorize(&token)?.ok_or(UNAUTHORIZED)?;
-        if let Some(user) = query.get("userid") {
+        // These account mutations authorize the selected target in their handlers.
+        let account_mutation = parts.method == Method::POST
+            && matches!(
+                parts.uri.path(),
+                "/users" | "/users/password" | "/users/configuration"
+            );
+        if !account_mutation && let Some(user) = query.get("userid") {
             check_user(user, &session.account)?;
         }
         Ok(Self {
@@ -546,209 +578,8 @@ async fn bitrate_test(scope: Scope) -> impl IntoResponse {
     )
 }
 
-async fn public_users() -> Json<Value> {
-    Json(json!([]))
-}
-
 async fn branding() -> Json<Value> {
     Json(json!({ "LoginDisclaimer": "", "CustomCss": "", "SplashscreenEnabled": false }))
-}
-
-fn user_dto(server: &Server, user: &Account) -> Value {
-    let enabled_folders = match &user.libraries {
-        LibraryAccess::All => None,
-        LibraryAccess::Only(folders) => Some(folders),
-    };
-    json!({
-        "Id": user.id, "Name": user.name, "ServerId": server.store.server_id,
-        "HasPassword": true, "HasConfiguredPassword": true, "HasConfiguredEasyPassword": false,
-        "EnableAutoLogin": false,
-        "Policy": {
-            "IsAdministrator": user.administrator, "IsHidden": true, "IsDisabled": false, "EnableMediaPlayback": true,
-            "EnableRemoteAccess": true, "EnableUserPreferenceAccess": true,
-            "EnableAllFolders": enabled_folders.is_none(),
-            "EnabledFolders": enabled_folders.cloned().unwrap_or_default(),
-            "EnableAllDevices": true, "EnabledDevices": [],
-            "EnableAllChannels": true, "EnabledChannels": [],
-            "EnableLiveTvAccess": false, "EnableAudioPlaybackTranscoding": false,
-            "EnableVideoPlaybackTranscoding": server.remux.as_ref().is_some_and(|remux| remux.software_h264),
-            "EnablePlaybackRemuxing": server.remux.is_some(),
-            "EnableContentDownloading": false, "EnableContentDeletion": false, "SyncPlayAccess": user.sync_play
-        },
-        "Configuration": {
-            "PlayDefaultAudioTrack": user.playback.play_default_audio_track,
-            "AudioLanguagePreference": user.playback.audio_language_preference,
-            "SubtitleLanguagePreference": user.playback.subtitle_language_preference.as_deref().unwrap_or_default(),
-            "SubtitleMode": user.playback.subtitle_mode, "EnableNextEpisodeAutoPlay": false,
-            "RememberSubtitleSelections": user.playback.remember_subtitle_selections,
-            "OrderedViews": [], "GroupedFolders": [], "LatestItemsExcludes": [], "MyMediaExcludes": [],
-            "HidePlayedInLatest": true
-        }
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Credentials {
-    username: String,
-    pw: String,
-}
-
-async fn sign_in(
-    ExtractState(state): ExtractState<State>,
-    Json(body): Json<Credentials>,
-) -> ApiResult<Json<Value>> {
-    let permit = state
-        .0
-        .password_checks
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE))?;
-    let worker = state.clone();
-    let (account, token) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        worker.0.store.sign_in(&body.username, &body.pw)
-    })
-    .await
-    .map_err(anyhow::Error::from)??
-    .ok_or(UNAUTHORIZED)?;
-    Ok(Json(json!({
-        "User": user_dto(&state.0, &account),
-        "AccessToken": token, "ServerId": state.0.store.server_id,
-        "SessionInfo": {
-            "Id": stable_id(&state.0.store.server_id, token.as_bytes()), "UserId": account.id,
-            "UserName": account.name, "ServerId": state.0.store.server_id
-        }
-    })))
-}
-
-async fn me(ExtractState(state): ExtractState<State>, scope: Scope) -> (HeaderMap, Json<Value>) {
-    (
-        scope.artwork_cookie(),
-        Json(user_dto(&state.0, &scope.session.account)),
-    )
-}
-
-async fn user(
-    ExtractState(state): ExtractState<State>,
-    scope: Scope,
-    Path(id): Path<String>,
-) -> ApiResult<(HeaderMap, Json<Value>)> {
-    if key(&id).as_deref() == Some(&scope.session.account.id) {
-        return Ok((
-            scope.artwork_cookie(),
-            Json(user_dto(&state.0, &scope.session.account)),
-        ));
-    }
-    scope.require_admin()?;
-    let account = state
-        .0
-        .store
-        .account(&key(&id).ok_or(NOT_FOUND)?)?
-        .ok_or(NOT_FOUND)?;
-    Ok((HeaderMap::new(), Json(user_dto(&state.0, &account))))
-}
-
-async fn users(
-    ExtractState(state): ExtractState<State>,
-    scope: Scope,
-) -> ApiResult<Json<Vec<Value>>> {
-    scope.require_admin()?;
-    Ok(Json(
-        state
-            .0
-            .store
-            .accounts()?
-            .iter()
-            .map(|user| user_dto(&state.0, user))
-            .collect(),
-    ))
-}
-
-async fn save_playback_preferences(
-    ExtractState(state): ExtractState<State>,
-    scope: Scope,
-    path: Option<Path<String>>,
-    Json(preferences): Json<PlaybackPreferences>,
-) -> ApiResult<StatusCode> {
-    let account = &scope.session.account;
-    let id = path
-        .as_ref()
-        .map(|Path(id)| id.as_str())
-        .or_else(|| scope.query.get("userid"));
-    let id = match id {
-        Some(id) => key(id).ok_or(NOT_FOUND)?,
-        None => account.id.clone(),
-    };
-    if id != account.id {
-        scope.require_admin()?;
-    }
-    if !state.0.store.set_playback_preferences(&id, &preferences)? {
-        return Err(NOT_FOUND);
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct LibraryPolicy {
-    enable_all_folders: Option<bool>,
-    sync_play_access: Option<crate::store::SyncPlayAccess>,
-    #[serde(default)]
-    enabled_folders: Vec<String>,
-}
-
-async fn save_library_access(
-    ExtractState(state): ExtractState<State>,
-    scope: Scope,
-    Path(id): Path<String>,
-    Json(policy): Json<LibraryPolicy>,
-) -> ApiResult<StatusCode> {
-    scope.require_admin()?;
-    let id = key(&id).ok_or(NOT_FOUND)?;
-    let access = if policy.enable_all_folders == Some(false) {
-        let folders = policy
-            .enabled_folders
-            .iter()
-            .map(|folder| {
-                let id = key(folder).ok_or(BAD_REQUEST)?;
-                scope
-                    .catalog
-                    .libraries()
-                    .any(|root| root.id == id)
-                    .then_some(id)
-                    .ok_or(BAD_REQUEST)
-            })
-            .collect::<ApiResult<BTreeSet<_>>>()?;
-        Some(LibraryAccess::Only(folders))
-    } else {
-        policy.enable_all_folders.map(|_| LibraryAccess::All)
-    };
-    let _offers = state.0.playback_access.lock().expect("playback access");
-    if !state
-        .0
-        .store
-        .set_user_policy(&id, access.as_ref(), policy.sync_play_access)?
-    {
-        return Err(NOT_FOUND);
-    }
-    if let (Some(remux), Some(access)) = (&state.0.remux, access) {
-        remux.stop_inaccessible(&id, &access);
-    }
-    state
-        .0
-        .syncplay
-        .maintain(&state.0.store, &state.0.catalog.snapshot());
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn logout(ExtractState(state): ExtractState<State>, scope: Scope) -> ApiResult<StatusCode> {
-    state.0.store.logout(&scope.session)?;
-    state.0.syncplay.logout(&scope.session.token_hash);
-    if let Some(remux) = &state.0.remux {
-        remux.stop(&scope.session.token_hash, None, None);
-    }
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn capabilities(_: Scope) -> StatusCode {
