@@ -50,6 +50,8 @@ pub const AAC_SAMPLE_RATE: u32 = 48_000;
 const AAC_FRAME_SAMPLES: i64 = 1024;
 const SDR_TONEMAP: &str =
     "tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:range=tv";
+const VAAPI_SDR_TONEMAP: &str =
+    "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709";
 const BT709_PROPERTIES: &str =
     "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
 const MAX_SUBTITLE_BYTES: u64 = 64 * 1024 * 1024;
@@ -70,13 +72,19 @@ pub struct Remux {
     software_pgs: bool,
     software_ass: bool,
     software_deinterlace: bool,
-    vaapi_device: Option<PathBuf>,
+    vaapi_device: Option<VaapiDevice>,
     av1_decoder: Option<&'static str>,
     av1_vaapi: bool,
     hevc_main_vaapi: bool,
     vp9_decoder: bool,
     vp9_vaapi: bool,
     vp9_hdr_vaapi: bool,
+}
+
+#[derive(Clone)]
+struct VaapiDevice {
+    path: PathBuf,
+    hdr10_tonemap: bool,
 }
 
 #[derive(Default)]
@@ -631,7 +639,7 @@ impl Remux {
                 || av1_vaapi && has_encoder("av1_vaapi") && vaapi_encodes("VAProfileAV1Profile0"),
             "--allow-av1-encoding requires FFmpeg and a VA-API device with AV1 Main decode and encode"
         );
-        if let Some(device) = &vaapi_device {
+        let vaapi_device = if let Some(device) = vaapi_device {
             ensure!(
                 has_encoder("libx264") && has_encoder("h264_vaapi"),
                 "VA-API mode requires FFmpeg with libx264 and h264_vaapi"
@@ -639,7 +647,7 @@ impl Remux {
             let mut command = std::process::Command::new("ffmpeg");
             command
                 .args(["-v", "error", "-nostdin", "-vaapi_device"])
-                .arg(device)
+                .arg(&device)
                 .args([
                     "-f",
                     "lavfi",
@@ -664,7 +672,29 @@ impl Remux {
                 device.display(),
                 String::from_utf8_lossy(&output.stderr).trim()
             );
-        }
+            let mut hdr10_tonemap = false;
+            if has_filter("tonemap_vaapi") {
+                let mut probe = std::process::Command::new("ffmpeg");
+                probe
+                    .args(["-v", "error", "-nostdin", "-vaapi_device"])
+                    .arg(&device)
+                    .args(["-f", "lavfi", "-i", "color=s=128x72:r=24", "-vf"])
+                    .arg(format!(
+                        "format=p010le,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:range=tv,hwupload,{VAAPI_SDR_TONEMAP}"
+                    ))
+                    .args(["-frames:v", "1", "-c:v", "h264_vaapi", "-f", "null", "-"]);
+                hdr10_tonemap = crate::process::output(probe, Duration::from_secs(3), &cancel)
+                    .await
+                    .is_ok_and(|output| output.status.success());
+            }
+            eprintln!("INFO VA-API enabled native_hdr10_tonemap={hdr10_tonemap}");
+            Some(VaapiDevice {
+                path: device,
+                hdr10_tonemap,
+            })
+        } else {
+            None
+        };
         Ok(Some(Self {
             scratch: tempfile::Builder::new()
                 .prefix("remux-")
@@ -908,11 +938,9 @@ impl Remux {
         plan.verify_source().await?;
         let segments = if let Some(segments) = plan.timeline.get() {
             segments
-        } else if self.vaapi_device.is_none()
-            && let Some(segments) = plan
-                .fixed_duration
-                .and_then(|duration| encoded_segments(duration, plan.short_intro()))
-        {
+        } else if let Some(segments) = self.fixed_timeline_duration(plan).and_then(|duration| {
+            encoded_segments(duration, plan.short_intro().then_some(plan.resume_seconds))
+        }) {
             plan.timeline
                 .get_or_init(|| async {
                     Timeline {
@@ -942,6 +970,14 @@ impl Remux {
         }
         plan.verify_source().await?;
         Ok(&segments.segments)
+    }
+
+    fn fixed_timeline_duration(&self, plan: &Plan) -> Option<i64> {
+        plan.fixed_duration.filter(|_| {
+            self.vaapi_device
+                .as_ref()
+                .is_none_or(|device| device.hdr10_tonemap && plan.short_intro())
+        })
     }
 
     pub async fn transport_runtime(
@@ -980,7 +1016,7 @@ impl Remux {
                     .map_err(RemuxError::failed)?;
                 // The client can request this media more than once after reading init.
                 // Hold only the opening fragment until playback requests a different one.
-                let reuse = self.vaapi_device.is_none() && plan.fixed_duration.is_some();
+                let reuse = self.fixed_timeline_duration(plan).is_some();
                 Ok(Initialization {
                     bytes: Bytes::from(bytes),
                     first_media: Mutex::new(reuse.then_some((ordinal, fragment))),
@@ -1132,7 +1168,7 @@ impl Remux {
                     segment,
                     directory.path(),
                     &cancel,
-                    vaapi_device.as_deref(),
+                    vaapi_device.as_ref(),
                     subtitle.as_ref().map(|directory| directory.path()),
                     software_decoder,
                 )
@@ -1488,17 +1524,30 @@ impl Timeline {
 
 // Encoded tracks can use presentation-time cuts. FFmpeg seeks to the preceding
 // keyframe and trims both outputs, so the VOD manifest needs only the indexed runtime.
-fn encoded_segments(duration_ticks: i64, short_intro: bool) -> Option<Vec<Segment>> {
+fn encoded_segments(duration_ticks: i64, short_start_at: Option<f64>) -> Option<Vec<Segment>> {
     let second = 1000 * TICKS_PER_MS;
     let span = SEGMENT_SECONDS as i64 * second;
     if duration_ticks <= 0 || duration_ticks > MAX_FIXED_SEGMENTS * span {
         return None;
     }
+    let resume_window = short_start_at.map(|position| {
+        let ticks = (position * second as f64) as i64;
+        let window = ticks.clamp(0, duration_ticks - 1) / span * span;
+        if window >= span && duration_ticks - window < second {
+            window - span
+        } else {
+            window
+        }
+    });
     let mut start = 0;
     let mut segments = Vec::new();
     // Keep a sub-second tail with the preceding fragment.
     loop {
-        let length = if short_intro && start < span {
+        // Resume waits for the fragment containing its saved position, just like
+        // a fresh start waits for segment zero. Keep both windows quick to encode.
+        let length = if resume_window
+            .is_some_and(|resume| start < span || (resume..resume + span).contains(&start))
+        {
             2 * second
         } else {
             span
@@ -1528,7 +1577,7 @@ mod timeline_tests {
 
     #[test]
     fn encoded_timeline_keeps_the_short_tail_with_the_last_fragment() {
-        let segments = encoded_segments(18_250 * TICKS_PER_MS, false).unwrap();
+        let segments = encoded_segments(18_250 * TICKS_PER_MS, None).unwrap();
         assert_eq!(segments.len(), 3);
         assert_eq!(segments[0].start, None);
         assert_eq!(segments[0].end, Some(6.0));
@@ -1545,7 +1594,7 @@ mod timeline_tests {
 
     #[test]
     fn short_intro_reaches_the_same_six_second_grid() {
-        let segments = encoded_segments(18_250 * TICKS_PER_MS, true).unwrap();
+        let segments = encoded_segments(18_250 * TICKS_PER_MS, Some(0.0)).unwrap();
         assert_eq!(segments.len(), 5);
         assert_eq!(segments[0].end, Some(2.0));
         assert_eq!(segments[1].start, Some(2.0));
@@ -1557,9 +1606,26 @@ mod timeline_tests {
     }
 
     #[test]
+    fn short_resume_only_splits_its_saved_window() {
+        let segments = encoded_segments(42_250 * TICKS_PER_MS, Some(26.5)).unwrap();
+        let boundaries = segments
+            .iter()
+            .map(|segment| segment.end.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            boundaries,
+            [
+                2.0, 4.0, 6.0, 12.0, 18.0, 24.0, 26.0, 28.0, 30.0, 36.0, 42.25
+            ]
+        );
+        let segments = encoded_segments(42_250 * TICKS_PER_MS, Some(42.1)).unwrap();
+        assert_eq!(segments.last().unwrap().start, Some(40.0));
+    }
+
+    #[test]
     fn encoded_timeline_does_not_allocate_from_an_unbounded_header_duration() {
-        assert!(encoded_segments(0, false).is_none());
-        assert!(encoded_segments(i64::MAX, true).is_none());
+        assert!(encoded_segments(0, None).is_none());
+        assert!(encoded_segments(i64::MAX, Some(7.0)).is_none());
     }
 }
 
@@ -1715,7 +1781,7 @@ async fn package_fragment(
     segment: Segment,
     directory: &Path,
     cancel: &CancellationToken,
-    vaapi_device: Option<&Path>,
+    vaapi_device: Option<&VaapiDevice>,
     subtitle: Option<&Path>,
     software_decoder: Option<&str>,
 ) -> Result<()> {
@@ -1767,9 +1833,10 @@ async fn package_fragment(
         _ => None,
     };
     let upload_device = vaapi_device.filter(|_| deinterlace);
+    let native_tonemap = plan.short_intro() && vaapi.is_some_and(|device| device.hdr10_tonemap);
     if let Some(device) = vaapi {
         command.args(["-hwaccel", "vaapi", "-hwaccel_device"]);
-        if tone_map {
+        if tone_map && !native_tonemap {
             // Share the device between the decoder and the upload after CPU tone mapping.
             let filter_threads = if plan
                 .output
@@ -1787,14 +1854,14 @@ async fn package_fragment(
             };
             command.arg("hdrva").args([
                 "-init_hw_device",
-                &format!("vaapi=hdrva:{}", device.display()),
+                &format!("vaapi=hdrva:{}", device.path.display()),
                 "-filter_hw_device",
                 "hdrva",
                 "-filter_threads",
                 &filter_threads.to_string(),
             ]);
         } else {
-            command.arg(device);
+            command.arg(&device.path);
         }
         command.args(["-hwaccel_output_format", "vaapi"]);
     } else if main10_color.is_some()
@@ -1802,13 +1869,24 @@ async fn package_fragment(
         || deinterlace
         || matches!(plan.video, HlsVideo::HevcHdr10 { .. })
     {
-        command.args(["-threads:v", "2", "-filter_threads", "2"]);
+        let filter_threads = if main10_color == Some(Main10Color::Hdr10)
+            && plan
+                .output
+                .get()
+                .is_some_and(|output| output.size.width > 1920 || output.size.height > 1080)
+            && std::thread::available_parallelism().is_ok_and(|cpus| cpus.get() >= 6)
+        {
+            "4"
+        } else {
+            "2"
+        };
+        command.args(["-threads:v", "2", "-filter_threads", filter_threads]);
     }
     if let Some(device) = upload_device {
         // Decode and deinterlacing use CPU frames. Upload the progressive result.
         command.args([
             "-init_hw_device",
-            &format!("vaapi=encode:{}", device.display()),
+            &format!("vaapi=encode:{}", device.path.display()),
             "-filter_hw_device",
             "encode",
         ]);
@@ -2039,7 +2117,12 @@ async fn package_fragment(
                 filters.push_str(&format!(",scale={}:{}", size.width, size.height));
             }
         } else if vaapi.is_some() {
-            if tone_map {
+            if native_tonemap {
+                filters.push_str(&format!(
+                    ",scale_vaapi=w={}:h={}:format=p010le,{VAAPI_SDR_TONEMAP}",
+                    size.width, size.height
+                ));
+            } else if tone_map {
                 // tonemapx accepts packed P010. Converting to planar first costs
                 // another full-frame CPU pass over each downloaded surface.
                 filters.push_str(&format!(",scale_vaapi=w={}:h={}:format=p010le,hwdownload,format=p010le,{SDR_TONEMAP}:format=nv12,hwupload", size.width, size.height));

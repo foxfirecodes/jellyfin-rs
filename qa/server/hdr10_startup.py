@@ -22,7 +22,7 @@ PQ = ("-color_range", "tv", "-colorspace", "bt2020nc", "-color_primaries", "bt20
       "-color_trc", "smpte2084")
 
 
-def assets(work, media, *, untagged=False, uhd=False):
+def assets(work, media, *, untagged=False, uhd=False, duration=38):
     movies = media / "Movies"
     movies.mkdir(parents=True)
     loop = work / "loop.mkv"
@@ -44,7 +44,7 @@ def assets(work, media, *, untagged=False, uhd=False):
         stats = ("-metadata:s:v:0", f"BPS={bps}")
     source = movies / f"{TITLE}.mkv"
     fixture.render("-stream_loop", "-1", "-i", str(loop), "-f", "lavfi", "-i",
-                   "sine=frequency=440:sample_rate=48000", "-t", "38", "-map", "0:v", "-map", "1:a",
+                   "sine=frequency=440:sample_rate=48000", "-t", str(duration), "-map", "0:v", "-map", "1:a",
                    "-c:v", "copy", *color, "-c:a", "eac3", "-ac", "6", "-b:a", "384k",
                    *stats, "-avoid_negative_ts", "make_zero", str(source))
     settings = probe(source, "format=start_time:stream=codec_name,pix_fmt,color_range,"
@@ -108,7 +108,9 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
         item = until("Synthetic Main10 movie not indexed", lambda: next(iter(
             server.call("/Items?Recursive=true&IncludeItemTypes=Movie")["Items"]), None))
         idle(server)
-        reply = negotiate(server, item["Id"], MaxStreamingBitrate=40_000_000 if args.uhd else 8_000_000)
+        resume_at = 24.5 if args.resume else 0
+        reply = negotiate(server, item["Id"], MaxStreamingBitrate=40_000_000 if args.uhd else 8_000_000,
+                          StartTimeTicks=round(resume_at * 10_000_000))
         if args.expect_no_offer:
             assert reply.get("ErrorCode") == "NoCompatibleStream" and not reply["MediaSources"]
             assert not (qa / "packet-probes").exists()
@@ -159,15 +161,20 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
             assert len(lengths) == len(segments)
             if args.uhd:
                 assert lengths[:4] == [2, 2, 2, 6]
-            first_media = read(segments[0])
-            assert read(segments[0]) == first_media
+            first_ordinal = 6 if args.resume else 0
+            if args.resume:
+                assert lengths[3:6] == [6, 6, 6]
+                assert lengths[first_ordinal:first_ordinal + 3] == [2, 2, 2]
+            first_media = read(segments[first_ordinal])
+            assert read(segments[first_ordinal]) == first_media
             first_jobs = len((qa / "encoder-jobs").read_text().splitlines())
             assert first_jobs == 1, "Init and repeated first media started separate encoders"
             samples = []
             audio_spans = []
-            for index in ((0, 1, 6) if args.uhd else (0, 4)):
+            ordinals = (first_ordinal, first_ordinal + 1, 0) if args.resume else (0, 1, 6) if args.uhd else (0, 4)
+            for index in ordinals:
                 clip = work / f"fragment-{index}.mp4"
-                clip.write_bytes(header + (read(segments[index]) if index else first_media))
+                clip.write_bytes(header + (first_media if index == first_ordinal else read(segments[index])))
                 video, audio = probe(clip, "stream=codec_name,pix_fmt,color_range,color_space,"
                                      "color_transfer,color_primaries")["streams"]
                 assert video["codec_name"] == "h264" and video["pix_fmt"] == "yuv420p"
@@ -208,11 +215,14 @@ if __name__ == "__main__":
     variants = parser.add_mutually_exclusive_group()
     variants.add_argument("--untagged", action="store_true")
     variants.add_argument("--uhd", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="check the short initialization window at a saved position")
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--expect-index", action="store_true")
     baseline.add_argument("--expect-no-offer", action="store_true")
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
+    if args.resume and not args.uhd:
+        parser.error("--resume requires --uhd")
     args.evidence.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     with cleanup_on_signal(), tempfile.TemporaryDirectory(prefix="hdr10-startup-", dir=WORK) as scratch:
