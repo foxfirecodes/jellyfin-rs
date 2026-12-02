@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "profiles": {
+    "chromium-web": {
+      "capture": "Stock Jellyfin Web 12.4 in SDR Chromium, HEVC AV1 output replay",
+      "profile": {
+        "DirectPlayProfiles": [
+          {"Container": "webm", "Type": "Video", "VideoCodec": "vp8,vp9,av1", "AudioCodec": "vorbis,opus"},
+          {"Container": "mp4,m4v", "Type": "Video", "VideoCodec": "h264,vp9,av1", "AudioCodec": "aac,mp3,mp2,opus,flac,vorbis"},
+          {"Container": "mkv", "Type": "Video", "VideoCodec": "h264,vp9,av1", "AudioCodec": "aac,mp3,mp2,opus,flac,vorbis"},
+          {"Container": "mov", "Type": "Video", "VideoCodec": "h264", "AudioCodec": "aac,mp3,mp2,opus,flac,vorbis"},
+          {"Container": "hls", "Type": "Video", "VideoCodec": "av1,h264,vp9", "AudioCodec": "aac,mp2,opus,flac"},
+          {"Container": "hls", "Type": "Video", "VideoCodec": "h264", "AudioCodec": "aac,mp3,mp2"}
+        ],
+        "TranscodingProfiles": [
+          {"Container": "mp4", "Type": "Video", "AudioCodec": "aac,mp2,opus,flac", "VideoCodec": "av1,h264,vp9", "Context": "Streaming", "Protocol": "hls", "MaxAudioChannels": "2", "MinSegments": "1", "BreakOnNonKeyFrames": false},
+          {"Container": "ts", "Type": "Video", "AudioCodec": "aac,mp3,mp2", "VideoCodec": "h264", "Context": "Streaming", "Protocol": "hls", "MaxAudioChannels": "2", "MinSegments": "1", "BreakOnNonKeyFrames": false}
+        ],
+        "CodecProfiles": [
+          {"Type": "VideoAudio", "Codec": "aac", "Conditions": [{"Condition": "Equals", "Property": "IsSecondaryAudio", "Value": "false", "IsRequired": false}]},
+          {"Type": "VideoAudio", "Conditions": [{"Condition": "Equals", "Property": "IsSecondaryAudio", "Value": "false", "IsRequired": false}]},
+          {"Type": "Video", "Codec": "h264", "Conditions": [{"Condition": "EqualsAny", "Property": "VideoProfile", "Value": "high|main|baseline|constrained baseline|high 10", "IsRequired": false}, {"Condition": "EqualsAny", "Property": "VideoRangeType", "Value": "SDR", "IsRequired": false}, {"Condition": "LessThanEqual", "Property": "VideoLevel", "Value": "52", "IsRequired": false}, {"Condition": "NotEquals", "Property": "IsInterlaced", "Value": "true", "IsRequired": false}]},
+          {"Type": "Video", "Codec": "hevc", "Conditions": [{"Condition": "EqualsAny", "Property": "VideoProfile", "Value": "main", "IsRequired": false}, {"Condition": "EqualsAny", "Property": "VideoRangeType", "Value": "SDR|HDR10|HDR10Plus|HLG", "IsRequired": false}, {"Condition": "LessThanEqual", "Property": "VideoLevel", "Value": "120", "IsRequired": false}, {"Condition": "NotEquals", "Property": "IsInterlaced", "Value": "true", "IsRequired": false}]},
+          {"Type": "Video", "Codec": "vp9", "Conditions": [{"Condition": "EqualsAny", "Property": "VideoRangeType", "Value": "SDR|HDR10|HDR10Plus|HLG", "IsRequired": false}]},
+          {"Type": "Video", "Codec": "av1", "Conditions": [{"Condition": "EqualsAny", "Property": "VideoProfile", "Value": "main", "IsRequired": false}, {"Condition": "EqualsAny", "Property": "VideoRangeType", "Value": "SDR|HDR10|HDR10Plus|HLG", "IsRequired": false}, {"Condition": "LessThanEqual", "Property": "VideoLevel", "Value": "19", "IsRequired": false}]}
+        ]
+      }
+    },
+    "media3-phone": {
+      "capture": "Rust Android 37 QA emulator, Media3 1.11.1, TS first",
+      "profile": {
+        "DirectPlayProfiles": [
+          {"AudioCodec": "aac,mp3,ac3,eac3,alac,opus,flac", "Container": "mp4,m4v,mov,fmp4,3gp", "Type": "Video", "VideoCodec": "h264,hevc,av1,vp9,mpeg4,h263"},
+          {"AudioCodec": "aac,mp2,mp3,ac3,eac3,dts,truehd,alac,opus,vorbis,flac,pcm_s16le,pcm_s24le", "Container": "mkv", "Type": "Video", "VideoCodec": "h264,hevc,av1,vp8,vp9,mpeg4"},
+          {"AudioCodec": "opus,vorbis", "Container": "webm", "Type": "Video", "VideoCodec": "av1,vp8,vp9"},
+          {"AudioCodec": "aac,mp2,mp3,ac3,eac3,dts,truehd", "Container": "mpegts,ts,m2ts", "Type": "Video", "VideoCodec": "h264,hevc"},
+          {"AudioCodec": "aac,mp2,mp3,ac3", "Container": "mpeg,mpg,mpegps", "Type": "Video", "VideoCodec": "h264"},
+          {"AudioCodec": "aac,mp3", "Container": "flv", "Type": "Video", "VideoCodec": "h264"}
+        ],
+        "TranscodingProfiles": [
+          {"AudioCodec": "aac", "Container": "ts", "Context": "Streaming", "MaxAudioChannels": "2", "Protocol": "hls", "Type": "Video", "VideoCodec": "h264,hevc"},
+          {"AudioCodec": "aac", "Container": "mp4", "Context": "Streaming", "MaxAudioChannels": "2", "Protocol": "hls", "Type": "Video", "VideoCodec": "h264,hevc"}
+        ],
+        "CodecProfiles": [
+          {"Codec": "h264", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "hevc", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "av1", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "vp8", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "vp9", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "mpeg4", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "h263", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"}
+        ]
+      }
+    },
+    "media3-phone-ts": {
+      "capture": "Original Rust Android 37 QA emulator APK, Media3 1.11.1, TS only",
+      "profile": {
+        "DirectPlayProfiles": [
+          {"AudioCodec": "aac,mp3,ac3,eac3,alac,opus,flac", "Container": "mp4,m4v,mov,fmp4,3gp", "Type": "Video", "VideoCodec": "h264,hevc,av1,vp9,mpeg4,h263"},
+          {"AudioCodec": "aac,mp2,mp3,ac3,eac3,dts,truehd,alac,opus,vorbis,flac,pcm_s16le,pcm_s24le", "Container": "mkv", "Type": "Video", "VideoCodec": "h264,hevc,av1,vp8,vp9,mpeg4"},
+          {"AudioCodec": "opus,vorbis", "Container": "webm", "Type": "Video", "VideoCodec": "av1,vp8,vp9"},
+          {"AudioCodec": "aac,mp2,mp3,ac3,eac3,dts,truehd", "Container": "mpegts,ts,m2ts", "Type": "Video", "VideoCodec": "h264,hevc"},
+          {"AudioCodec": "aac,mp2,mp3,ac3", "Container": "mpeg,mpg,mpegps", "Type": "Video", "VideoCodec": "h264"},
+          {"AudioCodec": "aac,mp3", "Container": "flv", "Type": "Video", "VideoCodec": "h264"}
+        ],
+        "TranscodingProfiles": [
+          {"AudioCodec": "aac", "Container": "ts", "Context": "Streaming", "MaxAudioChannels": "2", "Protocol": "hls", "Type": "Video", "VideoCodec": "h264,hevc"}
+        ],
+        "CodecProfiles": [
+          {"Codec": "h264", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "hevc", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "av1", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "vp8", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "vp9", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "mpeg4", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "h263", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"}
+        ]
+      }
+    },
+    "media3-tv": {
+      "capture": "Rust Android Google TV Streamer QA, Media3 1.11.1, HDR-capable output",
+      "profile": {
+        "DirectPlayProfiles": [
+          {"AudioCodec": "aac,mp3,ac3,eac3,ac4,alac,opus,flac", "Container": "mp4,m4v,mov,fmp4,3gp", "Type": "Video", "VideoCodec": "h264,hevc,av1,vp9,mpeg4,h263"},
+          {"AudioCodec": "aac,mp2,mp3,ac3,eac3,dts,truehd,alac,opus,vorbis,flac,pcm_s16le,pcm_s24le", "Container": "mkv", "Type": "Video", "VideoCodec": "h264,hevc,av1,vp8,vp9,mpeg2video,mpeg4"},
+          {"AudioCodec": "opus,vorbis", "Container": "webm", "Type": "Video", "VideoCodec": "av1,vp8,vp9"},
+          {"AudioCodec": "aac,mp2,mp3,ac3,eac3,dts,truehd", "Container": "mpegts,ts,m2ts", "Type": "Video", "VideoCodec": "h264,hevc,mpeg2video"},
+          {"AudioCodec": "aac,mp2,mp3,ac3", "Container": "mpeg,mpg,mpegps", "Type": "Video", "VideoCodec": "h264,mpeg2video"},
+          {"AudioCodec": "aac,mp3", "Container": "flv", "Type": "Video", "VideoCodec": "h264"}
+        ],
+        "TranscodingProfiles": [
+          {"AudioCodec": "aac", "Container": "ts", "Context": "Streaming", "MaxAudioChannels": "2", "Protocol": "hls", "Type": "Video", "VideoCodec": "h264,hevc"},
+          {"AudioCodec": "aac", "Container": "mp4", "Context": "Streaming", "MaxAudioChannels": "2", "Protocol": "hls", "Type": "Video", "VideoCodec": "h264,hevc"}
+        ],
+        "CodecProfiles": [
+          {"Codec": "h264", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR|HDR10|HDR10Plus|HLG"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "hevc", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR|HDR10|HDR10Plus|HLG|DOVIWithSDR|DOVIWithHDR10|DOVIWithHDR10Plus|DOVIWithHLG|DOVI"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "av1", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR|HDR10|HDR10Plus|HLG"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "vp8", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "vp9", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR|HDR10|HDR10Plus|HLG"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "mpeg2video", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "mpeg4", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "h263", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"}
+        ]
+      }
+    },
+    "firefox-web-aac": {
+      "capture": "Stock Web 12.4 Firefox 160 SDR capture, projection to its observed AAC HLS route",
+      "profile": {
+        "TranscodingProfiles": [
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "mp4", "VideoCodec": "av1,hevc,h264,vp9", "AudioCodec": "aac", "MaxAudioChannels": "2"},
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts", "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "2"}
+        ],
+        "CodecProfiles": [
+          {"Type": "Video", "Codec": "h264,hevc", "Conditions": [{"Property": "VideoRangeType", "Condition": "Equals", "Value": "SDR", "IsRequired": true}]}
+        ]
+      }
+    },
+    "avc-width-control": {
+      "capture": "Injected fMP4 H.264/AAC control, at most 320 coded pixels wide",
+      "profile": {
+        "TranscodingProfiles": [
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "mp4", "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "2"}
+        ],
+        "CodecProfiles": [
+          {"Type": "Video", "Codec": "h264", "Conditions": [{"Property": "Width", "Condition": "LessThanEqual", "Value": "320", "IsRequired": true}]}
+        ]
+      }
+    },
+    "opus-ts-control": {
+      "capture": "Injected TS/H.264/Opus-only control",
+      "profile": {
+        "TranscodingProfiles": [
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts", "VideoCodec": "h264", "AudioCodec": "opus", "MaxAudioChannels": "2"}
+        ]
+      }
+    }
+  }
+}

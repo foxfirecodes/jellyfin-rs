@@ -23,6 +23,10 @@ description = "Build and publish the Jellyfin server image to GHCR"
 depends = ["docker:build"]
 run = "docker push ghcr.io/foxfirecodes/jellyfin-rs:latest"
 
+[tasks."transcode:matrix"]
+description = "Run the disposable HTTP transcoding matrix or a selected benchmark"
+run = "python3 -B qa/server/transcode_matrix.py"
+
 [tasks."linux:appimage"]
 description = "Build a Linux x86-64 AppImage with GStreamer plugins"
 depends = ["build"]

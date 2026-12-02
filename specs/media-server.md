@@ -362,6 +362,8 @@ For acceptance, count FFmpeg jobs while two independently authorized viewers req
 
 ## Verification
 
+Use the [transcoding coverage matrix and HTTP benchmark](transcode-matrix.md) for a bounded, browser-free replay against the packaged server. The matrix links the separate client replays for scenarios outside the starter.
+
 ```sh
 cargo build --locked -p jellyfin-server
 python qa/server/smoke.py
