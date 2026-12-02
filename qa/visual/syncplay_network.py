@@ -2,13 +2,14 @@
 
 import asyncio
 from concurrent.futures import Future
+import re
 import threading
 import time
 from urllib.parse import urlsplit
 
 
 class Network:
-    def __init__(self, stack, upstream_port, rtt_ms, *, media_bytes_per_second=None):
+    def __init__(self, stack, upstream_port, rtt_ms, *, media_bytes_per_second=None, trace=False):
         milliseconds = (rtt_ms,) if isinstance(rtt_ms, int) else rtt_ms
         self.delays = tuple(ms / 2000 for ms in milliseconds)
         self.media_bytes_per_second = media_bytes_per_second
@@ -16,6 +17,8 @@ class Network:
         self.connections = {}
         self.relays = set()
         self.events = []
+        self.trace = trace
+        self.sequence = 0
         self.available = True
         self.socket_available = True
         self.loop = asyncio.new_event_loop()
@@ -50,7 +53,7 @@ class Network:
         self.relays.add(task)
         upstream = None
 
-        async def pump(source, destination, *, first=b"", media=False):
+        async def pump(source, destination, *, first=b"", media=False, direction):
             # Queue receive timestamps independently so each chunk does not pay another RTT.
             chunks = asyncio.Queue(maxsize=32)
 
@@ -59,16 +62,18 @@ class Network:
                 data = first or await source.read(65536)
                 while data:
                     delay = self.delays[index % len(self.delays)]
-                    await chunks.put((self.loop.time() + delay, data))
+                    received = self.loop.time()
+                    detail = self.describe(kind, direction, data) if self.trace else None
+                    await chunks.put((received + delay, data, received, detail))
                     index += 1
                     data = await source.read(65536)
-                await chunks.put((0, b""))
+                await chunks.put((0, b"", 0, None))
 
             next_send = 0
             async with asyncio.TaskGroup() as stream:
                 stream.create_task(receive())
                 while True:
-                    delivery, data = await chunks.get()
+                    delivery, data, received, detail = await chunks.get()
                     if not data:
                         break
                     await asyncio.sleep(max(0, delivery - self.loop.time(), next_send - self.loop.time()))
@@ -78,6 +83,12 @@ class Network:
                             next_send = self.loop.time() + len(data) / self.media_bytes_per_second
                     destination.write(data)
                     await destination.drain()
+                    if detail is not None:
+                        self.events.append({
+                            "event": "forward", "time": time.monotonic(), "direction": direction,
+                            "received_at": received,
+                            "connection": connection, **detail,
+                        })
 
         try:
             if not self.available:
@@ -86,14 +97,16 @@ class Network:
             words = first.split()
             path = urlsplit(words[1].decode("ascii", "replace")).path.lower() if len(words) == 3 else ""
             kind = ("socket" if path == "/socket" else "media" if path.startswith("/videos/") else "http")
+            connection = self.sequence
+            self.sequence += 1
             self.connections[writer] = kind
             if kind == "socket" and not self.socket_available:
                 return
             if kind != "http":
                 self.events.append({"time": time.monotonic(), "event": f"{kind} connection", "path": path})
             upstream_reader, upstream = await asyncio.open_connection("127.0.0.1", self.upstream_port)
-            tasks = [asyncio.create_task(pump(reader, upstream, first=first)),
-                     asyncio.create_task(pump(upstream_reader, writer, media=kind == "media"))]
+            tasks = [asyncio.create_task(pump(reader, upstream, first=first, direction="upstream")),
+                     asyncio.create_task(pump(upstream_reader, writer, media=kind == "media", direction="downstream"))]
             try:
                 await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             finally:
@@ -111,6 +124,28 @@ class Network:
 
     def _run(self, operation):
         return asyncio.run_coroutine_threadsafe(operation, self.loop).result(timeout=5)
+
+    @staticmethod
+    def describe(kind, direction, data):
+        if direction == "upstream":
+            request = re.match(rb"(GET|POST|HEAD) ([^ ]+) HTTP/1\.[01]\r\n", data)
+            if request:
+                return {"method": request[1].decode(), "path": urlsplit(request[2].decode("ascii", "replace")).path}
+        else:
+            response = re.match(rb"HTTP/1\.[01] (\d{3}) ", data)
+            if response:
+                return {"status": int(response[1])}
+            if kind == "socket":
+                events = re.findall(rb'"MessageType":"(SyncPlayCommand|SyncPlayGroupUpdate)"', data)
+                if events:
+                    return {"messages": [event.decode() for event in events]}
+        return None
+
+    def set_rtt(self, milliseconds):
+        async def change():
+            self.delays = (milliseconds / 2000,)
+            self.events.append({"event": "rtt changed", "time": time.monotonic(), "rtt_ms": milliseconds})
+        self._run(change())
 
     def set_available(self, available):
         async def change():

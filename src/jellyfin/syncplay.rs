@@ -10,7 +10,8 @@ use std::{
 use tungstenite::{Error, Message, WebSocket, client::IntoClientRequest, stream::MaybeTlsStream};
 use uuid::Uuid;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -150,11 +151,14 @@ struct ServerTime {
 
 impl Client {
     pub fn sync_groups(&self) -> Result<Vec<Group>> {
-        read(self.get(&["SyncPlay", "List"]).timeout(TIMEOUT))
+        read(self.get(&["SyncPlay", "List"]).timeout(RESPONSE_TIMEOUT))
     }
 
     pub fn sync_request(&self, route: &'static str, payload: &Value) -> Result<()> {
-        send(self.post(&["SyncPlay", route], payload).timeout(TIMEOUT))?;
+        send(
+            self.post(&["SyncPlay", route], payload)
+                .timeout(RESPONSE_TIMEOUT),
+        )?;
         Ok(())
     }
 
@@ -162,7 +166,7 @@ impl Client {
         let result: Item = read(
             self.get(&["Items", id])
                 .query(&[("userId", self.user_id.as_str())])
-                .timeout(TIMEOUT),
+                .timeout(RESPONSE_TIMEOUT),
         )?;
         ensure!(
             result.playable() && !result.kind.live(),
@@ -175,7 +179,7 @@ impl Client {
         let mut best: Option<Clock> = None;
         for _ in 0..3 {
             let start = Instant::now();
-            let wire: ServerTime = read(self.get(&["GetUtcTime"]).timeout(TIMEOUT))?;
+            let wire: ServerTime = read(self.get(&["GetUtcTime"]).timeout(RESPONSE_TIMEOUT))?;
             let end = Instant::now();
             let elapsed = end - start;
             let processing_ms = (wire.response_transmission_time.as_millisecond()
@@ -208,14 +212,14 @@ impl Client {
         let mut addresses = (host.trim_matches(['[', ']']), port).to_socket_addrs()?;
         let mut connected = None;
         for address in &mut addresses {
-            if let Ok(stream) = TcpStream::connect_timeout(&address, TIMEOUT) {
+            if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
                 connected = Some(stream);
                 break;
             }
         }
         let stream = connected.context("Could not connect to Jellyfin WebSocket")?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        stream.set_write_timeout(Some(TIMEOUT))?;
+        stream.set_read_timeout(Some(RESPONSE_TIMEOUT))?;
+        stream.set_write_timeout(Some(RESPONSE_TIMEOUT))?;
         url.query_pairs_mut()
             .append_pair("api_key", &self.token)
             .append_pair("deviceId", &self.device_id.to_string());

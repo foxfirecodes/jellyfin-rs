@@ -52,3 +52,18 @@ The focused Android replay pairs Media3 on the Android 37 x86_64 emulator with s
 uv run --offline --script qa/server/syncplay_android.py \
   --apk /path/to/current-x86_64.apk --evidence .private/server-qa/syncplay-android
 ```
+
+### Multi-second round trips
+
+The client allows 15 seconds for SyncPlay HTTP responses and the WebSocket upgrade, and 20 seconds for a group confirmation. Initial player startup adds two measured RTTs to its local readiness budget. The existing seek, in-play stall and server group wait limits still apply.
+
+The wide-area replay warms sign-in on the local desktop, then delays only that viewer's traffic. `--reconnect` measures a fresh WebSocket upgrade and clock calibration under delay before starting the item. The relay delays HTTP, WebSocket and media bytes in parallel in each direction. Loopback TCP establishment and the near Web client remain local. The replay records unfiltered playheads, timestamps for the UI inputs, relay delivery, and independent RTT and media-range probes.
+
+```sh
+cargo build --locked --offline -p jellyfin-server
+cargo build --locked --offline --release --features flow-qa -p jellyfin-rs
+for rtt in 6000 12000; do
+  uv run --offline --script qa/server/syncplay_wan.py --reconnect --rtt-ms "$rtt" \
+    --evidence ".private/server-qa/syncplay-wan/check-$rtt"
+done
+```

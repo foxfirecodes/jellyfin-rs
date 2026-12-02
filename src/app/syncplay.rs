@@ -20,7 +20,8 @@ use std::{
 };
 use uuid::Uuid;
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+// The group confirmation arrives over the control socket after the HTTP action.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const PLAYER_TIMEOUT: Duration = Duration::from_secs(35);
 // Leave time to release our wait before Jellyfin's 30-second group deadline.
 const SEEK_READY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -138,6 +139,7 @@ enum Load {
 
 #[derive(Clone, Copy)]
 enum Readiness {
+    Starting,
     Pending(Instant),
     Ready,
     StalledSince(Instant),
@@ -985,7 +987,7 @@ impl SyncPlay {
                 id: entry.playlist_item_id,
                 start_ms: millis(playlist.start_position_ticks),
                 load: Load::Fetching(Job::start(ctx, move || client.sync_item(&item_id))),
-                ready: Readiness::Pending(Instant::now()),
+                ready: Readiness::Starting,
                 ready_deadline: Some(Instant::now() + PLAYER_TIMEOUT),
                 pause_aligned: false,
                 motion: None,
@@ -1045,7 +1047,17 @@ impl SyncPlay {
             return;
         }
         let Some(media) = &mut self.media else { return };
-        if media.ready_deadline.is_some_and(|deadline| now >= deadline) {
+        if media.ready_deadline.is_some_and(|deadline| {
+            // Opening the item chains metadata and stream requests before the
+            // decoder can report readiness. The seek and stall budgets stay independent.
+            let extra = match (media.ready, self.clock) {
+                (Readiness::Starting, Some(clock)) => {
+                    Duration::from_millis(clock.ping_ms as u64) * 4
+                }
+                _ => Duration::ZERO,
+            };
+            now >= deadline + extra
+        }) {
             self.halt(playback);
             self.error = Some("This player timed out. The group can continue without it.".into());
             self.menu_open = true;
@@ -1146,8 +1158,13 @@ impl SyncPlay {
         if buffering || !running {
             playback.set_sync_rate(1.0);
         }
+        let can_send_ready = match media.ready {
+            Readiness::Starting => true,
+            Readiness::Pending(when) => now >= when,
+            _ => false,
+        };
         let notification = match media.ready {
-            Readiness::Pending(when) if now >= when && !buffering => {
+            _ if can_send_ready && !buffering => {
                 media.ready = Readiness::Ready;
                 media.ready_deadline = None;
                 Some("Ready")
