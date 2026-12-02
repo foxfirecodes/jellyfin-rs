@@ -4,6 +4,7 @@ use axum::{
     http::{HeaderMap, Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
@@ -14,13 +15,14 @@ use std::{
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
+    #[cfg_attr(unix, serde(with = "path_bytes"))]
     pub path: PathBuf,
     version: FileVersion,
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
 struct FileVersion {
     size: u64,
     modified: SystemTime,
@@ -30,6 +32,36 @@ struct FileVersion {
     inode: u64,
     #[cfg(unix)]
     changed: (i64, i64),
+}
+
+#[cfg(unix)]
+pub(crate) mod path_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::{
+        ffi::OsString,
+        os::unix::ffi::{OsStrExt, OsStringExt},
+        path::{Path, PathBuf},
+    };
+
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        match path.to_str() {
+            Some(text) => serializer.serialize_str(text),
+            None => serializer.serialize_bytes(path.as_os_str().as_bytes()),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum EncodedPath {
+            Text(String),
+            Bytes(Vec<u8>),
+        }
+        Ok(match EncodedPath::deserialize(deserializer)? {
+            EncodedPath::Text(text) => PathBuf::from(text),
+            EncodedPath::Bytes(bytes) => PathBuf::from(OsString::from_vec(bytes)),
+        })
+    }
 }
 
 impl FileVersion {

@@ -1,4 +1,5 @@
 mod changes;
+mod durable;
 mod nfo;
 mod subtitles;
 mod tmdb;
@@ -206,13 +207,15 @@ impl CatalogState {
         self.current.read().expect("published catalogue").clone()
     }
 
-    fn publish_movie(
+    fn publish_verified(
         &self,
+        library: &str,
         root: &LibraryRoot,
         cancel: &CancellationToken,
-        movie: &Arc<Item>,
+        branch: &[Arc<Item>],
     ) -> Result<bool> {
-        let video = movie.video().expect("movie has media descriptors");
+        let leaf = branch.last().expect("publish a verified item");
+        let video = leaf.video().expect("item has media descriptors");
         let file = video.source.file().expect("scan a file");
         // A new entry can become visible once its descriptors are ready. Stop and
         // publication use the same gate, including the final file version check.
@@ -221,17 +224,29 @@ impl CatalogState {
         root.verify()?;
         if !Source::open(&file.path).is_ok_and(|source| video.accepts_snapshot(&source)) {
             report::warn(
-                format_args!(
-                    "Skipping new movie changed during indexing item={}",
-                    movie.id
-                ),
+                format_args!("Skipping new item changed during indexing item={}", leaf.id),
                 format_args!("{}", file.path.display()),
             );
             return Ok(false);
         }
         let mut current = self.current.write().expect("published catalogue");
-        Arc::make_mut(&mut current).insert(movie.clone());
-        self.changes.record(&current, [Published::Added(movie)]);
+        let additions: Vec<_> = branch
+            .iter()
+            .filter(|item| !current.items.contains_key(&item.id))
+            .collect();
+        durable::checkpoint(
+            &self.store,
+            library,
+            std::iter::once(current.items[library].as_ref())
+                .chain(additions.iter().map(|item| item.as_ref())),
+        );
+        for item in &additions {
+            Arc::make_mut(&mut current).insert((*item).clone());
+        }
+        self.changes.record(
+            &current,
+            additions.into_iter().map(|item| Published::Added(item)),
+        );
         Ok(true)
     }
 
@@ -257,7 +272,7 @@ impl CatalogState {
 
     pub fn add_library(&self, spec: LibrarySpec) -> Result<(), LibraryError> {
         let mut current = self.current.write().expect("published catalogue");
-        let view = Arc::new(current.library_view(&spec, &self.store.server_id, true)?);
+        let view = Arc::new(current.library_view(&spec, &self.store.server_id, true, None)?);
         self.store.add_library(&spec)?;
         Arc::make_mut(&mut current).insert(view.clone());
         self.changes.record(&current, [Published::Added(&view)]);
@@ -281,7 +296,7 @@ impl CatalogState {
         for library in current.libraries().filter(|library| library.id != view.id) {
             current.copy_subtree(library, &mut next);
         }
-        if !self.store.remove_library(&view.name)? {
+        if !self.store.remove_library(&view.name, &view.id)? {
             return Err(LibraryError::StartupRoot);
         }
         if let Some(remux) = &self.remux {
@@ -310,7 +325,7 @@ impl CatalogState {
         {
             return Ok(());
         }
-        let root = catalog.root(&item).to_owned();
+        let root = catalog.library_root(&item).clone();
         let owner = self.clone();
         tokio::spawn(async move {
             let _slot = slot;
@@ -326,7 +341,9 @@ impl CatalogState {
         Ok(())
     }
 
-    async fn refresh_item(&self, item: &Item, root: &Path) -> Result<()> {
+    async fn refresh_item(&self, item: &Item, location: &LibraryRoot) -> Result<()> {
+        location.verify()?;
+        let root = &location.path;
         let last = item.video().context("item has no video")?;
         let source = Source::open(&last.source.file().context("refresh a local file")?.path)?;
         let video = if cfg!(unix) && last.reusable(&source).await? {
@@ -335,7 +352,7 @@ impl CatalogState {
             Arc::new(
                 Video::probe(
                     source,
-                    last.container,
+                    &last.container,
                     &self.shutdown,
                     self.remux.as_deref(),
                 )
@@ -402,6 +419,7 @@ impl CatalogState {
             path.display()
         );
         ensure!(!self.shutdown.is_cancelled(), "media refresh cancelled");
+        location.verify()?;
         let previous = current.items.get(&item.id).context("item was removed")?;
         let mut updated = (**previous).clone();
         match &mut updated.kind {
@@ -460,6 +478,8 @@ impl CatalogState {
             }
         }
         if !updated.same_metadata(previous) {
+            let library = current.library_of(previous);
+            durable::checkpoint(&self.store, &library.id, [library, &updated]);
             let updated = Arc::new(updated);
             Arc::make_mut(&mut current)
                 .items
@@ -551,7 +571,10 @@ impl CatalogState {
                     } else {
                         eprintln!("INFO Validating media library libraries={count}");
                     }
-                    runtime.block_on(previous.rescan(&owner, &cancel, initial))
+                    runtime.block_on(previous.rescan(&owner, &cancel, initial)).map(|next| {
+                        let rows = if cancel.is_cancelled() { None } else { Some(next.encode_catalogue()) };
+                        (next, rows)
+                    })
                 })
                 .await;
                 (start, Some(built))
@@ -567,7 +590,12 @@ impl CatalogState {
                     (Some(ScanStop::User), _) => ScanOutcome::Cancelled,
                     (Some(ScanStop::Shutdown), Some(_)) => ScanOutcome::Aborted,
                     (_, None) => return,
-                    (None, Some(Ok(Ok(mut next)))) => {
+                    (None, Some(Ok(Ok((mut next, rows))))) => {
+                        if let Some(rows) = rows
+                            && let Err(error) = rows.and_then(|rows| self.store.replace_catalogue(&rows))
+                        {
+                            report::warn(format_args!("Could not save reconciled catalogue"), format_args!("{error:#}"));
+                        }
                         let current = self.current.write().expect("published catalogue");
                         // The worker only saw the roots that existed when it obtained its snapshot.
                         for view in current.libraries() {
@@ -681,8 +709,9 @@ mod scan_tests {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryRoot {
+    #[cfg_attr(unix, serde(with = "crate::files::path_bytes"))]
     pub path: PathBuf,
     #[cfg(unix)]
     identity: (u64, u64),
@@ -763,7 +792,7 @@ impl Library {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Kind {
     Library(Library, LibraryRoot),
     Movie(Arc<Video>),
@@ -791,7 +820,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     pub parent_id: Option<String>,
@@ -999,19 +1028,19 @@ impl Item {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub struct Video {
     pub source: VideoSource,
     duration: Option<i64>,
     starts_at_zero: bool,
-    pub container: &'static str,
+    pub container: String,
     clock: TransportClock,
     pub bitrate: Option<u64>,
     pub tracks: Vec<Track>,
     pub fonts: Vec<FontAttachment>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoSource {
     File(Source),
     Tcp(SocketAddr),
@@ -1034,14 +1063,14 @@ impl VideoSource {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 enum TransportClock {
     Continuous,
     Growing,
     Spliced,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub struct FontAttachment {
     pub index: i32,
     pub size: u64,
@@ -1049,7 +1078,7 @@ pub struct FontAttachment {
     pub mime: String,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct Track {
     pub index: i32,
     pub codec_type: String,
@@ -1079,7 +1108,7 @@ pub struct Track {
     side_data_list: Vec<TrackSideData>,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct TrackSideData {
     side_data_type: String,
     dv_profile: Option<u8>,
@@ -1198,7 +1227,7 @@ impl FrameSize {
     }
 }
 
-#[derive(Default, Deserialize, PartialEq, Eq)]
+#[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Disposition {
     #[serde(default)]
     default: u8,
@@ -1208,8 +1237,9 @@ struct Disposition {
     attached_pic: u8,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Artwork {
+    #[cfg_attr(unix, serde(with = "crate::files::path_bytes"))]
     pub path: PathBuf,
     pub tag: String,
     pub aspect_ratio: f64,
@@ -1302,11 +1332,24 @@ impl Catalog {
         spec: &LibrarySpec,
         server_id: &str,
         managed: bool,
+        saved: Option<&durable::SavedLibraries>,
     ) -> Result<Item, LibraryError> {
-        let root = spec
-            .path
-            .canonicalize()
-            .map_err(|_| LibraryError::InvalidPath)?;
+        // Managed paths were canonicalized by the admin API at registration.
+        // During restore keep their original identity even if the mount is gone.
+        let root = if managed && saved.is_some() {
+            spec.path.clone()
+        } else {
+            spec.path
+                .canonicalize()
+                .or_else(|error| {
+                    if saved.is_some() {
+                        std::path::absolute(&spec.path)
+                    } else {
+                        Err(error)
+                    }
+                })
+                .map_err(|_| LibraryError::InvalidPath)?
+        };
         if self
             .libraries()
             .any(|view| view.name.eq_ignore_ascii_case(&spec.name))
@@ -1324,6 +1367,15 @@ impl Catalog {
         } else {
             stable_id(server_id, root.as_os_str().as_encoded_bytes())
         };
+        if let Some(saved_root) = saved.and_then(|saved| durable::root(saved.get(&id), &id, &root))
+            && matches!(&saved_root.kind, Kind::Library(kind, _) if *kind == spec.kind)
+        {
+            let mut view = saved_root.clone();
+            let (name, year) = title_from_filename(&spec.name);
+            view.name = name.into();
+            view.year = year;
+            return Ok(view);
+        }
         let location = LibraryRoot::open(root.clone()).map_err(|_| LibraryError::InvalidPath)?;
         Ok(Item::new(
             id.clone(),
@@ -1339,13 +1391,22 @@ impl Catalog {
         movies: Option<&Path>,
         shows: Option<&Path>,
         managed: Vec<LibrarySpec>,
-        server_id: &str,
+        store: &Store,
         live_ts: Option<SocketAddr>,
+        tmdb: Option<&Tmdb>,
     ) -> Result<Self> {
         let mut catalog = Self {
             live_ts,
             ..Self::default()
         };
+        let mut saved = durable::load(store).unwrap_or_else(|error| {
+            report::warn(
+                format_args!("Could not load durable catalogue; rebuilding from media"),
+                format_args!("{error:#}"),
+            );
+            Default::default()
+        });
+        let mut restored = 0;
         let cli = [(Library::Movies, movies), (Library::Shows, shows)]
             .into_iter()
             .filter_map(|(kind, path)| {
@@ -1359,8 +1420,8 @@ impl Catalog {
             .map(|spec| (spec, false))
             .chain(managed.into_iter().map(|spec| (spec, true)))
         {
-            let view = catalog
-                .library_view(&spec, server_id, managed)
+            let mut view = catalog
+                .library_view(&spec, &store.server_id, managed, Some(&saved))
                 .map_err(|error| {
                     anyhow!(
                         "Invalid {} library {}: {error:?}",
@@ -1368,8 +1429,28 @@ impl Catalog {
                         spec.path.display()
                     )
                 })?;
-            catalog.insert(Arc::new(view));
+            let root = catalog.root(&view).to_owned();
+            durable::validate_artwork(&mut view, &root, tmdb);
+            let view = Arc::new(view);
+            catalog.insert(view.clone());
+            if let Some(items) = saved.remove(&view.id)
+                && durable::root(Some(&items), &view.id, &root).is_some_and(
+                    |saved| matches!(&saved.kind, Kind::Library(kind, _) if *kind == spec.kind),
+                )
+            {
+                restored += catalog.restore_library(&view, items, tmdb);
+            }
         }
+        let obsolete = saved.into_keys().collect::<Vec<_>>();
+        if !obsolete.is_empty()
+            && let Err(error) = store.forget_catalogue(&obsolete)
+        {
+            report::warn(
+                format_args!("Could not prune unconfigured catalogue roots"),
+                format_args!("{error:#}"),
+            );
+        }
+        eprintln!("INFO Loaded durable catalogue items={restored}");
         Ok(catalog)
     }
 
@@ -1508,7 +1589,7 @@ impl Catalog {
             Library::Shows => {
                 scanned
                     .scan_shows(
-                        &view.id, &root.path, self, cancel, remux, metadata, progress,
+                        &view.id, root, self, cancel, owner, remux, metadata, progress,
                     )
                     .await?
             }
@@ -1560,10 +1641,32 @@ impl Catalog {
     }
 
     pub fn root<'a>(&'a self, item: &'a Item) -> &'a Path {
-        match &self.library_of(item).kind {
-            Kind::Library(_, root) => &root.path,
-            _ => unreachable!("every catalog item belongs to a library"),
+        &self.library_root(item).path
+    }
+
+    fn library_root<'a>(&'a self, item: &'a Item) -> &'a LibraryRoot {
+        let Kind::Library(_, root) = &self.library_of(item).kind else {
+            unreachable!("every catalog item belongs to a library");
+        };
+        root
+    }
+
+    pub async fn verify_root(&self, item: &Item) -> bool {
+        let root = self.library_root(item);
+        let Ok(metadata) = tokio::fs::symlink_metadata(&root.path).await else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if root.identity != (metadata.dev(), metadata.ino()) {
+                return false;
+            }
         }
+        metadata.is_dir()
+            && tokio::fs::canonicalize(&root.path)
+                .await
+                .is_ok_and(|path| path == root.path)
     }
 
     pub fn library_of<'a>(&'a self, item: &'a Item) -> &'a Item {
@@ -1585,10 +1688,15 @@ impl Catalog {
 
     fn insert(&mut self, item: Arc<Item>) {
         if let Some(parent) = &item.parent_id {
-            self.children
-                .entry(parent.clone())
-                .or_default()
-                .push(item.id.clone());
+            let siblings = self.children.entry(parent.clone()).or_default();
+            if let Some(index) = item.kind.index() {
+                let offset = siblings.partition_point(|id| {
+                    (self.items[id].kind.index(), id) < (Some(index), &item.id)
+                });
+                siblings.insert(offset, item.id.clone());
+            } else {
+                siblings.push(item.id.clone());
+            }
         }
         self.items.insert(item.id.clone(), item);
     }
@@ -1679,7 +1787,9 @@ impl Catalog {
                 movie.online = metadata.title(&movie, &stem).await;
             }
             let movie = Arc::new(movie);
-            if !previous.items.contains_key(&id) && !owner.publish_movie(root, cancel, &movie)? {
+            if !previous.items.contains_key(&id)
+                && !owner.publish_verified(library, root, cancel, std::slice::from_ref(&movie))?
+            {
                 continue;
             }
             self.insert(movie);
@@ -1691,14 +1801,15 @@ impl Catalog {
     async fn scan_shows(
         &mut self,
         library: &str,
-        root: &Path,
+        root: &LibraryRoot,
         previous: &Self,
         cancel: &CancellationToken,
+        owner: &CatalogState,
         remux: Option<&Remux>,
         metadata: Option<&Pass<'_>>,
         progress: &ScanProgress,
     ) -> Result<()> {
-        for entry in WalkDir::new(root)
+        for entry in WalkDir::new(&root.path)
             .min_depth(1)
             .max_depth(1)
             .follow_links(false)
@@ -1710,9 +1821,11 @@ impl Catalog {
             if entry.file_type().is_dir() {
                 self.scan_series(
                     library,
+                    root,
                     entry.path(),
                     previous,
                     cancel,
+                    owner,
                     remux,
                     metadata,
                     progress,
@@ -1726,16 +1839,19 @@ impl Catalog {
     async fn scan_series(
         &mut self,
         library: &str,
+        library_root: &LibraryRoot,
         root: &Path,
         previous: &Self,
         cancel: &CancellationToken,
+        owner: &CatalogState,
         remux: Option<&Remux>,
         metadata: Option<&Pass<'_>>,
         progress: &ScanProgress,
     ) -> Result<()> {
         let name = root.file_name().context("series directory name")?;
         let series_id = stable_id(library, name.as_encoded_bytes());
-        let mut seasons = BTreeMap::<u16, (Item, Vec<Item>)>::new();
+        let mut series = None::<Arc<Item>>;
+        let mut seasons = BTreeMap::<u16, (Arc<Item>, Option<tmdb::Season>)>::new();
         for entry in WalkDir::new(root)
             .min_depth(1)
             .follow_links(false)
@@ -1780,12 +1896,46 @@ impl Catalog {
             let Some(video) = previous.open_video(path, &id, cancel, remux).await else {
                 continue;
             };
-            let (season_item, episodes) = seasons.entry(season).or_insert_with(|| {
-                let folder = season_folder
-                    .filter(|(_, number)| *number == season)
-                    .map(|(path, _)| path);
-                (make_season(&series_id, season, folder, root), Vec::new())
-            });
+            if series.is_none() {
+                let mut item = Item::new(
+                    series_id.clone(),
+                    Some(library),
+                    Kind::Series,
+                    root,
+                    &name.to_string_lossy(),
+                    Nfo::load(&[root.join("tvshow.nfo")]),
+                );
+                item.primary = Artwork::find(&series_id, root, &["poster", "folder"]);
+                item.backdrops = Artwork::find(&series_id, root, &["backdrop", "fanart"])
+                    .into_iter()
+                    .collect();
+                item.thumb = Artwork::find(&series_id, root, &["thumb", "landscape"]);
+                if let Some(metadata) = metadata {
+                    item.online = metadata.title(&item, &name.to_string_lossy()).await;
+                }
+                series = Some(Arc::new(item));
+            }
+            let series = series
+                .as_ref()
+                .expect("initialize series for its first episode");
+            let (season_item, record) = match seasons.entry(season) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let folder = season_folder
+                        .filter(|(_, number)| *number == season)
+                        .map(|(path, _)| path);
+                    let mut item = make_season(&series_id, season, folder, root);
+                    let record = if let (Some(metadata), Some(id)) = (metadata, series.online.id) {
+                        metadata.season(id, season).await
+                    } else {
+                        None
+                    };
+                    if let (Some(metadata), Some(record)) = (metadata, &record) {
+                        item.online = metadata.season_fields(&item, record).await;
+                    }
+                    entry.insert((Arc::new(item), record))
+                }
+            };
             let mut item = Item::new(
                 id.clone(),
                 Some(&season_item.id),
@@ -1800,50 +1950,21 @@ impl Catalog {
                 directory,
                 &[&format!("{stem}-thumb"), &format!("{stem}-poster"), &stem],
             );
-            episodes.push(item);
-            progress.ready.set(progress.ready.get() + 1);
-        }
-        if seasons.is_empty() {
-            return Ok(());
-        }
-        let nfo = Nfo::load(&[root.join("tvshow.nfo")]);
-        let mut series = Item::new(
-            series_id.clone(),
-            Some(library),
-            Kind::Series,
-            root,
-            &name.to_string_lossy(),
-            nfo,
-        );
-        series.primary = Artwork::find(&series_id, root, &["poster", "folder"]);
-        series.backdrops = Artwork::find(&series_id, root, &["backdrop", "fanart"])
-            .into_iter()
-            .collect();
-        series.thumb = Artwork::find(&series_id, root, &["thumb", "landscape"]);
-        if let Some(metadata) = metadata {
-            series.online = metadata.title(&series, &name.to_string_lossy()).await;
-        }
-        let tmdb_id = series.online.id;
-        self.insert(Arc::new(series));
-        for (number, (mut season, mut episodes)) in seasons {
-            if let (Some(metadata), Some(id)) = (metadata, tmdb_id)
-                && let Some(record) = metadata.season(id, number).await
+            if let (Some(metadata), Some(record)) = (metadata, record) {
+                item.online = metadata.episode(&item, record).await;
+            }
+            let branch = [series.clone(), season_item.clone(), Arc::new(item)];
+            if !previous.items.contains_key(&id)
+                && !owner.publish_verified(library, library_root, cancel, &branch)?
             {
-                season.online = metadata.season_fields(&season, &record).await;
-                for episode in &mut episodes {
-                    episode.online = metadata.episode(episode, &record).await;
+                continue;
+            }
+            for item in branch {
+                if !self.items.contains_key(&item.id) {
+                    self.insert(item);
                 }
             }
-            episodes.sort_by(|left, right| {
-                left.kind
-                    .index()
-                    .cmp(&right.kind.index())
-                    .then_with(|| left.id.cmp(&right.id))
-            });
-            self.insert(Arc::new(season));
-            for episode in episodes {
-                self.insert(Arc::new(episode));
-            }
+            progress.ready.set(progress.ready.get() + 1);
         }
         Ok(())
     }
@@ -2012,7 +2133,7 @@ impl Video {
 
     async fn probe(
         source: Source,
-        container: &'static str,
+        container: &str,
         cancel: &CancellationToken,
         remux: Option<&Remux>,
     ) -> Result<Self> {
@@ -2121,7 +2242,7 @@ impl Video {
         command
     }
 
-    fn from_probe(source: VideoSource, container: &'static str, output: Output) -> Result<Self> {
+    fn from_probe(source: VideoSource, container: &str, output: Output) -> Result<Self> {
         let label = source.label();
         ensure!(
             output.status.success(),
@@ -2168,7 +2289,7 @@ impl Video {
                 .start_time
                 .and_then(|value| value.parse::<f64>().ok())
                 == Some(0.0),
-            container,
+            container: container.into(),
             clock: TransportClock::Continuous,
             bitrate: format.bit_rate.and_then(|value| value.parse().ok()),
             tracks,

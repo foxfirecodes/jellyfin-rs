@@ -873,11 +873,11 @@ pub(super) async fn language_filters(
             .collect::<BTreeSet<_>>()
     };
     let mut subtitles = languages("subtitle");
-    subtitles.extend(
-        items
+    subtitles.extend(items.iter().flat_map(|item| {
+        item.subtitles
             .iter()
-            .flat_map(|item| item.subtitles.iter().filter_map(|track| track.language)),
-    );
+            .filter_map(|track| track.language.as_deref())
+    }));
     Ok(Json(json!({
         "Genres": [], "Tags": [], "AudioLanguages": languages("audio"), "SubtitleLanguages": subtitles
     })))

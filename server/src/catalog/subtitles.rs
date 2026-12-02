@@ -4,17 +4,17 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use jellyfin_protocol::TICKS_PER_MS;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{cmp::Reverse, fmt::Write as _, fs, io::Read, path::Path};
 
 const MAX_SUBTITLE_BYTES: u64 = 2 * 1024 * 1024;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subtitle {
     source: Source,
-    pub language: Option<&'static str>,
-    language_name: &'static str,
+    pub language: Option<String>,
+    language_name: String,
     default: bool,
     forced: bool,
 }
@@ -156,10 +156,19 @@ impl SubtitleFormat {
 }
 
 impl Subtitle {
+    pub(super) fn belongs_to(&self, video: &Path) -> bool {
+        self.source.path.parent() == video.parent()
+            && self
+                .source
+                .path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("srt"))
+            && self.source.size() <= MAX_SUBTITLE_BYTES
+    }
     pub(super) fn choice(&self, index: usize) -> Choice<'_> {
         Choice {
             index: index as i32,
-            language: self.language,
+            language: self.language.as_deref(),
             default: self.default,
             forced: self.forced,
             external: true,
@@ -204,8 +213,8 @@ impl Subtitle {
             {
                 tracks.push(Self {
                     source,
-                    language,
-                    language_name,
+                    language: language.map(str::to_owned),
+                    language_name: language_name.to_owned(),
                     default,
                     forced,
                 });
@@ -445,7 +454,7 @@ mod tests {
         let [track] = tracks.as_slice() else {
             panic!("expected only the matching sidecar");
         };
-        assert_eq!(track.language, Some("eng"));
+        assert_eq!(track.language.as_deref(), Some("eng"));
         let cues: Value = serde_json::from_slice(&track.read(SubtitleFormat::Json)?.unwrap())?;
         assert_eq!(
             cues["TrackEvents"][0],

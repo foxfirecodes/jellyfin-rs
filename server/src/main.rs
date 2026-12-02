@@ -113,8 +113,9 @@ fn main() -> Result<()> {
                 movies.as_deref(),
                 shows.as_deref(),
                 store.libraries()?,
-                &store.server_id,
+                &store,
                 live_ts,
+                tmdb.as_ref(),
             )?;
             let web = web.map(|dir| dir.canonicalize()).transpose()?;
             if let Some(dir) = &web {

@@ -216,8 +216,9 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
             Some(&movies),
             None,
             store.libraries().unwrap(),
-            &store.server_id,
+            &store,
             None,
+            Some(&provider),
         )
         .unwrap();
         let state = api::State::new(

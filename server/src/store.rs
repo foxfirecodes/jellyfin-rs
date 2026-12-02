@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::Path,
     sync::{Mutex, MutexGuard},
@@ -24,6 +24,12 @@ pub struct Store {
 
 const PACKET_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const PACKET_INDEX_ENTRIES: u32 = 16;
+const CATALOGUE_ITEM_BYTES: usize = 4 * 1024 * 1024;
+const SAVE_CATALOGUE_ITEM: &str = "INSERT INTO catalogue_v1 VALUES (?, ?, ?)
+    ON CONFLICT (library_id, item_id) DO UPDATE SET payload = excluded.payload
+    WHERE payload != excluded.payload";
+
+pub type CatalogueRows = BTreeMap<String, BTreeMap<String, Vec<u8>>>;
 
 #[derive(Clone)]
 pub struct Account {
@@ -178,6 +184,10 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS packet_indexes (
                 key TEXT NOT NULL UNIQUE, payload BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS catalogue_v1 (
+                library_id TEXT NOT NULL, item_id TEXT NOT NULL, payload BLOB NOT NULL,
+                PRIMARY KEY (library_id, item_id)
              );",
         )?;
         let schema = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -218,6 +228,9 @@ impl Store {
                  PRAGMA user_version = 6;",
             )?;
         }
+        if version < 7 {
+            schema.execute_batch("PRAGMA user_version = 7;")?;
+        }
         schema.commit()?;
         db.execute("INSERT OR IGNORE INTO server VALUES (1, ?)", [new_id()])?;
         let server_id = db.query_row("SELECT id FROM server", [], |row| row.get(0))?;
@@ -250,11 +263,89 @@ impl Store {
         Ok(())
     }
 
-    pub fn remove_library(&self, name: &str) -> Result<bool> {
-        Ok(self
-            .db()?
-            .execute("DELETE FROM managed_libraries WHERE name = ?", [name])?
-            != 0)
+    pub fn remove_library(&self, name: &str, library: &str) -> Result<bool> {
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = write.execute("DELETE FROM managed_libraries WHERE name = ?", [name])? != 0;
+        if removed {
+            write.execute("DELETE FROM catalogue_v1 WHERE library_id = ?", [library])?;
+        }
+        write.commit()?;
+        Ok(removed)
+    }
+
+    pub fn catalogue(&self) -> Result<CatalogueRows> {
+        let db = self.db()?;
+        let mut query = db.prepare(
+            "SELECT library_id, item_id, payload FROM catalogue_v1 WHERE length(payload) <= ?",
+        )?;
+        let rows = query.query_map([CATALOGUE_ITEM_BYTES], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut libraries = CatalogueRows::new();
+        for row in rows {
+            let (library, item, payload) = row?;
+            libraries.entry(library).or_default().insert(item, payload);
+        }
+        Ok(libraries)
+    }
+
+    pub fn checkpoint_catalogue(&self, library: &str, items: &[(&str, Vec<u8>)]) -> Result<()> {
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (id, payload) in items {
+            ensure!(
+                payload.len() <= CATALOGUE_ITEM_BYTES,
+                "catalogue record exceeds the storage limit"
+            );
+            write.execute(SAVE_CATALOGUE_ITEM, params![library, id, payload])?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_catalogue(&self, libraries: &CatalogueRows) -> Result<()> {
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut ids = write.prepare("SELECT item_id FROM catalogue_v1 WHERE library_id = ?")?;
+            let mut upsert = write.prepare(SAVE_CATALOGUE_ITEM)?;
+            let mut delete =
+                write.prepare("DELETE FROM catalogue_v1 WHERE library_id = ? AND item_id = ?")?;
+            for (library, items) in libraries {
+                let old = ids
+                    .query_map([library], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for id in old {
+                    if !items.contains_key(&id) {
+                        delete.execute(params![library, id])?;
+                    }
+                }
+                for (id, payload) in items {
+                    ensure!(
+                        payload.len() <= CATALOGUE_ITEM_BYTES,
+                        "catalogue record exceeds the storage limit"
+                    );
+                    upsert.execute(params![library, id, payload])?;
+                }
+            }
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    pub fn forget_catalogue(&self, libraries: &[String]) -> Result<()> {
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for id in libraries {
+            write.execute("DELETE FROM catalogue_v1 WHERE library_id = ?", [id])?;
+        }
+        write.commit()?;
+        Ok(())
     }
 
     pub fn last_library_scan(&self) -> Result<Option<ScanExecution>> {

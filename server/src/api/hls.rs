@@ -69,6 +69,9 @@ pub(super) async fn hls_playlist(
     kind: Playlist,
 ) -> ApiResult<Response> {
     let item = scope.item(&id)?;
+    if !scope.catalog.verify_root(item).await {
+        return Err(ApiError(StatusCode::CONFLICT));
+    }
     let play = scope
         .query
         .get("playsessionid")
@@ -183,6 +186,9 @@ pub(super) async fn media(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let item = scope.item(&id)?;
+    if !scope.catalog.verify_root(item).await {
+        return Err(ApiError(StatusCode::CONFLICT));
+    }
     let play = scope
         .query
         .get("playsessionid")

@@ -44,7 +44,7 @@ pub(super) struct Pass<'a> {
 }
 
 /// Provider fields are independent of local fields and media descriptors.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Online {
     pub id: Option<u32>,
     pub name: Option<String>,
@@ -103,6 +103,9 @@ struct Episode {
 }
 
 impl Tmdb {
+    pub(super) fn cache_root(&self) -> &Path {
+        &self.cache
+    }
     pub fn configured(data: &Path) -> Result<Option<Self>> {
         let token = match env::var_os("JELLYFIN_RS_TMDB_TOKEN_FILE") {
             Some(path) => fs::read_to_string(path).context("read TMDb token file")?,

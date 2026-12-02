@@ -739,6 +739,9 @@ async fn art(
     if !session.account.libraries.allows(library) {
         return Err(NOT_FOUND);
     }
+    if !catalog.verify_root(item).await {
+        return Err(NOT_FOUND);
+    }
     let artwork = match kind.as_str() {
         "primary" if index == 0 => item.primary(),
         "backdrop" => item.backdrops().get(index),
@@ -805,6 +808,9 @@ async fn video(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let (item, video) = video_item(&scope, &id)?;
+    if !scope.catalog.verify_root(item).await {
+        return Err(ApiError(StatusCode::CONFLICT));
+    }
     let source = video.source.file().ok_or(NOT_FOUND)?;
     if video.discontinuous()
         || video.growing()
@@ -817,7 +823,7 @@ async fn video(
         || scope.query.flag("static") != Some(true)
         || !(file.eq_ignore_ascii_case("stream")
             || file.split_once('.').is_some_and(|(name, ext)| {
-                name.eq_ignore_ascii_case("stream") && ext.eq_ignore_ascii_case(video.container)
+                name.eq_ignore_ascii_case("stream") && ext.eq_ignore_ascii_case(&video.container)
             }))
         || scope
             .query
@@ -835,6 +841,9 @@ async fn subtitle(
     Path((id, source, index, file)): Path<(String, String, usize, String)>,
 ) -> ApiResult<Response> {
     let (item, video) = video_item(&scope, &id)?;
+    if !scope.catalog.verify_root(item).await {
+        return Err(NOT_FOUND);
+    }
     if key(&source).as_deref() != Some(&item.id) {
         return Err(NOT_FOUND);
     }
@@ -891,6 +900,9 @@ async fn font_attachment(
     Path((id, source, index)): Path<(String, String, i32)>,
 ) -> ApiResult<Response> {
     let (item, video) = video_item(&scope, &id)?;
+    if !scope.catalog.verify_root(item).await {
+        return Err(NOT_FOUND);
+    }
     if key(&source).as_deref() != Some(&item.id) {
         return Err(NOT_FOUND);
     }
@@ -1428,6 +1440,9 @@ async fn get_playback_info(
     request: PlaybackRequest,
 ) -> ApiResult<Json<Value>> {
     let (item, video) = video_item(scope, id)?;
+    if !scope.catalog.verify_root(item).await {
+        return Err(ApiError(StatusCode::CONFLICT));
+    }
     if let Some(user) = &request.user_id {
         check_user(user, &scope.session.account)?;
     }
@@ -1487,7 +1502,7 @@ async fn get_playback_info(
         && request.device_profile.as_ref().is_none_or(|profile| {
             profile.direct_play_profiles.iter().any(|entry| {
                 entry.kind.eq_ignore_ascii_case("video")
-                    && profile_contains(entry.container.as_deref(), video.container)
+                    && profile_contains(entry.container.as_deref(), &video.container)
                     && picture.is_some_and(|track| {
                         track.codec_name.as_deref().is_some_and(|codec| {
                             profile_contains(entry.video_codec.as_deref(), codec)
@@ -1701,7 +1716,7 @@ async fn get_playback_info(
     let hls_format = |codec, allow_unspecified| {
         profile.hls_format(
             audio,
-            video.container,
+            &video.container,
             allows(request.allow_audio_stream_copy, "allowaudiostreamcopy"),
             codec,
             allow_unspecified,
