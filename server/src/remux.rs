@@ -103,9 +103,14 @@ pub struct Plan {
     resume_seconds: f64,
     cancel: CancellationToken,
     timeline: OnceCell<Timeline>,
-    init: OnceCell<Bytes>,
+    init: OnceCell<Initialization>,
     ts_started: AtomicBool,
     pending: Mutex<HashMap<usize, Weak<Flight<Fragment>>>>,
+}
+
+struct Initialization {
+    bytes: Bytes,
+    first_media: Mutex<Option<(usize, Arc<Fragment>)>>,
 }
 
 enum PlaybackSource {
@@ -886,7 +891,9 @@ impl Remux {
         let segments = if let Some(segments) = plan.timeline.get() {
             segments
         } else if self.vaapi_device.is_none()
-            && let Some(segments) = plan.fixed_duration.and_then(encoded_segments)
+            && let Some(segments) = plan
+                .fixed_duration
+                .and_then(|duration| encoded_segments(duration, plan.short_intro()))
         {
             plan.timeline
                 .get_or_init(|| async {
@@ -953,14 +960,20 @@ impl Remux {
                     .await
                     .context("read HLS initialization")
                     .map_err(RemuxError::failed)?;
-                Ok(Bytes::from(bytes))
+                // The client reads init before it can request media. Hand off the
+                // already encoded fragment to that request without retaining later ones.
+                let reuse = self.vaapi_device.is_none() && plan.short_intro();
+                Ok(Initialization {
+                    bytes: Bytes::from(bytes),
+                    first_media: Mutex::new(reuse.then_some((ordinal, fragment))),
+                })
             })
             .await?;
         if plan.cancel.is_cancelled() {
             return Err(RemuxError::Cancelled);
         }
         plan.verify_source().await?;
-        Ok(init.clone())
+        Ok(init.bytes.clone())
     }
 
     pub async fn segment(
@@ -970,6 +983,16 @@ impl Remux {
     ) -> Result<Arc<Fragment>, RemuxError> {
         let segments = self.timeline(plan).await?;
         let segment = *segments.get(ordinal).ok_or(RemuxError::NoSuchSegment)?;
+        if let Some(init) = plan.init.get()
+            && let Some((first_ordinal, fragment)) = init
+                .first_media
+                .lock()
+                .expect("initial media fragment")
+                .take()
+            && first_ordinal == ordinal
+        {
+            return Ok(fragment);
+        }
         let subtitle = self.prepare_subtitle(plan).await?;
         let flight = {
             let mut pending = plan.pending.lock().expect("pending remux fragments");
@@ -1127,6 +1150,18 @@ fn worker_result<T>(cancel: &CancellationToken, result: Result<T>) -> Result<T, 
 }
 
 impl Plan {
+    fn short_intro(&self) -> bool {
+        self.fixed_duration.is_some()
+            && matches!(
+                self.video,
+                HlsVideo::H264 { sizing, .. }
+                    if sizing.allow_uhd && matches!(sizing.input, H264Input::Main10 {
+                        codec: Main10Codec::Hevc,
+                        color: Main10Color::Hdr10,
+                    })
+            )
+    }
+
     pub fn initialized(&self) -> bool {
         if self.is_live() {
             return self.ts_started.load(Ordering::Relaxed);
@@ -1383,7 +1418,7 @@ impl Timeline {
 
 // Encoded tracks can use presentation-time cuts. FFmpeg seeks to the preceding
 // keyframe and trims both outputs, so the VOD manifest needs only the indexed runtime.
-fn encoded_segments(duration_ticks: i64) -> Option<Vec<Segment>> {
+fn encoded_segments(duration_ticks: i64, short_intro: bool) -> Option<Vec<Segment>> {
     let second = 1000 * TICKS_PER_MS;
     let span = SEGMENT_SECONDS as i64 * second;
     if duration_ticks <= 0 || duration_ticks > MAX_FIXED_SEGMENTS * span {
@@ -1392,10 +1427,18 @@ fn encoded_segments(duration_ticks: i64) -> Option<Vec<Segment>> {
     let mut start = 0;
     let mut segments = Vec::new();
     // Keep a sub-second tail with the preceding fragment.
-    while duration_ticks - start >= span + second {
-        let end = start + span;
+    loop {
+        let length = if short_intro && start < span {
+            2 * second
+        } else {
+            span
+        };
+        if duration_ticks - start < length + second {
+            break;
+        }
+        let end = start + length;
         segments.push(Segment {
-            duration: SEGMENT_SECONDS,
+            duration: length as f64 / second as f64,
             start: (start > 0).then_some(start as f64 / second as f64),
             end: Some(end as f64 / second as f64),
         });
@@ -1415,7 +1458,7 @@ mod timeline_tests {
 
     #[test]
     fn encoded_timeline_keeps_the_short_tail_with_the_last_fragment() {
-        let segments = encoded_segments(18_250 * TICKS_PER_MS).unwrap();
+        let segments = encoded_segments(18_250 * TICKS_PER_MS, false).unwrap();
         assert_eq!(segments.len(), 3);
         assert_eq!(segments[0].start, None);
         assert_eq!(segments[0].end, Some(6.0));
@@ -1431,9 +1474,22 @@ mod timeline_tests {
     }
 
     #[test]
+    fn short_intro_reaches_the_same_six_second_grid() {
+        let segments = encoded_segments(18_250 * TICKS_PER_MS, true).unwrap();
+        assert_eq!(segments.len(), 5);
+        assert_eq!(segments[0].end, Some(2.0));
+        assert_eq!(segments[1].start, Some(2.0));
+        assert_eq!(segments[1].end, Some(4.0));
+        assert_eq!(segments[2].start, Some(4.0));
+        assert_eq!(segments[2].end, Some(6.0));
+        assert_eq!(segments[3].end, Some(12.0));
+        assert_eq!(segments[4].end, Some(18.25));
+    }
+
+    #[test]
     fn encoded_timeline_does_not_allocate_from_an_unbounded_header_duration() {
-        assert!(encoded_segments(0).is_none());
-        assert!(encoded_segments(i64::MAX).is_none());
+        assert!(encoded_segments(0, false).is_none());
+        assert!(encoded_segments(i64::MAX, true).is_none());
     }
 }
 

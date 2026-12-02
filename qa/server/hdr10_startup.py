@@ -76,6 +76,17 @@ done
 exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"
 """)
     script.chmod(0o755)
+    encoder = qa / "bin/ffmpeg"
+    encoder.write_text("""#!/bin/sh
+for arg do
+    if [ "$arg" = "-hls_segment_filename" ]; then
+        printf 'fragment\\n' >> /qa/encoder-jobs
+        break
+    fi
+done
+exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
+""")
+    encoder.chmod(0o755)
     mounts = [
         arg
         for source, target, readonly in [(media, "/library", True), (data, "/data", False),
@@ -91,7 +102,7 @@ exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"
         item = until("Synthetic Main10 movie not indexed", lambda: next(iter(
             server.call("/Items?Recursive=true&IncludeItemTypes=Movie")["Items"]), None))
         idle(server)
-        reply = negotiate(server, item["Id"], MaxStreamingBitrate=8_000_000)
+        reply = negotiate(server, item["Id"], MaxStreamingBitrate=40_000_000 if args.uhd else 8_000_000)
         if args.expect_no_offer:
             assert reply.get("ErrorCode") == "NoCompatibleStream" and not reply["MediaSources"]
             assert not (qa / "packet-probes").exists()
@@ -116,10 +127,20 @@ exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"
             assert "#EXT-X-ENDLIST" in playlist and "#EXT-X-INDEPENDENT-SEGMENTS" in playlist
             init_url, segments = media_urls(media_url, playlist)
             header = read(init_url)
+            lengths = [float(line.split(":", 1)[1].rstrip(",")) for line in playlist.splitlines()
+                       if line.startswith("#EXTINF:")]
+            assert len(lengths) == len(segments)
+            if args.uhd:
+                assert lengths[:4] == [2, 2, 2, 6]
+            first_media = read(segments[0])
+            first_jobs = len((qa / "encoder-jobs").read_text().splitlines())
+            if args.uhd:
+                assert first_jobs == 1, "Init and first media started separate encoders"
             samples = []
-            for index in (0, 4):
+            audio_spans = []
+            for index in ((0, 1, 6) if args.uhd else (0, 4)):
                 clip = work / f"fragment-{index}.mp4"
-                clip.write_bytes(header + read(segments[index]))
+                clip.write_bytes(header + (read(segments[index]) if index else first_media))
                 video, audio = probe(clip, "stream=codec_name,pix_fmt,color_range,color_space,"
                                      "color_transfer,color_primaries")["streams"]
                 assert video["codec_name"] == "h264" and video["pix_fmt"] == "yuv420p"
@@ -131,14 +152,20 @@ exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"
                     assert video["color_transfer"] == "bt709"
                 assert audio["codec_name"] == "aac"
                 first = probe(clip, "packet=pts_time", "-select_streams", "v:0")["packets"][0]
-                assert abs(float(first["pts_time"]) - 6 * index) < .12
+                assert abs(float(first["pts_time"]) - sum(lengths[:index])) < .12
+                packets = probe(clip, "packet=pts_time,duration_time", "-select_streams", "a:0")["packets"]
+                audio_spans.append((float(packets[0]["pts_time"]),
+                                    float(packets[-1]["pts_time"]) + float(packets[-1]["duration_time"])))
                 subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(clip), "-map", "0:v",
                                 "-map", "0:a", "-t", "0.75", "-f", "null", "-"], check=True)
                 samples.append(float(first["pts_time"]))
             assert not (qa / "packet-probes").exists()
+            if args.uhd:
+                assert abs(audio_spans[0][1] - audio_spans[1][0]) < .002
             return {"cold_playlist": 200, "packet_probes": 0,
                     "decoded_video": "h264/unspecified" if args.untagged else "h264/bt709",
-                    "decoded_audio": "aac", "first_frame_pts": samples}
+                    "decoded_audio": "aac", "first_frame_pts": samples, "first_jobs": first_jobs,
+                    "audio_pts_spans": audio_spans}
         finally:
             delete(server, reply["PlaySessionId"])
             until("Stop did not clear owned remux files", lambda: all(not any(d.iterdir())
