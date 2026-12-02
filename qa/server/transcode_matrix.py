@@ -4,8 +4,9 @@
 import argparse
 from array import array
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import replace
 import fcntl
 from hashlib import file_digest, sha256
 import json
@@ -24,9 +25,13 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from audio_conversion import amplitude
+from audio_conversion import amplitude, rising_edges
 from remux import delete, media_urls, negotiate, scratch_empty
 from smoke import ROOT, cleanup_on_signal, fixture, listen_port, until
+from transcode_cases import (
+    CASES, CHANNEL_TONES, COLOR_KEYS, EXTENDED, OFFERS, PARTIAL, QUICK, SDR_ASSETS,
+    TAGGED, UHD_BENCH, extended_assets, video_bitrate,
+)
 
 MIB = 1024 * 1024
 RUNS = ROOT / "target" / "transcode-matrix"
@@ -40,38 +45,6 @@ FFMPEG = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
 FFPROBE = "/usr/lib/jellyfin-ffmpeg/ffprobe"
 PQ = ("-color_range", "tv", "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
       "-color_trc", "smpte2084")
-
-
-@dataclass(frozen=True)
-class Case:
-    name: str
-    asset: str
-    profile: str
-    transport: str
-    video: str
-    audio: str
-    budget: int = 8_000_000
-    size: tuple[int, int] = (640, 360)
-    options: dict = field(default_factory=dict)
-
-
-CASES = {case.name: case for case in (
-    Case("avc-range", "avc.mp4", "chromium-web", "range", "copy", "copy"),
-    Case("avc-copy-fmp4", "wrapper.flv", "firefox-web-aac", "mp4", "copy", "copy"),
-    Case("avc-copy-ts", "wrapper.flv", "media3-phone-ts", "ts", "copy", "copy",
-         options={"EnableDirectPlay": False}),
-    Case("avc-audio-select", "tracks.mkv", "firefox-web-aac", "mp4", "copy", "aac",
-         options={"AudioStreamIndex": 2}),
-    Case("avc-resize", "avc.mp4", "avc-width-control", "mp4", "h264", "copy",
-         size=(320, 180)),
-    Case("hdr-8", "pq.mkv", "firefox-web-aac", "mp4", "h264", "aac", size=(1920, 1080)),
-    Case("hdr-40", "pq.mkv", "firefox-web-aac", "mp4", "h264", "aac",
-         budget=40_000_000, size=(3840, 2160)),
-    Case("reject-ts-opus", "wrapper.flv", "opus-ts-control", "reject", "-", "-"),
-    Case("reject-disabled", "pq.mkv", "firefox-web-aac", "reject", "-", "-",
-         options={"EnableTranscoding": False}),
-)}
-QUICK = [case for case in CASES.values() if case.name != "hdr-40"]
 
 
 class BudgetExceeded(Exception):
@@ -303,6 +276,9 @@ done
 if [ "$media" ]; then
     printf '%s %s %s %s %s %s %s %s %s\n' "$(date +%s%N)" "$$" "$video" "$audio" \
         "$decode" "$map" "$scale" "$seek" "$end" >> /qa/jobs/encode
+    if [ -e /qa/jobs/hold ]; then
+        kill -STOP "$$"
+    fi
     if [ -e /qa/benchmark ]; then
         exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@" -v info -nostats -benchmark 2>/qa/jobs/$$.log
     fi
@@ -354,14 +330,30 @@ def hdr_assets(lab):
                "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:hdr10=1:"
                "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):"
                "max-cll=1000,300:log-level=error", *PQ, seed, timeout=155)
+    rate = video_bitrate(lab, "seed.mkv")
     lab.render("-stream_loop", "-1", "-i", seed, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
                "-t", str(FIXTURE_SECONDS), "-map", "0:v", "-map", "1:a", "-c:v", "copy", *PQ,
+               "-metadata:s:v:0", f"BPS={rate}",
                "-c:a", "eac3", "-ac", "6", "-b:a", "384k", "-avoid_negative_ts", "make_zero", "/qa/assets/pq.mkv")
     (lab.work / "seed.mkv").unlink()
 
 
 STREAMS = ("stream=index,codec_name,profile,level,width,height,pix_fmt,color_range,color_space,"
-           "color_transfer,color_primaries,channels,avg_frame_rate,nb_read_frames")
+           "color_transfer,color_primaries,channels,channel_layout,avg_frame_rate,nb_read_frames")
+
+
+def colors(track):
+    return tuple(None if track.get(key) in (None, "unknown", "unspecified") else track[key]
+                 for key in COLOR_KEYS)
+
+
+def hdr10_metadata(frame):
+    data = {row["side_data_type"]: row for row in frame.get("side_data_list", [])}
+    mastering = data["Mastering display metadata"]
+    light = data["Content light level metadata"]
+    assert (mastering["min_luminance"], mastering["max_luminance"],
+            light["max_content"], light["max_average"]) == ("50/10000", "10000000/10000", 1000, 300)
+    return [mastering, light]
 
 
 def fixture_truth(lab, assets):
@@ -370,25 +362,36 @@ def fixture_truth(lab, assets):
         file = lab.work / "assets" / name
         data = lab.probe(file, "-show_entries", STREAMS + ":format=duration,start_time,format_name,bit_rate")
         tracks = data["streams"]
-        assert tracks[0]["codec_name"] == ("hevc" if name == "pq.mkv" else "h264")
-        assert tracks[1]["codec_name"] == ("eac3" if name == "pq.mkv" else "aac")
+        assert tuple(track["codec_name"] for track in tracks) == (
+            ("hevc", "eac3") if name == "pq.mkv" else SDR_ASSETS[name]), tracks
         assert float(data["format"]["duration"]) >= 35
-        if name == "pq.mkv":
+        if name in ("pq.mkv", "sparse.mkv"):
             picture = tracks[0]
-            assert (picture["width"], picture["height"], picture["pix_fmt"]) == (3840, 2160, "yuv420p10le")
-            assert (picture["color_space"], picture["color_transfer"], picture["color_primaries"],
-                    picture["color_range"]) == ("bt2020nc", "smpte2084", "bt2020", "tv")
+            size = (3840, 2160) if name == "pq.mkv" else (640, 272)
+            assert (picture["width"], picture["height"], picture["pix_fmt"]) == (*size, "yuv420p10le")
+            assert colors(picture) == (("tv", "bt2020nc", "smpte2084", "bt2020") if name == "pq.mkv"
+                                       else ("tv", None, None, None)), picture
             assert tracks[1]["channels"] == 6 and float(data["format"]["start_time"]) == 0
             keyframes = lab.probe(file, "-select_streams", "v:0", "-skip_frame", "nokey", "-show_frames",
-                                  "-show_entries", "frame=best_effort_timestamp_time:frame_side_data=side_data_type")["frames"]
+                                  "-show_entries", "frame=best_effort_timestamp_time:frame_side_data")["frames"]
             keys = [float(frame["best_effort_timestamp_time"]) for frame in keyframes]
             assert len(keys) >= 3 and min(b-a for a, b in zip(keys, keys[1:])) > 12, keys
             data["keyframe_seconds"] = keys
-            static_hdr = {entry["side_data_type"] for entry in keyframes[0].get("side_data_list", [])}
-            assert {"Mastering display metadata", "Content light level metadata"} <= static_hdr, static_hdr
-            data["static_hdr"] = sorted(static_hdr)
+            if name == "pq.mkv":
+                data["static_hdr"] = hdr10_metadata(keyframes[0])
         elif name == "tracks.mkv":
             assert tracks[2]["codec_name"] == "ac3" and tracks[2]["channels"] == 6
+        elif name == "native.mkv":
+            assert colors(tracks[0]) == TAGGED and tracks[0]["width"] == 640 and tracks[0]["height"] == 272
+        elif name == "partial.mkv":
+            assert colors(tracks[0]) == PARTIAL, tracks[0]
+        elif name == "channels.mkv":
+            assert tracks[1]["channel_layout"] == "5.1(side)", tracks[1]
+        elif name == "motion.webm":
+            # WebM ordinarily leaves format bitrate blank. Check the actual file.
+            assert 8 * file.stat().st_size / float(data["format"]["duration"]) > 1_500_000
+            assert (tracks[0]["profile"], tracks[0]["pix_fmt"], tracks[0]["color_space"]) == (
+                "Profile 0", "yuv420p", "bt709"), tracks[0]
         truth[name] = data
     return truth
 
@@ -452,27 +455,51 @@ def packet_scans(lab):
     return len(marker.read_text().splitlines()) if marker.exists() else 0
 
 
-def slices(lab, file):
-    raw = lab.execute(FFMPEG, "-v", "error", "-i", lab.path(file), "-map", "0:v:0",
-                      "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", "-")
-    return [sha256(nal.rstrip(b"\0")).hexdigest() for nal in re.split(rb"\x00\x00(?:\x00)?\x01", raw)
-            if nal and nal[0] & 31 in (1, 5)]
+def slices(lab, file, codec):
+    # TS inserts framing and parameter sets that are absent from MP4 packet hashes.
+    delimiter = re.compile(rb"\x00\x00(?:\x00)?\x01")
+    hashes = []
+
+    def record(nal):
+        picture = nal and ((nal[0] >> 1) & 63 < 32 if codec == "hevc" else nal[0] & 31 in (1, 5))
+        if picture:
+            hashes.append(sha256(nal.rstrip(b"\0")).hexdigest())
+
+    args = ("docker", "exec", lab.name, FFMPEG, "-v", "error", "-i", lab.path(file),
+            "-map", "0:v:0", "-c", "copy", "-bsf:v", f"{codec}_mp4toannexb", "-f", codec, "-")
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            tail = b""
+            while chunk := process.stdout.read(128 * 1024):
+                *complete, tail = delimiter.split(tail + chunk)
+                for nal in complete:
+                    record(nal)
+                assert len(tail) <= 8 * MIB, "unexpectedly large coded picture unit"
+            record(tail)
+            assert process.wait(timeout=5) == 0, "could not read coded slices"
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return hashes
 
 
-def audio_hashes(lab, file):
-    packets = lab.probe(file, "-select_streams", "a:0", "-show_packets", "-show_data_hash", "sha256",
+def audio_hashes(lab, file, selector="a:0"):
+    packets = lab.probe(file, "-select_streams", selector, "-show_packets", "-show_data_hash", "sha256",
                         "-show_entries", "packet=data_hash")["packets"]
     return [packet["data_hash"] for packet in packets]
 
 
-def copied_aac_matches(lab, source, clip, transport):
-    if transport != "ts":
-        return contained(audio_hashes(lab, source), audio_hashes(lab, clip))
+def copied_audio_matches(lab, source, clip, case):
+    source_track = case.options.get("AudioStreamIndex")
+    selector = str(source_track) if source_track is not None else "a:0"
+    original = audio_hashes(lab, source, selector)
+    if case.transport != "ts":
+        return contained(original, audio_hashes(lab, clip))
     normalized = clip.with_suffix(".aac.mp4")
     lab.render("-i", lab.path(clip), "-map", "0:a", "-c:a", "copy",
                "-bsf:a", "aac_adtstoasc", lab.path(normalized))
     try:
-        return contained(audio_hashes(lab, source), audio_hashes(lab, normalized))
+        return contained(original, audio_hashes(lab, normalized))
     finally:
         normalized.unlink()
 
@@ -484,20 +511,35 @@ def contained(expected, actual):
 
 def decoded(lab, clip, case, start, source):
     tracks = lab.probe(clip, "-count_frames", "-show_entries", STREAMS)["streams"]
-    video, audio = tracks
-    assert (video["codec_name"], video["width"], video["height"]) == ("h264", *case.size), video
-    assert (audio["codec_name"], audio["channels"]) == ("aac", 2), audio
-    assert min(int(video["nb_read_frames"]), int(audio["nb_read_frames"])) > 1
+    assert len(tracks) == (1 if case.expected_audio is None else 2), tracks
+    video, *audio_tracks = tracks
+    assert (video["codec_name"], video["width"], video["height"]) == (case.expected_video, *case.size), video
+    if audio_tracks:
+        audio, = audio_tracks
+        assert (audio["codec_name"], audio["channels"]) == (case.expected_audio, case.channels), audio
+        if case.asset == "channels.mkv":
+            assert audio["channel_layout"] == ("5.1" if case.channels == 6 else "stereo"), audio
+    assert min(int(track["nb_read_frames"]) for track in tracks) > 1
     pixels = list(lab.execute(FFMPEG, "-v", "error", "-i", lab.path(clip), "-map", "0:v:0",
                               "-vf", "scale=4:2:flags=area,format=gray", "-frames:v", "1", "-f", "rawvideo", "-"))
     assert len(pixels) == 8 and max(pixels) - min(pixels) >= 24, pixels
-    if case.asset == "pq.mkv":
-        assert [video.get(key) for key in ("color_range", "color_space", "color_transfer", "color_primaries")] == [
-            "tv", "bt709", "bt709", "bt709"], video
+    if case.colors:
+        output = colors(video)
+        if case.name == "sparse-cold" and output[0] is None:
+            # AVC can leave the default limited range implicit.
+            assert video["pix_fmt"] == "yuv420p", video
+            output = ("tv", *output[1:])
+        assert output == case.colors, video
+    metadata = {}
+    if case.name == "hdr-copy-tv":
+        assert video["pix_fmt"] == "yuv420p10le", video
+        picture = lab.probe(clip, "-read_intervals", "%+#10", "-select_streams", "v:0", "-show_frames",
+                            "-show_entries", "frame=key_frame:frame_side_data")["frames"][0]
+        metadata["static_hdr"] = hdr10_metadata(picture)
     packets = lab.probe(clip, "-show_packets", "-show_entries",
                         "packet=stream_index,pts_time,dts_time,duration_time,flags")["packets"]
     timing = {}
-    for label, track in (("video", video), ("audio", audio)):
+    for label, track in zip(("video", "audio"), tracks):
         selected = [row for row in packets if row["stream_index"] == track["index"]]
         dts = [float(row["dts_time"]) for row in selected]
         assert all(a < b for a, b in zip(dts, dts[1:])), label
@@ -505,19 +547,23 @@ def decoded(lab, clip, case, start, source):
                          "end_dts": dts[-1] + float(selected[-1].get("duration_time", dts[-1]-dts[-2])),
                          "first_dts": dts[0], "packets": len(selected), "key_start": "K" in selected[0]["flags"]}
     assert timing["video"]["key_start"] and abs(timing["video"]["first_pts"]-start) <= .13, timing
-    assert abs(timing["audio"]["first_pts"]-timing["video"]["first_pts"]) <= .13, timing
+    if audio_tracks:
+        assert abs(timing["audio"]["first_pts"]-timing["video"]["first_pts"]) <= .13, timing
     if case.video == "copy":
-        assert contained(slices(lab, source), slices(lab, clip)), "copied H.264 slice hashes differ"
-    if case.audio == "copy":
-        assert copied_aac_matches(lab, source, clip, case.transport), "copied AAC packet hashes differ"
+        assert contained(slices(lab, source, case.expected_video), slices(lab, clip, case.expected_video)), (
+            "copied video slice hashes differ")
+    if case.audio == "copy" and audio_tracks:
+        assert copied_audio_matches(lab, source, clip, case), "copied audio packet hashes differ"
+    if not audio_tracks or case.asset == "channels.mkv":
+        return {"streams": tracks, "clock": timing, "sampled_luma": pixels}
     sampled = lab.execute(FFMPEG, "-v", "error", "-i", lab.path(clip), "-vn", "-ac", "1", "-ar", "48000",
                           "-t", "0.3", "-f", "f32le", "-")
     samples = array("f")
     samples.frombytes(sampled)
     tones = [amplitude(samples, f) for f in (440, 880)]
-    wanted = 1 if case.name == "avc-audio-select" else 0
+    wanted = 1 if case.tone == 880 else 0
     assert tones[wanted] > .01 and tones[wanted] > 4 * tones[1-wanted], tones
-    return {"streams": tracks, "clock": timing, "tones": tones, "sampled_luma": pixels}
+    return {"streams": tracks, "clock": timing, "tones": tones, "sampled_luma": pixels, **metadata}
 
 
 def negotiate_case(lab, item, case, profiles, start):
@@ -525,11 +571,53 @@ def negotiate_case(lab, item, case, profiles, start):
                      MaxStreamingBitrate=case.budget, StartTimeTicks=round(start*TICKS), **case.options)
 
 
+def offer_options(selected):
+    return {key.lower(): value[0]
+            for key, value in parse_qs(urlsplit(selected.get("TranscodingUrl") or "").query).items()}
+
+
+def assert_selection(case, selected):
+    if "AudioStreamIndex" in case.options:
+        assert selected["DefaultAudioStreamIndex"] == case.options["AudioStreamIndex"]
+
+
+def offer_case(lab, case, item):
+    initial = len(jobs(lab)), packet_scans(lab)
+    response = negotiate_case(lab, item, case, lab.args.profiles, 0)
+    try:
+        if case.transport == "reject":
+            assert response.get("ErrorCode") == "NoCompatibleStream" and not response["MediaSources"], case.name
+            return {"rejection": "NoCompatibleStream"}
+        assert len(response["MediaSources"]) == 1, response.get("ErrorCode", "no single media source")
+        selected, = response["MediaSources"]
+        assert_selection(case, selected)
+        query = offer_options(selected)
+        if case.transport == "range":
+            assert selected["SupportsDirectPlay"] and not query, case.name
+        else:
+            assert selected["TranscodingContainer"] == case.transport, case.name
+            assert query["videocodec"] == case.expected_video, case.name
+            assert ("videobitrate" in query) == (case.video != "copy"), case.name
+            assert ("audiobitrate" in query) == (case.audio != "copy"), case.name
+            if case.audio == "aac":
+                assert query["audiocodec"] == "aac"
+                assert int(query["transcodingmaxaudiochannels"]) == case.channels
+        if case.name == "offer-srt-off":
+            assert selected.get("DefaultSubtitleStreamIndex") in (None, -1)
+            assert "subtitlemethod" not in query
+        return {"video": case.video, "audio": case.audio, "track": selected.get("DefaultAudioStreamIndex")}
+    finally:
+        if play := response.get("PlaySessionId"):
+            delete(lab.server, play)
+        assert (len(jobs(lab)), packet_scans(lab)) == initial, "offer-only started media work"
+
+
 def direct_range(lab, case, item, source):
     result = negotiate_case(lab, item, case, lab.args.profiles, 0)
     offer, = result["MediaSources"]
     assert offer["SupportsDirectPlay"]
-    uri = f"{lab.server.origin}/Videos/{item}/stream.mp4?Static=true"
+    assert_selection(case, offer)
+    uri = f"{lab.server.origin}/Videos/{item}/stream{source.suffix}?Static=true"
     try:
         for offset in (0, source.stat().st_size // 2):
             data, timing = fetch(lab.server, uri, "range",
@@ -543,8 +631,81 @@ def direct_range(lab, case, item, source):
     return {"ranges": 2, "jobs": 0}
 
 
+def channel_mix(lab, clip, case, measured):
+    """Check channel placement and a common video-flash/center-tone edge."""
+    samples = array("f")
+    samples.frombytes(lab.execute(FFMPEG, "-v", "error", "-i", lab.path(clip), "-vn",
+                                 "-t", "2.45", "-f", "f32le", "-"))
+    pcm = [samples[index::case.channels] for index in range(case.channels)]
+    audio_start = measured["clock"]["audio"]["first_pts"]
+    first_frame = measured["clock"]["video"]["first_pts"]
+    # Test the first complete flash in this segment as well as the cut clock.
+    marker = 2 * (round(first_frame / 2) + 1)
+    active = round((marker + .18 - audio_start) * 48_000)
+    levels = [[amplitude(channel[active:active+4800], frequency) for frequency in CHANNEL_TONES]
+              for channel in pcm]
+    if case.channels == 6:
+        for index, row in enumerate(levels):
+            assert row[index] > .035 and row[index] > 4 * max(row[:index] + row[index+1:]), levels
+        center = pcm[2]
+    else:
+        l, r = levels
+        assert l[0] > .02 and r[1] > .02 and l[0] > 4*r[0] and r[1] > 4*l[1], levels
+        assert l[4] > .01 and r[5] > .01 and l[4] > 4*r[4] and r[5] > 4*l[5], levels
+        assert min(l[2], r[2]) > .02 and abs(l[2]-r[2]) < .012 and max(l[3],r[3]) < .01, levels
+        center = pcm[0]
+    flash = lab.execute(FFMPEG, "-v", "error", "-i", lab.path(clip), "-map", "0:v:0",
+                        "-vf", "crop=16:16:8:8,scale=1:1,format=gray", "-frames:v", "57", "-f", "rawvideo", "-")
+    flashes = rising_edges([first_frame+i/24 for i in range(len(flash))], [px > 225 for px in flash])
+    windows = range(0, len(center)-960, 960)
+    clicks = rising_edges([audio_start+i/48_000 for i in windows],
+                          [amplitude(center[i:i+960], 880) > .025 for i in windows])
+    assert flashes and clicks, (flashes, clicks)
+    delta = min(abs(a-b) for a in flashes for b in clicks)
+    assert delta <= .08, (flashes, clicks)
+    peak = max(map(abs, samples))
+    assert peak < .95, peak
+    return {"spectral_amplitude": levels, "flash_to_center_s": round(delta, 4), "max_peak": peak}
+
+
+@contextmanager
+def held_requests(lab, uri, destinations):
+    """Hold one real worker, then let every caller unwind even on an assertion."""
+    before = len(jobs(lab))
+    marker = lab.work / "jobs" / "hold"
+    marker.touch()
+    with ThreadPoolExecutor(max_workers=len(destinations)) as pool:
+        pending = [pool.submit(fetch, lab.server, uri, "held segment", destination=destination)
+                   for destination in destinations]
+        try:
+            def appeared():
+                if pending[0].done():
+                    pending[0].result()
+                    raise AssertionError("held request completed before worker release")
+                started = jobs(lab)[before:]
+                if len(started) == 1 and lab.execute(
+                    "/bin/sh", "-c", 'grep -q "^State:.*T (stopped)" "/proc/$1/status" && echo stopped',
+                    "matrix", str(started[0]["pid"]), check=False
+                ):
+                    return started
+                assert len(started) <= 1, "duplicate requests started separate workers"
+            started = until("segment did not reach the held encoder", appeared, timeout=8)
+            assert len(started) == 1 and all(not request.done() for request in pending)
+            yield pending, started[0]["pid"]
+        finally:
+            marker.unlink()
+            for row in jobs(lab)[before:]:
+                unhold(lab, row["pid"], check=False)
+
+
+def unhold(lab, pid, *, check=True):
+    lab.execute("/bin/sh", "-c", 'kill -CONT "$1"', "matrix", str(pid), check=check)
+
+
 def hls_case(lab, case, item, source, sample):
-    start = 17.0 if case.asset == "pq.mkv" else 0.0
+    hdr_conversion = case.asset == "pq.mkv" and case.video == "h264"
+    lifecycle = case.name == "resume-single-flight"
+    start = 17.0 if hdr_conversion or case.asset == "sparse.mkv" else 0.0
     started = time.monotonic()
     responses, checked = [], {}
     initial_jobs = len(jobs(lab))
@@ -566,16 +727,15 @@ def hls_case(lab, case, item, source, sample):
 
     try:
         selected, = offer["MediaSources"]
+        assert_selection(case, selected)
         assert selected["TranscodingContainer"] == case.transport
-        if case.name == "avc-audio-select":
-            assert selected["DefaultAudioStreamIndex"] == 2
         master = urljoin(lab.server.origin, selected["TranscodingUrl"])
-        query = {key.lower(): value[0] for key, value in parse_qs(urlsplit(master).query).items()}
-        if case.asset == "pq.mkv":
-            expected = 7_024_000 if case.name == "hdr-8" else 37_424_000
+        query = offer_options(selected)
+        if hdr_conversion:
+            expected = 7_024_000 if case.budget == 8_000_000 else 37_424_000
             assert int(query["videobitrate"]) == expected, query["videobitrate"]
         multivariant = receive(master, "master").decode()
-        if case.asset == "pq.mkv":
+        if hdr_conversion:
             bandwidth = int(re.search(r"\bBANDWIDTH=(\d+)", multivariant)[1])
             assert bandwidth == case.budget, bandwidth
         manifest = urljoin(master, multivariant.splitlines()[-1])
@@ -590,6 +750,17 @@ def hls_case(lab, case, item, source, sample):
             header = b""
             urls = [urljoin(manifest, row) for row in playlist.splitlines() if row and not row.startswith("#")]
         assert len(urls) == len(lengths)
+        subtitle_receipt = {}
+        if case.name == "subtitle-srt":
+            subtitle, = [row for row in selected["MediaStreams"] if row["Type"] == "Subtitle"]
+            assert selected["DefaultSubtitleStreamIndex"] == 0 and subtitle["DeliveryMethod"] == "External"
+            assert "subtitlemethod" not in query
+            vtt = receive(urljoin(master, subtitle["DeliveryUrl"]), "external captions",
+                          headers={"Authorization": lab.server.auth}).decode()
+            assert vtt.startswith("WEBVTT") and "First synthetic cue" in vtt and "Cue across a seek" in vtt
+            assert re.search(r"^(?:00:)?00:01\.000 --> (?:00:)?00:03\.000$", vtt, re.M), vtt
+            assert re.search(r"^(?:00:)?00:21\.000 --> (?:00:)?00:29\.000$", vtt, re.M), vtt
+            subtitle_receipt = {"external_vtt_cues_s": [[1, 3], [21, 29]], "cue_seek_s": 23}
         ordinal = next(i for i in range(len(lengths)) if sum(lengths[:i+1]) > start)
         first_clock = time.monotonic()
         window = []
@@ -608,11 +779,32 @@ def hls_case(lab, case, item, source, sample):
             responses[-1].update(ordinal=index, segment_media_s=lengths[index])
             recorded[index] = dest
             return dest
+        lifecycle_receipt = {}
         for index in window:
-            dest = record(index, "initial" if index == ordinal else "sequential")
+            if lifecycle and index == window[1]:
+                assert lengths[ordinal] == 2 and lengths[index] == 6, lengths
+                dest = part_dir / f"{index}.mp4"
+                other = part_dir / "duplicate.mp4"
+                before = len(jobs(lab))
+                with held_requests(lab, urls[index], (dest, other)) as (readers, pid):
+                    unhold(lab, pid)
+                    received = [reader.result(timeout=20)[1] for reader in readers]
+                assert len(jobs(lab)) == before + 1
+                assert all(row["status"] == 200 for row in received)
+                assert max(row["start_ns"] for row in received) < min(
+                    row["start_ns"] + row["ttfb_s"] * 1e9 for row in received
+                ), "segment requests did not overlap"
+                with dest.open("rb") as left, other.open("rb") as right:
+                    assert file_digest(left, "sha256").digest() == file_digest(right, "sha256").digest()
+                responses.extend(received)
+                lifecycle_receipt["concurrent_gets"] = len(received)
+                lifecycle_receipt["duplicate_worker_count"] = 1
+                recorded[index] = dest
+            else:
+                dest = record(index, "initial" if index == ordinal else "sequential")
             if index == ordinal:
                 first_part_elapsed = time.monotonic() - started
-            if index == ordinal and case.asset == "pq.mkv" and lab.args.mode != "bench":
+            if index == ordinal and hdr_conversion and lab.args.mode != "bench":
                 with dest.open("rb") as part:
                     previous = file_digest(part, "sha256").digest()
                 record(index, "repeat")
@@ -620,35 +812,44 @@ def hls_case(lab, case, item, source, sample):
                     assert file_digest(part, "sha256").digest() == previous
         sequence_elapsed = time.monotonic()-first_clock
         seek_start = time.monotonic()
-        seek = len(urls)-2
+        seek = (next(i for i in range(len(lengths)) if sum(lengths[:i+1]) > 23)
+                if case.name == "subtitle-srt" else len(urls)-2)
         record(seek, "seek_forward")
         record(0 if ordinal else 1, "seek_backward")
         seek_elapsed = time.monotonic()-seek_start
         # Decode after timing so the HTTP stress window does not include assertions.
         for index in sorted({window[0], window[1], seek, 0 if ordinal else 1}):
-            clip = part_dir / f"clip-{index}.{case.transport}"
-            with clip.open("wb") as out, recorded[index].open("rb") as part:
-                out.write(header)
-                shutil.copyfileobj(part, out)
+            clip = recorded[index]
+            if header:
+                clip = part_dir / f"clip-{index}.{case.transport}"
+                with clip.open("wb") as out, recorded[index].open("rb") as part:
+                    out.write(header)
+                    shutil.copyfileobj(part, out)
             checked[index] = decoded(lab, clip, case, sum(lengths[:index]), source)
+            if case.asset == "channels.mkv" and index in window[:2]:
+                checked[index]["channel_mix"] = channel_mix(lab, clip, case, checked[index])
+        if subtitle_receipt:
+            seek_picture = checked[seek]["clock"]["video"]
+            assert seek_picture["first_pts"] <= subtitle_receipt["cue_seek_s"] <= seek_picture["end_dts"]
         a, b = [checked[index]["clock"] for index in window[:2]]
-        joins = {kind: round((b[kind]["first_dts"]-a[kind]["end_dts"])*1000, 3) for kind in ("video", "audio")}
-        assert max(map(abs, joins.values())) < 45, joins
+        joins = {kind: round((b[kind]["first_dts"]-a[kind]["end_dts"])*1000, 3) for kind in a}
+        assert abs(joins["video"]) < 4 and abs(joins.get("audio", 0)) < 25, joins
         observed = jobs(lab)[initial_jobs:]
         assert observed and all(row["audio"] == case.audio for row in observed), observed
         if case.video == "copy":
             assert all(row["video"] == "copy" for row in observed), observed
-        elif lab.device and case.asset == "pq.mkv":
+        elif lab.device and (hdr_conversion or case.name == "sparse-cold"):
             assert all(row["video"] == "h264_vaapi" and row["decode"] == "vaapi"
-                       and row["tone_map"] in ("device", "cpu") and row["scale"] == "device"
+                       and row["tone_map"] in (("device", "cpu") if hdr_conversion else ("none",))
+                       and row["scale"] == "device"
                        for row in observed), observed
             if lab.args.require_native_tonemap:
                 assert all(row["tone_map"] == "device" for row in observed), observed
         else:
             assert all(row["video"] == "libx264" for row in observed), observed
         scans = packet_scans(lab)-initial_scans
-        if case.asset == "pq.mkv":
-            assert scans == 0, "zero-based HDR unexpectedly scanned source packets"
+        if hdr_conversion or case.asset == "sparse.mkv":
+            assert scans == 0, "fixed zero-based encoding unexpectedly scanned source packets"
             for index in (ordinal, seek):
                 media_start = sum(lengths[:index])
                 matches = [job for job in observed
@@ -658,6 +859,7 @@ def hls_case(lab, case, item, source, sample):
                                        for job in matches), "seek did not run a bounded interval"
                 if index == ordinal and lab.args.mode != "bench":
                     assert len(matches) == 1, "init and repeated opening fragment used separate jobs"
+        if hdr_conversion:
             session, = lab.server.call("/Sessions?DeviceId=visual-qa-seed")
             stats = session["TranscodingInfo"]
             assert stats["Bitrate"] == expected + 256_000
@@ -669,6 +871,20 @@ def hls_case(lab, case, item, source, sample):
             assert long_part is not None, "bench window did not reach a regular fragment"
         else:
             long_part = None
+        if lifecycle:
+            dest = part_dir / "cancelled.mp4"
+            with held_requests(lab, urls[window[1]+1], (dest,)) as (readers, pid):
+                delete(lab.server, play)
+                try:
+                    readers[0].result(timeout=8)
+                except AssertionError as error:
+                    assert str(error) == "held segment returned HTTP 404", str(error)
+                else:
+                    raise AssertionError("stopped fragment unexpectedly delivered")
+                until("Stop did not reap the held worker",
+                      lambda: not lab.execute("/bin/sh", "-c", 'kill -0 "$1" 2>/dev/null && echo alive',
+                                              "matrix", str(pid), check=False), timeout=8)
+            lifecycle_receipt["stop_cancelled_inflight"] = True
         return {"decoded": checked, "join_ms": joins, "packet_scans": scans,
                 "reported_bitrate_bps": stats["Bitrate"] if stats else None,
                 "worker_modes": {"/".join(k): v for k, v in Counter(
@@ -677,7 +893,8 @@ def hls_case(lab, case, item, source, sample):
                 "requests": responses, "start_s": start, "first_part_s": round(first_part_elapsed, 3),
                 "seek_pair_s": round(seek_elapsed, 4), "sequence_wall_s": round(sequence_elapsed, 4),
                 "sequence_media_s": round(planned, 4), "media_per_wall": round(planned/sequence_elapsed, 4),
-                "sequence_durations": [lengths[i] for i in window], "first_regular_ordinal": long_part}
+                "sequence_durations": [lengths[i] for i in window], "first_regular_ordinal": long_part,
+                **lifecycle_receipt, **subtitle_receipt}
     finally:
         delete(lab.server, play)
         until("Stop did not release HLS scratch", lambda: scratch_empty(lab.work / "transcodes"), timeout=12)
@@ -723,7 +940,13 @@ def run(args, report):
     size_limit = args.space_mib*MIB
     if args.space_mib < 8:
         raise BudgetExceeded("fixture metadata and test space require at least 8 MiB")
-    default_cases = QUICK if args.mode == "quick" and args.backend == "cpu" else [CASES["hdr-40"]]
+    default_cases = {
+        "quick": QUICK if args.backend == "cpu" else (UHD_BENCH,),
+        "offers": OFFERS,
+        "extended": (*OFFERS, *EXTENDED),
+        "device": (UHD_BENCH,),
+        "bench": (UHD_BENCH,),
+    }[args.mode]
     selected = [CASES[args.case]] if args.case else default_cases
     repeats = args.repeats if args.mode == "bench" else 1
     started = time.monotonic()
@@ -739,9 +962,14 @@ def run(args, report):
                     setup_at = time.monotonic()
                     version = lab.execute(FFMPEG, "-version").decode().splitlines()[0]
                     report["ffmpeg"] = version
-                    (hdr_assets if hdr else sdr_assets)(lab)
+                    assets = {case.asset for case in cases}
+                    if hdr:
+                        hdr_assets(lab)
+                    else:
+                        sdr_assets(lab)
+                        extended_assets(lab, assets)
                     sample()
-                    truth = fixture_truth(lab, {case.asset for case in cases})
+                    truth = fixture_truth(lab, assets)
                     install_probes(lab)
                     lab.start_server()
                     items = lab.items(cases)
@@ -751,20 +979,33 @@ def run(args, report):
                     })
                     try:
                         for case in cases:
+                            report["active_case"] = case.name
+                            if case.name in ("offer-avc-at-cap", "offer-avc-below-cap"):
+                                bitrate = int(truth[case.asset]["format"]["bit_rate"])
+                                case = replace(case, budget=bitrate - int(case.name == "offer-avc-below-cap"))
                             source = lab.work / "assets" / case.asset
                             item = items[source.stem]
                             for repeat in range(repeats):
                                 initial = len(jobs(lab))
-                                if case.transport == "range":
+                                if case.offer_only:
+                                    outcome = offer_case(lab, case, item)
+                                elif case.transport == "range":
                                     outcome = direct_range(lab, case, item, source)
                                     assert len(jobs(lab)) == initial
                                 else:
                                     outcome = hls_case(lab, case, item, source, sample)
+                                if case.name == "resume-single-flight":
+                                    fresh = hls_case(lab, replace(case, name="hdr-8"), item, source, sample)
+                                    outcome["fresh_playback_after_stop"] = bool(fresh["decoded"])
                                 report["cases"].append({
                                     "name": case.name, "repeat": repeat + 1, "status": "pass",
                                     "asset": case.asset, "profile": case.profile,
+                                    "evidence": ("offer-only" if case.offer_only else
+                                                 "rejection" if case.transport == "reject" else
+                                                 "source-bytes" if case.transport == "range" else "decoded"),
                                     "budget_bps": case.budget, "transport": case.transport, **outcome,
                                 })
+                            report.pop("active_case")
                     finally:
                         lab.server.call("/Sessions/Logout", method="POST")
                     sample()
@@ -773,7 +1014,7 @@ def run(args, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("quick", "device", "bench"), default="quick")
+    parser.add_argument("--mode", choices=("quick", "offers", "extended", "device", "bench"), default="quick")
     parser.add_argument("--case", choices=CASES)
     parser.add_argument("--list", action="store_true", help="list executable case IDs")
     parser.add_argument("--image", default=IMAGE, help="locally available Rust server image")
@@ -799,15 +1040,21 @@ def main():
         parser.error("--require-native-tonemap requires a VA-API backend")
     if args.mode == "bench" and args.case and args.case not in {"hdr-8", "hdr-40"}:
         parser.error("bench uses hdr-8 or hdr-40")
-    if args.backend != "cpu" and args.case and args.case not in {"hdr-8", "hdr-40"}:
-        parser.error("the starter hardware check requires the HEVC HDR fixture")
+    if args.backend != "cpu" and (
+        (args.case and args.case not in {"hdr-8", "hdr-40", "sparse-cold", "avc-sdr-partial"})
+        or (not args.case and args.mode in {"offers", "extended"})
+    ):
+        parser.error("device checks use hdr-8, hdr-40, sparse-cold or avc-sdr-partial")
+    if args.require_native_tonemap and args.case and args.case not in {"hdr-8", "hdr-40"}:
+        parser.error("--require-native-tonemap uses an HDR conversion case")
     if not (0 < args.space_mib <= 2048 and 128 <= args.memory_mib <= 8192
             and .5 <= args.cpus <= 16 and 1 <= args.repeats <= 4 and 18 <= args.window_seconds <= 30):
         parser.error("limits outside the supported test range")
     if args.time_limit is None:
-        args.time_limit = {"quick": 240, "device": 900, "bench": 600}[args.mode]
-    if not 0 < args.time_limit <= 900:
-        parser.error("time limit must be 1–900 seconds")
+        args.time_limit = {"quick": 240, "offers": 180, "extended": 360, "device": 900, "bench": 600}[args.mode]
+    max_seconds = 600 if args.mode == "extended" else 900
+    if not 0 < args.time_limit <= max_seconds:
+        parser.error(f"time limit must be 1–{max_seconds} seconds")
     profiles = json.loads(PROFILES_FILE.read_text())
     assert profiles["version"] == 1
     args.profiles = profiles["profiles"]

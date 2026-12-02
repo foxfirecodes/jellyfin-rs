@@ -362,7 +362,7 @@ For acceptance, count FFmpeg jobs while two independently authorized viewers req
 
 ## Verification
 
-Use the [transcoding coverage matrix and HTTP benchmark](transcode-matrix.md) for a bounded, browser-free replay against the packaged server. The matrix links the separate client replays for scenarios outside the starter.
+Use the [transcoding coverage matrix and HTTP benchmark](transcode-matrix.md) for a bounded replay against the packaged server. It includes quick playback checks, extended decoded coverage, offer-only cases and links to separate native and Web replays.
 
 ```sh
 cargo build --locked -p jellyfin-server

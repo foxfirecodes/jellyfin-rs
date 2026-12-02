@@ -134,6 +134,82 @@
           {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts", "VideoCodec": "h264", "AudioCodec": "opus", "MaxAudioChannels": "2"}
         ]
       }
+    },
+    "aac-51-control": {
+      "capture": "Injected fMP4/TS profile allowing six AAC channels",
+      "profile": {
+        "TranscodingProfiles": [
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "mp4", "VideoCodec": "av1,hevc,h264,vp9", "AudioCodec": "aac", "MaxAudioChannels": "6"},
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts", "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "6"}
+        ],
+        "CodecProfiles": [
+          {"Type": "Video", "Codec": "h264,hevc", "Conditions": [{"Property": "VideoRangeType", "Condition": "Equals", "Value": "SDR", "IsRequired": true}]}
+        ]
+      }
+    },
+    "aac-zero-control": {
+      "capture": "Injected HLS profile allowing no audio channels",
+      "profile": {
+        "TranscodingProfiles": [
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "mp4", "VideoCodec": "av1,hevc,h264,vp9", "AudioCodec": "aac", "MaxAudioChannels": "0"},
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts", "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "0"}
+        ],
+        "CodecProfiles": [
+          {"Type": "Video", "Codec": "h264,hevc", "Conditions": [{"Property": "VideoRangeType", "Condition": "Equals", "Value": "SDR", "IsRequired": true}]}
+        ]
+      }
+    },
+    "srt-vtt-control": {
+      "capture": "Firefox AAC projection with an explicit external WebVTT condition",
+      "profile": {
+        "TranscodingProfiles": [
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "mp4", "VideoCodec": "av1,hevc,h264,vp9", "AudioCodec": "aac", "MaxAudioChannels": "2"},
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "ts", "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "2"}
+        ],
+        "CodecProfiles": [
+          {"Type": "Video", "Codec": "h264,hevc", "Conditions": [{"Property": "VideoRangeType", "Condition": "Equals", "Value": "SDR", "IsRequired": true}]}
+        ],
+        "SubtitleProfiles": [
+          {"Method": "External", "Format": "vtt"}
+        ]
+      }
+    },
+    "avc-room-control": {
+      "capture": "Injected H.264-only profile with width 1920",
+      "profile": {
+        "TranscodingProfiles": [
+          {"Type": "Video", "Context": "Streaming", "Protocol": "hls", "Container": "mp4", "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": "2"}
+        ],
+        "CodecProfiles": [
+          {"Type": "Video", "Codec": "h264", "Conditions": [{"Property": "Width", "Condition": "LessThanEqual", "Value": "1920", "IsRequired": true}]}
+        ]
+      }
+    },
+    "media3-fmp4-control": {
+      "capture": "Injected order reversal of the captured Media3 HLS alternatives",
+      "profile": {
+        "DirectPlayProfiles": [
+          {"AudioCodec": "aac,mp3,ac3,eac3,alac,opus,flac", "Container": "mp4,m4v,mov,fmp4,3gp", "Type": "Video", "VideoCodec": "h264,hevc,av1,vp9,mpeg4,h263"},
+          {"AudioCodec": "aac,mp2,mp3,ac3,eac3,dts,truehd,alac,opus,vorbis,flac,pcm_s16le,pcm_s24le", "Container": "mkv", "Type": "Video", "VideoCodec": "h264,hevc,av1,vp8,vp9,mpeg4"},
+          {"AudioCodec": "opus,vorbis", "Container": "webm", "Type": "Video", "VideoCodec": "av1,vp8,vp9"},
+          {"AudioCodec": "aac,mp2,mp3,ac3,eac3,dts,truehd", "Container": "mpegts,ts,m2ts", "Type": "Video", "VideoCodec": "h264,hevc"},
+          {"AudioCodec": "aac,mp2,mp3,ac3", "Container": "mpeg,mpg,mpegps", "Type": "Video", "VideoCodec": "h264"},
+          {"AudioCodec": "aac,mp3", "Container": "flv", "Type": "Video", "VideoCodec": "h264"}
+        ],
+        "TranscodingProfiles": [
+          {"AudioCodec": "aac", "Container": "mp4", "Context": "Streaming", "MaxAudioChannels": "2", "Protocol": "hls", "Type": "Video", "VideoCodec": "h264,hevc"},
+          {"AudioCodec": "aac", "Container": "ts", "Context": "Streaming", "MaxAudioChannels": "2", "Protocol": "hls", "Type": "Video", "VideoCodec": "h264,hevc"}
+        ],
+        "CodecProfiles": [
+          {"Codec": "h264", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "hevc", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "av1", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "vp8", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "vp9", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "10"}], "Type": "Video"},
+          {"Codec": "mpeg4", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"},
+          {"Codec": "h263", "Conditions": [{"Condition": "EqualsAny", "IsRequired": false, "Property": "VideoRangeType", "Value": "SDR"}, {"Condition": "LessThanEqual", "IsRequired": false, "Property": "VideoBitDepth", "Value": "8"}], "Type": "Video"}
+        ]
+      }
     }
   }
 }
