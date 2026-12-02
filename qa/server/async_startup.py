@@ -181,6 +181,8 @@ def exercise(args, work):
         report_stop(admin, movie_id, SAVED)
         assert detail(admin, movie_id)["UserData"]["PlaybackPositionTicks"] == SAVED
         startup_log = logs(name)
+        assert startup_log.count("Scheduled library scan queued after startup reconciliation") == 1
+        assert startup_log.count("INFO Library scan complete:") == 1
         markers = ("Listening address=", "Initial library scan started", "Library scan progress ",
                    "Initial library scan finished status=Completed")
         assert [startup_log.index(marker) for marker in markers] == sorted(startup_log.index(marker) for marker in markers)
@@ -189,6 +191,9 @@ def exercise(args, work):
         assert "/library/" not in startup_log
 
     pid_file.unlink()
+    # Unchanged sources survive restart without probing. Change only the
+    # fixture's source identity so the shutdown run owns a real pending probe.
+    movie.touch()
     gate.write_text(GATE)
     with running(args, mounts, "shutdown-held",) as (admin, name, _, _):
         pid = until("Restart did not reach the held probe", lambda: stopped_probe(name, pid_file))
