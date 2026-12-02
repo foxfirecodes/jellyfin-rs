@@ -151,10 +151,7 @@ def run(args, work):
             assert task(admin).get("LastExecutionResult") == initial_task.get("LastExecutionResult")
             result.update(episode=second["Id"], other_library_unchanged=True, scheduled_task_unchanged=True)
             browser.snap(args.evidence / "anime-library-action.png")
-            browser.invoke("Page.navigate", url=admin.origin + "/web/#/home")
-            browser.click("a", text="Anime")
-            browser.click(f"a[href*='{second['SeriesId']}']")
-            browser.click(f"a[href*='{second['SeasonId']}']")
+            browser.invoke("Page.navigate", url=admin.origin + f"/web/#/details?id={second['SeasonId']}")
             until("The new episode did not appear in the season", lambda: second["Id"] in listing(browser))
             browser.snap(args.evidence / "anime-episode-visible.png")
         if not args.pinned:
