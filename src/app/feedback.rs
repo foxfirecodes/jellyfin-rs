@@ -1,6 +1,6 @@
 use super::{error_label, flow_qa};
 use crate::{
-    control::{self, Kind, Report},
+    control::{self, Kind, Project, Report},
     job::Job,
 };
 use eframe::egui;
@@ -37,6 +37,7 @@ impl Dialog {
             report: Report {
                 submission: Uuid::new_v4(),
                 kind: Kind::Bug,
+                project: Project::Desktop,
                 title: String::new(),
                 description: String::new(),
                 client_build: env!("CARGO_PKG_VERSION").into(),
@@ -125,6 +126,14 @@ impl Dialog {
     fn form(&mut self, ui: &mut egui::Ui) {
         ui.heading("Report a problem");
         ui.add_enabled_ui(self.sending.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Project");
+                for (project, label) in [(Project::Desktop, "Desktop"), (Project::Server, "Server")]
+                {
+                    let option = ui.radio_value(&mut self.report.project, project, label);
+                    flow_qa::control(option, label, "radio", "Report project");
+                }
+            });
             let choices = [
                 (Kind::Bug, "Bug"),
                 (Kind::Parity, "Parity gap"),

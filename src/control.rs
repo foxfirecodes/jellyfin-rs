@@ -12,10 +12,19 @@ pub enum Kind {
     Request,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Project {
+    Desktop,
+    Android,
+    Server,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Report {
     pub submission: Uuid,
     pub kind: Kind,
+    pub project: Project,
     pub title: String,
     pub description: String,
     pub client_build: String,

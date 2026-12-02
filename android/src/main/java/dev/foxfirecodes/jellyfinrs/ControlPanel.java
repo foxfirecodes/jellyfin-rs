@@ -334,6 +334,15 @@ final class ControlPanel {
 
         void open() {
             LinearLayout fields = column();
+            Spinner project = new Spinner(activity);
+            project.setId(View.generateViewId());
+            project.setAdapter(new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
+                new String[] {"Android", "Server"}));
+            TextView projectLabel = new TextView(activity);
+            projectLabel.setText("Project");
+            projectLabel.setLabelFor(project.getId());
+            fields.addView(projectLabel);
+            fields.addView(project);
             Spinner kind = new Spinner(activity);
             ArrayAdapter<String> kinds = new ArrayAdapter<>(activity, android.R.layout.simple_spinner_dropdown_item,
                 new String[] {"Bug", "Parity gap", "Feature request"});
@@ -384,7 +393,8 @@ final class ControlPanel {
                     title.setError("Enter a title");
                     return;
                 }
-                send(KINDS[kind.getSelectedItemPosition()], subject, text(description),
+                String target = project.getSelectedItemPosition() == 0 ? "android" : "server";
+                send(target, KINDS[kind.getSelectedItemPosition()], subject, text(description),
                     attach.isChecked() ? screenshot : null, attachTrace.isChecked() ? trace : null);
             });
         }
@@ -397,7 +407,8 @@ final class ControlPanel {
             preview.setImageBitmap(image);
         }
 
-        void send(String kind, String title, String description, Bitmap evidence, JSONObject diagnostics) {
+        void send(String project, String kind, String title, String description, Bitmap evidence,
+                  JSONObject diagnostics) {
             Button button = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
             Button cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
             button.setEnabled(false);
@@ -408,6 +419,7 @@ final class ControlPanel {
             background(() -> {
                 JSONObject report = new JSONObject();
                 report.put("submission", submission);
+                report.put("project", project);
                 report.put("kind", kind);
                 report.put("title", title);
                 report.put("description", description);
