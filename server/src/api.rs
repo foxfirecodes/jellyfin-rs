@@ -14,8 +14,8 @@ use self::library::{
 };
 use crate::{
     catalog::{
-        Artwork, Catalog, CatalogState, EmbeddedSubtitle, FrameSize, Item, Kind, SubtitleFormat,
-        Track, Video, cultures,
+        Artwork, Catalog, CatalogState, EmbeddedSubtitle, FrameSize, H264Input, Item, Kind,
+        Main10Color, SubtitleFormat, Track, Video, cultures,
     },
     files,
     remux::{
@@ -270,6 +270,7 @@ pub fn router(state: State) -> Router {
         )
         .route("/playback/bitratetest", get(bitrate_test))
         .route("/sessions/playing", post(started))
+        .route("/sessions", get(hls::own_playback_session))
         .route("/sessions/playing/progress", post(progress))
         .route("/sessions/playing/stopped", post(stopped))
         .route("/sessions/capabilities", post(capabilities))
@@ -402,6 +403,7 @@ struct Scope {
     session: Session,
     query: Options,
     token: String,
+    device_id: Option<String>,
     web_request: bool,
 }
 
@@ -426,6 +428,10 @@ impl FromRequestParts<State> for Scope {
             session,
             query,
             token,
+            device_id: media_browser_authorization(&parts.headers)
+                .and_then(|value| media_browser_parameter(value, "deviceid"))
+                .filter(|value| !value.is_empty() && value.len() <= 256)
+                .map(str::to_owned),
             web_request: state.0.web.is_some()
                 && parts
                     .headers
@@ -495,11 +501,8 @@ fn authorize(store: &Store, headers: &HeaderMap, query: &Options) -> ApiResult<S
 }
 
 fn access_token<'a>(headers: &'a HeaderMap, query: &'a Options) -> ApiResult<&'a str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .or_else(|| headers.get("x-emby-authorization"))
-        .and_then(|value| value.to_str().ok())
-        .and_then(media_browser_token)
+    media_browser_authorization(headers)
+        .and_then(|value| media_browser_parameter(value, "token"))
         .or_else(|| {
             headers
                 .get("x-emby-token")
@@ -510,18 +513,25 @@ fn access_token<'a>(headers: &'a HeaderMap, query: &'a Options) -> ApiResult<&'a
         .ok_or(UNAUTHORIZED)
 }
 
-fn media_browser_token(value: &str) -> Option<&str> {
+fn media_browser_authorization(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .or_else(|| headers.get("x-emby-authorization"))
+        .and_then(|value| value.to_str().ok())
+}
+
+fn media_browser_parameter<'a>(value: &'a str, parameter: &str) -> Option<&'a str> {
     let (scheme, parameters) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("MediaBrowser") && !scheme.eq_ignore_ascii_case("Emby") {
         return None;
     }
-    // Jellyfin clients quote parameters. Only a Token parameter outside another quoted value is a credential.
+    // Do not read a parameter from inside a quoted value for another field.
     let mut quoted = false;
     let mut escaped = false;
     for field in parameters.split_inclusive(',') {
         if !quoted
             && let Some((key, value)) = field.trim_end_matches(',').trim().split_once('=')
-            && key.trim().eq_ignore_ascii_case("token")
+            && key.trim().eq_ignore_ascii_case(parameter)
         {
             let value = value.trim();
             return Some(
@@ -1803,7 +1813,14 @@ async fn get_playback_info(
         let max_level = profile
             .h264_maximum("VideoLevel")
             .map_or(if allow_uhd { 51 } else { 42 }, |cap| cap.floor() as u32);
-        let video_cap = if allow_uhd {
+        let untagged_sdr = matches!(
+            input,
+            H264Input::Main10 {
+                color: Main10Color::UnspecifiedSdr,
+                ..
+            }
+        );
+        let video_cap = if allow_uhd || untagged_sdr {
             profile
                 .h264_maximum("VideoBitrate")
                 .map_or(u64::MAX, |cap| cap.floor() as u64)
@@ -1841,8 +1858,17 @@ async fn get_playback_info(
         let Some(level) = h264_level(size, frame_rate).filter(|level| *level <= max_level) else {
             return Ok(no_stream());
         };
-        let budget = max_bitrate.unwrap_or(3_000_000);
-        let bitrate = if allow_uhd && (size.width > 1920 || size.height > 1080) {
+        let budget = max_bitrate.unwrap_or(if untagged_sdr { 8_000_000 } else { 3_000_000 });
+        let bitrate = if untagged_sdr {
+            let available = (budget.saturating_mul(95) / 100).saturating_sub(audio_peak);
+            let high_profile_limit = match level {
+                31 => 17_500_000,
+                32 | 40 => 25_000_000,
+                _ => 62_500_000,
+            };
+            hevc_main10_avc_bitrate(picture.bitrate(), available.min(video_cap))
+                .min(high_profile_limit)
+        } else if allow_uhd && (size.width > 1920 || size.height > 1080) {
             (budget.saturating_mul(95) / 100)
                 .saturating_sub(audio_peak)
                 .min(50_000_000)
@@ -1910,40 +1936,6 @@ async fn get_playback_info(
                 .and_then(|value| value.parse().ok())
         })
         .unwrap_or(0);
-    {
-        // Policy updates and offer creation share this gate. An old request
-        // cannot register a plan after the policy has withdrawn access.
-        let _offers = server.playback_access.lock().expect("playback access");
-        let session = server.store.authorize(&scope.token)?.ok_or(UNAUTHORIZED)?;
-        let library = &scope.catalog.library_of(item).id;
-        if !session.account.libraries.allows(library)
-            || !server.catalog.snapshot().items.contains_key(&item.id)
-        {
-            return Err(NOT_FOUND);
-        }
-        let owner = OfferOwner {
-            library_id: library.clone(),
-            user_id: session.account.id,
-            token_hash: session.token_hash,
-        };
-        let plan = Plan::new(
-            item.id.clone(),
-            &video,
-            output,
-            (hls_container, hls_audio),
-            owner,
-            start_ticks,
-            burn_in,
-        );
-        let plan = if let Some(source) = recording {
-            plan.follow_recording(source)
-        } else {
-            plan
-        };
-        if !remux.insert(&play, plan) {
-            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE));
-        }
-    }
     let auth = hls::playlist_auth(&play, &scope.token);
     let source = &item.id;
     let mut reasons = Vec::new();
@@ -2059,6 +2051,42 @@ async fn get_playback_info(
         url.push_str("&TranscodeReasons=");
         url.push_str(&reasons.join(","));
     }
+    {
+        // Policy updates and offer creation share this gate. An old request
+        // cannot register a plan after the policy has withdrawn access.
+        let _offers = server.playback_access.lock().expect("playback access");
+        let session = server.store.authorize(&scope.token)?.ok_or(UNAUTHORIZED)?;
+        let library = &scope.catalog.library_of(item).id;
+        if !session.account.libraries.allows(library)
+            || !server.catalog.snapshot().items.contains_key(&item.id)
+        {
+            return Err(NOT_FOUND);
+        }
+        let owner = OfferOwner {
+            library_id: library.clone(),
+            user_id: session.account.id,
+            token_hash: session.token_hash,
+            device_id: scope.device_id.clone(),
+        };
+        let plan = Plan::new(
+            item.id.clone(),
+            &video,
+            output,
+            (hls_container, hls_audio),
+            owner,
+            start_ticks,
+            burn_in,
+        )
+        .with_reasons(reasons);
+        let plan = if let Some(source) = recording {
+            plan.follow_recording(source)
+        } else {
+            plan
+        };
+        if !remux.insert(&play, plan) {
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE));
+        }
+    }
     let mut dto = media_source(false);
     // Stock Web follows the HLS URL and reports Transcode for these HLS URLs.
     dto["SupportsTranscoding"] = json!(true);
@@ -2074,6 +2102,31 @@ async fn get_playback_info(
     Ok(Json(
         json!({ "MediaSources": [dto], "PlaySessionId": play }),
     ))
+}
+
+fn hevc_main10_avc_bitrate(source: Option<u64>, budget: u64) -> u64 {
+    let estimate = source.unwrap_or(budget.min(8_000_000));
+    let base = match estimate {
+        ..=2_000_000 => estimate.saturating_mul(5) / 2,
+        2_000_001..=3_000_000 => estimate * 2,
+        _ => estimate,
+    }
+    .min(budget);
+    // Jellyfin compensates for both Main10 bit-depth reduction and HEVC's
+    // higher coding efficiency before reapplying the requested cap.
+    let compensation = match estimate {
+        ..=4_000_000 => 1.5,
+        4_000_001..=8_000_000 => 1.2,
+        8_000_001..=12_000_000 => 1.1,
+        _ => 1.05,
+    };
+    let adjusted = (base as f64 * compensation).round() as u64;
+    let scale = if adjusted >= 30_000_000 {
+        1.0
+    } else {
+        (1.0_f64 / 0.6).max(low_bitrate_boost(adjusted))
+    };
+    ((adjusted as f64 * scale).round() as u64).min(budget)
 }
 
 async fn playback_info_get(
@@ -2220,6 +2273,23 @@ mod hls_audio_tests {
             assert!(matches!(format, HlsAudio::Aac { channels, .. } if channels == expected));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hevc_main10_avc_budget_accounts_for_codec_and_bit_depth() {
+    assert_eq!(
+        hevc_main10_avc_bitrate(Some(5_000_000), 20_000_000),
+        10_000_000
+    );
+    assert_eq!(
+        hevc_main10_avc_bitrate(Some(5_000_000), 7_024_000),
+        7_024_000
+    );
+    assert_eq!(
+        hevc_main10_avc_bitrate(Some(5_000_000), 1_500_000),
+        1_500_000
+    );
 }
 
 #[cfg(test)]

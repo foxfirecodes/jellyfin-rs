@@ -15,7 +15,7 @@ from urllib.request import urlopen
 from async_startup import docker, idle, running
 from durable_catalogue import add_library
 from remux import delete, media_urls, negotiate, read
-from smoke import WORK, cleanup_on_signal, fixture, until
+from smoke import WORK, cleanup_on_signal, expect_status, fixture, until
 
 TITLE = "Lantern Test Chart"
 PQ = ("-color_range", "tv", "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
@@ -36,11 +36,17 @@ def assets(work, media, *, untagged=False, uhd=False):
                    "-preset", "ultrafast", "-x265-params",
                    "pools=2:frame-threads=2:bframes=0:keyint=48:min-keyint=48:scenecut=0:open-gop=0:"
                    f"{vui}:log-level=error", *color, str(loop))
+    stats = ()
+    if untagged:
+        packets = probe(loop, "format=duration:packet=size")
+        bps = round(sum(int(packet["size"]) for packet in packets["packets"]) * 8
+                    / float(packets["format"]["duration"]))
+        stats = ("-metadata:s:v:0", f"BPS={bps}")
     source = movies / f"{TITLE}.mkv"
     fixture.render("-stream_loop", "-1", "-i", str(loop), "-f", "lavfi", "-i",
                    "sine=frequency=440:sample_rate=48000", "-t", "38", "-map", "0:v", "-map", "1:a",
                    "-c:v", "copy", *color, "-c:a", "eac3", "-ac", "6", "-b:a", "384k",
-                   "-avoid_negative_ts", "make_zero", str(source))
+                   *stats, "-avoid_negative_ts", "make_zero", str(source))
     settings = probe(source, "format=start_time:stream=codec_name,pix_fmt,color_range,"
                      "color_space,color_transfer,color_primaries,channels")
     assert float(settings["format"]["start_time"]) == 0
@@ -113,6 +119,11 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
         master = urljoin(server.origin, source["TranscodingUrl"])
         options = {key.lower(): value for key, value in parse_qs(urlsplit(master).query).items()}
         assert options["videocodec"] == ["h264"] and options["audiocodec"] == ["aac"]
+        stats = "/Sessions?DeviceId=visual-qa-seed"
+        if args.untagged:
+            target = int(options["videobitrate"][0])
+            assert 2_000_000 < target <= 7_024_000
+            assert server.call(stats) == []
         media_url = urljoin(master, read(master).decode().splitlines()[-1])
         try:
             from urllib.error import HTTPError
@@ -127,12 +138,29 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
             assert "#EXT-X-ENDLIST" in playlist and "#EXT-X-INDEPENDENT-SEGMENTS" in playlist
             init_url, segments = media_urls(media_url, playlist)
             header = read(init_url)
+            if args.untagged:
+                session, = server.call(stats)
+                details = session["TranscodingInfo"]
+                assert details["VideoCodec"] == "h264" and details["AudioCodec"] == "aac"
+                assert details["Bitrate"] == target + int(options["audiobitrate"][0])
+                assert (details["Width"], details["Height"]) == (1920, 804)
+                assert session["PlayState"]["PlayMethod"] == "Transcode"
+                assert server.call("/Sessions?DeviceId=another-device") == []
+                other = fixture.Server(urlsplit(server.origin).port)
+                expect_status(401, other.call, stats)
+                other.sign_in()
+                try:
+                    assert other.call(stats) == []
+                finally:
+                    other.call("/Sessions/Logout", method="POST")
             lengths = [float(line.split(":", 1)[1].rstrip(",")) for line in playlist.splitlines()
                        if line.startswith("#EXTINF:")]
             assert len(lengths) == len(segments)
             if args.uhd:
                 assert lengths[:4] == [2, 2, 2, 6]
             first_media = read(segments[0])
+            if args.uhd:
+                assert read(segments[0]) == first_media
             first_jobs = len((qa / "encoder-jobs").read_text().splitlines())
             if args.uhd:
                 assert first_jobs == 1, "Init and first media started separate encoders"
@@ -165,9 +193,12 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
             return {"cold_playlist": 200, "packet_probes": 0,
                     "decoded_video": "h264/unspecified" if args.untagged else "h264/bt709",
                     "decoded_audio": "aac", "first_frame_pts": samples, "first_jobs": first_jobs,
-                    "audio_pts_spans": audio_spans}
+                    "audio_pts_spans": audio_spans,
+                    **({"transcoding_info": details} if args.untagged else {})}
         finally:
             delete(server, reply["PlaySessionId"])
+            if args.untagged:
+                assert server.call(stats) == []
             until("Stop did not clear owned remux files", lambda: all(not any(d.iterdir())
                    for d in transcodes.glob("remux-*")))
 

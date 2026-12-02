@@ -2741,10 +2741,7 @@ impl Track {
     }
 
     pub fn h264_input(&self) -> Option<(H264Input, FrameSize)> {
-        let size = FrameSize {
-            width: self.width?,
-            height: self.height?,
-        };
+        let size = self.frame_size()?;
         let input = if let Some((codec, color)) = self.main10_input() {
             H264Input::Main10 { codec, color }
         } else if matches!(self.codec_name.as_deref(), Some("mpeg2video" | "h264"))
@@ -2817,6 +2814,13 @@ impl Track {
 
     pub fn channels(&self) -> Option<u32> {
         self.channels
+    }
+
+    pub fn frame_size(&self) -> Option<FrameSize> {
+        Some(FrameSize {
+            width: self.width?,
+            height: self.height?,
+        })
     }
 
     pub fn channel_layout(&self) -> Option<&str> {

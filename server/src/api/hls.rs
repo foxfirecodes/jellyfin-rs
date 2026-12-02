@@ -1,15 +1,54 @@
 use std::fmt::Write;
 
-use super::{ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, key};
+use super::{
+    ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, key, stable_id, video_item,
+};
 use crate::{
     files,
     remux::{HlsContainer, Plan, RemuxError, SizeLimits},
 };
 use axum::{
+    Json,
     extract::{Path, State as ExtractState},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use serde_json::{Value, json};
+
+pub(super) async fn own_playback_session(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Vec<Value>>> {
+    let empty = || Ok(Json(Vec::new()));
+    let Some(device) = scope.device_id.as_deref() else {
+        return empty();
+    };
+    if scope.query.get("deviceid").is_some_and(|id| id != device) {
+        return empty();
+    }
+    let server = &state.0;
+    let Some(plan) = server
+        .remux
+        .as_ref()
+        .and_then(|remux| remux.active_for_device(&scope.session.token_hash, device))
+    else {
+        return empty();
+    };
+    let Ok((item, video)) = video_item(&scope, plan.item_id()) else {
+        return empty();
+    };
+    if !scope.catalog.verify_root(item).await || plan.verify_source().await.is_err() {
+        return empty();
+    }
+    Ok(Json(vec![json!({
+        "Id": stable_id(&server.store.server_id, scope.token.as_bytes()),
+        "DeviceId": device,
+        "UserId": scope.session.account.id,
+        "ServerId": server.store.server_id,
+        "PlayState": {"PlayMethod": "Transcode"},
+        "TranscodingInfo": plan.transcoding_info(&video),
+    })]))
+}
 
 pub(super) fn playlist_auth(play: &str, token: &str) -> String {
     format!("PlaySessionId={play}&ApiKey={token}")

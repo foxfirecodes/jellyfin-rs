@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use axum::body::Bytes;
 use index::{IndexCache, PacketIndex};
 use jellyfin_protocol::TICKS_PER_MS;
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fmt::Write,
@@ -98,6 +99,7 @@ pub struct Plan {
     output: OnceLock<VideoOutput>,
     pub container: HlsContainer,
     audio: HlsAudio,
+    reasons: Vec<&'static str>,
     subtitle: Option<BurnInSubtitle>,
     fixed_duration: Option<i64>,
     resume_seconds: f64,
@@ -122,6 +124,7 @@ pub struct OfferOwner {
     pub user_id: String,
     pub library_id: String,
     pub token_hash: Vec<u8>,
+    pub device_id: Option<String>,
 }
 
 struct BurnInSubtitle {
@@ -828,6 +831,21 @@ impl Remux {
         Some(Arc::clone(&entry.plan))
     }
 
+    pub fn active_for_device(&self, owner: &[u8], device: &str) -> Option<Arc<Plan>> {
+        self.registry
+            .lock()
+            .expect("remux registry")
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.plan.owner.token_hash == owner
+                    && entry.plan.owner.device_id.as_deref() == Some(device)
+                    && entry.plan.initialized()
+            })
+            .max_by_key(|entry| entry.last_request)
+            .map(|entry| Arc::clone(&entry.plan))
+    }
+
     pub fn stop(&self, owner: &[u8], id: Option<&str>, item: Option<&str>) {
         self.remove(|key, entry| {
             entry.plan.owner.token_hash == owner
@@ -960,8 +978,8 @@ impl Remux {
                     .await
                     .context("read HLS initialization")
                     .map_err(RemuxError::failed)?;
-                // The client reads init before it can request media. Hand off the
-                // already encoded fragment to that request without retaining later ones.
+                // The client can request this media more than once after reading init.
+                // Hold only the opening fragment until playback requests a different one.
                 let reuse = self.vaapi_device.is_none() && plan.short_intro();
                 Ok(Initialization {
                     bytes: Bytes::from(bytes),
@@ -983,15 +1001,14 @@ impl Remux {
     ) -> Result<Arc<Fragment>, RemuxError> {
         let segments = self.timeline(plan).await?;
         let segment = *segments.get(ordinal).ok_or(RemuxError::NoSuchSegment)?;
-        if let Some(init) = plan.init.get()
-            && let Some((first_ordinal, fragment)) = init
-                .first_media
-                .lock()
-                .expect("initial media fragment")
-                .take()
-            && first_ordinal == ordinal
-        {
-            return Ok(fragment);
+        if let Some(init) = plan.init.get() {
+            let mut first = init.first_media.lock().expect("initial media fragment");
+            if let Some((first_ordinal, fragment)) = first.as_ref()
+                && *first_ordinal == ordinal
+            {
+                return Ok(Arc::clone(fragment));
+            }
+            *first = None;
         }
         let subtitle = self.prepare_subtitle(plan).await?;
         let flight = {
@@ -1150,6 +1167,58 @@ fn worker_result<T>(cancel: &CancellationToken, result: Result<T>) -> Result<T, 
 }
 
 impl Plan {
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+
+    pub fn transcoding_info(&self, video: &Video) -> Value {
+        let track = |index| video.tracks.iter().find(|track| track.index == index);
+        let picture = track(self.video.index());
+        let (size, video_rate) = match self.video {
+            HlsVideo::H264 { bitrate, .. } => {
+                (self.output.get().map(|output| output.size), Some(bitrate))
+            }
+            HlsVideo::HevcHdr10 { size, bitrate, .. } | HlsVideo::Av1 { size, bitrate, .. } => {
+                (Some(size), Some(bitrate))
+            }
+            HlsVideo::Copy { .. } => (
+                picture.and_then(Track::frame_size),
+                picture.and_then(Track::bitrate),
+            ),
+        };
+        let audio = self.audio.index().and_then(track);
+        let (audio_codec, channels, audio_rate) = match self.audio {
+            HlsAudio::Silent => (None, None, Some(0)),
+            HlsAudio::Aac { channels, .. } => (
+                Some("aac"),
+                Some(channels),
+                Some(u64::from(aac_bitrate(channels))),
+            ),
+            HlsAudio::Copy { .. } => (
+                audio.and_then(|track| track.codec_name.as_deref()),
+                audio.and_then(Track::channels),
+                audio.and_then(Track::bitrate),
+            ),
+        };
+        json!({
+            "VideoCodec": self.video.codec(),
+            "AudioCodec": audio_codec,
+            "Container": self.container.extension(),
+            "Width": size.map(|size| size.width),
+            "Height": size.map(|size| size.height),
+            "AudioChannels": channels,
+            "Bitrate": video_rate.zip(audio_rate).map(|(video, audio)| video.saturating_add(audio)),
+            "IsVideoDirect": !self.video.encodes(),
+            "IsAudioDirect": matches!(self.audio, HlsAudio::Copy { .. }),
+            "TranscodeReasons": self.reasons,
+        })
+    }
+
+    pub fn with_reasons(mut self, reasons: Vec<&'static str>) -> Self {
+        self.reasons = reasons;
+        self
+    }
+
     fn short_intro(&self) -> bool {
         self.fixed_duration.is_some()
             && matches!(
@@ -1309,6 +1378,7 @@ impl Plan {
             output: OnceLock::new(),
             container,
             audio,
+            reasons: Vec::new(),
             fixed_duration: (container == HlsContainer::Fmp4
                 && matches!(picture, HlsVideo::H264 { sizing, .. } if matches!(sizing.input,
                     H264Input::Main10 { color: Main10Color::Bt709 | Main10Color::UnspecifiedSdr, .. }
