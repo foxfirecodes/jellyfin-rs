@@ -1,5 +1,5 @@
 use crate::cache::Cache;
-use crate::jellyfin::{Client, ImageRef, Item};
+use crate::jellyfin::{Client, ImageRef, Item, ItemKind};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, StrokeKind, TextureHandle, Vec2};
 use std::{
     collections::HashMap,
@@ -13,6 +13,83 @@ pub(super) type CachedImage = (ImageRef, image::RgbaImage);
 pub(super) enum BrowseAction {
     Open(Item),
     Play(Item),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WatchBadge {
+    Unwatched(u32),
+    Watched,
+}
+
+impl WatchBadge {
+    fn for_item(item: &Item) -> Option<Self> {
+        let data = item.user_data.as_ref()?;
+        let video = item.media_type.as_deref() == Some("Video")
+            && !matches!(item.kind, ItemKind::TvChannel | ItemKind::Program);
+        if !(video
+            || matches!(
+                item.kind,
+                ItemKind::Movie
+                    | ItemKind::Episode
+                    | ItemKind::Video
+                    | ItemKind::Series
+                    | ItemKind::Season
+                    | ItemKind::BoxSet
+                    | ItemKind::Folder
+                    | ItemKind::AudioBook
+                    | ItemKind::Book
+            ))
+        {
+            return None;
+        }
+        if let Some(count) = data.unplayed_item_count.filter(|&count| count > 0) {
+            Some(Self::Unwatched(count))
+        } else if item.played() || data.played_percentage.is_some_and(|value| value >= 100.0) {
+            Some(Self::Watched)
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn watch_badge(ui: &egui::Ui, poster: Rect, item: &Item) {
+    match WatchBadge::for_item(item) {
+        Some(WatchBadge::Unwatched(count)) => badge(ui, poster, Some(count)),
+        Some(WatchBadge::Watched) => badge(ui, poster, None),
+        None => {}
+    }
+}
+
+pub(super) fn check_mark(ui: &egui::Ui, center: Pos2, color: Color32) {
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + egui::vec2(-5.0, 0.0),
+            center + egui::vec2(-1.0, 4.0),
+            center + egui::vec2(5.0, -4.0),
+        ],
+        Stroke::new(1.75_f32, color),
+    ));
+}
+
+pub(super) fn badge(ui: &egui::Ui, poster: Rect, count: Option<u32>) {
+    let center = poster.right_top() + egui::vec2(-14.0, 14.0);
+    ui.painter()
+        .circle_filled(center, 11.0, Color32::from_rgb(0, 164, 220));
+    if let Some(count) = count {
+        ui.painter().text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            if count >= 100 {
+                "99+".into()
+            } else {
+                count.to_string()
+            },
+            egui::FontId::proportional(12.0),
+            Color32::WHITE,
+        );
+    } else {
+        check_mark(ui, center, Color32::WHITE);
+    }
 }
 
 pub struct Artwork {
@@ -185,6 +262,7 @@ impl Artwork {
                 StrokeKind::Inside,
             );
         }
+        watch_badge(ui, poster, item);
         let play = Self::play_button(
             ui,
             poster.right_bottom() - Vec2::splat(21.0),
@@ -243,6 +321,7 @@ impl Artwork {
             ui.painter()
                 .rect_filled(poster, 3, Color32::from_rgb(35, 44, 63));
             self.paint(ui, poster, item.image(false, false), true);
+            watch_badge(ui, poster, item);
             let left = poster.right() + 12.0;
             let width = (rect.right() - left - 48.0).max(0.0);
             Self::text(
@@ -396,4 +475,47 @@ fn texture(ctx: &egui::Context, id: &ImageRef, image: image::RgbaImage) -> Textu
         egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
         egui::TextureOptions::LINEAR,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn indicator(kind: &str, data: Value) -> Option<WatchBadge> {
+        let item = serde_json::from_value(json!({
+            "Id": "fixture", "Name": "Signal", "Type": kind, "UserData": data,
+        }))
+        .unwrap();
+        WatchBadge::for_item(&item)
+    }
+
+    #[test]
+    fn movie_badge_requires_completed_watch_state() {
+        assert_eq!(indicator("Movie", Value::Null), None);
+        assert_eq!(indicator("Movie", json!({"PlayedPercentage": 50})), None);
+        assert_eq!(
+            indicator("Movie", json!({"Played": true})),
+            Some(WatchBadge::Watched)
+        );
+        assert_eq!(
+            indicator("Movie", json!({"PlayedPercentage": 100})),
+            Some(WatchBadge::Watched)
+        );
+    }
+
+    #[test]
+    fn series_and_seasons_show_unwatched_counts_then_a_checkmark() {
+        for kind in ["Series", "Season"] {
+            assert_eq!(
+                indicator(kind, json!({"Played": true, "UnplayedItemCount": 2})),
+                Some(WatchBadge::Unwatched(2))
+            );
+            assert_eq!(
+                indicator(kind, json!({"Played": true, "UnplayedItemCount": 0})),
+                Some(WatchBadge::Watched)
+            );
+            assert_eq!(indicator(kind, json!({"UnplayedItemCount": 0})), None);
+        }
+    }
 }

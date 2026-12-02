@@ -259,6 +259,7 @@ struct Page {
     request: Option<Job<LoadedPage>>,
     error: Option<String>,
     offset: usize,
+    watch_state_stale: bool,
 }
 
 struct LoadedPage {
@@ -282,6 +283,7 @@ impl Page {
             request: None,
             error: None,
             offset: 0,
+            watch_state_stale: false,
         }
     }
 }
@@ -1005,11 +1007,31 @@ impl Session {
 
     fn refresh_after_playback(&mut self, ctx: &egui::Context, item_id: &str) {
         self.home.invalidate(None);
+        self.invalidate_watch_history();
         let refresh_details = self.details_refresh_after_playback(item_id);
-        if refresh_details {
-            self.fetch(ctx, 0);
+        if refresh_details
+            || matches!(
+                self.destination(),
+                Destination::HomeList(_)
+                    | Destination::Folder(_)
+                    | Destination::Related(_)
+                    | Destination::Search(_)
+            )
+        {
+            self.refresh_watch_page(ctx);
         }
         self.playback_refresh_page = (self.is_home() || refresh_details).then_some(self.page.id);
+    }
+
+    fn invalidate_watch_history(&mut self) {
+        for (_, page) in &mut self.history {
+            page.watch_state_stale = true;
+        }
+    }
+
+    fn refresh_watch_page(&mut self, ctx: &egui::Context) {
+        self.page.watch_state_stale = true;
+        self.fetch_page(ctx, 0, self.page.contents.items.len());
     }
 
     fn refreshing_playback(&mut self) -> bool {
@@ -1110,7 +1132,9 @@ impl Session {
         if let Some((destination, page)) = self.history.pop() {
             self.destination = destination;
             self.page = page;
-            if let Some(library) = self.destination().video_library() {
+            if self.page.watch_state_stale && !self.is_home() {
+                self.refresh_watch_page(ctx);
+            } else if let Some(library) = self.destination().video_library() {
                 let options = self.library_view(&library.id).browse;
                 if self.page.library_options != options
                     || options.played.is_some()
@@ -1209,6 +1233,7 @@ impl Session {
                     self.page.contents = page.contents;
                     self.page.summary = page.summary;
                     self.page.episode_rail = page.episode_rail;
+                    self.page.watch_state_stale = false;
                 }
                 Ok(page) => {
                     self.page.contents.items.extend(page.contents.items);
@@ -1236,7 +1261,12 @@ impl Session {
                         self.playback.favorite_changed(&item_id, favorite);
                     }
                     self.home.item_changed(&item_id, change);
-                    if matches!(self.destination(), Destination::Details(item) if item.id == item_id)
+                    if matches!(change, Change::Played(_)) {
+                        self.invalidate_watch_history();
+                        if !self.is_home() {
+                            self.refresh_watch_page(ctx);
+                        }
+                    } else if matches!(self.destination(), Destination::Details(item) if item.id == item_id)
                         || matches!(
                             self.destination(),
                             Destination::HomeList(Catalog::Favorites(_) | Catalog::Live(_))

@@ -177,6 +177,7 @@ pub struct UserData {
     pub last_played_date: Option<String>,
     pub is_favorite: Option<bool>,
     pub played: Option<bool>,
+    pub played_percentage: Option<f32>,
     pub unplayed_item_count: Option<u32>,
 }
 

@@ -3,6 +3,7 @@ use crate::{
     app::{
         Artwork,
         action_menu::{self, Icon, row},
+        artwork::{badge, check_mark, watch_badge},
         flow_qa,
     },
     jellyfin::{ImageRef, Item, ItemKind, home::lists::ListKind},
@@ -273,18 +274,8 @@ fn card(
         && let Some(count) = item.child_count.filter(|count| *count > 1)
     {
         badge(ui, rect, Some(count));
-    } else if !style.library && item.played() {
-        badge(ui, rect, None);
-    } else if !style.library
-        && !style.count
-        && item.kind == ItemKind::Series
-        && let Some(count) = item
-            .user_data
-            .as_ref()
-            .and_then(|data| data.unplayed_item_count)
-            .filter(|count| *count > 0)
-    {
-        badge(ui, rect, Some(count));
+    } else if !style.library && !style.count {
+        watch_badge(ui, rect, item);
     }
     let mut title_action = None;
     if style.show_title {
@@ -644,34 +635,6 @@ fn card_button(
         Color32::from_black_alpha(if response.hovered() { 230 } else { 150 }),
     );
     flow_qa::control(response, label, "button", "").on_hover_text(label)
-}
-
-fn check_mark(ui: &egui::Ui, center: Pos2, color: Color32) {
-    ui.painter().add(egui::Shape::line(
-        vec![
-            center + egui::vec2(-5.0, 0.0),
-            center + egui::vec2(-1.0, 4.0),
-            center + egui::vec2(5.0, -4.0),
-        ],
-        egui::Stroke::new(1.75_f32, color),
-    ));
-}
-
-fn badge(ui: &egui::Ui, rect: Rect, count: Option<u32>) {
-    let center = rect.right_top() + egui::vec2(-14.0, 14.0);
-    ui.painter()
-        .circle_filled(center, 11.0, Color32::from_rgb(0, 164, 220));
-    if let Some(count) = count {
-        ui.painter().text(
-            center,
-            Align2::CENTER_CENTER,
-            count.to_string(),
-            FontId::proportional(12.0),
-            Color32::WHITE,
-        );
-    } else {
-        check_mark(ui, center, Color32::WHITE);
-    }
 }
 
 fn centered_line(
