@@ -2065,12 +2065,19 @@ async fn package_fragment(
         ),
     };
     let ext = plan.container.extension();
+    // The nested HLS muxer may compare against the absolute packet clock after a seek.
+    // The worker already trimmed the requested interval. Keep every packet in one file.
+    let split_after = segment
+        .end
+        .unwrap_or(segment.start.unwrap_or_default() + segment.duration)
+        .max(segment.duration)
+        + 10.0;
     let mut child = command
         .args([
             "-f",
             "hls",
             "-hls_time",
-            &format!("{:.6}", segment.duration + 10.0),
+            &format!("{split_after:.6}"),
             "-hls_segment_type",
             kind,
             "-hls_segment_options",
