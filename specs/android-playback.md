@@ -8,6 +8,7 @@
 | Press Back during a pending episode handoff | Cancel the destination, close the player, and return to the originating browse view. Release the fullscreen orientation so portrait browsing can resume. A late stop response must not reopen playback. |
 | Pause fullscreen playback, switch to another app without entering PiP, and return | The player is still fullscreen and paused at the same position. Play resumes with moving video and Back exits to browsing. |
 | Leave a playing video for PiP, then expand it | The same running video shrinks into the floating window and expands back to the previous player layout and orientation. The video stays aligned and visible throughout both animations, with continuous playback and no app icon, artwork, blank frame, or intermediate layout. |
+| Open PiP during a running SyncPlay video | Keep the Media3 player and group connection active. System Play and Pause use the group transport. Expanding PiP restores the same current item and group. |
 | Leave fullscreen playback into PiP, dismiss PiP, and resume through the media notification | Notification Play resumes playback without reopening the floating window. Reopen the app to restore the fullscreen player, then exit fullscreen to return to portrait on a portrait-held device. |
 | Use Previous or Next in the system PiP controls | Each action is available when the fullscreen player has that queue neighbor. It switches episodes in the same floating window and updates the available actions for the new episode. |
 | Resize video playback with text captions visible, including entering or leaving PiP | Center text captions within 80% of the fitted video width. Use up to 18 sp, capped at 9% of the fitted video height, and recompute the size as the window changes. |
@@ -28,5 +29,7 @@ The [native Android server replay](media-server.md#native-android-media3-transco
 The native HDR10 replays check 4K Main10 Direct Play and MPEG-TS HLS with HEVC copy and stereo AAC conversion on the physical Google TV Streamer. The separate Android 37 emulator pairing checks 4K H.264 SDR HLS from the same HDR chart at Auto. Use the device ABI reported by ADB when building for physical Android TV. [Native HDR10 replays](media-server.md#native-android-4k-hdr10-replay)
 
 Run `mise run visual:android -- --flow pip-transition` for resize and orientation changes. Review both recordings frame by frame for still-visible video, stable framing, and no placeholders. The replay also checks Android's source rectangle diagnostics. Run `--flow pip-episode-handoff` for queue changes while pinned.
+
+The [SyncPlay episode PiP replay](syncplay.md#android-picture-in-picture) uses the native Android emulator and an independent stock Web viewer. It checks advancing playback while pinned, group transport from the system PiP menu, and return to the same player.
 
 The [Android release hook](../control/README.md#ship-a-batch-of-fixes) selects lifecycle replays from the whole batch since the last signed release.

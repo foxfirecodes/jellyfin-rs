@@ -117,6 +117,8 @@ class Network:
             pass
         finally:
             self.relays.discard(task)
+            if self.trace and self.connections.get(writer) == "socket":
+                self.events.append({"event": "socket closed", "time": time.monotonic(), "connection": connection})
             self.connections.pop(writer, None)
             writer.close()
             if upstream is not None:

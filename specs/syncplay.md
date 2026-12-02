@@ -67,3 +67,12 @@ for rtt in 6000 12000; do
     --evidence ".private/server-qa/syncplay-wan/check-$rtt"
 done
 ```
+
+### Android picture in picture
+
+Home during a playing episode preserves the Android viewer's group membership and current queue entry through backgrounding and return, including when Android denies PiP. In PiP, the local picture and the Web peer continue advancing. A Play or Pause from the system media controls is a group action. When Android hides the video outside PiP, it pauses the local player and keeps the peer playing. Only the explicit Leave action in this flow removes the viewer. The replay checks the peer's membership events and the Android control connection across both Home and return paths.
+
+```sh
+uv run --offline --script qa/server/syncplay_android.py --pip-episode \
+  --apk /path/to/current-x86_64.apk --evidence .private/server-qa/syncplay-android-pip
+```

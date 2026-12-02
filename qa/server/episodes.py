@@ -24,11 +24,12 @@ EPISODES = ("Arrival", "Departure", "Return")
 LONG_TICKS = 3_600_000_000
 
 
-def make_assets(media):
+def make_assets(media, *, video_filter=None):
     fixture.make_assets(media)
     departure = media / "Shows/Night Shift/Season 01/Night Shift S01E02.mp4"
     fixture.render("-f", "lavfi", "-i", "testsrc2=s=320x180:r=15",
                    "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000",
+                   *(("-vf", video_filter) if video_filter else ()),
                    "-t", "360", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(departure))
 

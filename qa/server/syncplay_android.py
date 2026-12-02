@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from PIL import Image, ImageOps
 
 from syncplay import GROUP, SyncTrace, control, menu, mouse, position
+from episodes import SERIES, make_assets, tree
 from growing_ts import stage_web
 from movie_srt import image_text
 from radeon_sustain import adb_server
@@ -31,6 +32,8 @@ from syncplay_network import Network
 import android
 
 SECOND = "Beacon"
+PIP_CLOCK = ("drawbox=x=4:y=25:w=179:h=42:color=black:t=fill,"
+             r"drawtext=font=monospace:text='%{pts\:flt}':x=10:y=32:fontsize=27:fontcolor=white")
 
 
 def visible_text(device, scratch, name):
@@ -79,10 +82,151 @@ def rendered_seconds(screenshot):
     return None
 
 
+def episode_clock(screenshot, bounds):
+    # The large clock is an FFmpeg overlay on the fixture, readable in the small window.
+    with Image.open(BytesIO(screenshot)) as frame:
+        video = frame.crop(bounds or (0, 613, 864, 1099)).resize((640, 360))
+        digits = video.crop((10, 52, 362, 132)).convert("L").point(lambda level: 0 if level > 100 else 255)
+    data = BytesIO()
+    ImageOps.expand(digits, border=12, fill=255).save(data, format="PNG")
+    text = subprocess.check_output(
+        ["tesseract", "stdin", "stdout", "--psm", "7", "-c", "tessedit_char_whitelist=0123456789."],
+        input=data.getvalue(), stderr=subprocess.DEVNULL,
+    ).decode().strip()
+    if re.fullmatch(r"\d{1,3}\.\d{3,6}", text):
+        return float(text)
+    return None
+
+
+def pip_episode(device, browser, group, record, checkpoint, item):
+    process = device.shell("pidof", android.PACKAGE).strip()
+    window = device.player_dialog()
+    assert process and window
+    stages = record["pip"] = []
+    queues_before = sum(e.get("Data", {}).get("Type") == "PlayQueue" for e in browser.sync)
+
+    def observe(label, *, settling=False):
+        def frame():
+            bounds = android.pip_bounds(device)
+            pixels = device.image()
+            web = position(browser)
+            native = episode_clock(pixels, bounds)
+            if settling and bounds and native is None:
+                # The launcher can move the visible window before publishing its final bounds.
+                return None
+            return bounds, pixels, native, web, time.monotonic()
+
+        bounds, pixels, native, web, at = until("PiP clock did not settle in its window", frame, timeout=12)
+        row = {"label": label, "time": at, "bounds": bounds,
+               "android_seconds": native, "web": web,
+               "pid": device.shell("pidof", android.PACKAGE).strip(),
+               "group": group(), "media": device.media(), "window": device.player_dialog()}
+        (device.path / f"{label}.png").write_bytes(pixels)
+        stages.append(row)
+        print(row, flush=True)
+        return row
+
+    observe("pip-before-home")
+    wire_before_home = len(browser.sync)
+    device.key("KEYCODE_HOME")
+    time.sleep(2)
+    first = observe("pip-after-home", settling=True)
+    time.sleep(8)
+    later = observe("pip-background", settling=True)
+    if not later["bounds"]:
+        device.resume()
+        time.sleep(2)
+        observe("pip-return-without-window")
+        raise AssertionError("Home did not enter PiP during SyncPlay")
+    for row in (first, later):
+        assert row["bounds"] and row["pid"] == process and row["window"] == window
+        assert row["group"]["GroupId"] == record["group_id"] and OBSERVER in row["group"]["Participants"]
+        assert row["group"]["State"] == "Playing" and not row["web"]["paused"]
+        assert row["android_seconds"] is not None and abs(row["android_seconds"] - row["web"]["seconds"]) < 1.5
+    assert later["android_seconds"] > first["android_seconds"] + 1
+    assert later["web"]["seconds"] > first["web"]["seconds"] + 1
+    assert not any(e.get("Data", {}).get("Type") == "StateUpdate" and e["Data"]["Data"]["State"] != "Playing"
+                   for e in browser.sync[wire_before_home:]), "Backgrounding interrupted the group clock"
+
+    mouse(browser)
+    browser.click(".btnPause")
+    until("The pinned player did not pause with Web", lambda:
+          device.pinned() and device.media()[0] == "PAUSED" and group()["State"] == "Paused")
+    held = observe("pip-web-pauses-both")
+    x0, y0, x1, y1 = android.open_pip_menu(device)
+    device.capture("pip-system-play-control")
+    device.tap((x0 + x1) // 2, y0 + (y1 - y0) * 78 // 100)
+    until("The PiP media Play action did not resume the group", lambda:
+          group()["State"] == "Playing" and (v := position(browser)) and not v["paused"]
+          and device.media()[0] == "PLAYING")
+    advanced = observe("pip-android-resumes-both")
+    assert held["group"]["GroupId"] == advanced["group"]["GroupId"] == record["group_id"]
+
+    # Open a fresh menu after the media action's menu has finished dismissing.
+    time.sleep(3)
+    x0, y0, x1, y1 = android.open_pip_menu(device)
+    device.capture("pip-system-expand-control")
+    device.tap((x0 + x1) // 2, y0 + (y1 - y0) * 42 // 100)
+    try:
+        until("PiP expansion did not leave pinned mode", lambda: not device.pinned(), timeout=4)
+        record["expansion"] = "system Expand"
+    except AssertionError:
+        # Reopening the app is also an Android entry point for expanding a pinned task.
+        device.resume()
+        record["expansion"] = "reopen app"
+    until("The pinned player window was not restored", lambda: not device.pinned() and device.player_dialog() == window)
+    checkpoint("Both still advance after PiP expansion", "Departure", item, False, .4, 160)
+    returned = observe("pip-expanded")
+    assert returned["pid"] == process and returned["window"] == window
+    assert returned["group"]["GroupId"] == record["group_id"]
+    assert sum(e.get("Data", {}).get("Type") == "PlayQueue" for e in browser.sync) == queues_before
+    assert returned["android_seconds"] is not None and returned["android_seconds"] > later["android_seconds"]
+
+    # The same membership must survive Home when Android denies PiP.
+    device.shell("cmd", "appops", "set", android.PACKAGE, "PICTURE_IN_PICTURE", "ignore")
+    try:
+        device.key("KEYCODE_HOME")
+        time.sleep(11)
+        hidden = observe("pip-denied-background")
+        assert hidden["bounds"] is None and hidden["window"] is None
+        assert hidden["pid"] == process and hidden["media"][0] == "PAUSED"
+        assert hidden["group"]["GroupId"] == record["group_id"] and OBSERVER in hidden["group"]["Participants"]
+        assert hidden["group"]["State"] == "Playing" and not hidden["web"]["paused"]
+        assert hidden["web"]["seconds"] > returned["web"]["seconds"] + 5
+    finally:
+        device.shell("cmd", "appops", "set", android.PACKAGE, "PICTURE_IN_PICTURE", "default")
+    device.resume()
+    checkpoint("Both advance after returning without PiP", "Departure", item, False, .4, 200)
+    restored = observe("pip-denied-return")
+    assert restored["pid"] == process and restored["window"] == window
+    assert restored["group"]["GroupId"] == record["group_id"]
+    assert sum(e.get("Data", {}).get("Type") == "PlayQueue" for e in browser.sync) == queues_before
+    assert not any(e.get("Data", {}).get("Type") in ("UserLeft", "UserJoined", "GroupLeft", "GroupJoined")
+                   for e in browser.sync[wire_before_home:]), "A peer saw membership change during Home or return"
+
+    mouse(browser)
+    browser.click(".btnPause")
+    checkpoint("Both players pause after PiP expansion", "Departure", item, True, .4, 160)
+    device.click(device.show_player_control("SyncPlay"))
+    record["explicit_leave_at"] = time.monotonic()
+    device.click(device.control("Leave group"))
+    until("PiP viewer did not explicitly leave", lambda: OBSERVER not in group()["Participants"])
+    menu(browser)
+    control(browser, "Leave group")
+    until("Last leave did not remove the group", lambda: group() is None)
+    assert any(e.get("Data", {}).get("Type") == "UserLeft" and e["Data"]["Data"] == OBSERVER
+               for e in browser.sync[wire_before_home:]), "Web missed the explicit Android leave"
+    record["left"] = True
+
+
 def replay(args, work, evidence, server, device):
     server.sign_in()
-    signal = signal_item(server)["Id"]
-    beacon, = server.call(f"/Items?Recursive=true&IncludeItemTypes=Movie&SearchTerm={SECOND}")["Items"]
+    if args.pip_episode:
+        episodes = tree(server)
+        signal = episodes["Departure"]
+    else:
+        signal = signal_item(server)["Id"]
+        beacon, = server.call(f"/Items?Recursive=true&IncludeItemTypes=Movie&SearchTerm={SECOND}")["Items"]
     samples = []
     last = {}
 
@@ -91,7 +235,7 @@ def replay(args, work, evidence, server, device):
 
     with ExitStack() as stack:
         browser = stack.enter_context(chromium(args.chromium, work, evidence, server.origin, browser_type=SyncTrace))
-        proxy = Network(stack, urlsplit(server.origin).port, 0)
+        proxy = Network(stack, urlsplit(server.origin).port, 0, trace=args.pip_episode)
         port = urlsplit(proxy.origin).port
         device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
         stack.callback(device.adb, "reverse", "--remove", f"tcp:{port}", check=False)
@@ -99,7 +243,12 @@ def replay(args, work, evidence, server, device):
         stack.callback(device.shell, "am", "force-stop", android.PACKAGE, check=False)
         device.adb("logcat", "-c")
         web_login(browser, server)
-        browser.open_movie(signal, SIGNAL)
+        if args.pip_episode:
+            browser.click("a", text="Shows")
+            browser.click(f"a[href*='{episodes['series']}']", text=SERIES)
+            browser.click(f"a[href*='{episodes['season']}']", text="Season 1")
+        else:
+            browser.open_movie(signal, SIGNAL)
         menu(browser)
         control(browser, "Create a new group", within="#app-sync-play-menu")
         record = {"group_id": until("Web group was not created", group)["GroupId"]}
@@ -155,15 +304,43 @@ def replay(args, work, evidence, server, device):
             browser.click(".btnPause")
             until("Both players did not pause", lambda: group()["State"] == "Paused")
 
+        def android_login_result():
+            text = image_text(device.capture("android-home"))
+            if "MY MEDIA" in text:
+                return "home"
+            if "SIGN IN FAILED" in text:
+                return "retry"
+            return None
+
         try:
-            device.login(port, lambda: until("Android Home did not appear", lambda:
-                         "MY MEDIA" in image_text(device.capture("android-home")), timeout=20),
-                         username=OBSERVER, password=OBSERVER_PASSWORD)
+            for attempt in range(2):
+                try:
+                    device.login(port, lambda: until(
+                        "Android Home did not appear", android_login_result, timeout=20) == "home",
+                        username=OBSERVER, password=OBSERVER_PASSWORD)
+                    break
+                except AssertionError:
+                    if attempt:
+                        raise
+                    device.capture("android-login-retry")
+                    device.reset_portrait()
             device.tap(650, 125)
             device.tap(*until("Android join action was not visible", lambda: visible_text(device, work, "Join")))
 
             until("Android did not join the Web group", lambda: OBSERVER in group()["Participants"])
 
+            if args.pip_episode:
+                browser.click(f".listItem[data-id='{signal}'] .listItemImageButton")
+                checkpoint("Web starts Media3 episode", "Departure", signal, False, .4, 22)
+                pip_episode(device, browser, group, record, checkpoint, signal)
+                before_leave = [e for e in proxy.events if e["time"] < record["explicit_leave_at"]]
+                assert sum(e["event"] == "socket connection" for e in before_leave) == 1
+                assert not any(e["event"] == "socket closed" for e in before_leave)
+                assert sum(e.get("path") == "/SyncPlay/Join" for e in before_leave) == 1
+                assert not any(e.get("path") == "/SyncPlay/Leave" for e in before_leave)
+                assert sum(e.get("path") == "/Sessions/Playing" for e in before_leave) == 1
+                assert not any(e.get("path") == "/Sessions/Playing/Stopped" for e in before_leave)
+                return
             browser.click(".btnPlayOrResume, .btnPlay")
             checkpoint("Web starts Media3", SIGNAL, signal, False, .4, 22)
             # An accessibility dump can outlast the playing overlay's timeout.
@@ -223,7 +400,8 @@ def replay(args, work, evidence, server, device):
         finally:
             device.capture("android-last")
             logs = device.adb("logcat", "-d", "-v", "brief", "JellyfinMedia3:I", "CCodec:I",
-                              "ExoPlayerImplInternal:E", "*:S", check=False).decode()
+                              "ExoPlayerImplInternal:E", "ActivityTaskManager:I", "AndroidRuntime:E",
+                              "*:S", check=False).decode()
             (evidence / "mediacodec.log").write_text(re.sub(r"https?://\S+", "<media URL>", logs))
             (evidence / "positions.json").write_text(json.dumps(record | {
                 "checkpoints": samples, "last_probe": last,
@@ -242,6 +420,7 @@ def main():
     parser.add_argument("--chromium", default="chromium")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/jellyfin-server")
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--pip-episode", action="store_true")
     args = parser.parse_args()
     args.apk = args.apk.resolve(strict=True)
     evidence = args.evidence.resolve()
@@ -250,19 +429,25 @@ def main():
     with cleanup_on_signal(), tempfile.TemporaryDirectory(dir=WORK, prefix="syncplay-android-") as scratch:
         work = Path(scratch)
         media = work / "media"
-        signal = render_assets(media, False)
-        (media / "Movies" / f"{SECOND} (2024).mp4").hardlink_to(signal)
+        if args.pip_episode:
+            make_assets(media, video_filter=PIP_CLOCK)
+        else:
+            signal = render_assets(media, False)
+            (media / "Movies" / f"{SECOND} (2024).mp4").hardlink_to(signal)
         web = stage_web(work)
         data = work / "db"
         create_accounts(args.binary, data, admin=True)
         android.WORK = work / "emulator"
-        with adb_server(work), android.emulator(evidence) as device:
+        # Match the logical QA viewport so the launcher computes PiP bounds inside the capture.
+        display = {"native_size": (864, 1776)} if args.pip_episode else {}
+        with adb_server(work), android.emulator(evidence, **display) as device:
             with args.apk.open("rb") as apk:
                 info = {"apk_revision": android.apk_build(args.apk), "apk_sha256": file_digest(apk, "sha256").hexdigest()}
             info["device"] = {prop: device.shell("getprop", prop).strip() for prop in
                               ("ro.build.fingerprint", "ro.product.cpu.abi", "ro.build.version.sdk")}
             (evidence / "build.json").write_text(json.dumps(info, indent=2) + "\n")
-            with rust_server(args.binary, listen_port(), data, media / "Movies", web, evidence) as server:
+            with rust_server(args.binary, listen_port(), data, media / "Movies", web, evidence,
+                             shows=media / "Shows" if args.pip_episode else None) as server:
                 replay(args, work, evidence, server, device)
 
 

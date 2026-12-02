@@ -62,7 +62,7 @@ def require(condition, message):
 
 
 @contextmanager
-def emulator(run):
+def emulator(run, *, native_size=(1080, 2424)):
     if not (SDK / IMAGE / "system.img").is_file():
         raise RuntimeError(f"Install the Android SDK image {IMAGE.replace('/', ';')}")
     for port in (PORT, PORT + 1):
@@ -84,7 +84,7 @@ def emulator(run):
             f"AvdId=JellyfinLifecycle\nimage.sysdir.1={IMAGE}/\n"
             "abi.type=x86_64\nhw.cpu.arch=x86_64\nhw.cpu.ncore=4\n"
             "tag.id=google_apis_playstore_ps16k\nPlayStore.enabled=true\n"
-            "hw.lcd.width=1080\nhw.lcd.height=2424\nhw.lcd.density=420\n"
+            f"hw.lcd.width={native_size[0]}\nhw.lcd.height={native_size[1]}\nhw.lcd.density=420\n"
             "hw.keyboard=yes\nhw.mainKeys=no\nhw.accelerometer=yes\nhw.gyroscope=yes\n"
             "hw.gpu.enabled=yes\nvm.heapSize=228\ndisk.dataPartition.size=6442450944\n")
         process = subprocess.Popen([

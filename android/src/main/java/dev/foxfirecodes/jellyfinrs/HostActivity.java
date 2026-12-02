@@ -911,8 +911,17 @@ public final class HostActivity extends NativeActivity {
     }
 
     void backgroundPlay(boolean play) {
-        if (!hasBackgroundPlayback() || !prepared) return;
+        if (!acceptsMediaControls()) return;
+        if (syncPlaying) {
+            transport.offer(new long[] {1, play ? 0 : 1});
+            return;
+        }
+        playLocally(play);
+    }
+
+    private void playLocally(boolean play) {
         playWhenReady = play;
+        if (!prepared) return;
         applyPlayIntent();
         updatePlayer();
         checkpoint();
@@ -920,22 +929,29 @@ public final class HostActivity extends NativeActivity {
 
     private void pauseHiddenVideo() {
         if (!started && !pip && !isInPictureInPictureMode() && !audioOnly && playWhenReady) {
-            playWhenReady = false;
-            if (prepared) backgroundPlay(false);
+            // Losing the local display is not a group transport command.
+            playLocally(false);
         }
     }
 
+    private boolean acceptsMediaControls() {
+        return hasBackgroundPlayback() && prepared
+            && (!syncPlaying || foreground || pip || isInPictureInPictureMode());
+    }
+
     void backgroundSeek(long seekMs) {
-        if (!hasBackgroundPlayback() || !prepared || syncPlaying || backgroundDuration() <= 0) return;
-        seek((int) Math.max(0, Math.min(seekMs, backgroundDuration())));
+        if (!acceptsMediaControls() || backgroundDuration() <= 0) return;
+        userSeek((int) Math.max(0, Math.min(seekMs, backgroundDuration())));
     }
 
     private void startMediaSession() {
-        if (prepared && foreground && !syncPlaying && !background) background = PlaybackService.start(this);
+        if (prepared && foreground && !background && (!syncPlaying || !audioOnly)) {
+            background = PlaybackService.start(this);
+        }
     }
 
     private boolean canEnterPip() {
-        return prepared && background && !audioOnly && !syncPlaying && playWhenReady && focusAllowed;
+        return prepared && background && !audioOnly && playWhenReady && focusAllowed;
     }
 
     private PictureInPictureParams pipParams(boolean enabled) {
