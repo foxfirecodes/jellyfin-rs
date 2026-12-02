@@ -1327,6 +1327,7 @@ impl EmbeddedSubtitle {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Main10Color {
     Bt709,
+    UnspecifiedSdr,
     Hdr10,
     Hlg,
     DolbyVision5,
@@ -2686,6 +2687,24 @@ impl Track {
             (Some("bt709"), Some("bt709"), Some("bt709")) => Some(Main10Color::Bt709),
             (Some("bt2020"), Some("smpte2084"), Some("bt2020nc")) => Some(Main10Color::Hdr10),
             (Some("bt2020"), Some("arib-std-b67"), Some("bt2020nc")) => Some(Main10Color::Hlg),
+            _ if codec == Main10Codec::Hevc
+                && !self.dolby_vision()
+                && [
+                    &self.color_primaries,
+                    &self.color_transfer,
+                    &self.color_space,
+                ]
+                .into_iter()
+                .all(|value| !Self::has_color_value(value))
+                && !self.side_data_list.iter().any(|data| {
+                    matches!(
+                        data.side_data_type.as_str(),
+                        "Mastering display metadata" | "Content light level metadata"
+                    )
+                }) =>
+            {
+                Some(Main10Color::UnspecifiedSdr)
+            }
             _ => None,
         }?;
         if codec != Main10Codec::Hevc {
@@ -2749,7 +2768,7 @@ impl Track {
         };
         let (max_width, max_height, max_rate) = match input {
             H264Input::Main10 {
-                color: Main10Color::Bt709,
+                color: Main10Color::Bt709 | Main10Color::UnspecifiedSdr,
                 ..
             } => (3840, 2160, 60.0),
             H264Input::Main10 { .. } => (3840, 2160, 30.0),
@@ -3095,6 +3114,44 @@ mod track_tests {
             other[field] = json!(value);
             let other: Track = serde_json::from_value(other).unwrap();
             assert!(other.h264_input().is_none(), "{field}={value}");
+        }
+    }
+
+    #[test]
+    fn untagged_hevc_main10_can_encode_without_reinterpreting_hdr() {
+        let stream = json!({
+            "index": 0, "codec_type": "video", "codec_name": "hevc", "profile": "Main 10",
+            "width": 1920, "height": 804, "avg_frame_rate": "24000/1001",
+            "pix_fmt": "yuv420p10le", "color_range": "tv", "color_space": "unknown",
+        });
+        let track: Track = serde_json::from_value(stream.clone()).unwrap();
+        assert!(matches!(
+            track.h264_input(),
+            Some((
+                H264Input::Main10 {
+                    color: super::Main10Color::UnspecifiedSdr,
+                    ..
+                },
+                _
+            ))
+        ));
+        assert!(!track.is_hevc_hdr10());
+        assert!(track.color_transfer.is_none());
+
+        for (property, value) in [
+            ("color_transfer", json!("smpte2084")),
+            ("color_transfer", json!("arib-std-b67")),
+            ("color_primaries", json!("bt2020")),
+            ("codec_tag_string", json!("dvh1")),
+            (
+                "side_data_list",
+                json!([{ "side_data_type": "Mastering display metadata" }]),
+            ),
+        ] {
+            let mut other = stream.clone();
+            other[property] = value;
+            let other: Track = serde_json::from_value(other).unwrap();
+            assert!(other.h264_input().is_none(), "{property}");
         }
     }
 

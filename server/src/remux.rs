@@ -1276,7 +1276,7 @@ impl Plan {
             audio,
             fixed_duration: (container == HlsContainer::Fmp4
                 && matches!(picture, HlsVideo::H264 { sizing, .. } if matches!(sizing.input,
-                    H264Input::Main10 { color: Main10Color::Bt709, .. }
+                    H264Input::Main10 { color: Main10Color::Bt709 | Main10Color::UnspecifiedSdr, .. }
                     | H264Input::Main10 { codec: Main10Codec::Hevc, color: Main10Color::Hdr10, .. }
                 ))
                 && matches!(audio, HlsAudio::Aac { .. })
@@ -1621,8 +1621,11 @@ async fn package_fragment(
             ..
         })
     );
+    // Untagged SDR keeps its unspecified color properties through the software filter graph.
+    let bt709_output =
+        main10_color.is_some_and(|color| color != Main10Color::UnspecifiedSdr) || bt709_profile0;
     let vaapi = match plan.video {
-        HlsVideo::H264 { sizing, .. } if main10_color.is_some() || bt709_profile0 => {
+        HlsVideo::H264 { sizing, .. } if bt709_output => {
             // Use the hardware surface pipeline when cadence can be retained. The software
             // pipeline owns frame-rate conversion.
             vaapi_device.filter(|_| {
@@ -1932,7 +1935,9 @@ async fn package_fragment(
                 Some(Main10Color::Hdr10 | Main10Color::Hlg) => {
                     filters.push_str(&format!(",{SDR_TONEMAP}:format=yuv420p"))
                 }
-                Some(Main10Color::Bt709) => filters.push_str(",format=yuv420p"),
+                Some(Main10Color::Bt709 | Main10Color::UnspecifiedSdr) => {
+                    filters.push_str(",format=yuv420p");
+                }
                 Some(Main10Color::DolbyVision5) | None => {}
             }
         }
@@ -1962,7 +1967,7 @@ async fn package_fragment(
                 "23",
             ]);
         }
-        if main10_color.is_some() || bt709_profile0 {
+        if bt709_output {
             command.args([
                 "-color_range",
                 "tv",

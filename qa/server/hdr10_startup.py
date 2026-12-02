@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["websocket-client==1.9.0"]
 # ///
-"""Check cold HEVC HDR10 to AVC/AAC HLS without a whole-file packet scan."""
+"""Check cold Main10 to AVC/AAC HLS without a whole-file packet scan."""
 import argparse
 import json
 import os
@@ -22,24 +22,35 @@ PQ = ("-color_range", "tv", "-colorspace", "bt2020nc", "-color_primaries", "bt20
       "-color_trc", "smpte2084")
 
 
-def assets(work, media):
+def assets(work, media, *, untagged=False, uhd=False):
     movies = media / "Movies"
     movies.mkdir(parents=True)
     loop = work / "loop.mkv"
-    fixture.render("-f", "lavfi", "-i", "testsrc2=s=960x540:r=24", "-t", "3",
+    geometry = "1920x804:r=24000/1001" if untagged else (
+        "3840x2160:r=24" if uhd else "960x540:r=24")
+    color = ("-color_range", "tv") if untagged else PQ
+    vui = "range=limited" if untagged else (
+        "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:hdr10=1")
+    fixture.render("-f", "lavfi", "-i", f"testsrc2=s={geometry}", "-t", "3",
                    "-vf", "format=yuv420p10le", "-filter_threads", "1", "-c:v", "libx265",
                    "-preset", "ultrafast", "-x265-params",
                    "pools=2:frame-threads=2:bframes=0:keyint=48:min-keyint=48:scenecut=0:open-gop=0:"
-                   "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:hdr10=1:log-level=error",
-                   *PQ, str(loop))
+                   f"{vui}:log-level=error", *color, str(loop))
     source = movies / f"{TITLE}.mkv"
     fixture.render("-stream_loop", "-1", "-i", str(loop), "-f", "lavfi", "-i",
                    "sine=frequency=440:sample_rate=48000", "-t", "38", "-map", "0:v", "-map", "1:a",
-                   "-c:v", "copy", *PQ, "-c:a", "eac3", "-ac", "6", "-b:a", "384k",
+                   "-c:v", "copy", *color, "-c:a", "eac3", "-ac", "6", "-b:a", "384k",
                    "-avoid_negative_ts", "make_zero", str(source))
-    settings = probe(source, "format=start_time:stream=codec_name,color_transfer,color_primaries,channels")
+    settings = probe(source, "format=start_time:stream=codec_name,pix_fmt,color_range,"
+                     "color_space,color_transfer,color_primaries,channels")
     assert float(settings["format"]["start_time"]) == 0
-    assert settings["streams"][0]["color_transfer"] == "smpte2084"
+    video = settings["streams"][0]
+    assert video["pix_fmt"] == "yuv420p10le" and video["color_range"] == "tv"
+    if untagged:
+        assert all(video.get(key) in {None, "unknown"} for key in
+                   ("color_space", "color_transfer", "color_primaries"))
+    else:
+        assert video["color_transfer"] == "smpte2084"
     assert settings["streams"][1]["codec_name"] == "eac3" and settings["streams"][1]["channels"] == 6
 
 
@@ -51,7 +62,7 @@ def probe(file, fields, *options):
 
 def run(args, work):
     media, data, qa, transcodes = (work / key for key in ("media", "data", "probe", "transcodes"))
-    assets(work, media)
+    assets(work, media, untagged=args.untagged, uhd=args.uhd)
     for path in (data, qa / "bin", transcodes):
         path.mkdir(parents=True)
     script = qa / "bin/ffprobe"
@@ -77,10 +88,14 @@ exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"
     with running(args, mounts, "hdr10") as (server, _, _, _):
         add_library(server, "Movies", "movies")
         server.call("/Library/Refresh", method="POST")
-        item = until("Synthetic HDR10 movie not indexed", lambda: next(iter(
+        item = until("Synthetic Main10 movie not indexed", lambda: next(iter(
             server.call("/Items?Recursive=true&IncludeItemTypes=Movie")["Items"]), None))
         idle(server)
         reply = negotiate(server, item["Id"], MaxStreamingBitrate=8_000_000)
+        if args.expect_no_offer:
+            assert reply.get("ErrorCode") == "NoCompatibleStream" and not reply["MediaSources"]
+            assert not (qa / "packet-probes").exists()
+            return {"no_compatible_stream": True, "packet_probes": 0}
         source, = reply["MediaSources"]
         assert not source["SupportsDirectPlay"] and source["SupportsTranscoding"]
         assert source["TranscodingContainer"] == "mp4"
@@ -105,8 +120,15 @@ exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"
             for index in (0, 4):
                 clip = work / f"fragment-{index}.mp4"
                 clip.write_bytes(header + read(segments[index]))
-                video, audio = probe(clip, "stream=codec_name,color_transfer,color_primaries")["streams"]
-                assert video["codec_name"] == "h264" and video["color_transfer"] == "bt709"
+                video, audio = probe(clip, "stream=codec_name,pix_fmt,color_range,color_space,"
+                                     "color_transfer,color_primaries")["streams"]
+                assert video["codec_name"] == "h264" and video["pix_fmt"] == "yuv420p"
+                if args.untagged:
+                    assert video.get("color_range", "tv") == "tv"
+                    assert all(video.get(key) in {None, "unknown"} for key in
+                               ("color_space", "color_transfer", "color_primaries"))
+                else:
+                    assert video["color_transfer"] == "bt709"
                 assert audio["codec_name"] == "aac"
                 first = probe(clip, "packet=pts_time", "-select_streams", "v:0")["packets"][0]
                 assert abs(float(first["pts_time"]) - 6 * index) < .12
@@ -114,7 +136,8 @@ exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"
                                 "-map", "0:a", "-t", "0.75", "-f", "null", "-"], check=True)
                 samples.append(float(first["pts_time"]))
             assert not (qa / "packet-probes").exists()
-            return {"cold_playlist": 200, "packet_probes": 0, "decoded_video": "h264/bt709",
+            return {"cold_playlist": 200, "packet_probes": 0,
+                    "decoded_video": "h264/unspecified" if args.untagged else "h264/bt709",
                     "decoded_audio": "aac", "first_frame_pts": samples}
         finally:
             delete(server, reply["PlaySessionId"])
@@ -125,7 +148,12 @@ exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image")
-    parser.add_argument("--expect-index", action="store_true")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--untagged", action="store_true")
+    variants.add_argument("--uhd", action="store_true")
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--expect-index", action="store_true")
+    baseline.add_argument("--expect-no-offer", action="store_true")
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
     args.evidence.mkdir(parents=True, exist_ok=True)
