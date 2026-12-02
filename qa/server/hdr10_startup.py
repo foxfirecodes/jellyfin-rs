@@ -121,7 +121,8 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
             server.call("/Items?Recursive=true&IncludeItemTypes=Movie")["Items"]), None))
         idle(server)
         resume_at = 24.5 if args.resume else 0
-        reply = negotiate(server, item["Id"], MaxStreamingBitrate=40_000_000 if args.uhd else 8_000_000,
+        budget = 40_000_000 if args.uhd and not args.downscale else 8_000_000
+        reply = negotiate(server, item["Id"], MaxStreamingBitrate=budget,
                           StartTimeTicks=round(resume_at * 10_000_000))
         if args.expect_no_offer:
             assert reply.get("ErrorCode") == "NoCompatibleStream" and not reply["MediaSources"]
@@ -134,9 +135,12 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
         options = {key.lower(): value for key, value in parse_qs(urlsplit(master).query).items()}
         assert options["videocodec"] == ["h264"] and options["audiocodec"] == ["aac"]
         stats = "/Sessions?DeviceId=visual-qa-seed"
+        target = int(options["videobitrate"][0])
+        if args.downscale:
+            assert target == 7_024_000, target
         if args.untagged:
-            target = int(options["videobitrate"][0])
             assert 2_000_000 < target <= 7_024_000
+        if args.untagged or args.downscale:
             assert server.call(stats) == []
         media_url = urljoin(master, read(master).decode().splitlines()[-1])
         try:
@@ -152,12 +156,12 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
             assert "#EXT-X-ENDLIST" in playlist and "#EXT-X-INDEPENDENT-SEGMENTS" in playlist
             init_url, segments = media_urls(media_url, playlist)
             header = read(init_url)
-            if args.untagged:
+            if args.untagged or args.downscale:
                 session, = server.call(stats)
                 details = session["TranscodingInfo"]
                 assert details["VideoCodec"] == "h264" and details["AudioCodec"] == "aac"
                 assert details["Bitrate"] == target + int(options["audiobitrate"][0])
-                assert (details["Width"], details["Height"]) == (1920, 804)
+                assert (details["Width"], details["Height"]) == (1920, 1080 if args.downscale else 804)
                 assert session["PlayState"]["PlayMethod"] == "Transcode"
                 assert session["NowPlayingItem"]["Id"] == item["Id"]
                 assert server.call("/Sessions?DeviceId=another-device") == []
@@ -187,9 +191,11 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
             for index in ordinals:
                 clip = work / f"fragment-{index}.mp4"
                 clip.write_bytes(header + (first_media if index == first_ordinal else read(segments[index])))
-                video, audio = probe(clip, "stream=codec_name,pix_fmt,color_range,color_space,"
+                video, audio = probe(clip, "stream=codec_name,width,height,pix_fmt,color_range,color_space,"
                                      "color_transfer,color_primaries")["streams"]
                 assert video["codec_name"] == "h264" and video["pix_fmt"] == "yuv420p"
+                if args.downscale:
+                    assert (video["width"], video["height"]) == (1920, 1080)
                 if args.untagged:
                     assert video.get("color_range", "tv") == "tv"
                     assert all(video.get(key) in {None, "unknown"} for key in
@@ -212,10 +218,10 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
                     "decoded_video": "h264/unspecified" if args.untagged else "h264/bt709",
                     "decoded_audio": "aac", "first_frame_pts": samples, "first_jobs": first_jobs,
                     "audio_pts_spans": audio_spans,
-                    **({"transcoding_info": details} if args.untagged else {})}
+                    **({"transcoding_info": details} if args.untagged or args.downscale else {})}
         finally:
             delete(server, reply["PlaySessionId"])
-            if args.untagged:
+            if args.untagged or args.downscale:
                 assert server.call(stats) == []
             until("Stop did not clear owned remux files", lambda: all(not any(d.iterdir())
                    for d in transcodes.glob("remux-*")))
@@ -227,6 +233,7 @@ if __name__ == "__main__":
     variants = parser.add_mutually_exclusive_group()
     variants.add_argument("--untagged", action="store_true")
     variants.add_argument("--uhd", action="store_true")
+    parser.add_argument("--downscale", action="store_true", help="check 4K to 1080p at 8 Mbps")
     parser.add_argument("--long-gop", action="store_true", help="check sparse source keyframes")
     parser.add_argument("--vaapi-device", type=Path, help="pass a render node into the disposable server")
     parser.add_argument("--resume", action="store_true", help="check the short initialization window at a saved position")
@@ -235,8 +242,8 @@ if __name__ == "__main__":
     baseline.add_argument("--expect-no-offer", action="store_true")
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
-    if args.resume and not args.uhd:
-        parser.error("--resume requires --uhd")
+    if (args.resume or args.downscale) and not args.uhd:
+        parser.error("--resume and --downscale require --uhd")
     args.evidence.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     with cleanup_on_signal(), tempfile.TemporaryDirectory(prefix="hdr10-startup-", dir=WORK) as scratch:

@@ -1843,8 +1843,8 @@ async fn get_playback_info(
         }
         let nominal_audio = hls_audio.nominal_bitrate(audio);
         // The measured UHD encode is progressive HEVC HDR10 converted to SDR.
-        let allow_uhd =
-            picture.is_hevc_hdr10() && (original_size.width > 1920 || original_size.height > 1080);
+        let hdr10 = picture.is_hevc_hdr10();
+        let allow_uhd = hdr10 && (original_size.width > 1920 || original_size.height > 1080);
         let max_level = profile
             .h264_maximum("VideoLevel")
             .map_or(if allow_uhd { 51 } else { 42 }, |cap| cap.floor() as u32);
@@ -1855,7 +1855,7 @@ async fn get_playback_info(
                 ..
             }
         );
-        let video_cap = if allow_uhd || untagged_sdr {
+        let video_cap = if hdr10 || untagged_sdr {
             profile
                 .h264_maximum("VideoBitrate")
                 .map_or(u64::MAX, |cap| cap.floor() as u64)
@@ -1894,19 +1894,17 @@ async fn get_playback_info(
             return Ok(no_stream());
         };
         let budget = max_bitrate.unwrap_or(if untagged_sdr { 8_000_000 } else { 3_000_000 });
+        let available = (budget.saturating_mul(95) / 100).saturating_sub(audio_peak);
+        let high_profile_limit = match level {
+            31 => 17_500_000,
+            32 | 40 => 25_000_000,
+            _ => 62_500_000,
+        };
         let bitrate = if untagged_sdr {
-            let available = (budget.saturating_mul(95) / 100).saturating_sub(audio_peak);
-            let high_profile_limit = match level {
-                31 => 17_500_000,
-                32 | 40 => 25_000_000,
-                _ => 62_500_000,
-            };
             hevc_main10_avc_bitrate(picture.bitrate(), available.min(video_cap))
                 .min(high_profile_limit)
-        } else if allow_uhd && (size.width > 1920 || size.height > 1080) {
-            (budget.saturating_mul(95) / 100)
-                .saturating_sub(audio_peak)
-                .min(50_000_000)
+        } else if hdr10 {
+            available.min(high_profile_limit).min(50_000_000)
         } else {
             (budget.min(3_000_000) * 95 / 100)
                 .saturating_sub(audio_peak)
