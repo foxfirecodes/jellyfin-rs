@@ -380,7 +380,7 @@ pub(super) async fn refresh_item(
                 .any(|allowed| mode.eq_ignore_ascii_case(allowed))
         })
     };
-    if !item.is_video()
+    if !(item.is_video() || matches!(item.kind, Kind::Library(..)))
         || !non_destructive("metadatarefreshmode")
         || !non_destructive("imagerefreshmode")
         || [

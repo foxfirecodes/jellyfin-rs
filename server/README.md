@@ -42,7 +42,7 @@ unset jellyfin_password
 docker compose up -d jellyfin
 ```
 
-Sign in at `https://jellyfin-rs.example.test/web/`. In **Dashboard → Libraries → Add Media Library**, add each folder by its container path. For example, use **Movies** for `/media/Movies` and **Shows** for `/media/Shows` and `/media/Anime`. Give each library its own name. Use **Scan All Libraries** to discover changes. For a deployment that binds media at `/library`, use the matching `/library/…` paths. [Server behavior](../specs/media-server.md#named-libraries)
+Sign in at `https://jellyfin-rs.example.test/web/`. In **Dashboard → Libraries → Add Media Library**, add each folder by its container path. For example, use **Movies** for `/media/Movies` and **Shows** for `/media/Shows` and `/media/Anime`. Give each library its own name. Use the card's **⋯ → Scan library** to scan that library, or **Scan All Libraries** to scan every root. For a deployment that binds media at `/library`, use the matching `/library/…` paths. [Server behavior](../specs/media-server.md#named-libraries)
 
 Use **Dashboard → Users → Add User** to create additional accounts and select their libraries. The same dashboard manages their passwords, administrator role, disabled status and SyncPlay access. [Account behavior](../specs/media-server.md#account-management)
 
@@ -88,6 +88,8 @@ The test uses disposable media and a loopback HTTPS proxy with Traefik's file pr
 Run `uv run --script qa/server/async_startup.py "$image" --evidence .private/server-qa/async-startup` to measure HTTP and stock Web readiness during a held FFprobe, check scan progress and graceful shutdown, and verify media access and saved state after a restart.
 
 Run `uv run --script qa/server/durable_catalogue.py "$image" --legacy LEGACY_IMAGE --evidence .private/server-qa/durable-catalogue` with the prior schema 6 image locally available. It exercises progressive episodes in stock Web, probe reuse, source reconciliation, cancelled indexing and cache recovery.
+
+Run `uv run --script qa/server/library_refresh.py "$image" --evidence .private/server-qa/library-refresh/current` for the stock Web library-card action, scoped indexing, and overlapping requests. Use `--pinned` in place of the image for the Jellyfin 12.4 baseline.
 
 ## Credits
 

@@ -25,7 +25,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{Arc, Mutex, RwLock, RwLockWriteGuard},
+    sync::{Arc, RwLock, RwLockWriteGuard},
     time::{Duration, Instant},
 };
 pub use subtitles::{Subtitle, SubtitleFormat, cultures};
@@ -48,7 +48,7 @@ pub struct CatalogState {
     current: RwLock<Arc<Catalog>>,
     changes: Arc<LibraryNotifications>,
     refreshes: Arc<tokio::sync::Semaphore>,
-    pending_item_refreshes: Mutex<BTreeSet<String>>,
+    item_refreshes: tokio::sync::watch::Sender<ItemRefreshes>,
     store: Arc<Store>,
     remux: Option<Arc<Remux>>,
     tmdb: Option<Tmdb>,
@@ -179,10 +179,22 @@ pub enum RefreshError {
     Missing,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ItemRefreshMode {
     Scan,
     Missing,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ItemRefreshJob {
+    Video(String),
+    Library(String, ItemRefreshMode),
+}
+
+#[derive(Default)]
+struct ItemRefreshes {
+    pending: BTreeSet<ItemRefreshJob>,
+    active_library: bool,
 }
 
 impl CatalogState {
@@ -203,7 +215,7 @@ impl CatalogState {
             current: RwLock::new(Arc::new(catalog)),
             changes: LibraryNotifications::new(),
             refreshes: Arc::new(tokio::sync::Semaphore::new(METADATA_WORKERS as usize)),
-            pending_item_refreshes: Mutex::new(BTreeSet::new()),
+            item_refreshes: tokio::sync::watch::Sender::new(ItemRefreshes::default()),
             store,
             remux,
             tmdb,
@@ -335,27 +347,48 @@ impl CatalogState {
         {
             return Ok(());
         }
-        let mut pending = self
-            .pending_item_refreshes
-            .lock()
-            .expect("item refresh queue");
-        if pending.contains(id) {
-            eprintln!("INFO Item refresh coalesced item={id} mode={mode:?}");
-            return Ok(());
-        }
-        if pending.len() >= MAX_PENDING_ITEM_REFRESHES || self.shutdown.is_cancelled() {
-            eprintln!(
-                "WARN Item refresh rejected item={id} mode={mode:?} reason=queue-unavailable"
-            );
-            return Err(RefreshError::Busy);
-        }
         let id = item.id.clone();
-        pending.insert(id.clone());
+        let library = matches!(item.kind, Kind::Library(..));
+        let job = if library {
+            ItemRefreshJob::Library(id.clone(), mode)
+        } else {
+            ItemRefreshJob::Video(id.clone())
+        };
+        let mut outcome = Ok(());
+        if !self.item_refreshes.send_if_modified(|jobs| {
+            if jobs.pending.contains(&job) {
+                return false;
+            }
+            if self.shutdown.is_cancelled()
+                || jobs.pending.len() + usize::from(jobs.active_library)
+                    >= MAX_PENDING_ITEM_REFRESHES
+            {
+                outcome = Err(RefreshError::Busy);
+                return false;
+            }
+            jobs.pending.insert(job.clone())
+        }) {
+            if outcome.is_ok() {
+                eprintln!("INFO Item refresh coalesced item={id} mode={mode:?}");
+            } else {
+                eprintln!(
+                    "WARN Item refresh rejected item={id} mode={mode:?} reason=queue-unavailable"
+                );
+            }
+            return outcome;
+        }
         eprintln!("INFO Item refresh queued item={id} mode={mode:?}");
         let owner = self.clone();
         tokio::spawn(async move {
-            // The scan owns all permits until its latest catalogue is published.
-            if let Ok(_slot) = owner.refreshes.acquire().await {
+            let slots = if library { METADATA_WORKERS } else { 1 };
+            let started = if let Ok(_slots) = owner.refreshes.acquire_many(slots).await {
+                if library {
+                    // Keep a later request able to cover changes since this pass started.
+                    owner.item_refreshes.send_modify(|jobs| {
+                        jobs.pending.remove(&job);
+                        jobs.active_library = true;
+                    });
+                }
                 let catalog = owner.snapshot();
                 if let Some(item) = catalog.items.get(&id) {
                     let provider = if owner.tmdb.is_some() {
@@ -366,12 +399,20 @@ impl CatalogState {
                     eprintln!(
                         "INFO Item refresh started item={id} mode={mode:?} provider={provider}"
                     );
-                    match owner.refresh_item(item, catalog.library_root(item)).await {
-                        Ok(true) => {
-                            eprintln!("INFO Item refresh finished item={id} result=updated")
-                        }
-                        Ok(false) => {
-                            eprintln!("INFO Item refresh finished item={id} result=unchanged")
+                    let result = if library {
+                        owner
+                            .refresh_library(catalog.clone(), &id, mode)
+                            .await
+                            .map(|_| "completed")
+                    } else {
+                        owner
+                            .refresh_item(item, catalog.library_root(item))
+                            .await
+                            .map(|changed| if changed { "updated" } else { "unchanged" })
+                    };
+                    match result {
+                        Ok(status) => {
+                            eprintln!("INFO Item refresh finished item={id} result={status}")
                         }
                         Err(error) if !owner.shutdown.is_cancelled() => report::warn(
                             format_args!("Media refresh failed item={id}"),
@@ -382,15 +423,76 @@ impl CatalogState {
                 } else {
                     eprintln!("INFO Item refresh skipped item={id} reason=removed");
                 }
+                if library {
+                    owner
+                        .item_refreshes
+                        .send_modify(|jobs| jobs.active_library = false);
+                }
+                true
             } else {
                 eprintln!("INFO Item refresh cancelled item={id}");
+                false
+            };
+            // A started library job may already have an identical follow-up queued.
+            if !library || !started {
+                owner.item_refreshes.send_modify(|jobs| {
+                    jobs.pending.remove(&job);
+                });
             }
-            owner
-                .pending_item_refreshes
-                .lock()
-                .expect("item refresh queue")
-                .remove(&id);
         });
+        Ok(())
+    }
+
+    async fn refresh_library(
+        self: &Arc<Self>,
+        previous: Arc<Catalog>,
+        id: &str,
+        mode: ItemRefreshMode,
+    ) -> Result<()> {
+        let lookup = match mode {
+            ItemRefreshMode::Scan => Lookup::Due,
+            ItemRefreshMode::Missing => Lookup::Refresh,
+        };
+        let owner = self.clone();
+        let target = id.to_owned();
+        let runtime = tokio::runtime::Handle::current();
+        let (mut next, rows) = tokio::task::spawn_blocking(move || {
+            let mut next = runtime.block_on(previous.rescan(
+                &owner,
+                &owner.shutdown,
+                lookup,
+                Some(&target),
+            ))?;
+            if lookup == Lookup::Refresh {
+                // Searching for missing fields keeps a previously matched item on a miss.
+                for item in next.items.values_mut() {
+                    if item.online.id.is_none()
+                        && let Some(old) = previous.items.get(&item.id)
+                        && old.online.id.is_some()
+                    {
+                        Arc::make_mut(item).online = old.online.clone();
+                    }
+                }
+            }
+            let rows = next.encode_catalogue();
+            Ok::<_, anyhow::Error>((next, rows))
+        })
+        .await??;
+        // Stop shares this lock with progressive and final publication.
+        let _scan = self.scan.borrow();
+        ensure!(!self.shutdown.is_cancelled(), "library refresh cancelled");
+        let current = self.current.write().expect("published catalogue");
+        if let Err(error) = rows.and_then(|rows| self.store.replace_catalogue(&rows)) {
+            report::warn(
+                format_args!("Could not save reconciled catalogue library_id={id}"),
+                format_args!("{error:#}"),
+            );
+        }
+        next.live_ts = current.live_ts;
+        for view in current.libraries().filter(|view| view.id != id) {
+            current.copy_subtree(view, &mut next);
+        }
+        self.publish_catalogue(next, current);
         Ok(())
     }
 
@@ -596,6 +698,13 @@ impl CatalogState {
             .subscribe()
             .wait_for(|state| !state.running())
             .await;
+        if self.shutdown.is_cancelled() {
+            let _ = self
+                .item_refreshes
+                .subscribe()
+                .wait_for(|jobs| jobs.pending.is_empty() && !jobs.active_library)
+                .await;
+        }
     }
 
     pub async fn stopping(&self) {
@@ -633,7 +742,8 @@ impl CatalogState {
                     } else {
                         eprintln!("INFO Validating media library libraries={count} provider={provider}");
                     }
-                    runtime.block_on(previous.rescan(&owner, &cancel, initial)).map(|next| {
+                    let lookup = if initial { Lookup::Cached } else { Lookup::Due };
+                    runtime.block_on(previous.rescan(&owner, &cancel, lookup, None)).map(|next| {
                         let rows = if cancel.is_cancelled() { None } else { Some(next.encode_catalogue()) };
                         (next, rows)
                     })
@@ -1520,13 +1630,18 @@ impl Catalog {
         &self,
         owner: &CatalogState,
         cancel: &CancellationToken,
-        initial: bool,
+        lookup: Lookup,
+        target: Option<&str>,
     ) -> Result<Self> {
         let mut next = Self {
-            live_ts: self.live_ts,
+            live_ts: if target.is_none() { self.live_ts } else { None },
             ..Self::default()
         };
-        if self.libraries().next().is_none() {
+        let mut libraries = self
+            .libraries()
+            .filter(|view| target.is_none_or(|id| id == view.id))
+            .peekable();
+        if libraries.peek().is_none() {
             return Ok(next);
         }
         let mut command = Command::new("ffprobe");
@@ -1539,12 +1654,11 @@ impl Catalog {
             "ffprobe -version failed: {}",
             probe.status
         );
-        let lookup = if initial { Lookup::Cached } else { Lookup::Due };
         let metadata = owner
             .tmdb
             .as_ref()
             .map(|provider| provider.pass(lookup, cancel));
-        for view in self.libraries() {
+        for view in libraries {
             if cancel.is_cancelled() {
                 break;
             }

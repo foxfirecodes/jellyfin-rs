@@ -407,6 +407,51 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
         "fresh positive and negative cache"
     );
 
+    let movies_id = row(&views, "Movies")["Id"].as_str().unwrap().to_owned();
+    let refresh_library = |mode: &str| {
+        let uri = format!(
+            "/Items/{movies_id}/Refresh?metadataRefreshMode={mode}&imageRefreshMode={mode}"
+        );
+        let catalog = state.catalog_for_test();
+        let mut jobs = catalog.item_refreshes.subscribe();
+        let app = &app;
+        let admin = &admin;
+        async move {
+            assert_eq!(
+                request(app, "POST", &uri, admin).await.status(),
+                StatusCode::NO_CONTENT
+            );
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                jobs.wait_for(|jobs| !jobs.active_library && jobs.pending.is_empty()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+    };
+    refresh_library("Default").await;
+    assert_eq!(*fixture.calls.lock().unwrap(), calls);
+    fixture.revision.store(2, Ordering::Relaxed);
+    refresh_library("FullRefresh").await;
+    assert_eq!(
+        detail(&app, &movie_id, &admin).await["Overview"],
+        "Movie provider revision 2"
+    );
+    assert_eq!(
+        detail(&app, episode_id, &viewer).await["Overview"],
+        "Episode provider revision 0"
+    );
+    assert_eq!(
+        detail(&app, &local["Id"], &admin).await["Overview"],
+        "Local plot"
+    );
+    assert!(
+        fixture.calls.lock().unwrap()[calls.len()..]
+            .iter()
+            .all(|call| call.contains("/search/movie"))
+    );
+
     fixture.revision.store(1, Ordering::Relaxed);
     for (id, overview) in [
         (&movie_id, "Movie provider revision 1"),
