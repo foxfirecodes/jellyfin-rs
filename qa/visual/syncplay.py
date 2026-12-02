@@ -5,105 +5,20 @@
 """Run Jellyfin Desktop and Jellyfin Rust in one group on the disposable fixture."""
 
 import argparse
-import asyncio
-from concurrent.futures import Future
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import threading
 from uuid import uuid4
 
 from cleanup import cleanup_on_signal
 from fixture import MEDIA, ROOT, Server, render
 from flow_desktop import Candidate, Official, verify_fixture, wait_for
 from visual import QAError
+from syncplay_network import Network
 
 GUEST = "syncplay-guest"
 PASSWORD = "syncplay-guest-fixture"
-
-
-class Network:
-    """Relay the Rust client's connections with delay in each direction."""
-
-    def __init__(self, stack, upstream_port, rtt_ms):
-        self.delay = rtt_ms / 2000
-        self.upstream_port = upstream_port
-        self.connections = set()
-        self.available = True
-        self.loop = asyncio.new_event_loop()
-        port = Future()
-
-        async def listen():
-            server = await asyncio.start_server(self.relay, "127.0.0.1", 0)
-            port.set_result(server.sockets[0].getsockname()[1])
-            return server
-
-        def start():
-            server = self.loop.run_until_complete(listen())
-            self.loop.run_forever()
-            server.close()
-            self.loop.run_until_complete(server.wait_closed())
-            self.loop.run_until_complete(self.loop.shutdown_asyncgens())
-            self.loop.close()
-
-        self.thread = threading.Thread(target=start, daemon=True)
-        self.thread.start()
-        self.origin = f"http://127.0.0.1:{port.result(timeout=5)}"
-        stack.callback(self.close)
-
-    async def relay(self, reader, writer):
-        if not self.available:
-            writer.close()
-            return
-        self.connections.add(writer)
-        upstream = None
-
-        async def pump(source, destination):
-            # Keep successive chunks in flight instead of charging a new RTT for each read.
-            chunks = asyncio.Queue(maxsize=32)
-
-            async def receive():
-                while data := await source.read(65536):
-                    await chunks.put((self.loop.time() + self.delay, data))
-                await chunks.put((0, b""))
-
-            async with asyncio.TaskGroup() as stream:
-                stream.create_task(receive())
-                while True:
-                    delivery, data = await chunks.get()
-                    if not data:
-                        break
-                    await asyncio.sleep(max(0, delivery - self.loop.time()))
-                    destination.write(data)
-                    await destination.drain()
-
-        try:
-            upstream_reader, upstream = await asyncio.open_connection("127.0.0.1", self.upstream_port)
-            tasks = [asyncio.create_task(pump(reader, upstream)),
-                     asyncio.create_task(pump(upstream_reader, writer))]
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        finally:
-            self.connections.discard(writer)
-            writer.close()
-            if upstream is not None:
-                upstream.close()
-
-    def set_available(self, available):
-        async def change():
-            self.available = available
-            if not available:
-                for writer in self.connections:
-                    writer.transport.abort()
-        asyncio.run_coroutine_threadsafe(change(), self.loop).result(timeout=5)
-
-    def close(self):
-        self.set_available(False)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=5)
 
 
 def prepare(stack, server):

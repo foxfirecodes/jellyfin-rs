@@ -68,8 +68,9 @@ def routed_to(objects, sink):
     return False
 
 
-def audio_session(stack, run):
-    scratch = Path(stack.enter_context(TemporaryDirectory(prefix="ja.", dir=os.environ.get("XDG_RUNTIME_DIR"))))
+def audio_session(stack, run, *, scratch_parent=None):
+    scratch = Path(stack.enter_context(TemporaryDirectory(
+        prefix="ja.", dir=scratch_parent or os.environ.get("XDG_RUNTIME_DIR"))))
     pulse = scratch / "pulse.conf"
     pulse.write_text("autospawn = no\n")
     alsa = scratch / "alsa.conf"

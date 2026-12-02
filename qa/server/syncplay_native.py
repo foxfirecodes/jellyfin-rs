@@ -1,0 +1,341 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["Pillow==13.0.0", "websocket-client==1.9.0"]
+# ///
+"""Replay a Rust Desktop and stock Web watch party on an isolated server."""
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+
+from syncplay import SyncTrace, control, menu, mouse, position
+from growing_ts import stage_web
+from smoke import (
+    OBSERVER, OBSERVER_PASSWORD, ROOT, SIGNAL, WORK, chromium, cleanup_on_signal,
+    create_accounts, fixture, listen_port, rust_server, signal_item, until, upstream, web_login,
+)
+from user_data import prepare
+from audio_switch import audio_session, create_sink
+from flow_desktop import Candidate, wait_for
+from syncplay_network import Network
+
+GROUP = f"{fixture.USER}'s group"
+
+
+def native_click(client, label, *, group=None):
+    def target():
+        snapshot = client.snapshot() or {}
+        return next((item for item in snapshot.get("controls", [])
+                     if item["name"] == label and item["point"] and item["enabled"]
+                     and (group is None or item["group"] == group)), None)
+    client.act("click", wait_for(target, bool, label, timeout=12))
+
+
+def desktop_ui(client, label):
+    return wait_for(client.snapshot, lambda s: s["screen"] == label and s["ready"],
+                    f"Desktop {label}", timeout=18, settle=False)
+
+
+def replay(args, work, evidence, server, *, pinned):
+    server.sign_in()
+    if pinned:
+        guest = server.call("/Users/New", {"Name": OBSERVER, "Password": OBSERVER_PASSWORD})
+        guest["Policy"]["SyncPlayAccess"] = "CreateAndJoinGroups"
+        server.call(f"/Users/{guest['Id']}/Policy", guest["Policy"])
+    movie = signal_item(server)["Id"]
+
+    def group():
+        return next((g for g in server.call("/SyncPlay/List") if g["GroupName"] == GROUP), None)
+
+    rows = []
+    with ExitStack() as stack:
+        browser = stack.enter_context(chromium(args.chromium, work, evidence, server.origin, browser_type=SyncTrace))
+        latency = (70, 250, 370) if args.jitter else args.rtt_ms
+        net = Network(stack, int(server.origin.rsplit(":", 1)[1]), latency,
+                      media_bytes_per_second=750_000 if args.impair else None)
+        desktop = Candidate(stack, args.native, evidence, (1280, 900), net.origin,
+                            username=OBSERVER, password=OBSERVER_PASSWORD, profile=work / "desktop")
+        web_login(browser, server)
+        browser.open_movie(movie, SIGNAL)
+        desktop_ui(desktop, "home")
+
+        def checkpoint(label, paused, lo, hi, *, advancing=True, timeout=18):
+            start = time.monotonic()
+            previous = None
+
+            def read():
+                nonlocal previous
+                web = position(browser)
+                snap = desktop.snapshot() or {}
+                native = snap.get("playback")
+                g = group()
+                if not web or not native or not g:
+                    return None
+                expected = "Paused" if paused else "Playing"
+                n = native["position_ms"] / 1000
+                w = web["seconds"]
+                if (g["State"] != expected or not lo < w < hi or not lo < n < hi
+                        or web["paused"] != paused or native["paused"] != paused or abs(w - n) > 1.25):
+                    return None
+                if not paused and advancing:
+                    if previous is None:
+                        previous = n, w, web["frames"]
+                        return None
+                    if n - previous[0] < .3 or w - previous[1] < .3 or web["frames"] <= previous[2]:
+                        return None
+                return {
+                    "label": label, "web": web, "native": native, "title": snap["title"],
+                    "group": g["State"], "gap_seconds": round(abs(w - n), 3),
+                    "elapsed_seconds": round(time.monotonic() - start, 3),
+                }
+
+            row = until(label, read, timeout=timeout)
+            rows.append(row)
+            print(row, flush=True)
+            return row
+
+        try:
+            menu(browser)
+            control(browser, "Create a new group", within="#app-sync-play-menu")
+            until("Stock Web did not create a group", group)
+            native_click(desktop, "SyncPlay")
+            native_click(desktop, f"Join {GROUP}")
+            until("Desktop did not join", lambda: OBSERVER in (group() or {}).get("Participants", []))
+            browser.click(".btnPlayOrResume, .btnPlay")
+            checkpoint("Web starts desktop", False, .5, 15)
+            if args.impair:
+                net.stall_media(True)
+                mouse(browser)
+                browser.click(".osdPositionSlider", fraction=.76)
+                until("Deep seek did not wait for the impaired desktop",
+                      lambda: group()["State"] == "Waiting")
+                time.sleep(3)
+                assert group()["State"] == "Waiting", "The target was already buffered"
+                net.stall_media(False)
+                checkpoint("Both recover from a short media stall", False, 265, 295)
+                (evidence / "desktop-after-stall.png").write_bytes(desktop.screenshot())
+                browser.snap(evidence / "web-after-stall.png")
+            desktop.window.xdo("key", "space")
+            pause_window = (265, 310) if args.impair else (.5, 20)
+            checkpoint("Desktop pauses both", True, *pause_window)
+            mouse(browser)
+            browser.click(".osdPositionSlider", fraction=.34)
+            row = checkpoint("Web seeks while paused", True, 113, 132)
+            time.sleep(.6)
+            assert abs(position(browser)["seconds"] - row["web"]["seconds"]) < .3
+            if args.impair:
+                net.set_socket(False)
+                until("Desktop did not notice control socket closure",
+                      lambda: not (desktop.snapshot() or {}).get("playback"))
+                time.sleep(1.5)
+                net.set_socket(True)
+                checkpoint("Desktop recovers an interrupted control socket while paused", True, 113, 132)
+            desktop.window.xdo("key", "space")
+            checkpoint("Desktop resumes both", False, 113, 145)
+            desktop.window.xdo("mousemove", "--window", desktop.window.window, 780, 800)
+            native_click(desktop, "Seek")
+            checkpoint("Desktop seeks while playing", False, 174, 201)
+            if args.impair:
+                net.stall_media(True)
+                mouse(browser)
+                browser.click(".osdPositionSlider", fraction=.93)
+                until("Deep seek did not hold the group after media stopped", lambda: group()["State"] == "Waiting")
+                stuck = time.monotonic()
+                recovered = until("Healthy browser did not advance after desktop remained stuck", lambda:
+                    group()["State"] == "Playing" and not (desktop.snapshot() or {}).get("playback")
+                    and (v := position(browser)) and not v["paused"] and v["seconds"] > 332 and v,
+                    timeout=32)
+                assert OBSERVER in group()["Participants"]
+                rows.append({"label": "Healthy browser released after stuck desktop", "web": recovered,
+                             "group": group()["State"], "elapsed_seconds": round(time.monotonic() - stuck, 3)})
+                net.stall_media(False)
+                native_click(desktop, "Resume local playback")
+                checkpoint("Desktop recovers after a persistent stall", False, 328, 354)
+
+            desktop.window.xdo("mousemove", "--window", desktop.window.window, 1242, 26)
+            native_click(desktop, "SyncPlay")
+            native_click(desktop, "Stop group playback")
+            until("Stop did not clear both players", lambda: position(browser) is None
+                  and not (desktop.snapshot() or {}).get("playback"))
+            desktop.close_sidebar()
+            native_click(desktop, "Shows", group="header")
+            native_click(desktop, "Night Shift")
+            native_click(desktop, "Play")
+            checkpoint("Desktop starts Web with the episode queue", False, .5, 15)
+            desktop.window.xdo("mousemove", "--window", desktop.window.window, 850, 800)
+            native_click(desktop, "Skip to next")
+            row = checkpoint("Desktop advances both to the next episode", False, .5, 14)
+            assert row["title"].endswith(" - Departure"), row
+            if args.mixed:
+                plays = [event["Data"]["Data"] for event in browser.sync
+                         if event.get("Data", {}).get("Type") == "PlayQueue"]
+                current = plays[-1]["Playlist"][plays[-1]["PlayingItemIndex"]]["ItemId"]
+                hls = any(row["path"].lower() == f"/videos/{current}/master.m3u8" and row.get("status") == 200
+                          for row in browser.network)
+                if not pinned:
+                    assert hls, "Web did not use HLS for the DTS episode"
+                assert any(event.get("path") == f"/videos/{current}/stream" for event in net.events), (
+                    "Desktop did not request the original DTS episode")
+                web_direct = any(r["path"].lower() == f"/videos/{current}/stream.mkv" and r.get("status") == 206
+                                 for r in browser.network)
+                assert hls or web_direct
+                row["transport"] = {"web": "HLS" if hls else "DirectPlay", "desktop": "DirectPlay"}
+
+            desktop.window.xdo("mousemove", "--window", desktop.window.window, 1242, 26)
+            native_click(desktop, "SyncPlay")
+            native_click(desktop, "Leave group")
+            until("Desktop membership persisted after leave", lambda: OBSERVER not in group()["Participants"])
+            native_click(desktop, "SyncPlay")
+            native_click(desktop, f"Join {GROUP}")
+            checkpoint("Desktop rejoined the active episode", False, .5, 28)
+            if args.impair:
+                net.set_socket(False)
+                until("Desktop did not detach from the old episode", lambda: not (desktop.snapshot() or {}).get("playback"))
+                preceding = sum(e.get("Data", {}).get("Type") == "PlayQueue" for e in browser.sync)
+                mouse(browser)
+                browser.click(".btnNextTrack")
+                until("Web did not advance the group while Desktop was disconnected", lambda:
+                      browser.js("true") and sum(e.get("Data", {}).get("Type") == "PlayQueue"
+                                                 for e in browser.sync) > preceding)
+                net.set_socket(True)
+                row = checkpoint("Desktop reconnects on the successor episode", False, .5, 15)
+                assert row["title"].endswith(" - Return"), row
+            menu(browser)
+            control(browser, "Leave group")
+            desktop.window.xdo("mousemove", "--window", desktop.window.window, 1242, 26)
+            native_click(desktop, "SyncPlay")
+            native_click(desktop, "Leave group")
+            until("Last leave did not remove group", lambda: group() is None)
+        finally:
+            (evidence / "positions.json").write_text(json.dumps(rows, indent=2) + "\n")
+            (evidence / "last-state.json").write_text(json.dumps({
+                "group": group(), "web": position(browser), "native": desktop.snapshot(),
+            }, indent=2) + "\n")
+            (evidence / "network.json").write_text(json.dumps({"rtt_ms": latency, "events": net.events}, indent=2) + "\n")
+            (evidence / "wire.json").write_text(json.dumps(browser.sync, indent=2) + "\n")
+            (evidence / "desktop.png").write_bytes(desktop.screenshot())
+
+
+def native_pair(args, work, evidence, server):
+    server.sign_in()
+    name = "Native watch party"
+    samples = []
+
+    def group():
+        return next((g for g in server.call("/SyncPlay/List") if g["GroupName"] == name), None)
+
+    with ExitStack() as stack:
+        clients = []
+        networks = []
+        for i, (username, password) in enumerate(((fixture.USER, fixture.PASSWORD), (OBSERVER, OBSERVER_PASSWORD))):
+            folder = evidence / f"desktop-{i + 1}"
+            folder.mkdir(exist_ok=True)
+            net = Network(stack, int(server.origin.rsplit(":", 1)[1]), 0)
+            networks.append(net)
+            clients.append(Candidate(stack, args.native, folder, (1280, 900), net.origin,
+                                     username=username, password=password, profile=work / f"desktop-{i + 1}"))
+            desktop_ui(clients[-1], "home")
+        leader, peer = clients
+
+        def checkpoint(label, paused):
+            def sample():
+                states = [(client.snapshot() or {}).get("playback") for client in clients]
+                if all(p and p["paused"] == paused and p["position_ms"] > 500 for p in states):
+                    if abs(states[0]["position_ms"] - states[1]["position_ms"]) < 800:
+                        return states
+            positions = until(label, sample)
+            samples.append({"label": label, "players": positions})
+            return positions
+
+        try:
+            native_click(leader, "SyncPlay")
+            native_click(leader, "Group name")
+            leader.window.xdo("key", "ctrl+a", "type", "--clearmodifiers", "--", name)
+            native_click(leader, "Create group")
+            until("Native leader did not create group", group)
+            native_click(peer, "SyncPlay")
+            native_click(peer, f"Join {name}")
+            until("Native guest did not join", lambda: len(group()["Participants"]) == 2)
+            native_click(leader, "Movies", group="header")
+            native_click(leader, SIGNAL)
+            native_click(leader, "Play")
+            initial = checkpoint("Native leader started both native players", False)
+            time.sleep(.5)
+            later = checkpoint("Both MPV players advanced", False)
+            assert all(b["position_ms"] > a["position_ms"] + 200 for a, b in zip(initial, later))
+            peer.window.xdo("key", "space")
+            checkpoint("Native guest paused both players", True)
+            for client in clients:
+                client.window.xdo("mousemove", "--window", client.window.window, 1242, 26)
+                native_click(client, "SyncPlay")
+                native_click(client, "Leave group")
+            until("Native group's last leave did not remove it", lambda: group() is None)
+        finally:
+            (evidence / "positions.json").write_text(json.dumps(samples, indent=2) + "\n")
+            (evidence / "network.json").write_text(json.dumps([net.events for net in networks], indent=2) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--chromium", default="chromium")
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/jellyfin-server")
+    parser.add_argument("--native", type=Path, default=ROOT / "target/release/jellyfin-rs")
+    parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--pinned", action="store_true")
+    parser.add_argument("--rtt-ms", type=int, default=0)
+    parser.add_argument("--impair", action="store_true")
+    parser.add_argument("--jitter", action="store_true")
+    parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--native-pair", action="store_true")
+    args = parser.parse_args()
+    if args.native_pair and (args.pinned or args.rtt_ms or args.impair or args.jitter or args.mixed):
+        parser.error("--native-pair is a focused Rust-hosted loopback check")
+    evidence = args.evidence.resolve()
+    evidence.mkdir(parents=True, exist_ok=True)
+    WORK.mkdir(parents=True, exist_ok=True)
+    os.environ["JELLYFIN_SYNCPLAY_TRACE"] = "1"
+    with cleanup_on_signal(), ExitStack() as stack:
+        work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=WORK, prefix="syncplay-native-")))
+        # Use the same private sink as the desktop audio QA, with a short disk-backed socket path.
+        audio_scratch = ROOT / "target/tmp"
+        audio_scratch.mkdir(parents=True, exist_ok=True)
+        audio_session(stack, evidence, scratch_parent=audio_scratch)
+        create_sink("syncplay-qa")
+        media = work / "media"
+        prepare(media)
+        if args.impair:
+            signal = next((media / "Movies").rglob("Signal*.mp4"))
+            replacement = signal.with_suffix(".heavy.mp4")
+            fixture.render("-f", "lavfi", "-i", "testsrc2=s=320x180:r=24",
+                           "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                           "-t", "360", "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
+                           "-b:v", "2M", "-maxrate", "2M", "-bufsize", "1M", "-x264-params", "nal-hrd=cbr",
+                           "-g", "48", "-c:a", "aac", "-movflags", "+faststart", str(replacement))
+            replacement.replace(signal)
+        if args.mixed:
+            departure = next((media / "Shows").rglob("*S01E02.mp4"))
+            fixture.render("-i", str(departure), "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000",
+                           "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "dca", "-strict", "-2", "-shortest",
+                           str(departure.with_suffix(".mkv")))
+            departure.unlink()
+        if args.pinned:
+            with upstream(work, media) as (server, _):
+                replay(args, work, evidence, server, pinned=True)
+        else:
+            web = None if args.native_pair else stage_web(work)
+            data = work / "db"
+            create_accounts(args.binary, data, admin=True)
+            with rust_server(args.binary, listen_port(), data, media / "Movies", web, evidence,
+                             shows=media / "Shows") as server:
+                if args.native_pair:
+                    native_pair(args, work, evidence, server)
+                else:
+                    replay(args, work, evidence, server, pinned=False)
+
+
+if __name__ == "__main__":
+    main()

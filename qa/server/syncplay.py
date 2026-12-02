@@ -166,11 +166,11 @@ def replay(executable, work, evidence, admin, *, pinned):
                 (evidence / f"controls-{index + 1}.json").write_text(json.dumps(inspect(client), indent=2) + "\n")
             (evidence / "positions.json").write_text(json.dumps(results, indent=2) + "\n")
     if not pinned:
-        result = access_and_reconnect(admin, viewer, viewer_id, movie, shows["library"])
+        result = access_and_reconnect(admin, viewer, viewer_id, movie, next_item, shows["library"])
         (evidence / "focused.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
-def access_and_reconnect(admin, viewer, viewer_id, movie, shows):
+def access_and_reconnect(admin, viewer, viewer_id, movie, next_item, shows):
     policy = f"/Users/{viewer_id}/Policy"
     admin.call(policy, {"SyncPlayAccess": "None"})
     assert viewer.call("/Users/Me")["Policy"]["SyncPlayAccess"] == "None"
@@ -207,6 +207,18 @@ def access_and_reconnect(admin, viewer, viewer_id, movie, shows):
         admin.call("/SyncPlay/Stop", method="POST")
         wait_frame(host, "Stop", command=True)
         assert admin.call(f"/Items/{movie}")["UserData"] == before
+        admin.call("/SyncPlay/SetNewQueue", {"PlayingQueue": [next_item, movie], "PlayingItemPosition": 0})
+        latest = wait_frame(host, "PlayQueue")["Data"]
+        assert latest["Playlist"][0]["ItemId"] == next_item
+        for route in ("Ready", "Buffering", "NextItem"):
+            admin.call(f"/SyncPlay/{route}", ready)
+        assert admin.call(f"/SyncPlay/{group}")["State"] == "Waiting"
+        admin.call("/SyncPlay/Ready", {**ready, "PlaylistItemId": latest["Playlist"][0]["PlaylistItemId"]})
+        wait_frame(host, "Unpause", command=True)
+        admin.call("/SyncPlay/Buffering", ready)
+        assert admin.call(f"/SyncPlay/{group}")["State"] == "Playing"
+        admin.call("/SyncPlay/Stop", method="POST")
+        wait_frame(host, "Stop", command=True)
     # Re-open with the same session token before its membership expires.
     with closing(open_socket(admin)) as host:
         data = wait_frame(host, "GroupJoined")
@@ -214,7 +226,8 @@ def access_and_reconnect(admin, viewer, viewer_id, movie, shows):
     until("Disconnected sole group member did not expire", lambda: admin.call("/SyncPlay/List") == [], timeout=15)
     admin.call(policy, {"SyncPlayAccess": "CreateAndJoinGroups", "EnableAllFolders": True})
     return {"policy": "None and JoinGroups enforced", "queue": "library restrictions enforced",
-            "buffering": "Waiting, then Ready and Unpause", "stop": "SyncPlayCommand Stop", "reconnect": "same-token rejoin before grace expiry",
+            "buffering": "Waiting, then Ready and Unpause", "stop": "SyncPlayCommand Stop",
+            "obsolete_item": "old Ready, Buffering and NextItem leave the current queue intact", "reconnect": "same-token rejoin before grace expiry",
             "cleanup": "disconnected sole member expired"}
 
 def wait_frame(socket, expected, *, command=False):

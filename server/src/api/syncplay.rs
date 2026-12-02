@@ -328,6 +328,10 @@ impl Group {
         }
         if matches!(self.playback, Playback::Idle) {
             self.command(events, [&token], "Stop");
+        } else if matches!(self.playback, Playback::Paused) {
+            // A joiner can load the paused snapshot without disturbing players
+            // already holding that position. Ready confirms its pause anchor.
+            self.playlist(events, [&token], "NewPlaylist");
         } else {
             let resume = self.playback.will_play();
             self.anchor_position();
@@ -760,6 +764,13 @@ fn group_action(
             group.command(events, group.members.keys(), "Seek");
             group.state_update(events, "Seek");
             group.ready(events, "Ready");
+        }
+        "buffering"
+            if current == request.playlist_item_id
+                && matches!(group.playback, Playback::Paused) =>
+        {
+            // Buffering while the clock is already stopped does not create a new group wait.
+            group.command(events, [token], "Pause");
         }
         "buffering" if current == request.playlist_item_id => {
             let member = group.members.get_mut(token).expect("member");

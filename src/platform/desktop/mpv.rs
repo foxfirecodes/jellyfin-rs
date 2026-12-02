@@ -22,6 +22,10 @@ pub(super) fn play(
     commands: mpsc::Receiver<Command>,
     ctx: &egui::Context,
 ) -> Result<bool> {
+    let trace = std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some();
+    if trace {
+        eprintln!("Playback initializing libmpv at {} ms", position.millis);
+    }
     let mpv = Mpv::new()?;
     for (name, value) in [
         (c"config", c"no"),
@@ -57,13 +61,15 @@ pub(super) fn play(
     mpv.apply(Command::Preferences(controls.preferences))?;
     mpv.observe_audio_devices();
     let mut video = (!audio_only).then(|| Video::new(&mpv)).transpose()?;
+    if trace {
+        eprintln!("Playback opening media in libmpv");
+    }
     let url = CString::new(url)?;
     mpv.command([c"loadfile", &url])
         .context("Could not open the media")?;
 
     let mut loaded = false;
     let mut last_sample = Instant::now();
-    let trace = std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some();
     let mut last_trace = last_sample;
     let mut last_details = None;
     let mut observed_audio_devices = false;
@@ -100,6 +106,9 @@ pub(super) fn play(
         };
         match event.id {
             MPV_EVENT_FILE_LOADED => {
+                if trace {
+                    eprintln!("Playback libmpv file loaded");
+                }
                 loaded = true;
                 sample = true;
                 (controls.audio, controls.subtitles) = mpv.tracks();

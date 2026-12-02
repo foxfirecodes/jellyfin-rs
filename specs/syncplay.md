@@ -27,4 +27,21 @@ cargo build --locked -p jellyfin-server
 uv run --offline --script qa/server/syncplay.py --evidence .private/server-qa/daily-syncplay
 ```
 
-The replay uses two separately signed-in stock Web Chromium profiles against each server. It records both start directions, paused and playing seeks, rejoin, and final leave. The focused Rust HTTP and WebSocket check exercises buffering, permission and library restrictions, group Stop, same-token reconnect, and disconnect cleanup. The client interoperability replay above continues to cover the Rust player and official counterparts on pinned Jellyfin. Shared encodes and adverse-network behavior are separate work.
+The replay uses two separately signed-in stock Web Chromium profiles against each server. It records both start directions, paused and playing seeks, rejoin, and final leave. The focused Rust HTTP and WebSocket check exercises buffering, permission and library restrictions, group Stop, same-token reconnect, and disconnect cleanup. The client interoperability replay above continues to cover the Rust player and official counterparts on pinned Jellyfin. Shared encodes remain future work.
+
+### Native playback and impaired connections
+
+With a paused group, the Rust server gives a reconnecting viewer the paused queue and position. Already aligned viewers hold that position. A Buffering report while paused keeps the group paused. A paused seek still waits for readiness before confirming its new position. In the pinned 12.4 comparison, Chromium reported Buffering at the existing paused position after Desktop reconnected and the group remained Waiting through the 18-second checkpoint.
+
+The native replay pairs stock Web in Chromium with Rust Desktop using libmpv on isolated X11 displays. The desktop uses a private PipeWire output. A loopback relay can apply fixed latency or vary delay, hold only media responses past a seek, and interrupt only the control socket. Check both players' actual playheads, Web's decoded frame count, the group state and the network trace. The mixed fixture uses a DTS episode that Rust Desktop direct plays and that stock Web on Rust plays through HLS. An additional two-Desktop run exercises native group creation and readiness on both sides.
+
+```sh
+cargo build --locked --offline -p jellyfin-server
+cargo build --locked --offline --release --features flow-qa -p jellyfin-rs
+uv run --offline --script qa/server/syncplay_native.py \
+  --jitter --impair --mixed --evidence .private/server-qa/syncplay-reliability/final
+uv run --offline --script qa/server/syncplay_native.py \
+  --native-pair --evidence .private/server-qa/syncplay-reliability/native-pair
+```
+
+For fixed latency use `--rtt-ms 250`. The jitter replay schedules one-way delays of 35, 125 and 185 ms, preserves TCP byte order, and limits desktop media delivery to 750,000 bytes/s to keep deep seeks outside its buffer. The focused HTTP and WebSocket check also sends obsolete Ready, Buffering and NextItem messages after a queue change. The native timing tests cover obsolete transport commands.
