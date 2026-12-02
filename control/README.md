@@ -20,6 +20,8 @@ The default data directory is `$XDG_DATA_HOME/jellyfin-rs-control`, with `~/.loc
 
 Use **Desktop**, **Android**, or **Server** to filter the tracker. **List** adds a status filter. **Board** shows status columns with the highest-priority tickets first. Use **Move** on a board card to update its status.
 
+Select a ticket in List or Board to read, reply, or triage in a dialog. Choose **Fullscreen** to open the standalone ticket page, or close the dialog to return to the current view.
+
 Choose a project and optionally assign **P0** through **P3** when filing a browser report. The **Triage** form can change the project or priority, or clear the priority with **Unassigned**. Existing reports keep their IDs, attachments, and history. The migration uses existing client metadata to route them, with Desktop as the fallback when the platform is unknown.
 
 After submitting a ticket, choose **Submit another?** to open a blank form for the same project. The browser remembers the last submitted project for unfiltered report links. It also remembers the project filter, List status filter, and List or Board view. Links that specify a project or view open their specified settings.

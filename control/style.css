@@ -1,6 +1,7 @@
 * { box-sizing: border-box }
 :root {
   color-scheme: dark;
+  scrollbar-gutter: stable;
   font: 16px/1.5 system-ui, sans-serif;
   color: #eceaf4;
   background: #101017;
@@ -122,7 +123,7 @@ h1 + .panel, h1 + .tags { margin-top: 1rem }
 .page-next, .breadcrumb { display: inline-block; margin: .7rem 0; font-size: .86rem }
 .meta { color: var(--muted); font-size: .83rem }
 .copy, pre { white-space: pre-wrap }
-main > p, main > pre { margin: .85rem 0 }
+main > p, main > pre, [data-ticket-details] > p { margin: .85rem 0 }
 .section-title { margin: 1.6rem 0 .7rem; font-weight: 700; font-size: 1.14rem }
 .panel, .note { background: var(--surface); border: 1px solid var(--line); border-radius: .65rem; padding: 1rem }
 .panel { display: grid; gap: .9rem }
@@ -168,6 +169,37 @@ img { display: block; max-width: 100%; max-height: 640px; object-fit: contain; b
   background: transparent; color: var(--muted); padding: .15rem .4rem; font-size: 1.2rem; line-height: 1;
 }
 .toast-dismiss[hidden] { display: none }
+.ticket-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(53rem, calc(100% - 2rem));
+  max-width: none;
+  max-height: calc(100dvh - 2rem);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #48425d;
+  border-radius: .85rem;
+  background: #13131c;
+  color: inherit;
+  box-shadow: 0 1.5rem 5rem #0009;
+}
+.ticket-dialog[open] { display: flex; flex-direction: column }
+.ticket-dialog::backdrop { background: #0a0912b8 }
+.ticket-dialog-toolbar {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  gap: .5rem;
+  padding: .65rem .9rem;
+  border-bottom: 1px solid var(--line);
+}
+.ticket-dialog-toolbar .button, .ticket-dialog-toolbar button { padding: .4rem .65rem }
+.ticket-dialog-status { padding: .55rem 1rem 0; font-size: .88rem }
+.ticket-dialog-status:empty { padding: 0 }
+.ticket-dialog-content { overflow: auto; overscroll-behavior: contain; padding: 1rem }
+.ticket-dialog-content .breadcrumb, .ticket-dialog-content [role=status] { display: none }
+body:has(.ticket-dialog[open]) { overflow: hidden }
 @media (min-width: 40rem) {
   .site-header, .page { padding-inline: 2rem }
   .ticket-list .ticket { display: flex; align-items: center; justify-content: space-between; gap: 1rem }

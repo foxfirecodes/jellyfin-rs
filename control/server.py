@@ -47,9 +47,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        integrity = " ".join(f"'{hash_}'" for _, hash_ in pages.SCRIPTS.values())
         presentation = (
-            f"script-src '{pages.TAILWIND_INTEGRITY}' '{pages.PREFERENCES_INTEGRITY}'; "
-            "style-src 'self' 'unsafe-inline'; "
+            f"script-src '{pages.TAILWIND_INTEGRITY}' {integrity}; "
+            "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
             if mime.startswith("text/html") else "style-src 'self'; "
         )
         self.send_header("Content-Security-Policy", "default-src 'none'; " + presentation
@@ -177,8 +178,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(tickets)
         elif path == "/style.css" and not post:
             self.send(200, pages.CSS, "text/css; charset=utf-8")
-        elif path == "/preferences.js" and not post:
-            self.send(200, pages.PREFERENCES_SCRIPT, "application/javascript; charset=utf-8")
+        elif path in pages.SCRIPTS and not post:
+            self.send(200, pages.SCRIPTS[path][0], "application/javascript; charset=utf-8")
         elif path == "/new":
             if not post:
                 query = parse_qs(target.query, max_num_fields=8)

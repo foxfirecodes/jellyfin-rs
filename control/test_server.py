@@ -118,6 +118,24 @@ class ControlServerTest(unittest.TestCase):
             self.assertIn(b'<option value="server" selected>Server</option>', form)
             self.assertNotIn(b"data-remember-project", form)
 
+    def test_ticket_dialog_is_available_from_list_and_board_with_a_standalone_link(self):
+        ticket = self.report(project="server")
+        for path in ("/?project=server&view=list", "/?project=server&view=board"):
+            with self.open(path) as page:
+                markup = page.read()
+                self.assertIn(f'data-open-ticket href="/tickets/{ticket}"'.encode(), markup)
+                self.assertIn(b'<dialog class="ticket-dialog" aria-label="Ticket details">', markup)
+                self.assertIn(b'data-ticket-fullscreen>Fullscreen</a>', markup)
+                self.assertIn(b'src="/ticket-dialog.js" integrity="sha384-', markup)
+                self.assertIn("connect-src 'self'", page.headers["Content-Security-Policy"])
+        with self.open(f"/tickets/{ticket}") as page:
+            markup = page.read()
+            self.assertIn(b"<article data-ticket-details>", markup)
+            self.assertIn(b"Playback freezes", markup)
+            self.assertNotIn(b"<dialog", markup)
+        with self.open("/ticket-dialog.js") as script:
+            self.assertEqual(script.headers.get_content_type(), "application/javascript")
+
     def test_project_and_priority_follow_browser_reports_into_the_list_and_board(self):
         with self.open("/new?project=server") as page:
             self.assertIn(b'<option value="server" selected>Server</option>', page.read())

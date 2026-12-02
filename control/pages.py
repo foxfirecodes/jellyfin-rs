@@ -10,11 +10,22 @@ from common import KINDS, LINUX_DOWNLOAD_PATH, PRIORITIES, PROJECTS, STATUSES
 
 
 CSS = Path(__file__).with_name("style.css").read_text(encoding="utf-8")
-PREFERENCES_SCRIPT = Path(__file__).with_name("preferences.js").read_bytes()
-PREFERENCES_INTEGRITY = "sha384-" + b64encode(sha384(PREFERENCES_SCRIPT).digest()).decode("ascii")
+SCRIPTS = {}
+for name in ("preferences.js", "ticket-dialog.js"):
+    source = Path(__file__).with_name(name).read_bytes()
+    SCRIPTS[f"/{name}"] = (source, "sha384-" + b64encode(sha384(source).digest()).decode("ascii"))
 TAILWIND_URL = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.0/dist/index.global.js"
 TAILWIND_INTEGRITY = "sha384-nWTzRTCY/9V4Bo352ehygr1c4cnst4XN6lMR3fipakEQrhVpc0hEM5Dii3Amz0sT"
 PRIORITY_OPTIONS = (("", "Unassigned"), *((priority, priority.upper()) for priority in PRIORITIES))
+PREFERENCES = ("/preferences.js",)
+TICKET_VIEW_SCRIPTS = (*PREFERENCES, "/ticket-dialog.js")
+TICKET_DIALOG = """<dialog class="ticket-dialog" aria-label="Ticket details">
+<div class="ticket-dialog-toolbar">
+  <a class="button button-secondary" data-ticket-fullscreen>Fullscreen</a>
+  <button class="button-secondary" type="button" data-close-ticket autofocus>Close</button>
+</div>
+<p class="ticket-dialog-status" role="status"></p>
+<div class="ticket-dialog-content" data-ticket-content></div></dialog>"""
 
 
 def link(path, build="", **query):
@@ -23,9 +34,8 @@ def link(path, build="", **query):
     return escape(path + ("?" + urlencode(query) if query else ""), quote=True)
 
 
-def layout(title, body, build="", *, wide=False, preferences=False):
-    script = (f'<script defer src="/preferences.js" integrity="{PREFERENCES_INTEGRITY}"></script>'
-              if preferences else "")
+def layout(title, body, build="", *, wide=False, scripts=()):
+    script = "\n".join(f'<script defer src="{path}" integrity="{SCRIPTS[path][1]}"></script>' for path in scripts)
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -105,7 +115,7 @@ def ticket_card(ticket, build, *, move_from=None, list_status=None):
 <select name="status" aria-label="New status for #{number}">{choices}</select>
 <button class="button-secondary" type="submit">Move</button></form></details>"""
     return f"""<article class="ticket transition-colors duration-150">
-<a class="ticket-title" href="{link(destination, build)}"><span class="ticket-id">#{number}</span>
+<a class="ticket-title" data-open-ticket href="{link(destination, build)}"><span class="ticket-id">#{number}</span>
  {escape(ticket["title"])}</a>
 <div class="tags">{ticket_tags(ticket, show_status=move_from is None)}</div>{move}</article>"""
 
@@ -122,8 +132,9 @@ def inbox(data, status, build="", *, project=None):
         query = {"status": status} if status else {}
         older = f'<a class="page-next" href="{link("/", build, view="list", before=data["before"], **query, **scope(project))}">Older tickets</a>'
     body = f"""{toolbar}<nav class="tabs status-tabs" aria-label="Status">{statuses}</nav>
-<div class="ticket-list grid gap-2">{rows or '<p class="empty">No tickets here.</p>'}</div>{older}"""
-    return layout("Tickets", body, build, wide=True, preferences=True)
+<div data-ticket-results><div class="ticket-list grid gap-2">{rows or '<p class="empty">No tickets here.</p>'}</div>
+{older}</div>{TICKET_DIALOG}"""
+    return layout("Tickets", body, build, wide=True, scripts=TICKET_VIEW_SCRIPTS)
 
 
 def board(lanes, project, build="", *, list_status=None):
@@ -139,8 +150,9 @@ def board(lanes, project, build="", *, list_status=None):
 {status.capitalize()}<span class="lane-count">{total}</span></h2>
 <div class="grid gap-2">{rows or '<p class="empty">No tickets</p>'}</div>{more}</section>""")
     return layout("Board", ticket_toolbar(project, "board", build, list_status)
-                  + f'<div class="board grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{"".join(columns)}</div>',
-                  build, wide=True, preferences=True)
+                  + '<div class="board grid gap-4 sm:grid-cols-2 xl:grid-cols-4" data-ticket-results>'
+                  + "".join(columns) + "</div>" + TICKET_DIALOG,
+                  build, wide=True, scripts=TICKET_VIEW_SCRIPTS)
 
 
 def new_report(values=None, warning="", *, remember_project=False):
@@ -161,7 +173,7 @@ def new_report(values=None, warning="", *, remember_project=False):
 <label>Screenshot <span class="meta">Optional · PNG or JPEG · up to 5 MB</span>
 <input type="file" name="screenshot" accept="image/png,image/jpeg"></label>
 <div><button>Send report</button></div>
-</form>""", build, preferences=remember_project)
+</form>""", build, scripts=PREFERENCES if remember_project else ())
 
 
 def details(ticket, saved=False, *, build="", reply=None, warning="", reported=False):
@@ -190,7 +202,8 @@ def details(ticket, saved=False, *, build="", reply=None, warning="", reported=F
     reopen = ('<button name="reopen" value="1">Still happens</button>'
               if ticket["status"] == "closed" and ticket["shipped_in"] else "")
     reply = reply or {}
-    return layout(title, f"""{toast}<a class="breadcrumb" href="{link('/', build, project=ticket['project'])}">{PROJECTS[ticket['project']]} tickets</a>
+    return layout(title, f"""{toast}<article data-ticket-details>
+<a class="breadcrumb" href="{link('/', build, project=ticket['project'])}">{PROJECTS[ticket['project']]} tickets</a>
 <h1><span class="ticket-id">#{number}</span> {escape(title)}</h1>
 <div class="tags">{ticket_tags(ticket, show_status=True)}<span class="meta">{ticket['created']} UTC</span></div>
 {f'<p class="meta">{context}</p>' if context else ''}
@@ -213,7 +226,7 @@ def details(ticket, saved=False, *, build="", reply=None, warning="", reported=F
 <label>Note<textarea name="note" maxlength="8000" rows="3"></textarea></label>
 <div><button>Save</button></div>
 </form>
-""", build, preferences=reported)
+</article>""", build, scripts=PREFERENCES if reported else ())
 
 
 def trace_view(ticket_id, trace, build=""):
