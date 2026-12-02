@@ -22,6 +22,8 @@ Use **Desktop**, **Android**, or **Server** to filter the tracker. **List** adds
 
 Choose a project and optionally assign **P0** through **P3** when filing a browser report. The **Triage** form can change the project or priority, or clear the priority with **Unassigned**. Existing reports keep their IDs, attachments, and history. The migration uses existing client metadata to route them, with Desktop as the fallback when the platform is unknown.
 
+After submitting a ticket, choose **Submit another?** to open a blank form for the same project. The browser remembers the last submitted project for unfiltered report links. It also remembers the project filter, List status filter, and List or Board view. Links that specify a project or view open their specified settings.
+
 The tracker loads a pinned, integrity-checked [Tailwind Play CDN](https://tailwindcss.com/docs/installation/play-cdn) script in the browser and serves its own base stylesheet. The tracker forms also work if the CDN is unavailable.
 
 Pick **Report a problem** in the app menu or use the report button in the Android player. Choose **Server** for a server issue or keep the default project for the app you are using. Android includes the installed build, device and screen name. The preview shows the app window and adds the video frame when Android can capture the player surface. Choose **Attach screenshot** or pick an image from the device. The browser **New report** form accepts a PNG or JPEG up to 5 MB and works if the app cannot open. The app shows a ticket number after the private server saves the report.

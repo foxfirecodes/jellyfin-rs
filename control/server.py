@@ -12,7 +12,7 @@ import re
 import shutil
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from common import LINUX_APPIMAGE, LINUX_DOWNLOAD_PATH, MAX_SCREENSHOT, data_dir, origin
+from common import LINUX_APPIMAGE, LINUX_DOWNLOAD_PATH, MAX_SCREENSHOT, STATUSES, data_dir, origin
 import pages
 from store import Invalid, Missing, Store, event_cursor, field, legacy_project, positive_id, project_key
 
@@ -48,7 +48,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         presentation = (
-            f"script-src '{pages.TAILWIND_INTEGRITY}'; style-src 'self' 'unsafe-inline'; "
+            f"script-src '{pages.TAILWIND_INTEGRITY}' '{pages.PREFERENCES_INTEGRITY}'; "
+            "style-src 'self' 'unsafe-inline'; "
             if mime.startswith("text/html") else "style-src 'self'; "
         )
         self.send_header("Content-Security-Policy", "default-src 'none'; " + presentation
@@ -163,8 +164,10 @@ class Handler(BaseHTTPRequestHandler):
             project = query.get("project", [None])[-1]
             view = query.get("view", ["list"])[-1]
             if path == "/" and view == "board":
+                if status is not None and status not in STATUSES:
+                    raise Invalid("Unknown ticket status")
                 build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
-                self.document(pages.board(store.board(project), project, build))
+                self.document(pages.board(store.board(project), project, build, list_status=status))
             else:
                 tickets = store.list(status, positive_id(before) if before is not None else None, project)
                 if path == "/":
@@ -174,12 +177,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.json(tickets)
         elif path == "/style.css" and not post:
             self.send(200, pages.CSS, "text/css; charset=utf-8")
+        elif path == "/preferences.js" and not post:
+            self.send(200, pages.PREFERENCES_SCRIPT, "application/javascript; charset=utf-8")
         elif path == "/new":
             if not post:
                 query = parse_qs(target.query, max_num_fields=8)
                 build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
                 project = project_key(query.get("project", [legacy_project("", build)])[-1])
-                self.document(pages.new_report({"client_build": build, "project": project}))
+                self.document(pages.new_report({"client_build": build, "project": project},
+                                               remember_project="project" not in query))
                 return
             fields, screenshot = self.form()
             try:
@@ -188,7 +194,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.document(pages.new_report(fields, str(error)), 400)
             else:
                 build = field(fields, "client_build", 120)
-                self.redirect(f"/tickets/{ticket_id}" + ("?" + urlencode({"client_build": build}) if build else ""))
+                confirmation = {"reported": 1}
+                if build:
+                    confirmation["client_build"] = build
+                self.redirect(f"/tickets/{ticket_id}?" + urlencode(confirmation))
         elif path == "/api/reports" and post:
             ticket_id = store.create(self.json_body())
             self.json({"id": ticket_id, "path": f"/tickets/{ticket_id}"}, 201)
@@ -230,6 +239,11 @@ class Handler(BaseHTTPRequestHandler):
                 if "board" in data:
                     scope = data["board"]
                     query = {} if scope == "all" else {"project": project_key(scope)}
+                    list_status = field(data, "list_status", 12)
+                    if list_status:
+                        if list_status not in STATUSES:
+                            raise Invalid("Unknown ticket status")
+                        query["status"] = list_status
                     store.update(ticket_id, {"status": field(data, "status", 12, required=True)})
                     if build:
                         query["client_build"] = build
@@ -242,7 +256,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 query = parse_qs(target.query, max_num_fields=8)
                 build = field({"client_build": query.get("client_build", [""])[-1]}, "client_build", 120)
-                self.document(pages.details(store.get(ticket_id), query.get("saved") == ["1"], build=build))
+                self.document(pages.details(store.get(ticket_id), query.get("saved") == ["1"], build=build,
+                                            reported=query.get("reported") == ["1"]))
         elif path == "/api/releases/android" and not post:
             try:
                 manifest = (self.server.releases / "latest.json").read_bytes()

@@ -146,6 +146,28 @@ textarea { resize: vertical }
 img { display: block; max-width: 100%; max-height: 640px; object-fit: contain; border: 1px solid var(--line); border-radius: .65rem }
 .error { color: #ffbdcc }
 [role=status] { color: #a1e9ca }
+.report-toast {
+  position: fixed;
+  z-index: 2;
+  inset-block-end: max(1rem, env(safe-area-inset-bottom));
+  inset-inline-end: max(1rem, env(safe-area-inset-right));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem .75rem;
+  max-width: calc(100% - 2rem);
+  padding: .65rem .75rem;
+  border: 1px solid #436450;
+  border-radius: .65rem;
+  background: var(--surface);
+  box-shadow: 0 .4rem 1.5rem #0008;
+}
+.report-toast p { font-size: .88rem; font-weight: 650 }
+.report-toast .button { font-size: .81rem; padding: .36rem .52rem }
+.toast-dismiss {
+  background: transparent; color: var(--muted); padding: .15rem .4rem; font-size: 1.2rem; line-height: 1;
+}
+.toast-dismiss[hidden] { display: none }
 @media (min-width: 40rem) {
   .site-header, .page { padding-inline: 2rem }
   .ticket-list .ticket { display: flex; align-items: center; justify-content: space-between; gap: 1rem }

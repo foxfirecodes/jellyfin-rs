@@ -1,3 +1,5 @@
+from base64 import b64encode
+from hashlib import sha384
 from html import escape
 import json
 from pathlib import Path
@@ -8,6 +10,8 @@ from common import KINDS, LINUX_DOWNLOAD_PATH, PRIORITIES, PROJECTS, STATUSES
 
 
 CSS = Path(__file__).with_name("style.css").read_text(encoding="utf-8")
+PREFERENCES_SCRIPT = Path(__file__).with_name("preferences.js").read_bytes()
+PREFERENCES_INTEGRITY = "sha384-" + b64encode(sha384(PREFERENCES_SCRIPT).digest()).decode("ascii")
 TAILWIND_URL = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.0/dist/index.global.js"
 TAILWIND_INTEGRITY = "sha384-nWTzRTCY/9V4Bo352ehygr1c4cnst4XN6lMR3fipakEQrhVpc0hEM5Dii3Amz0sT"
 PRIORITY_OPTIONS = (("", "Unassigned"), *((priority, priority.upper()) for priority in PRIORITIES))
@@ -19,12 +23,15 @@ def link(path, build="", **query):
     return escape(path + ("?" + urlencode(query) if query else ""), quote=True)
 
 
-def layout(title, body, build="", *, wide=False):
+def layout(title, body, build="", *, wide=False, preferences=False):
+    script = (f'<script defer src="/preferences.js" integrity="{PREFERENCES_INTEGRITY}"></script>'
+              if preferences else "")
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape(title)} · Jellyfin Rust</title>
 <link rel="stylesheet" href="/style.css">
+{script}
 <script defer src="{TAILWIND_URL}" integrity="{TAILWIND_INTEGRITY}" crossorigin="anonymous"
     referrerpolicy="no-referrer"></script></head>
 <body><header class="site-header px-4 sm:px-8">
@@ -53,16 +60,19 @@ def tab(label, active, build, **query):
 
 def ticket_toolbar(project, view, build, status=None):
     filter_query = {"status": status} if status else {}
-    view_query = {"view": "board"} if view == "board" else filter_query
+    view_query = {"view": view, **filter_query}
     projects = "".join(
         tab(label, project == key, build, **view_query, **scope(key))
         for key, label in ((None, "All projects"), *PROJECTS.items())
     )
-    views = (tab("List", view == "list", build, **scope(project))
-             + tab("Board", view == "board", build, view="board", **scope(project)))
+    views = "".join(
+        tab(label, view == key, build, view=key, **filter_query, **scope(project))
+        for key, label in (("list", "List"), ("board", "Board"))
+    )
     return f"""<div class="page-heading flex flex-wrap items-center justify-between gap-3">
 <h1>Tickets</h1><a class="button" href="{link('/new', build, **scope(project))}">New report</a></div>
-<div class="toolbar flex flex-wrap items-center justify-between gap-3">
+<div class="toolbar flex flex-wrap items-center justify-between gap-3" data-ticket-preferences
+    data-projects="{' '.join(PROJECTS)}" data-statuses="{' '.join(STATUSES)}">
 <nav class="tabs" aria-label="Projects">{projects}</nav>
 <nav class="tabs view-tabs" aria-label="Ticket view">{views}</nav></div>"""
 
@@ -81,7 +91,7 @@ def ticket_tags(ticket, *, show_status):
     return "".join(tags)
 
 
-def ticket_card(ticket, build, *, move_from=None):
+def ticket_card(ticket, build, *, move_from=None, list_status=None):
     number = ticket["id"]
     destination = f"/tickets/{number}"
     move = ""
@@ -90,6 +100,7 @@ def ticket_card(ticket, build, *, move_from=None):
         move = f"""<details class="move"><summary>Move</summary>
 <form method="post" action="{destination}" class="move-form">
 <input type="hidden" name="board" value="{move_from}">
+<input type="hidden" name="list_status" value="{list_status or ''}">
 <input type="hidden" name="client_build" value="{escape(build)}">
 <select name="status" aria-label="New status for #{number}">{choices}</select>
 <button class="button-secondary" type="submit">Move</button></form></details>"""
@@ -102,45 +113,47 @@ def ticket_card(ticket, build, *, move_from=None):
 def inbox(data, status, build="", *, project=None):
     toolbar = ticket_toolbar(project, "list", build, status)
     statuses = "".join(
-        tab(label, status == key, build, **scope(project), **({"status": key} if key else {}))
+        tab(label, status == key, build, view="list", **scope(project), **({"status": key} if key else {}))
         for key, label in ((None, "All statuses"), *((key, key.capitalize()) for key in STATUSES))
     )
     rows = "".join(ticket_card(ticket, build) for ticket in data["tickets"])
     older = ""
     if data["before"]:
         query = {"status": status} if status else {}
-        older = f'<a class="page-next" href="{link("/", build, before=data["before"], **query, **scope(project))}">Older tickets</a>'
+        older = f'<a class="page-next" href="{link("/", build, view="list", before=data["before"], **query, **scope(project))}">Older tickets</a>'
     body = f"""{toolbar}<nav class="tabs status-tabs" aria-label="Status">{statuses}</nav>
 <div class="ticket-list grid gap-2">{rows or '<p class="empty">No tickets here.</p>'}</div>{older}"""
-    return layout("Tickets", body, build, wide=True)
+    return layout("Tickets", body, build, wide=True, preferences=True)
 
 
-def board(lanes, project, build=""):
+def board(lanes, project, build="", *, list_status=None):
     columns = []
     for status, tickets in lanes.items():
         total = tickets[0]["total"] if tickets else 0
-        rows = "".join(ticket_card(ticket, build, move_from=project or "all") for ticket in tickets)
-        more = (f'<a class="page-next" href="{link("/", build, status=status, **scope(project))}">View all {total}</a>'
+        rows = "".join(ticket_card(ticket, build, move_from=project or "all", list_status=list_status)
+                       for ticket in tickets)
+        more = (f'<a class="page-next" href="{link("/", build, view="list", status=status, **scope(project))}">View all {total}</a>'
                 if total > len(tickets) else "")
         columns.append(f"""<section class="lane" aria-labelledby="lane-{status}">
 <h2 id="lane-{status}"><span class="lane-dot state-{status}" aria-hidden="true"></span>
 {status.capitalize()}<span class="lane-count">{total}</span></h2>
 <div class="grid gap-2">{rows or '<p class="empty">No tickets</p>'}</div>{more}</section>""")
-    return layout("Board", ticket_toolbar(project, "board", build)
+    return layout("Board", ticket_toolbar(project, "board", build, list_status)
                   + f'<div class="board grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{"".join(columns)}</div>',
-                  build, wide=True)
+                  build, wide=True, preferences=True)
 
 
-def new_report(values=None, warning=""):
+def new_report(values=None, warning="", *, remember_project=False):
     data = values or {}
     build = data.get("client_build", "")
     message = f'<p class="error" role="alert">{escape(warning)}</p>' if warning else ""
+    remember = " data-remember-project" if remember_project else ""
     return layout("New report", f"""<h1>New report</h1>{message}
 <form class="panel shadow-lg shadow-black/20" method="post" action="/new" enctype="multipart/form-data">
 <input type="hidden" name="submission" value="{escape(data.get('submission') or str(uuid4()))}">
 <input type="hidden" name="client_build" value="{escape(build)}">
 <div class="form-grid grid gap-4 sm:grid-cols-3">
-<label>Project<select name="project" required>{options(PROJECTS.items(), data.get('project'))}</select></label>
+<label>Project<select name="project" required{remember}>{options(PROJECTS.items(), data.get('project'))}</select></label>
 <label>Type<select name="kind">{options(KINDS.items(), data.get('kind'))}</select></label>
 <label>Priority<select name="priority">{options(PRIORITY_OPTIONS, data.get('priority') or '')}</select></label></div>
 <label>Title<input name="title" maxlength="140" value="{escape(data.get('title', ''))}" required></label>
@@ -148,10 +161,10 @@ def new_report(values=None, warning=""):
 <label>Screenshot <span class="meta">Optional · PNG or JPEG · up to 5 MB</span>
 <input type="file" name="screenshot" accept="image/png,image/jpeg"></label>
 <div><button>Send report</button></div>
-</form>""", build)
+</form>""", build, preferences=remember_project)
 
 
-def details(ticket, saved=False, *, build="", reply=None, warning=""):
+def details(ticket, saved=False, *, build="", reply=None, warning="", reported=False):
     number = ticket["id"]
     title = ticket["title"]
     context = " · ".join(escape(ticket[key]) for key in ("client_build", "device", "screen") if ticket[key])
@@ -165,12 +178,19 @@ def details(ticket, saved=False, *, build="", reply=None, warning=""):
         path = ticket["screenshot_path"]
         screenshot = f'<p><a href="{path}"><img src="{path}" alt="Attached screenshot"></a></p>'
     result = '<p role="status">Saved.</p>' if saved else ""
+    toast = ""
+    if reported:
+        project = ticket["project"]
+        toast = f"""<div class="report-toast" data-reported-project="{project}">
+<p role="status">Ticket #{number} submitted.</p>
+<a class="button" href="{link('/new', build, project=project)}">Submit another?</a>
+<button class="toast-dismiss" type="button" aria-label="Dismiss confirmation" hidden>×</button></div>"""
     error = f'<p class="error" role="alert">{escape(warning)}</p>' if warning else ""
     trace = f'<p><a href="{link(ticket["trace_path"], build)}">Playback trace</a></p>' if ticket["has_trace"] else ""
     reopen = ('<button name="reopen" value="1">Still happens</button>'
               if ticket["status"] == "closed" and ticket["shipped_in"] else "")
     reply = reply or {}
-    return layout(title, f"""<a class="breadcrumb" href="{link('/', build, project=ticket['project'])}">{PROJECTS[ticket['project']]} tickets</a>
+    return layout(title, f"""{toast}<a class="breadcrumb" href="{link('/', build, project=ticket['project'])}">{PROJECTS[ticket['project']]} tickets</a>
 <h1><span class="ticket-id">#{number}</span> {escape(title)}</h1>
 <div class="tags">{ticket_tags(ticket, show_status=True)}<span class="meta">{ticket['created']} UTC</span></div>
 {f'<p class="meta">{context}</p>' if context else ''}
@@ -193,7 +213,7 @@ def details(ticket, saved=False, *, build="", reply=None, warning=""):
 <label>Note<textarea name="note" maxlength="8000" rows="3"></textarea></label>
 <div><button>Save</button></div>
 </form>
-""", build)
+""", build, preferences=reported)
 
 
 def trace_view(ticket_id, trace, build=""):

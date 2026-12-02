@@ -94,6 +94,30 @@ class ControlServerTest(unittest.TestCase):
         return self.json("/api/reports", {"submission": str(uuid4()), "kind": "bug",
                                          "title": "Playback freezes", **fields})["id"]
 
+    def test_web_report_confirms_submission_and_links_to_another_in_the_same_project(self):
+        fields = {"submission": str(uuid4()), "kind": "bug", "title": "Report from the browser",
+                  "project": "server", "client_build": "Test build"}
+        headers = {"Origin": self.url, "Content-Type": "application/x-www-form-urlencoded"}
+        with self.open("/new", urlencode(fields).encode(), **headers) as page:
+            confirmation = page.read()
+            self.assertIn("/tickets/1?reported=1&client_build=Test+build", page.url)
+            self.assertIn(b'<p role="status">Ticket #1 submitted.</p>', confirmation)
+            self.assertIn(b'href="/new?project=server&amp;client_build=Test+build">Submit another?', confirmation)
+        with self.open("/tickets/1") as page:
+            self.assertNotIn(b"Submit another?", page.read())
+        with self.open("/new") as page:
+            self.assertIn(b"data-remember-project", page.read())
+        with self.open("/new?project=android") as page:
+            form = page.read()
+            self.assertIn(b'<option value="android" selected>Android</option>', form)
+            self.assertNotIn(b"data-remember-project", form)
+        with self.assertRaises(HTTPError) as error:
+            self.open("/new", urlencode({**fields, "title": ""}).encode(), **headers)
+        with error.exception as page:
+            form = page.read()
+            self.assertIn(b'<option value="server" selected>Server</option>', form)
+            self.assertNotIn(b"data-remember-project", form)
+
     def test_project_and_priority_follow_browser_reports_into_the_list_and_board(self):
         with self.open("/new?project=server") as page:
             self.assertIn(b'<option value="server" selected>Server</option>', page.read())
@@ -111,16 +135,17 @@ class ControlServerTest(unittest.TestCase):
         (ticket, _) = self.json("/api/tickets?project=server")["tickets"][::-1]
         self.assertEqual((ticket["project"], ticket["priority"]), ("server", "p0"))
         self.assertEqual([t["id"] for t in inbox(self.url, None, "android")["tickets"]], [android])
-        with self.open("/?project=server&view=board") as page:
+        with self.open("/?project=server&view=board&status=blocked") as page:
             board = page.read()
             self.assertIn(b'id="lane-blocked"', board)
             self.assertNotIn(b"Phone report", board)
             self.assertLess(board.index(b"Fixture server report"), board.index(b"Unassigned report"))
+            self.assertIn(b'href="/?view=list&amp;status=blocked&amp;project=server"', board)
             self.assertIn(b"script-src 'sha384-", page.headers["Content-Security-Policy"].encode())
         number = ticket["id"]
         form = {"Origin": self.url, "Content-Type": "application/x-www-form-urlencoded"}
-        with self.open(f"/tickets/{number}", b"board=server&status=triaged", **form) as page:
-            self.assertIn("view=board&project=server", page.url)
+        with self.open(f"/tickets/{number}", b"board=server&status=triaged&list_status=blocked", **form) as page:
+            self.assertIn("view=board&project=server&status=blocked", page.url)
         with self.open(f"/tickets/{number}", b"project=desktop&status=blocked&priority=p2", **form) as page:
             self.assertIn(b'<option value="desktop" selected>Desktop</option>', page.read())
         moved = self.json(f"/api/tickets/{number}")
