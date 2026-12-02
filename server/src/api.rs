@@ -1363,7 +1363,8 @@ impl DeviceProfile {
         };
         let codec = track.codec_name.as_deref()?;
         let channels = track.channels();
-        if track.hls_copy_compatible()
+        if allow_audio_copy
+            && track.hls_copy_compatible()
             && self.permits_codec("VideoAudio", codec, |property| track.capability(property))
             && let Some((container, _)) = offers.clone().find(|(container, entry)| {
                 (*container == HlsContainer::Fmp4 || codec == "aac")
@@ -1373,7 +1374,7 @@ impl DeviceProfile {
                         .is_none_or(|max| channels.is_some_and(|channels| channels <= max))
             })
         {
-            return allow_audio_copy.then_some((
+            return Some((
                 container,
                 HlsAudio::Copy {
                     index: track.index,
@@ -2275,6 +2276,39 @@ async fn stopped(
 #[cfg(test)]
 mod hls_audio_tests {
     use super::*;
+
+    #[test]
+    fn disabling_aac_copy_leaves_aac_encoding_available() {
+        let profile: DeviceProfile = serde_json::from_value(json!({
+            "TranscodingProfiles": [{
+                "Type": "Video", "Protocol": "hls", "Container": "mp4",
+                "VideoCodec": "h264", "AudioCodec": "aac", "MaxAudioChannels": 2
+            }]
+        }))
+        .unwrap();
+        let audio: Track = serde_json::from_value(json!({
+            "index": 1, "codec_type": "audio", "codec_name": "aac", "profile": "LC",
+            "sample_rate": "48000", "channels": 2, "channel_layout": "stereo",
+        }))
+        .unwrap();
+        let format =
+            |allow_copy| profile.hls_format(Some(&audio), "mp4", allow_copy, "h264", false, None);
+        assert!(matches!(
+            format(true),
+            Some((HlsContainer::Fmp4, HlsAudio::Copy { index: 1, .. }))
+        ));
+        assert!(matches!(
+            format(false),
+            Some((
+                HlsContainer::Fmp4,
+                HlsAudio::Aac {
+                    index: 1,
+                    channels: 2,
+                    ..
+                }
+            ))
+        ));
+    }
 
     #[test]
     fn aac_surround_requires_a_known_layout_and_an_explicit_channel_budget() {
