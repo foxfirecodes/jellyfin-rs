@@ -400,18 +400,25 @@ impl Pass<'_> {
 
     pub(super) async fn movie(&self, item: &Item, name: &MovieName) -> Online {
         let title = title_words(&name.file_title, TitleForm::MovieQuery);
-        if let Some(folder) = name
+        let folder = name
             .folder_title
             .as_deref()
             .map(|title| title_words(title, TitleForm::MovieQuery))
-            && folder.to_lowercase() != title.to_lowercase()
-        {
-            let online = self.title(item, "movie", &folder, item.year).await;
+            .filter(|folder| !folder.is_empty() && folder.to_lowercase() != title.to_lowercase());
+        if let Some(folder) = folder.as_deref() {
+            let online = self.title(item, "movie", folder, item.year).await;
             if online.id.is_some() {
                 return online;
             }
         }
-        self.title(item, "movie", &title, item.year).await
+        let online = self.title(item, "movie", &title, item.year).await;
+        match (online.id, item.year) {
+            (None, Some(year)) => {
+                self.provider_order_movie(item, folder.as_deref().unwrap_or(&title), year)
+                    .await
+            }
+            _ => online,
+        }
     }
 
     pub(super) async fn series(&self, item: &Item, source_name: &str) -> Online {
@@ -508,6 +515,49 @@ impl Pass<'_> {
         else {
             return Online::default();
         };
+        self.online(item, found).await
+    }
+
+    async fn provider_order_movie(&self, item: &Item, title: &str, year: u16) -> Online {
+        if title.is_empty() || title.len() > 512 {
+            return Online::default();
+        }
+        let key = stable_id(
+            "tmdb-movie-provider-order-v1",
+            format!("{}\0{year}", title.to_lowercase()).as_bytes(),
+        );
+        let year_text = year.to_string();
+        let query = [
+            ("query", title),
+            ("include_adult", "false"),
+            ("language", "en-US"),
+            ("year", &year_text),
+        ];
+        match self
+            .metadata(
+                "search/movie",
+                &query,
+                &key,
+                &[],
+                async |response: Search| {
+                    let found = provider_order_match(response, title, year);
+                    if found.is_some() {
+                        eprintln!(
+                            "INFO TMDb movie selected by provider order item={}",
+                            item.id
+                        );
+                    }
+                    Ok(found)
+                },
+            )
+            .await
+        {
+            Some(found) => self.online(item, found).await,
+            None => Online::default(),
+        }
+    }
+
+    async fn online(&self, item: &Item, found: Title) -> Online {
         let year = found.year();
         let primary = self
             .art(item, item.primary.is_none(), "w500", found.poster_path)
@@ -771,6 +821,40 @@ impl Pass<'_> {
             }
         }
     }
+}
+
+fn provider_order_match(response: Search, title: &str, year: u16) -> Option<Title> {
+    let query = title_words(title, TitleForm::MovieMatch);
+    // Reverse iteration lets max_by_key keep the earliest provider row for tied scores.
+    response.results.into_iter().rev().max_by_key(|candidate| {
+        let title = [&candidate.title, &candidate.original_title]
+            .into_iter()
+            .flatten()
+            .map(|title| title_words(title, TitleForm::MovieMatch))
+            .map(|name| {
+                if name == query {
+                    8
+                } else if name
+                    .strip_prefix(&query)
+                    .is_some_and(|tail| tail.starts_with(' '))
+                {
+                    4
+                } else {
+                    0
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        title
+            + if candidate
+                .year()
+                .is_some_and(|date| date.abs_diff(year) <= 1)
+            {
+                2
+            } else {
+                0
+            }
+    })
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {

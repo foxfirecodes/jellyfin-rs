@@ -546,6 +546,22 @@ fn provider_artwork_paths_stay_on_the_image_cdn() {
     assert_eq!(image_path("/A_bc-4.jpg"), Some(("A_bc-4.jpg", "jpg")));
 }
 
+#[test]
+fn provider_order_keeps_the_first_equally_ranked_movie() {
+    let response = serde_json::from_value(json!({"results":[
+        {"id":819990, "title":"Unrelated Current", "release_date":"2022-01-01"},
+        {"id":819991, "title":"Copper Current", "release_date":"2021-12-01"},
+        {"id":819992, "title":"Copper Current", "release_date":"2022-01-01"}
+    ]}))
+    .unwrap();
+    assert_eq!(
+        provider_order_match(response, "Copper Current", 2022)
+            .unwrap()
+            .id,
+        819991
+    );
+}
+
 #[tokio::test]
 async fn recovers_only_movies_supported_by_complete_results_and_independent_evidence() {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
@@ -860,6 +876,9 @@ async fn movie_release_evidence_survives_lookup_and_restart() {
                     return None;
                 }
                 let fields: HashMap<_, _> = url.query_pairs().collect();
+                if fields.contains_key("year") {
+                    return None;
+                }
                 Some((
                     fields["query"].to_string(),
                     fields.get("primary_release_year").map(ToString::to_string),
@@ -868,6 +887,23 @@ async fn movie_release_evidence_survives_lookup_and_restart() {
             .collect::<Vec<_>>()
     };
     let queries = movie_queries();
+    let fallback_queries = fixture
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|call| {
+            let url = Url::parse(&format!("{origin}{call}")).unwrap();
+            let fields: HashMap<_, _> = url.query_pairs().collect();
+            fields
+                .contains_key("year")
+                .then(|| fields["query"].to_string())
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        fallback_queries,
+        ["Quiet Circuit".to_owned(), "Split Reef".to_owned()].into()
+    );
     let actual: std::collections::BTreeSet<_> = queries.iter().cloned().collect();
     let expected = fixture
         .movie_results
