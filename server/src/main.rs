@@ -99,6 +99,7 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()?;
             let data = data.canonicalize()?;
+            let tmdb = catalog::Tmdb::configured(&data)?;
             let transcode_dir = match transcode_dir {
                 Some(dir) => dir.canonicalize().context("open --transcode-dir")?,
                 None => data.clone(),
@@ -117,6 +118,7 @@ fn main() -> Result<()> {
                 store.libraries()?,
                 &store.server_id,
                 remux.as_deref(),
+                tmdb.as_ref(),
             ))?;
             if let Some(address) = live_ts {
                 ensure!(remux.is_some(), "--live-ts requires FFmpeg");
@@ -139,7 +141,7 @@ fn main() -> Result<()> {
                 );
             }
             eprintln!("Indexed {} library item(s)", catalog.items.len());
-            let state = api::State::new(store, catalog, web, name, remux.clone());
+            let state = api::State::new(store, catalog, web, name, remux.clone(), tmdb);
             let app = api::router(state.clone());
             runtime.block_on(async {
                 let listener = TcpListener::bind(listen)

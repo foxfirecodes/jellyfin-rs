@@ -1,6 +1,7 @@
 mod changes;
 mod nfo;
 mod subtitles;
+mod tmdb;
 
 use crate::{
     files::Source,
@@ -25,6 +26,8 @@ use std::{
     time::Duration,
 };
 pub use subtitles::{Subtitle, SubtitleFormat, cultures};
+pub use tmdb::Tmdb;
+use tmdb::{Lookup, Online, Pass};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
@@ -43,6 +46,7 @@ pub struct CatalogState {
     refreshes: Arc<tokio::sync::Semaphore>,
     store: Arc<Store>,
     remux: Option<Arc<Remux>>,
+    tmdb: Option<Tmdb>,
     scan: tokio::sync::watch::Sender<ScanState>,
     shutdown: CancellationToken,
 }
@@ -137,7 +141,12 @@ pub enum RefreshError {
 }
 
 impl CatalogState {
-    pub fn new(catalog: Catalog, store: Arc<Store>, remux: Option<Arc<Remux>>) -> Self {
+    pub fn new(
+        catalog: Catalog,
+        store: Arc<Store>,
+        remux: Option<Arc<Remux>>,
+        tmdb: Option<Tmdb>,
+    ) -> Self {
         let last = store.last_library_scan().unwrap_or_else(|error| {
             eprintln!("Could not load library scan result: {error:#}");
             None
@@ -148,6 +157,7 @@ impl CatalogState {
             refreshes: Arc::new(tokio::sync::Semaphore::new(METADATA_WORKERS as usize)),
             store,
             remux,
+            tmdb,
             scan: tokio::sync::watch::Sender::new(ScanState {
                 request: None,
                 last,
@@ -291,6 +301,52 @@ impl CatalogState {
         let sidecar = matches!(item.kind, Kind::Movie(_))
             .then(|| MovieNfo::read(root, path))
             .flatten();
+        // Explicit item refreshes can share one remote season record. Keep
+        // their cache writes and catalogue publication in lookup order.
+        let _provider_refresh = if let Some(provider) = &self.tmdb {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return Ok(()),
+                lock = provider.refresh.lock() => Some(lock),
+            }
+        } else {
+            None
+        };
+        let online = if let Some(provider) = &self.tmdb {
+            let pass = provider.pass(Lookup::Refresh, &self.shutdown);
+            let catalog = self.snapshot();
+            Some(match item.kind {
+                Kind::Movie(_) => {
+                    let mut current_artwork = item.clone();
+                    if let Ok(primary) = Artwork::movie_primary(&item.id, path) {
+                        current_artwork.primary = primary;
+                    }
+                    if let Ok(backdrops) =
+                        Artwork::movie_backdrops(&item.id, root, path, &item.backdrops)
+                    {
+                        current_artwork.backdrops = backdrops;
+                    }
+                    let stem = path
+                        .file_stem()
+                        .context("movie filename")?
+                        .to_string_lossy();
+                    pass.title(&current_artwork, &stem).await
+                }
+                Kind::Episode(..) => {
+                    let season = catalog.parent(item).context("episode has no season")?;
+                    let series = catalog.parent(season).context("episode has no series")?;
+                    if let (Some(series_id), Some(number)) = (series.online.id, season.kind.index())
+                        && let Some(season) = pass.season(series_id, number).await
+                    {
+                        pass.episode(item, &season).await
+                    } else {
+                        Online::default()
+                    }
+                }
+                _ => unreachable!("refresh an indexed video"),
+            })
+        } else {
+            None
+        };
 
         let mut current = self.current.write().expect("published catalogue");
         // A scan waits for this refresh. Other refreshes can finish first, so
@@ -307,11 +363,15 @@ impl CatalogState {
             Kind::Movie(current) | Kind::Episode(_, current) => *current = video.clone(),
             _ => unreachable!("refresh an indexed video"),
         }
+        if let Some(online) = online {
+            updated.online = online;
+        }
         if let Some(sidecar) = sidecar {
             match sidecar.verify(root, path) {
                 Ok(()) => {
                     if let Some(title) = sidecar.metadata.title {
                         updated.name = title;
+                        updated.local_title = true;
                     }
                     if let Some(plot) = sidecar.metadata.plot {
                         updated.overview = Some(plot);
@@ -657,17 +717,55 @@ pub struct Item {
     pub id: String,
     pub parent_id: Option<String>,
     pub kind: Kind,
-    pub name: String,
-    pub year: Option<u16>,
-    pub overview: Option<String>,
+    name: String,
+    year: Option<u16>,
+    overview: Option<String>,
     pub added: jiff::Timestamp,
-    pub primary: Option<Artwork>,
-    pub backdrops: Vec<Artwork>,
+    primary: Option<Artwork>,
+    backdrops: Vec<Artwork>,
     pub thumb: Option<Artwork>,
     pub subtitles: Vec<Subtitle>,
+    local_title: bool,
+    online: Online,
 }
 
 impl Item {
+    pub fn display_name(&self) -> &str {
+        if self.local_title {
+            &self.name
+        } else {
+            self.online.name.as_deref().unwrap_or(&self.name)
+        }
+    }
+
+    pub fn production_year(&self) -> Option<u16> {
+        self.year.or(self.online.year)
+    }
+
+    pub fn overview(&self) -> Option<&str> {
+        let local = self.overview.as_deref();
+        local
+            .filter(|text| !text.trim().is_empty())
+            .or(self.online.overview.as_deref())
+            .or(local)
+    }
+
+    pub fn tmdb_id(&self) -> Option<u32> {
+        self.online.id
+    }
+
+    pub fn primary(&self) -> Option<&Artwork> {
+        self.primary.as_ref().or(self.online.primary.as_ref())
+    }
+
+    pub fn backdrops(&self) -> &[Artwork] {
+        if self.backdrops.is_empty() {
+            &self.online.backdrops
+        } else {
+            &self.backdrops
+        }
+    }
+
     fn discover_subtitles(&mut self, path: &Path, previous: Option<&Self>) {
         self.subtitles = match Subtitle::discover(path) {
             Ok(subtitles) => subtitles,
@@ -682,12 +780,13 @@ impl Item {
         self.parent_id == other.parent_id
             && self.kind.name() == other.kind.name()
             && self.kind.index() == other.kind.index()
-            && self.name == other.name
-            && self.year == other.year
-            && self.overview == other.overview
+            && self.display_name() == other.display_name()
+            && self.production_year() == other.production_year()
+            && self.overview() == other.overview()
+            && self.tmdb_id() == other.tmdb_id()
             && self.added == other.added
-            && self.primary == other.primary
-            && self.backdrops == other.backdrops
+            && self.primary() == other.primary()
+            && self.backdrops() == other.backdrops()
             && self.thumb == other.thumb
             && self.subtitles == other.subtitles
             && self.video() == other.video()
@@ -793,6 +892,8 @@ impl Item {
         nfo: Nfo,
     ) -> Self {
         let (title, year) = title_from_filename(name);
+        let title_from_nfo = nfo.title.filter(|title| !title.trim().is_empty());
+        let local_title = title_from_nfo.is_some();
         let added = fs::metadata(path)
             .and_then(|metadata| metadata.created().or_else(|_| metadata.modified()))
             .ok()
@@ -803,16 +904,15 @@ impl Item {
             parent_id: parent_id.map(str::to_owned),
             kind,
             added,
-            name: nfo
-                .title
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or_else(|| title.to_owned()),
+            name: title_from_nfo.unwrap_or_else(|| title.to_owned()),
             year: nfo.year.or(year),
             overview: nfo.plot,
             primary: None,
             backdrops: Vec::new(),
             thumb: None,
             subtitles: Vec::new(),
+            local_title,
+            online: Online::default(),
         }
     }
 }
@@ -1031,6 +1131,7 @@ pub struct Artwork {
     pub path: PathBuf,
     pub tag: String,
     pub aspect_ratio: f64,
+    cache_root: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1152,6 +1253,7 @@ impl Catalog {
         managed: Vec<LibrarySpec>,
         server_id: &str,
         remux: Option<&Remux>,
+        tmdb: Option<&Tmdb>,
     ) -> Result<Self> {
         let probe = Command::new("ffprobe")
             .arg("-version")
@@ -1161,6 +1263,7 @@ impl Catalog {
         let mut catalog = Self::default();
         let empty = Self::default();
         let startup = CancellationToken::new();
+        let metadata = tmdb.map(|provider| provider.pass(Lookup::Cached, &startup));
         let cli = [(Library::Movies, movies), (Library::Shows, shows)]
             .into_iter()
             .filter_map(|(kind, path)| {
@@ -1184,7 +1287,7 @@ impl Catalog {
                     )
                 })?;
             let mut scanned = empty
-                .scan_library(Arc::new(view), &startup, None, remux)
+                .scan_library(Arc::new(view), &startup, None, remux, metadata.as_ref())
                 .await?;
             catalog.items.append(&mut scanned.items);
             catalog.children.append(&mut scanned.children);
@@ -1194,9 +1297,19 @@ impl Catalog {
 
     async fn rescan(&self, owner: &CatalogState, cancel: &CancellationToken) -> Self {
         let mut next = Self::default();
+        let metadata = owner
+            .tmdb
+            .as_ref()
+            .map(|provider| provider.pass(Lookup::Due, cancel));
         for view in self.libraries() {
             let scanned = self
-                .scan_library(view.clone(), cancel, Some(owner), owner.remux.as_deref())
+                .scan_library(
+                    view.clone(),
+                    cancel,
+                    Some(owner),
+                    owner.remux.as_deref(),
+                    metadata.as_ref(),
+                )
                 .await;
             if cancel.is_cancelled() {
                 break;
@@ -1221,6 +1334,7 @@ impl Catalog {
         cancel: &CancellationToken,
         owner: Option<&CatalogState>,
         remux: Option<&Remux>,
+        metadata: Option<&Pass<'_>>,
     ) -> Result<Self> {
         let Kind::Library(library, root) = &view.kind else {
             unreachable!("scan a library view");
@@ -1230,12 +1344,12 @@ impl Catalog {
         match library {
             Library::Movies => {
                 scanned
-                    .scan_movies(&view.id, root, self, cancel, owner, remux)
+                    .scan_movies(&view.id, root, self, cancel, owner, remux, metadata)
                     .await?
             }
             Library::Shows => {
                 scanned
-                    .scan_shows(&view.id, &root.path, self, cancel, remux)
+                    .scan_shows(&view.id, &root.path, self, cancel, remux, metadata)
                     .await?
             }
         }
@@ -1325,6 +1439,7 @@ impl Catalog {
         cancel: &CancellationToken,
         owner: Option<&CatalogState>,
         remux: Option<&Remux>,
+        metadata: Option<&Pass<'_>>,
     ) -> Result<()> {
         for entry in WalkDir::new(&root.path)
             .follow_links(false)
@@ -1354,7 +1469,9 @@ impl Catalog {
                 .map(|sidecar| sidecar.metadata)
                 .unwrap_or_default();
             if let Some(old) = previous.items.get(&id) {
-                nfo.title = nfo.title.or_else(|| Some(old.name.clone()));
+                nfo.title = nfo
+                    .title
+                    .or_else(|| old.local_title.then(|| old.name.clone()));
                 nfo.plot = nfo.plot.or_else(|| old.overview.clone());
             }
             let mut movie = Item::new(
@@ -1385,6 +1502,9 @@ impl Catalog {
                         previous_backdrops.to_vec()
                     }
                 };
+            if let Some(metadata) = metadata {
+                movie.online = metadata.title(&movie, &stem).await;
+            }
             let movie = Arc::new(movie);
             if let Some(owner) = owner
                 && !previous.items.contains_key(&id)
@@ -1404,6 +1524,7 @@ impl Catalog {
         previous: &Self,
         cancel: &CancellationToken,
         remux: Option<&Remux>,
+        metadata: Option<&Pass<'_>>,
     ) -> Result<()> {
         for entry in WalkDir::new(root)
             .min_depth(1)
@@ -1415,7 +1536,7 @@ impl Catalog {
             ensure!(!cancel.is_cancelled(), "library scan cancelled");
             let entry = entry?;
             if entry.file_type().is_dir() {
-                self.scan_series(library, entry.path(), previous, cancel, remux)
+                self.scan_series(library, entry.path(), previous, cancel, remux, metadata)
                     .await?;
             }
         }
@@ -1429,6 +1550,7 @@ impl Catalog {
         previous: &Self,
         cancel: &CancellationToken,
         remux: Option<&Remux>,
+        metadata: Option<&Pass<'_>>,
     ) -> Result<()> {
         let name = root.file_name().context("series directory name")?;
         let series_id = stable_id(library, name.as_encoded_bytes());
@@ -1515,8 +1637,20 @@ impl Catalog {
             .into_iter()
             .collect();
         series.thumb = Artwork::find(&series_id, root, &["thumb", "landscape"]);
+        if let Some(metadata) = metadata {
+            series.online = metadata.title(&series, &name.to_string_lossy()).await;
+        }
+        let tmdb_id = series.online.id;
         self.insert(Arc::new(series));
-        for (_, (season, mut episodes)) in seasons {
+        for (number, (mut season, mut episodes)) in seasons {
+            if let (Some(metadata), Some(id)) = (metadata, tmdb_id)
+                && let Some(record) = metadata.season(id, number).await
+            {
+                season.online = metadata.season_fields(&season, &record).await;
+                for episode in &mut episodes {
+                    episode.online = metadata.episode(episode, &record).await;
+                }
+            }
             episodes.sort_by(|left, right| {
                 left.kind
                     .index()
@@ -2626,6 +2760,21 @@ fn dedicated_movie_directory(root: &Path, movie: &Path) -> Result<bool> {
 }
 
 impl Artwork {
+    pub fn storage_root<'a>(&'a self, library: &'a Path) -> &'a Path {
+        self.cache_root.as_deref().unwrap_or(library)
+    }
+
+    fn read_cached(id: &str, path: &Path, root: &Path) -> Result<Option<Self>> {
+        ensure!(
+            path.parent() == Some(root),
+            "TMDb artwork path is outside its cache"
+        );
+        Ok(Self::read_local(id, path)?.map(|mut art| {
+            art.cache_root = Some(root.to_owned());
+            art
+        }))
+    }
+
     fn movie_primary(id: &str, video: &Path) -> Result<Option<Self>> {
         let directory = video.parent().context("movie directory")?;
         let stem = video
@@ -2719,6 +2868,7 @@ impl Artwork {
             path: path.to_owned(),
             tag: Self::source_tag(id, &source),
             aspect_ratio: f64::from(width) / f64::from(height),
+            cache_root: None,
         }))
     }
 
@@ -2760,6 +2910,7 @@ impl Artwork {
                 path,
                 tag: stable_id(id, version.as_bytes()),
                 aspect_ratio: f64::from(width) / f64::from(height),
+                cache_root: None,
             });
         }
         None

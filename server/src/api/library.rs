@@ -28,7 +28,7 @@ impl Catalog {
 
     fn views(&self) -> Vec<&Item> {
         let mut views: Vec<_> = self.libraries().map(Arc::as_ref).collect();
-        views.sort_by(|left, right| left.name.cmp(&right.name));
+        views.sort_by(|left, right| left.display_name().cmp(right.display_name()));
         views
     }
 }
@@ -189,18 +189,21 @@ fn dto(
 ) -> Value {
     let video = item.video();
     let mut data = json!({
-        "Id": item.id, "ServerId": server_id, "Name": item.name,
-        "SortName": item.name.to_lowercase(), "Type": item.kind.name(),
+        "Id": item.id, "ServerId": server_id, "Name": item.display_name(),
+        "SortName": item.display_name().to_lowercase(), "Type": item.kind.name(),
         "MediaType": if video.is_some() { "Video" } else { "Unknown" },
         "IsFolder": video.is_none(), "ParentId": item.parent_id, "DisplayPreferencesId": item.id,
-        "LocationType": "FileSystem", "ProductionYear": item.year, "Overview": item.overview,
+        "LocationType": "FileSystem", "ProductionYear": item.production_year(), "Overview": item.overview(),
         "DateCreated": item.added.to_string(), "PlayAccess": "Full", "CanDelete": false, "CanDownload": false,
         "SpecialFeatureCount": 0, "LocalTrailerCount": 0, "EnableMediaSourceDisplay": true,
         "ImageTags": {}, "BackdropImageTags": [], "ProviderIds": {}, "People": [],
         "Genres": [], "GenreItems": [], "Studios": [], "Taglines": [], "Chapters": [], "Trickplay": {},
         "UserData": watch_dto(catalog, item, history, video.as_ref().and_then(|video| video.duration_ticks())),
     });
-    if let Some(art) = &item.primary {
+    if let Some(id) = item.tmdb_id() {
+        data["ProviderIds"]["Tmdb"] = json!(id.to_string());
+    }
+    if let Some(art) = item.primary() {
         data["ImageTags"]["Primary"] = json!(art.tag);
         data["PrimaryImageAspectRatio"] = json!(art.aspect_ratio);
     }
@@ -208,7 +211,7 @@ fn dto(
         data["ImageTags"]["Thumb"] = json!(art.tag);
     }
     data["BackdropImageTags"] = json!(
-        item.backdrops
+        item.backdrops()
             .iter()
             .map(|art| &art.tag)
             .collect::<Vec<_>>()
@@ -227,7 +230,7 @@ fn dto(
         Kind::Episode(..) => {
             let season = catalog.parent(item).expect("episode has a season");
             data["SeasonId"] = json!(season.id);
-            data["SeasonName"] = json!(season.name);
+            data["SeasonName"] = json!(season.display_name());
             data["ParentIndexNumber"] = json!(season.kind.index());
             catalog.parent(season)
         }
@@ -235,15 +238,15 @@ fn dto(
     };
     if let Some(series) = series {
         data["SeriesId"] = json!(series.id);
-        data["SeriesName"] = json!(series.name);
-        if let Some(art) = &series.primary {
+        data["SeriesName"] = json!(series.display_name());
+        if let Some(art) = series.primary() {
             data["SeriesPrimaryImageTag"] = json!(art.tag);
         }
-        if !series.backdrops.is_empty() {
+        if !series.backdrops().is_empty() {
             data["ParentBackdropItemId"] = json!(series.id);
             data["ParentBackdropImageTags"] = json!(
                 series
-                    .backdrops
+                    .backdrops()
                     .iter()
                     .map(|art| &art.tag)
                     .collect::<Vec<_>>()
@@ -411,8 +414,8 @@ pub(super) async fn virtual_folders(scope: Scope) -> ApiResult<Json<Vec<Value>>>
                 return None;
             };
             Some(json!({
-                "Name": view.name, "ItemId": view.id, "Locations": [root.path.to_string_lossy()],
-                "PrimaryImageItemId": view.primary.as_ref().map(|_| &view.id),
+                "Name": view.display_name(), "ItemId": view.id, "Locations": [root.path.to_string_lossy()],
+                "PrimaryImageItemId": view.primary().map(|_| &view.id),
                 "CollectionType": library.collection_type(),
                 "LibraryOptions": {"Enabled": true, "EnableRealtimeMonitor": false},
             }))
@@ -477,7 +480,7 @@ fn matching<'a>(
     Ok(scope
         .visible_items()
         .filter(|item| {
-            let name = item.name.to_lowercase();
+            let name = item.display_name().to_lowercase();
             let watch = history.get(&item.id);
             parent.is_none_or(|parent| related(catalog, parent, item, recursive))
                 && includes("includeitemtypes", item.kind.name())
@@ -492,9 +495,10 @@ fn matching<'a>(
                     .flag("isfolder")
                     .is_none_or(|folder| folder != item.is_video())
                 && ids.as_ref().is_none_or(|ids| ids.contains(&item.id))
-                && years
-                    .as_ref()
-                    .is_none_or(|years| item.year.is_some_and(|year| years.contains(&year)))
+                && years.as_ref().is_none_or(|years| {
+                    item.production_year()
+                        .is_some_and(|year| years.contains(&year))
+                })
                 && search.as_ref().is_none_or(|term| name.contains(term))
                 && lower.as_ref().is_none_or(|lower| &name >= lower)
                 && upper.as_ref().is_none_or(|upper| &name < upper)
@@ -560,22 +564,24 @@ pub(super) async fn items(
         sort.iter()
             .map(|field| match field.as_str() {
                 "datecreated" => left.added.cmp(&right.added),
-                "premieredate" => left.year.cmp(&right.year),
+                "premieredate" => left.production_year().cmp(&right.production_year()),
                 "runtime" => runtimes.get(&left.id).cmp(&runtimes.get(&right.id)),
                 "dateplayed" => watched_at(&watch, left).cmp(&watched_at(&watch, right)),
                 "indexnumber" => left.kind.index().cmp(&right.kind.index()),
                 "parentindexnumber" => parent_index(left).cmp(&parent_index(right)),
-                "sortname" | "seriessortname" | "name" => {
-                    left.name.to_lowercase().cmp(&right.name.to_lowercase())
-                }
+                "sortname" | "seriessortname" | "name" => left
+                    .display_name()
+                    .to_lowercase()
+                    .cmp(&right.display_name().to_lowercase()),
                 _ => std::cmp::Ordering::Equal,
             })
             .find(|order| order.is_ne())
             .unwrap_or_else(|| {
-                left.kind
-                    .index()
-                    .cmp(&right.kind.index())
-                    .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+                left.kind.index().cmp(&right.kind.index()).then_with(|| {
+                    left.display_name()
+                        .to_lowercase()
+                        .cmp(&right.display_name().to_lowercase())
+                })
             })
     });
     if query
@@ -771,7 +777,7 @@ pub(super) async fn next_up(
     next.sort_by(|(left, left_date), (right, right_date)| {
         right_date
             .cmp(left_date)
-            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.display_name().cmp(right.display_name()))
     });
     // The global rail offers a first episode only until the viewer has started a show.
     if series.is_none() && !parent.is_some_and(|item| matches!(item.kind, Kind::Series)) {
@@ -844,7 +850,7 @@ pub(super) async fn filters(
     let watch = state.0.store.watch(&scope.session.account.id)?;
     let years: BTreeSet<_> = matching(&scope, &watch, true)?
         .into_iter()
-        .filter_map(|item| item.year)
+        .filter_map(Item::production_year)
         .collect();
     Ok(Json(
         json!({ "Genres": [], "Tags": [], "OfficialRatings": [], "Years": years }),

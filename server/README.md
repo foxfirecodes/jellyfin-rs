@@ -46,6 +46,24 @@ Sign in at `https://jellyfin-rs.example.test/web/`. In **Dashboard → Libraries
 
 Use **Dashboard → Users → Add User** to create additional accounts and select their libraries. The same dashboard manages their passwords, administrator role, disabled status and SyncPlay access. [Account behavior](../specs/media-server.md#account-management)
 
+## Online metadata
+
+To enable TMDB, save its **API Read Access Token** in a private file readable by the server UID. Mount it read-only using a Compose secret and add the following to the existing Compose file. [TMDB application authentication](https://developer.themoviedb.org/docs/authentication-application)
+
+```yaml
+services:
+  jellyfin:
+    environment:
+      JELLYFIN_RS_TMDB_TOKEN_FILE: /run/secrets/tmdb_read_token
+    secrets:
+      - tmdb_read_token
+secrets:
+  tmdb_read_token:
+    file: ./secrets/tmdb-read-token
+```
+
+After recreating the container, use **Dashboard → Libraries → Scan All Libraries**. Movies, Shows and Anime can use online titles, overviews and artwork wherever the local files leave fields missing. The server looks up names and years and stores results under `/data/tmdb-v1`. Keep the token file out of Git. Fresh lookups require outbound HTTPS to the TMDB API and image CDN. [Matching, refresh and caching behavior](../specs/media-server.md#online-metadata)
+
 ## Smoke test a local image
 
 With FFmpeg, Chromium, Docker Compose and `traefik:v3.7.12` available locally, run from the repository root.
@@ -56,3 +74,9 @@ uv run --script qa/server/docker_image.py "$image" --evidence .private/server-qa
 ```
 
 The test uses disposable media and a loopback HTTPS proxy with Traefik's file provider. It checks stock Web administration and playback, WebSocket delivery, the read-only media mount, transcode scratch cleanup, and library IDs and watch state across container recreation.
+
+## Credits
+
+[![The Movie Database](https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg)](https://www.themoviedb.org)
+
+This product uses the TMDB API but is not endorsed or certified by TMDB. [TMDB attribution guidance](https://developer.themoviedb.org/docs/faq)

@@ -72,8 +72,14 @@ impl State {
         web: Option<PathBuf>,
         name: String,
         remux: Option<Arc<Remux>>,
+        tmdb: Option<crate::catalog::Tmdb>,
     ) -> Self {
-        let catalog = Arc::new(CatalogState::new(catalog, store.clone(), remux.clone()));
+        let catalog = Arc::new(CatalogState::new(
+            catalog,
+            store.clone(),
+            remux.clone(),
+            tmdb,
+        ));
         Self(Arc::new(Server {
             store,
             catalog,
@@ -724,12 +730,13 @@ async fn art(
         return Err(NOT_FOUND);
     }
     let artwork = match kind.as_str() {
-        "primary" if index == 0 => item.primary.as_ref(),
-        "backdrop" => item.backdrops.get(index),
+        "primary" if index == 0 => item.primary(),
+        "backdrop" => item.backdrops().get(index),
         "thumb" if index == 0 => item.thumb.as_ref(),
         _ => None,
     }
     .ok_or(NOT_FOUND)?;
+    let root = artwork.storage_root(catalog.root(item));
     if matches!(kind.as_str(), "primary" | "backdrop") && matches!(item.kind, Kind::Movie(_)) {
         let resize = artwork::Resize::from_query(&query, &headers, kind == "primary")?;
         let resize = if let Some(resize) = resize {
@@ -750,14 +757,13 @@ async fn art(
             None
         };
         let source = files::Source::open(&artwork.path).map_err(|_| NOT_FOUND)?;
-        if !source.path.starts_with(catalog.root(item)) {
+        if !source.path.starts_with(root) {
             return Err(NOT_FOUND);
         }
         let tag = Artwork::source_tag(&item.id, &source);
         return artwork::serve(source, tag, method, headers, resize).await;
     }
-    let mut response =
-        files::serve(catalog.root(item), artwork.path.clone(), method, headers).await;
+    let mut response = files::serve(root, artwork.path.clone(), method, headers).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private, no-store"),

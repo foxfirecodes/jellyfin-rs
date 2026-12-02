@@ -2139,6 +2139,7 @@ dependencies = [
  "jellyfin-protocol",
  "jiff",
  "quick-xml",
+ "reqwest",
  "ring",
  "rusqlite",
  "serde",
