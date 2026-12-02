@@ -980,7 +980,7 @@ impl Remux {
                     .map_err(RemuxError::failed)?;
                 // The client can request this media more than once after reading init.
                 // Hold only the opening fragment until playback requests a different one.
-                let reuse = self.vaapi_device.is_none() && plan.short_intro();
+                let reuse = self.vaapi_device.is_none() && plan.fixed_duration.is_some();
                 Ok(Initialization {
                     bytes: Bytes::from(bytes),
                     first_media: Mutex::new(reuse.then_some((ordinal, fragment))),

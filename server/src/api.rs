@@ -2105,7 +2105,9 @@ async fn get_playback_info(
 }
 
 fn hevc_main10_avc_bitrate(source: Option<u64>, budget: u64) -> u64 {
-    let estimate = source.unwrap_or(budget.min(8_000_000));
+    let Some(estimate) = source else {
+        return budget.min(8_000_000);
+    };
     let base = match estimate {
         ..=2_000_000 => estimate.saturating_mul(5) / 2,
         2_000_001..=3_000_000 => estimate * 2,

@@ -45,6 +45,7 @@ pub(super) async fn own_playback_session(
         "DeviceId": device,
         "UserId": scope.session.account.id,
         "ServerId": server.store.server_id,
+        "NowPlayingItem": {"Id": item.id},
         "PlayState": {"PlayMethod": "Transcode"},
         "TranscodingInfo": plan.transcoding_info(&video),
     })]))

@@ -145,6 +145,7 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
                 assert details["Bitrate"] == target + int(options["audiobitrate"][0])
                 assert (details["Width"], details["Height"]) == (1920, 804)
                 assert session["PlayState"]["PlayMethod"] == "Transcode"
+                assert session["NowPlayingItem"]["Id"] == item["Id"]
                 assert server.call("/Sessions?DeviceId=another-device") == []
                 other = fixture.Server(urlsplit(server.origin).port)
                 expect_status(401, other.call, stats)
@@ -159,11 +160,9 @@ exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
             if args.uhd:
                 assert lengths[:4] == [2, 2, 2, 6]
             first_media = read(segments[0])
-            if args.uhd:
-                assert read(segments[0]) == first_media
+            assert read(segments[0]) == first_media
             first_jobs = len((qa / "encoder-jobs").read_text().splitlines())
-            if args.uhd:
-                assert first_jobs == 1, "Init and first media started separate encoders"
+            assert first_jobs == 1, "Init and repeated first media started separate encoders"
             samples = []
             audio_spans = []
             for index in ((0, 1, 6) if args.uhd else (0, 4)):
