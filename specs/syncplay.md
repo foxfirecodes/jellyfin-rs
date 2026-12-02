@@ -45,3 +45,10 @@ uv run --offline --script qa/server/syncplay_native.py \
 ```
 
 For fixed latency use `--rtt-ms 250`. The jitter replay schedules one-way delays of 35, 125 and 185 ms, preserves TCP byte order, and limits desktop media delivery to 750,000 bytes/s to keep deep seeks outside its buffer. The focused HTTP and WebSocket check also sends obsolete Ready, Buffering and NextItem messages after a queue change. The native timing tests cover obsolete transport commands.
+
+The focused Android replay pairs Media3 on the Android 37 x86_64 emulator with stock Web from the pinned 12.4 image, both signed in to the Rust server. It exercises both start directions and cuts only Android's control socket after a paused seek. It reads the timecode from Android's rendered frame with Tesseract and compares it with Chromium's video clock. Use a current x86_64 APK and the [Android emulator QA setup](../qa/visual/README.md#android-playback-lifecycle-replays).
+
+```sh
+uv run --offline --script qa/server/syncplay_android.py \
+  --apk /path/to/current-x86_64.apk --evidence .private/server-qa/syncplay-android
+```

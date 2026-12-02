@@ -250,13 +250,13 @@ class Device:
             self.shell("wm", "fixed-to-user-rotation", "default")
         until("Android did not keep the browse screen in portrait", lambda: not self.landscape())
 
-    def login(self, port, ready=None):
+    def login(self, port, ready=None, *, username=fixture.USER, password=fixture.PASSWORD):
         for _ in range(1 if ready is None else 2):
             self.launch_portrait()
             time.sleep(1.2)
             self.tap(432, 733)
             for label, value in [("Server address", f"http://127.0.0.1:{port}"),
-                                 ("Username", fixture.USER), ("Password", fixture.PASSWORD)]:
+                                 ("Username", username), ("Password", password)]:
                 field = self.control(label, widget="android.widget.EditText")
                 self.click(field)
                 time.sleep(0.35)
