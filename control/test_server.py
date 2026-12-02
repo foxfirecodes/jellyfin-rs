@@ -12,6 +12,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from common import LINUX_APPIMAGE, LINUX_DOWNLOAD_PATH
+from publish_linux import publish
 from server import ControlServer
 from ship import record_failure, ticket_revisions
 from store import Store
@@ -269,6 +271,39 @@ class ControlServerTest(unittest.TestCase):
         (self.server.releases / "4.apk").write_bytes(b"APK bytes")
         with self.open("/downloads/android/4.apk") as response:
             self.assertEqual(response.read(), b"APK bytes")
+
+    def test_tracker_header_downloads_latest_published_linux_appimage(self):
+        with self.open("/") as page:
+            header = page.read().split(b"</header>", 1)[0]
+            self.assertIn(b'<a href="/android">Android APK</a>', header)
+            self.assertIn(f'<a href="{LINUX_DOWNLOAD_PATH}">Linux AppImage</a>'.encode(), header)
+        with self.assertRaises(HTTPError) as error:
+            self.open(LINUX_DOWNLOAD_PATH)
+        with error.exception as response:
+            self.assertEqual(response.code, 404)
+            self.assertIn(b"No Linux AppImage has been published", response.read())
+
+        directory = self.server.linux_appimage.parent.parent
+        source = directory / "build.AppImage"
+        appimage_header = b"\x7fELF\x02\x01\x01\0AI\x02" + b"\0" * 7 + b"\x3e\0"
+        for build in (b"first build", b"updated build"):
+            image = appimage_header + build
+            source.write_bytes(image)
+            publish(source, directory)
+            with self.open(LINUX_DOWNLOAD_PATH) as response:
+                self.assertEqual(response.headers["Content-Disposition"],
+                                 f'attachment; filename="{LINUX_APPIMAGE}"')
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                self.assertEqual(response.read(), image)
+
+        source.write_bytes(b"not an AppImage")
+        with self.assertRaisesRegex(ValueError, "Expected an x86-64 AppImage"):
+            publish(source, directory)
+        with urlopen(Request(self.url + LINUX_DOWNLOAD_PATH, method="HEAD"), timeout=5) as response:
+            self.assertEqual(response.headers["Content-Length"], str(len(image)))
+            self.assertEqual(response.read(), b"")
+        with self.open(LINUX_DOWNLOAD_PATH) as response:
+            self.assertEqual(response.read(), image)
 
 
 class TicketMigrationTest(unittest.TestCase):

@@ -4,6 +4,8 @@ from urllib.parse import urlsplit
 
 
 PACKAGE = "dev.foxfirecodes.jellyfinrs"
+LINUX_APPIMAGE = "jellyfin-rs-linux-x86_64.AppImage"
+LINUX_DOWNLOAD_PATH = f"/downloads/linux/{LINUX_APPIMAGE}"
 MAX_APK = 160 * 1024 * 1024
 MAX_SCREENSHOT = 5 * 1024 * 1024
 KINDS = {"bug": "Bug", "parity": "Parity gap", "request": "Feature request"}

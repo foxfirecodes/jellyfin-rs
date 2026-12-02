@@ -12,7 +12,7 @@ import re
 import shutil
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from common import MAX_SCREENSHOT, data_dir, origin
+from common import LINUX_APPIMAGE, LINUX_DOWNLOAD_PATH, MAX_SCREENSHOT, data_dir, origin
 import pages
 from store import Invalid, Missing, Store, event_cursor, field, positive_id
 
@@ -24,6 +24,7 @@ class ControlServer(ThreadingHTTPServer):
     def __init__(self, address, directory, origins):
         self.store = Store(directory)
         self.releases = directory / "android"
+        self.linux_appimage = directory / "linux" / LINUX_APPIMAGE
         self.origins = frozenset(origins)
         self.hosts = {urlsplit(value).netloc for value in origins}
         super().__init__(address, Handler)
@@ -68,6 +69,18 @@ class Handler(BaseHTTPRequestHandler):
         self.begin(303, "text/plain; charset=utf-8", 0)
         self.send_header("Location", path)
         self.end_headers()
+
+    def download(self, path, filename, mime, missing_message):
+        try:
+            source = path.open("rb")
+        except FileNotFoundError as error:
+            raise Missing(missing_message) from error
+        with source:
+            self.begin(200, mime, os.fstat(source.fileno()).st_size)
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.end_headers()
+            if self.command != "HEAD":
+                shutil.copyfileobj(source, self.wfile, 256 * 1024)
 
     def body(self):
         raw = self.headers.get("Content-Length", "")
@@ -227,16 +240,11 @@ class Handler(BaseHTTPRequestHandler):
             self.redirect(f"/downloads/android/{positive_id(str(release['version_code']))}.apk")
         elif not post and (match := re.fullmatch(r"/downloads/android/([1-9]\d{0,9})\.apk", path, re.ASCII)):
             version = match.group(1)
-            try:
-                apk = (self.server.releases / f"{version}.apk").open("rb")
-            except FileNotFoundError as error:
-                raise Missing("Android release not found") from error
-            with apk:
-                self.begin(200, "application/vnd.android.package-archive", os.fstat(apk.fileno()).st_size)
-                self.send_header("Content-Disposition", f'attachment; filename="jellyfin-rs-{version}.apk"')
-                self.end_headers()
-                if self.command != "HEAD":
-                    shutil.copyfileobj(apk, self.wfile, 256 * 1024)
+            self.download(self.server.releases / f"{version}.apk", f"jellyfin-rs-{version}.apk",
+                          "application/vnd.android.package-archive", "Android release not found")
+        elif path == LINUX_DOWNLOAD_PATH and not post:
+            self.download(self.server.linux_appimage, LINUX_APPIMAGE, "application/octet-stream",
+                          "No Linux AppImage has been published")
         else:
             raise Missing("Unknown endpoint")
 

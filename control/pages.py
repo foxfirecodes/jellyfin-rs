@@ -3,7 +3,7 @@ import json
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from common import KINDS, STATUSES
+from common import KINDS, LINUX_DOWNLOAD_PATH, STATUSES
 
 
 CSS = """
@@ -45,7 +45,8 @@ def layout(title, body, build=""):
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape(title)} · Jellyfin Rust</title>
 <link rel="stylesheet" href="/style.css">
-<header><strong>Jellyfin Rust</strong><a href="{link('/', build)}">Tickets</a><a href="/android">Android APK</a></header>
+<header><strong>Jellyfin Rust</strong><a href="{link('/', build)}">Tickets</a>
+<a href="/android">Android APK</a><a href="{LINUX_DOWNLOAD_PATH}">Linux AppImage</a></header>
 <main>{body}</main>
 </html>"""
 

@@ -1,4 +1,4 @@
-# Android updates and private tickets
+# App downloads and private tickets
 
 Open **Updates & feedback** from the Android sign-in screen or account menu. Enter the control server's HTTP or HTTPS origin in **Control server**. This setting is independent of the Jellyfin server and stays on the phone across app updates.
 
@@ -10,7 +10,7 @@ On desktop, open **Feedback** from the sign-in screen or account menu. Enter the
 mise run control:serve
 ```
 
-The default listener is `http://127.0.0.1:8787`. Open this address in a browser for the ticket inbox, report form, and Android APK download. For a tailnet reverse proxy, keep the loopback listener and pass its external origin with `--origin http://your-tailnet-host:8787`. If the server listens directly on a tailnet interface, pass its IP with `--bind` and the address the phone will use with `--origin`. Repeat `--origin` to accept more than one address.
+The default listener is `http://127.0.0.1:8787`. Open this address in a browser for the ticket inbox, report form, Android APK, and Linux AppImage. For a tailnet reverse proxy, keep the loopback listener and pass its external origin with `--origin http://your-tailnet-host:8787`. If the server listens directly on a tailnet interface, pass its IP with `--bind` and the address the phone will use with `--origin`. Repeat `--origin` to accept more than one address.
 
 Grant access to the listener only to the devices that should see your tickets. Clients on that listener can read and triage tickets. The server binds to loopback by default and accepts the configured hosts and same-origin browser forms. Release publishing happens on the filesystem.
 
@@ -44,6 +44,15 @@ mise run tickets -- update 42 --status blocked --note "Waiting for a reproductio
 ```
 
 Keep report data and screenshots on the private service. Use the disposable Jellyfin fixture for test artifacts and scrub private setup details from commits, PRs, and release notes.
+
+## Publish Linux builds
+
+```sh
+mise run linux:appimage
+mise run linux:publish
+```
+
+**Linux AppImage** in the tracker header downloads the latest published x86-64 build. Publishing replaces the previous download in `linux/` under the control data directory. Use `mise run linux:publish -- /path/to/build.AppImage` to publish a specific build, and pass `--data` if your control service uses a custom directory. After downloading, make the file executable with `chmod +x jellyfin-rs-linux-x86_64.AppImage`.
 
 ## Publish Android updates
 

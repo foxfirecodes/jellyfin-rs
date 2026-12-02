@@ -14,6 +14,10 @@ description = "Build a Linux x86-64 AppImage with GStreamer plugins"
 depends = ["build"]
 run = "./scripts/build-linux-appimage.sh"
 
+[tasks."linux:publish"]
+description = "Publish the Linux x86-64 AppImage in the private tracker"
+run = "python3 control/publish_linux.py"
+
 [tasks.fmt]
 description = "Format Rust code"
 run = "cargo fmt --all"
