@@ -546,6 +546,98 @@ fn provider_artwork_paths_stay_on_the_image_cdn() {
     assert_eq!(image_path("/A_bc-4.jpg"), Some(("A_bc-4.jpg", "jpg")));
 }
 
+#[tokio::test]
+async fn recovers_only_movies_supported_by_complete_results_and_independent_evidence() {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
+    let work = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let service = Router::new().fallback(
+        |uri: axum::http::Uri, Query(query): Query<HashMap<String, String>>| async move {
+            let movie = |id, title, date| json!({"id": id, "title":title, "release_date":date});
+            axum::Json(match uri.path() {
+                "/3/search/movie" if query.get("page").map(String::as_str) == Some("2") => {
+                    let candidate = if query["query"] == "Clear Crossing" {
+                        movie(810003, "Different Crossing", "2021-08-08")
+                    } else {
+                        movie(810003, "Crowded Crossing", "2021-08-08")
+                    };
+                    json!({"total_pages":2,"total_results":3,"results":[candidate]})
+                }
+                "/3/search/movie" => {
+                    assert!(!query.contains_key("primary_release_year"));
+                    let title = &query["query"];
+                    let results = [movie(810004, title, "2020-12-18")];
+                    json!({"total_pages":1,"total_results":1,"results":results})
+                }
+                "/3/movie/810001" => json!({"id":810001,"runtime":100}),
+                "/3/movie/810002" => json!({"id":810002,"runtime":10}),
+                "/3/movie/810003" => json!({"id":810003,"runtime":101}),
+                "/3/movie/810004" if query.contains_key("append_to_response") => json!({
+                    "id":810004,"runtime":86, "release_dates":{"results":[{"release_dates":[
+                        {"type":3,"release_date":"2021-02-23T00:00:00.000Z"}
+                    ]}]}
+                }),
+                _ => panic!("unexpected fixture route"),
+            })
+        },
+    );
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    let provider = Tmdb::new(
+        work.path(),
+        "synthetic-runtime-test",
+        format!("{origin}/3/").parse().unwrap(),
+        format!("{origin}/images/").parse().unwrap(),
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let pass = provider.pass(Lookup::Due, &cancel);
+    for (title, minutes, expected) in [
+        ("Clear Crossing", 100, Ok(810001)),
+        ("Clear Crossing", 10, Ok(810002)),
+        ("Crowded Crossing", 100, Err("ambiguous")),
+    ] {
+        let response = serde_json::from_value(json!({
+            "total_pages":2, "total_results":3, "results":[
+                {"id":810002,"title":title,"release_date":"2021-01-11"},
+                {"id":810001,"title":title,"release_date":"2021-04-24"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            pass.match_movie(
+                response,
+                &[("query", title), ("primary_release_year", "2021")],
+                title,
+                2021,
+                minutes * 60 * TICKS_PER_SECOND
+            )
+            .await
+            .unwrap()
+            .map(|movie| movie.id),
+            expected
+        );
+    }
+    let none =
+        serde_json::from_value(json!({"results":[],"total_results":0,"total_pages":0})).unwrap();
+    assert_eq!(
+        pass.match_movie(
+            none,
+            &[
+                ("query", "Winter Lightway"),
+                ("primary_release_year", "2021")
+            ],
+            "Winter Lightway",
+            2021,
+            88 * 60 * TICKS_PER_SECOND
+        )
+        .await
+        .unwrap()
+        .map(|movie| movie.id),
+        Ok(810004)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn movie_release_evidence_survives_lookup_and_restart() {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");

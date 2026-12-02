@@ -551,6 +551,7 @@ impl CatalogState {
                         current_artwork.backdrops = backdrops;
                     }
                     current_artwork.year = year;
+                    current_artwork.kind = Kind::Movie(video.clone());
                     pass.movie(&current_artwork, name.as_ref().expect("indexed movie name"))
                         .await
                 }

@@ -2,12 +2,14 @@ use super::{Artwork, Item, Kind, MovieName, title_from_filename};
 use crate::{report, store::stable_id};
 use anyhow::{Context, Result, ensure};
 use icu_normalizer::ComposingNormalizer;
+use jellyfin_protocol::TICKS_PER_MS;
 use reqwest::{Client, StatusCode, Url, header::HeaderValue, redirect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     borrow::Cow,
     env, fs,
     io::{Cursor, Read, Write},
+    ops::AsyncFnOnce,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -21,6 +23,9 @@ const METADATA_BYTES: usize = 2 * 1024 * 1024;
 const IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const POSITIVE_TTL: Duration = Duration::from_secs(7 * 86_400);
 const NO_MATCH_TTL: Duration = Duration::from_secs(86_400);
+const MAX_TIED_MOVIES: usize = 6;
+const MAX_MOVIE_SEARCH_PAGES: u32 = 15;
+const TICKS_PER_SECOND: i64 = 1_000 * TICKS_PER_MS;
 
 pub struct Tmdb {
     cache: PathBuf,
@@ -59,9 +64,72 @@ pub(super) struct Online {
 #[derive(Deserialize)]
 struct Search {
     results: Vec<Title>,
+    total_results: Option<usize>,
+    total_pages: Option<u32>,
 }
 
-#[derive(Deserialize, Serialize)]
+impl Search {
+    fn complete(&self) -> bool {
+        self.total_results.is_some_and(|total| {
+            total == self.results.len()
+                && total
+                    == self
+                        .results
+                        .iter()
+                        .map(|result| result.id)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct MovieFacts {
+    id: u32,
+    runtime: Option<u32>,
+    release_dates: Option<ReleaseDates>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseDates {
+    results: Vec<ReleaseRegion>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseRegion {
+    release_dates: Vec<ReleaseDate>,
+}
+
+#[derive(Deserialize)]
+struct ReleaseDate {
+    #[serde(rename = "type")]
+    kind: u8,
+    release_date: String,
+}
+
+impl MovieFacts {
+    fn runtime_difference(&self, duration: i64) -> Option<i64> {
+        let minutes = self.runtime.filter(|minutes| *minutes > 0)?;
+        Some((i64::from(minutes) * 60 * TICKS_PER_SECOND - duration).abs())
+    }
+
+    fn released_in(&self, year: u16) -> bool {
+        self.release_dates
+            .iter()
+            .flat_map(|dates| &dates.results)
+            .flat_map(|region| &region.release_dates)
+            .any(|date| {
+                (1..=5).contains(&date.kind)
+                    && date
+                        .release_date
+                        .get(..4)
+                        .and_then(|year| year.parse().ok())
+                        == Some(year)
+            })
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 struct Title {
     id: u32,
     title: Option<String>,
@@ -233,13 +301,39 @@ impl Pass<'_> {
         Ok(())
     }
 
+    async fn json<R: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Option<R>> {
+        let request = self
+            .provider
+            .client
+            .get(
+                self.provider
+                    .api
+                    .join(endpoint)
+                    .expect("fixed TMDb endpoint"),
+            )
+            .header(
+                reqwest::header::AUTHORIZATION,
+                self.provider.authorization.clone(),
+            )
+            .query(query);
+        Ok(self
+            .fetch(request, METADATA_BYTES)
+            .await?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?)
+    }
+
     async fn metadata<T, R>(
         &self,
         endpoint: &str,
         query: &[(&str, &str)],
         key: &str,
         legacy_positives: &[&str],
-        select: impl FnOnce(R) -> Option<T>,
+        select: impl AsyncFnOnce(R) -> Result<Option<T>>,
     ) -> Option<T>
     where
         T: Serialize + DeserializeOwned,
@@ -284,27 +378,11 @@ impl Pass<'_> {
             }
             return cached.and_then(|(value, _)| value);
         }
-        let query = self
-            .provider
-            .client
-            .get(
-                self.provider
-                    .api
-                    .join(endpoint)
-                    .expect("fixed TMDb endpoint"),
-            )
-            .header(
-                reqwest::header::AUTHORIZATION,
-                self.provider.authorization.clone(),
-            )
-            .query(query);
         let result = async {
-            let value = self
-                .fetch(query, METADATA_BYTES)
-                .await?
-                .map(|bytes| serde_json::from_slice::<R>(&bytes).map(select))
-                .transpose()?
-                .flatten();
+            let value = match self.json(endpoint, query).await? {
+                Some(response) => select(response).await?,
+                None => None,
+            };
             if !self.cancel.is_cancelled() {
                 self.write(&path, &serde_json::to_vec(&value)?)?;
             }
@@ -360,15 +438,23 @@ impl Pass<'_> {
             "tmdb-title-v2",
             format!("{kind}\0{legacy_title}\0{year:?}").as_bytes(),
         );
-        let movie_key = stable_id(
+        let v3 = stable_id(
             "tmdb-movie-title-v3",
             format!("{legacy_title}\0{year:?}").as_bytes(),
         );
-        let legacy = [v2.as_str(), v1.as_str()];
+        let duration = item
+            .video()
+            .and_then(|video| video.duration_ticks())
+            .filter(|ticks| *ticks > 0);
+        let movie_key = stable_id(
+            "tmdb-movie-title-v4",
+            format!("{legacy_title}\0{year:?}\0{duration:?}").as_bytes(),
+        );
+        let legacy = [v3.as_str(), v2.as_str(), v1.as_str()];
         let (key, legacy, comparison) = if kind == "movie" {
             (movie_key.as_str(), &legacy[..], TitleForm::MovieMatch)
         } else {
-            (v2.as_str(), &legacy[1..], TitleForm::SeriesMatch)
+            (v2.as_str(), &legacy[2..], TitleForm::SeriesMatch)
         };
         if self.network_allowed() && report::debug_enabled() {
             eprintln!(
@@ -391,21 +477,31 @@ impl Pass<'_> {
                 &query,
                 key,
                 legacy,
-                |response: Search| match best_match(response, title, year, comparison) {
-                    Ok(found) => {
-                        eprintln!(
-                            "INFO TMDb match item={} kind={kind} provider_id={}",
-                            item.id, found.id
-                        );
-                        Some(found)
-                    }
-                    Err(result) => {
-                        eprintln!(
-                            "INFO TMDb search item={} kind={kind} result={result}",
-                            item.id
-                        );
-                        None
-                    }
+                async |response: Search| {
+                    let selected = if kind == "movie"
+                        && let (Some(year), Some(duration)) = (year, duration)
+                    {
+                        self.match_movie(response, &query, title, year, duration)
+                            .await?
+                    } else {
+                        best_match(response, title, year, comparison)
+                    };
+                    Ok(match selected {
+                        Ok(found) => {
+                            eprintln!(
+                                "INFO TMDb match item={} kind={kind} provider_id={}",
+                                item.id, found.id
+                            );
+                            Some(found)
+                        }
+                        Err(result) => {
+                            eprintln!(
+                                "INFO TMDb search item={} kind={kind} result={result}",
+                                item.id
+                            );
+                            None
+                        }
+                    })
                 },
             )
             .await
@@ -429,11 +525,146 @@ impl Pass<'_> {
         }
     }
 
+    async fn match_movie(
+        &self,
+        response: Search,
+        query: &[(&str, &str)],
+        title: &str,
+        year: u16,
+        duration: i64,
+    ) -> Result<Result<Title, &'static str>> {
+        let (rank, matches) =
+            rank_matches(&response.results, title, Some(year), TitleForm::MovieMatch);
+        if let [only] = matches.as_slice() {
+            return Ok(Ok((*only).clone()));
+        }
+        let match_count = matches.len();
+        let refined = async {
+            if match_count == 0 && response.complete() {
+                let mut no_year = query.to_vec();
+                no_year.retain(|(key, _)| *key != "primary_release_year");
+                if let Some(alternate) = self.json::<Search>("search/movie", &no_year).await?
+                    && alternate.complete()
+                {
+                    let (rank, choices) =
+                        rank_matches(&alternate.results, title, Some(year), TitleForm::MovieMatch);
+                    if let (Some((2, date_rank)), [choice]) = (rank, choices.as_slice())
+                        && (date_rank == 2
+                            || self
+                                .movie_facts(choice.id, true)
+                                .await?
+                                .is_some_and(|facts| {
+                                    facts.released_in(year)
+                                        || facts
+                                            .runtime_difference(duration)
+                                            .is_some_and(|delta| delta <= 120 * TICKS_PER_SECOND)
+                                }))
+                    {
+                        return Ok(Some((*choice).clone()));
+                    }
+                }
+            }
+            if match_count > 1
+                && rank == Some((2, 2))
+                && match_count <= MAX_TIED_MOVIES
+                && let Some(finished) = self.complete_movie_search(response, query).await?
+            {
+                let (rank, movies) =
+                    rank_matches(&finished.results, title, Some(year), TitleForm::MovieMatch);
+                if rank == Some((2, 2)) && movies.len() >= 2 && movies.len() <= MAX_TIED_MOVIES {
+                    let mut closest = None;
+                    for movie in movies {
+                        let Some(distance) = self
+                            .movie_facts(movie.id, false)
+                            .await?
+                            .and_then(|facts| facts.runtime_difference(duration))
+                        else {
+                            return Ok(None);
+                        };
+                        if distance <= 66 * TICKS_PER_SECOND && closest.is_none() {
+                            closest = Some(movie);
+                        } else if distance < 480 * TICKS_PER_SECOND {
+                            return Ok(None);
+                        }
+                    }
+                    return Ok(closest.cloned());
+                }
+            }
+            Ok::<_, anyhow::Error>(None)
+        };
+        let miss = if match_count == 0 {
+            "no-match"
+        } else {
+            "ambiguous"
+        };
+        match tokio::time::timeout(Duration::from_secs(24), refined).await {
+            Ok(result) => Ok(result?.ok_or(miss)),
+            Err(_) => anyhow::bail!("TMDb candidate verification exceeded its time limit"),
+        }
+    }
+
+    async fn complete_movie_search(
+        &self,
+        mut response: Search,
+        query: &[(&str, &str)],
+    ) -> Result<Option<Search>> {
+        if response.complete() {
+            return Ok(Some(response));
+        }
+        let Some(pages) = response
+            .total_pages
+            .filter(|pages| (2..=MAX_MOVIE_SEARCH_PAGES).contains(pages))
+        else {
+            return Ok(None);
+        };
+        for page in 2..=pages {
+            let page = page.to_string();
+            let mut query = query.to_vec();
+            query.push(("page", &page));
+            let Some(next) = self.json::<Search>("search/movie", &query).await? else {
+                return Ok(None);
+            };
+            if next.results.is_empty()
+                || next.total_results != response.total_results
+                || next.total_pages != Some(pages)
+            {
+                return Ok(None);
+            }
+            response.results.extend(next.results);
+        }
+        let distinct = response
+            .results
+            .iter()
+            .map(|movie| movie.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        Ok(response
+            .total_results
+            .is_some_and(|count| distinct.len() == count)
+            .then_some(response))
+    }
+
+    async fn movie_facts(&self, id: u32, include_releases: bool) -> Result<Option<MovieFacts>> {
+        let mut query = vec![("language", "en-US")];
+        if include_releases {
+            query.push(("append_to_response", "release_dates"));
+        }
+        Ok(self
+            .json::<MovieFacts>(&format!("movie/{id}"), &query)
+            .await?
+            .filter(|facts| facts.id == id))
+    }
+
     pub(super) async fn season(&self, series: u32, number: u16) -> Option<Season> {
         let endpoint = format!("tv/{series}/season/{number}");
         let key = stable_id("tmdb-season", endpoint.as_bytes());
-        self.metadata(&endpoint, &[("language", "en-US")], &key, &[], Some)
-            .await
+        self.metadata(
+            &endpoint,
+            &[("language", "en-US")],
+            &key,
+            &[],
+            async |season| Ok(Some(season)),
+        )
+        .await
     }
 
     pub(super) async fn season_fields(&self, item: &Item, season: &Season) -> Online {
@@ -591,10 +822,26 @@ fn best_match(
     year: Option<u16>,
     comparison: TitleForm,
 ) -> Result<Title, &'static str> {
+    match rank_matches(&response.results, title, year, comparison)
+        .1
+        .as_slice()
+    {
+        [only] => Ok((*only).clone()),
+        [] => Err("no-match"),
+        _ => Err("ambiguous"),
+    }
+}
+
+fn rank_matches<'a>(
+    results: &'a [Title],
+    title: &str,
+    year: Option<u16>,
+    comparison: TitleForm,
+) -> (Option<(u8, u8)>, Vec<&'a Title>) {
     let title = title_words(title, comparison);
-    let mut best: Option<((u8, u8), Title)> = None;
-    let mut ambiguous = false;
-    for found in response.results {
+    let mut best = None;
+    let mut matches = Vec::new();
+    for found in results {
         let date_rank = match (year, found.year()) {
             (Some(expected), Some(actual)) if expected == actual => 2,
             (Some(expected), Some(actual)) if expected.abs_diff(actual) == 1 => 1,
@@ -627,22 +874,21 @@ fn best_match(
         })
         .max();
         let Some(rank) = rank else { continue };
-        match &best {
-            Some((previous, winner)) if *previous == rank => {
-                ambiguous |= found.id != winner.id;
+        match best {
+            Some(previous) if previous == rank => {
+                if !matches.iter().any(|winner: &&Title| winner.id == found.id) {
+                    matches.push(found);
+                }
             }
-            Some((previous, _)) if *previous > rank => {}
+            Some(previous) if previous > rank => {}
             _ => {
-                best = Some((rank, found));
-                ambiguous = false;
+                best = Some(rank);
+                matches.clear();
+                matches.push(found);
             }
         }
     }
-    if ambiguous {
-        Err("ambiguous")
-    } else {
-        best.map(|(_, found)| found).ok_or("no-match")
-    }
+    (best, matches)
 }
 
 fn image_path(source: &str) -> Option<(&str, &str)> {
