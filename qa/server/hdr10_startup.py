@@ -22,7 +22,7 @@ PQ = ("-color_range", "tv", "-colorspace", "bt2020nc", "-color_primaries", "bt20
       "-color_trc", "smpte2084")
 
 
-def assets(work, media, *, untagged=False, uhd=False, duration=38):
+def assets(work, media, *, untagged=False, uhd=False, duration=38, long_gop=False):
     movies = media / "Movies"
     movies.mkdir(parents=True)
     loop = work / "loop.mkv"
@@ -31,10 +31,12 @@ def assets(work, media, *, untagged=False, uhd=False, duration=38):
     color = ("-color_range", "tv") if untagged else PQ
     vui = "range=limited" if untagged else (
         "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:hdr10=1")
-    fixture.render("-f", "lavfi", "-i", f"testsrc2=s={geometry}", "-t", "3",
+    clip_length = "18" if long_gop else "3"
+    key_interval = 480 if long_gop else 48
+    fixture.render("-f", "lavfi", "-i", f"testsrc2=s={geometry}", "-t", clip_length,
                    "-vf", "format=yuv420p10le", "-filter_threads", "1", "-c:v", "libx265",
                    "-preset", "ultrafast", "-x265-params",
-                   "pools=2:frame-threads=2:bframes=0:keyint=48:min-keyint=48:scenecut=0:open-gop=0:"
+                   f"pools=2:frame-threads=2:bframes=0:keyint={key_interval}:scenecut=0:open-gop=0:"
                    f"{vui}:log-level=error", *color, str(loop))
     stats = ()
     if untagged:
@@ -58,6 +60,10 @@ def assets(work, media, *, untagged=False, uhd=False, duration=38):
     else:
         assert video["color_transfer"] == "smpte2084"
     assert settings["streams"][1]["codec_name"] == "eac3" and settings["streams"][1]["channels"] == 6
+    if long_gop:
+        packets = probe(source, "packet=pts_time,flags", "-select_streams", "v:0")["packets"]
+        keys = [float(packet["pts_time"]) for packet in packets if "K" in packet["flags"]]
+        assert keys[1] - keys[0] > 12
 
 
 def probe(file, fields, *options):
@@ -68,7 +74,7 @@ def probe(file, fields, *options):
 
 def run(args, work):
     media, data, qa, transcodes = (work / key for key in ("media", "data", "probe", "transcodes"))
-    assets(work, media, untagged=args.untagged, uhd=args.uhd)
+    assets(work, media, untagged=args.untagged, uhd=args.uhd, long_gop=args.long_gop)
     for path in (data, qa / "bin", transcodes):
         path.mkdir(parents=True)
     script = qa / "bin/ffprobe"
@@ -215,6 +221,7 @@ if __name__ == "__main__":
     variants = parser.add_mutually_exclusive_group()
     variants.add_argument("--untagged", action="store_true")
     variants.add_argument("--uhd", action="store_true")
+    parser.add_argument("--long-gop", action="store_true", help="check sparse source keyframes")
     parser.add_argument("--resume", action="store_true", help="check the short initialization window at a saved position")
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--expect-index", action="store_true")

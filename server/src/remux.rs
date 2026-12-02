@@ -957,7 +957,7 @@ impl Remux {
         plan.verify_source().await?;
         let segments = if let Some(segments) = plan.timeline.get() {
             segments
-        } else if let Some(segments) = self.fixed_timeline_duration(plan).and_then(|duration| {
+        } else if let Some(segments) = plan.fixed_duration.and_then(|duration| {
             encoded_segments(duration, plan.short_intro().then_some(plan.resume_seconds))
         }) {
             plan.timeline
@@ -989,11 +989,6 @@ impl Remux {
         }
         plan.verify_source().await?;
         Ok(&segments.segments)
-    }
-
-    fn fixed_timeline_duration(&self, plan: &Plan) -> Option<i64> {
-        plan.fixed_duration
-            .filter(|_| self.vaapi_device.is_none() || self.native_hdr10_timeline(plan))
     }
 
     fn native_hdr10_timeline(&self, plan: &Plan) -> bool {
@@ -1039,7 +1034,7 @@ impl Remux {
                     .map_err(RemuxError::failed)?;
                 // The client can request this media more than once after reading init.
                 // Hold only the opening fragment until playback requests a different one.
-                let reuse = self.fixed_timeline_duration(plan).is_some();
+                let reuse = plan.fixed_duration.is_some();
                 Ok(Initialization {
                     bytes: Bytes::from(bytes),
                     first_media: Mutex::new(reuse.then_some((ordinal, fragment))),
