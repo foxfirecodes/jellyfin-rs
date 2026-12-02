@@ -4,22 +4,21 @@ The Linux amd64 image listens on port 8096. It includes stock Jellyfin Web 12.4 
 
 ## Build and tag
 
-From the root of a clean checkout, tag the image with the revision it contains.
+From the root of the checkout, build both the standard deployment tag and a revision tag. Use a clean checkout for a release so the revision identifies the published source.
 
 ```sh
-rev=$(git rev-parse HEAD)
-image="ghcr.io/foxfirecodes/jellyfin-rs:sha-$rev"
-docker build --platform linux/amd64 --build-arg "REVISION=$rev" --tag "$image" .
+mise run docker:build
+image=ghcr.io/foxfirecodes/jellyfin-rs:latest
 ```
 
-The tag also works locally. To publish a tested image, use an authorized GHCR login with package write access and run `docker push "$image"`. For a new package, set its visibility to **Public** in Package settings. Confirm access with an anonymous pull and then pin the manifest digest in Compose. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+To publish a tested image, sign in to GHCR with package write access and run `mise run docker:push`. The task builds the current checkout before pushing `:latest`. To publish the same build under its revision tag, also run `docker push "ghcr.io/foxfirecodes/jellyfin-rs:sha-$(git rev-parse HEAD)"`. For a new package, set its visibility to **Public** in Package settings and confirm access with an anonymous pull. Compose can follow `:latest` with a normal pull or pin the manifest digest for an exact deployment. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
 
 ## Compose with Traefik
 
 Copy [compose.example.yaml](compose.example.yaml) to your deployment directory and set these values in its Compose environment. Use absolute host paths for the binds. The external network and HTTPS entrypoint are those of your existing Traefik instance. The router uses Traefik's TLS configuration. If your setup selects an ACME resolver on each router, add the `traefik.http.routers.jellyfin-rs.tls.certresolver` label with its name. The proxy routes to container port 8096, so the service needs no host port mapping.
 
 ```dotenv
-JELLYFIN_IMAGE=ghcr.io/foxfirecodes/jellyfin-rs@sha256:YOUR_PUBLISHED_DIGEST
+JELLYFIN_IMAGE=ghcr.io/foxfirecodes/jellyfin-rs:latest
 JELLYFIN_HOSTNAME=jellyfin-rs.example.test
 TRAEFIK_NETWORK=proxy
 TRAEFIK_HTTPS_ENTRYPOINT=websecure
@@ -44,3 +43,14 @@ docker compose up -d jellyfin
 ```
 
 Sign in at `https://jellyfin-rs.example.test/web/`. In **Dashboard → Libraries → Add Media Library**, add each folder by its container path. For example, use **Movies** for `/media/Movies` and **Shows** for `/media/Shows` and `/media/Anime`. Give each library its own name. Use **Scan All Libraries** to discover changes. For a deployment that binds media at `/library`, use the matching `/library/…` paths. [Server behavior](../specs/media-server.md#named-libraries)
+
+## Smoke test a local image
+
+With FFmpeg, Chromium, Docker Compose and `traefik:v3.7.12` available locally, run from the repository root.
+
+```sh
+umask 077
+uv run --script qa/server/docker_image.py "$image" --evidence .private/server-qa/docker-image
+```
+
+The test uses disposable media and a loopback HTTPS proxy with Traefik's file provider. It checks stock Web administration and playback, WebSocket delivery, the read-only media mount, transcode scratch cleanup, and library IDs and watch state across container recreation.

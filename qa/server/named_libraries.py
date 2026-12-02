@@ -52,21 +52,22 @@ def check_response(browser, path, previous):
          if row["path"].lower() == path.lower() and row.get("status") == 204), None))
 
 
-def add_from_web(browser, folder):
+def add_from_web(browser, folder, *, name="Anime", kind="tvshows"):
     previous = len(browser.network)
     control(browser, "Add Media Library")
     browser.click("select")
-    browser.js("""(() => {
+    browser.js(f"""(() => {{
+        const kind = {json.dumps(kind)};
         const select = [...document.querySelectorAll('select')].find(e=>e.checkVisibility()
-            && [...e.options].some(o=>o.value === 'tvshows'));
-        select.value = 'tvshows';
-        select.dispatchEvent(new Event('change', {bubbles: true}));
-    })()""")
-    browser.js("""(() => {
+            && [...e.options].some(o=>o.value === kind));
+        select.value = kind;
+        select.dispatchEvent(new Event('change', {{bubbles: true}}));
+    }})()""")
+    browser.js(f"""(() => {{
         const name = document.querySelector('#txtValue');
-        name.value = 'Anime';
-        name.dispatchEvent(new Event('input', {bubbles: true}));
-    })()""")
+        name.value = {json.dumps(name)};
+        name.dispatchEvent(new Event('input', {{bubbles: true}}));
+    }})()""")
     browser.select("""[...document.querySelectorAll('button')].find(e=>e.checkVisibility() &&
         (e.classList.contains('btnAddFolder') || e.title === 'Add Folder'
          || e.getAttribute('aria-label') === 'Add Folder'))""")
