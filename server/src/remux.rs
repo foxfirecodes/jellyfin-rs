@@ -5,8 +5,8 @@ const TS_DISCONTINUITY_SECONDS: f64 = 2.0;
 
 use crate::{
     catalog::{
-        EmbeddedSubtitle, ExplicitVideoDecoder, FrameSize, H264Input, Main10Color, Track, Video,
-        VideoSource,
+        EmbeddedSubtitle, ExplicitVideoDecoder, FrameSize, H264Input, Main10Codec, Main10Color,
+        Track, Video, VideoSource,
     },
     files::Source,
     store::Store,
@@ -1275,12 +1275,14 @@ impl Plan {
             container,
             audio,
             fixed_duration: (container == HlsContainer::Fmp4
-                && matches!(picture, HlsVideo::H264 { sizing, .. } if matches!(sizing.input, H264Input::Main10 {
-                    color: Main10Color::Bt709, ..
-                }))
+                && matches!(picture, HlsVideo::H264 { sizing, .. } if matches!(sizing.input,
+                    H264Input::Main10 { color: Main10Color::Bt709, .. }
+                    | H264Input::Main10 { codec: Main10Codec::Hevc, color: Main10Color::Hdr10, .. }
+                ))
                 && matches!(audio, HlsAudio::Aac { .. })
                 && subtitle.is_none())
-            .then(|| video.zero_based_matroska_duration()).flatten(),
+            .then(|| video.zero_based_matroska_duration())
+            .flatten(),
             subtitle: subtitle.map(|(index, codec)| BurnInSubtitle {
                 index,
                 codec,

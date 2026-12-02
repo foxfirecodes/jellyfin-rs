@@ -1,0 +1,136 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["websocket-client==1.9.0"]
+# ///
+"""Check cold HEVC HDR10 to AVC/AAC HLS without a whole-file packet scan."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.request import urlopen
+
+from async_startup import docker, idle, running
+from durable_catalogue import add_library
+from remux import delete, media_urls, negotiate, read
+from smoke import WORK, cleanup_on_signal, fixture, until
+
+TITLE = "Lantern Test Chart"
+PQ = ("-color_range", "tv", "-colorspace", "bt2020nc", "-color_primaries", "bt2020",
+      "-color_trc", "smpte2084")
+
+
+def assets(work, media):
+    movies = media / "Movies"
+    movies.mkdir(parents=True)
+    loop = work / "loop.mkv"
+    fixture.render("-f", "lavfi", "-i", "testsrc2=s=960x540:r=24", "-t", "3",
+                   "-vf", "format=yuv420p10le", "-filter_threads", "1", "-c:v", "libx265",
+                   "-preset", "ultrafast", "-x265-params",
+                   "pools=2:frame-threads=2:bframes=0:keyint=48:min-keyint=48:scenecut=0:open-gop=0:"
+                   "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:hdr10=1:log-level=error",
+                   *PQ, str(loop))
+    source = movies / f"{TITLE}.mkv"
+    fixture.render("-stream_loop", "-1", "-i", str(loop), "-f", "lavfi", "-i",
+                   "sine=frequency=440:sample_rate=48000", "-t", "38", "-map", "0:v", "-map", "1:a",
+                   "-c:v", "copy", *PQ, "-c:a", "eac3", "-ac", "6", "-b:a", "384k",
+                   "-avoid_negative_ts", "make_zero", str(source))
+    settings = probe(source, "format=start_time:stream=codec_name,color_transfer,color_primaries,channels")
+    assert float(settings["format"]["start_time"]) == 0
+    assert settings["streams"][0]["color_transfer"] == "smpte2084"
+    assert settings["streams"][1]["codec_name"] == "eac3" and settings["streams"][1]["channels"] == 6
+
+
+def probe(file, fields, *options):
+    return json.loads(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-of", "json", "-show_entries", fields, *options, str(file)]
+    ))
+
+
+def run(args, work):
+    media, data, qa, transcodes = (work / key for key in ("media", "data", "probe", "transcodes"))
+    assets(work, media)
+    for path in (data, qa / "bin", transcodes):
+        path.mkdir(parents=True)
+    script = qa / "bin/ffprobe"
+    script.write_text("""#!/bin/sh
+for arg do
+    if [ "$arg" = "-show_packets" ]; then
+        printf 'packet scan requested\n' >> /qa/packet-probes
+        exit 23
+    fi
+done
+exec /usr/lib/jellyfin-ffmpeg/ffprobe "$@"
+""")
+    script.chmod(0o755)
+    mounts = [
+        arg
+        for source, target, readonly in [(media, "/library", True), (data, "/data", False),
+                                        (qa, "/qa", False), (transcodes, "/transcodes", False)]
+        for arg in ("--mount", f"type=bind,source={source},target={target}{',readonly' if readonly else ''}")
+    ]
+    docker("run", "--rm", "-i", "--pull", "never", "--user", f"{os.getuid()}:{os.getgid()}",
+           *mounts, args.image, "add-user", "--admin", fixture.USER, input=fixture.PASSWORD + "\n",
+           stdout=subprocess.DEVNULL)
+    with running(args, mounts, "hdr10") as (server, _, _, _):
+        add_library(server, "Movies", "movies")
+        server.call("/Library/Refresh", method="POST")
+        item = until("Synthetic HDR10 movie not indexed", lambda: next(iter(
+            server.call("/Items?Recursive=true&IncludeItemTypes=Movie")["Items"]), None))
+        idle(server)
+        reply = negotiate(server, item["Id"], MaxStreamingBitrate=8_000_000)
+        source, = reply["MediaSources"]
+        assert not source["SupportsDirectPlay"] and source["SupportsTranscoding"]
+        assert source["TranscodingContainer"] == "mp4"
+        master = urljoin(server.origin, source["TranscodingUrl"])
+        options = {key.lower(): value for key, value in parse_qs(urlsplit(master).query).items()}
+        assert options["videocodec"] == ["h264"] and options["audiocodec"] == ["aac"]
+        media_url = urljoin(master, read(master).decode().splitlines()[-1])
+        try:
+            from urllib.error import HTTPError
+            try:
+                with urlopen(media_url, timeout=8) as response:
+                    playlist = response.read().decode()
+            except HTTPError as error:
+                if args.expect_index and error.code == 502 and (qa / "packet-probes").exists():
+                    return {"cold_full_scan_blocked": True, "status": error.code}
+                raise
+            assert not args.expect_index
+            assert "#EXT-X-ENDLIST" in playlist and "#EXT-X-INDEPENDENT-SEGMENTS" in playlist
+            init_url, segments = media_urls(media_url, playlist)
+            header = read(init_url)
+            samples = []
+            for index in (0, 4):
+                clip = work / f"fragment-{index}.mp4"
+                clip.write_bytes(header + read(segments[index]))
+                video, audio = probe(clip, "stream=codec_name,color_transfer,color_primaries")["streams"]
+                assert video["codec_name"] == "h264" and video["color_transfer"] == "bt709"
+                assert audio["codec_name"] == "aac"
+                first = probe(clip, "packet=pts_time", "-select_streams", "v:0")["packets"][0]
+                assert abs(float(first["pts_time"]) - 6 * index) < .12
+                subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(clip), "-map", "0:v",
+                                "-map", "0:a", "-t", "0.75", "-f", "null", "-"], check=True)
+                samples.append(float(first["pts_time"]))
+            assert not (qa / "packet-probes").exists()
+            return {"cold_playlist": 200, "packet_probes": 0, "decoded_video": "h264/bt709",
+                    "decoded_audio": "aac", "first_frame_pts": samples}
+        finally:
+            delete(server, reply["PlaySessionId"])
+            until("Stop did not clear owned remux files", lambda: all(not any(d.iterdir())
+                   for d in transcodes.glob("remux-*")))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image")
+    parser.add_argument("--expect-index", action="store_true")
+    parser.add_argument("--evidence", type=Path, required=True)
+    args = parser.parse_args()
+    args.evidence.mkdir(parents=True, exist_ok=True)
+    WORK.mkdir(parents=True, exist_ok=True)
+    with cleanup_on_signal(), tempfile.TemporaryDirectory(prefix="hdr10-startup-", dir=WORK) as scratch:
+        result = run(args, Path(scratch))
+    print(json.dumps(result), flush=True)
+    (args.evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n")
