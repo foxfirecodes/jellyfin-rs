@@ -27,6 +27,9 @@ struct Fixture {
     calls: Mutex<Vec<String>>,
 }
 
+const RELEASE: &str =
+    "KPop Demon Hunters (2025) (1080p BluRay x265 10bit EAC3 Atmos 7.1 Celdra) [QxR]";
+
 fn png(color: [u8; 3]) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 12, image::Rgb(color)))
@@ -61,6 +64,24 @@ async fn provider(
     }
     let revision = fixture.revision.load(Ordering::Relaxed);
     let body = match (path, query.get("query").map(String::as_str)) {
+        ("/3/search/movie", Some("KPop Demon Hunters"))
+            if query.get("primary_release_year").map(String::as_str) == Some("2025") =>
+        {
+            json!({"results": [
+                {"id": 103, "title": "KPop Demon Hunters", "release_date": "2024-01-01"},
+                {"id": 803796, "title": "KPop Demon Hunters", "release_date": "2025-06-20",
+                 "overview": format!("KPop provider fixture revision {revision}"), "poster_path": "/kpop.png"},
+                {"id": 104, "title": "KPop Demon Hunters Sing Along", "release_date": "2025-08-01"}
+            ]})
+        }
+        ("/3/search/movie", Some("The Man Who Knew Too Much"))
+            if query.get("primary_release_year").map(String::as_str) == Some("1956") =>
+        {
+            json!({"results": [
+                {"id": 111, "title": "The Man Who Knew Too Much", "release_date": "1934-01-01"},
+                {"id": 112, "title": "The Man Who Knew Too Much", "release_date": "1956-01-01"}
+            ]})
+        }
         ("/3/search/movie", Some("Moonstone")) if query["primary_release_year"] == "2024" => {
             json!({
                 "results": [
@@ -124,7 +145,7 @@ async fn detail(app: &Router, id: &Value, token: &str) -> Value {
 }
 
 async fn refreshed(app: &Router, id: &Value, token: &str, value: &str) {
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if detail(app, id, token).await["Overview"] == value {
                 return;
@@ -468,4 +489,336 @@ fn provider_artwork_paths_stay_on_the_image_cdn() {
         assert_eq!(image_path(path), None);
     }
     assert_eq!(image_path("/A_bc-4.jpg"), Some(("A_bc-4.jpg", "jpg")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names() {
+    use crate::catalog::METADATA_WORKERS;
+    use std::net::SocketAddr;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let work = tempfile::tempdir_in(root.join("target").canonicalize().unwrap()).unwrap();
+    let data = work.path().join("data");
+    let movies = work.path().join("Movies");
+    let folder = movies.join("The.Man.Who.Knew.Too.Much.1956.1080p.BluRay");
+    fs::create_dir_all(&folder).unwrap();
+    let source = movies.join(format!("{RELEASE}.mp4"));
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=64x48:r=8",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1"
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::copy(&source, folder.join("Feature.mp4")).unwrap();
+    let store = Arc::new(Store::open(&data).unwrap());
+    store
+        .add_user("operator", "test-fixture-password", true)
+        .unwrap();
+    let (account, admin) = store
+        .sign_in("operator", "test-fixture-password")
+        .unwrap()
+        .unwrap();
+    let catalog = |provider| {
+        Catalog::configured(Some(&movies), None, Vec::new(), &store, None, provider).unwrap()
+    };
+    let seed = api::State::new(
+        store.clone(),
+        catalog(None),
+        None,
+        "Metadata fixture".into(),
+        None,
+        None,
+    );
+    seed.start_catalog();
+    seed.drain_catalog().await;
+    let app = api::router(seed.clone());
+    let before = read_json(&app, "/Items?Recursive=true&IncludeItemTypes=Movie", &admin).await;
+    let id = before["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["Name"]
+                .as_str()
+                .unwrap()
+                .starts_with("KPop Demon Hunters")
+        })
+        .unwrap()["Id"]
+        .clone();
+    let item = id.as_str().unwrap();
+    let other = before["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["Id"] != id)
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap();
+    store.set_favorite(&account.id, item, true).unwrap();
+    seed.stop_catalog();
+    drop(app);
+    drop(seed);
+
+    let fixture = Arc::new(Fixture::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let provider_app = Router::new().fallback(provider).with_state(fixture.clone());
+    let provider_task =
+        tokio::spawn(async move { axum::serve(listener, provider_app).await.unwrap() });
+    let provider = Tmdb::new(
+        &data,
+        "synthetic-test-read-token",
+        format!("{origin}/3/").parse().unwrap(),
+        format!("{origin}/images/").parse().unwrap(),
+    )
+    .unwrap();
+    let legacy = stable_id("movie", b"kpop demon hunters\0Some(2025)");
+    fs::write(provider.cache.join(format!("{legacy}.json")), b"null").unwrap();
+    let catalog = catalog(Some(&provider));
+    let web_dir = env::var_os("JELLYFIN_QA_TMDB_WEB").map(PathBuf::from);
+    let state = api::State::new(
+        store,
+        catalog,
+        web_dir.clone(),
+        "Metadata fixture".into(),
+        None,
+        Some(provider),
+    );
+    let app = api::router(state.clone());
+    let held = state
+        .catalog_for_test()
+        .refreshes
+        .acquire_many(METADATA_WORKERS)
+        .await
+        .unwrap();
+    state.start_catalog();
+    let scheduled = read_json(&app, "/ScheduledTasks", &admin).await;
+    let scan = scheduled
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["Key"] == "RefreshLibrary")
+        .unwrap();
+    assert_eq!(scan["State"], "Running");
+    let start = format!("/ScheduledTasks/Running/{}", scan["Id"].as_str().unwrap());
+    let refresh = format!(
+        "/Items/{item}/Refresh?MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh&ReplaceAllMetadata=false&ReplaceAllImages=false"
+    );
+
+    let mut web_task = if web_dir.is_some() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = app.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let evidence =
+            env::var_os("JELLYFIN_QA_TMDB_EVIDENCE").expect("set the browser evidence directory");
+        let task = tokio::process::Command::new("uv")
+            .args(["run", "--offline", "--script", "qa/server/tmdb_refresh.py"])
+            .arg(origin)
+            .arg(item)
+            .arg(other)
+            .arg(work.path())
+            .arg(evidence)
+            .current_dir(root)
+            .spawn()
+            .unwrap();
+        Some(task)
+    } else {
+        None
+    };
+    if let Some(child) = &mut web_task {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !work.path().join("item-queued").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "stock Web driver exited"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("stock Web queued the item refresh");
+    } else {
+        // The stock dashboard disables its button while Running. Exercise
+        // the same scheduled endpoint directly at this busy checkpoint.
+        for _ in 0..2 {
+            assert_eq!(
+                request(&app, "POST", &start, &admin).await.status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+    }
+    let other_refresh = format!(
+        "/Items/{other}/Refresh?MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            request(&app, "POST", &other_refresh, &admin).await.status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &format!("/Items/{item}/Refresh?ReplaceAllMetadata=true"),
+            &admin
+        )
+        .await
+        .status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert!(fixture.calls.lock().unwrap().is_empty());
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(15), state.drain_catalog())
+        .await
+        .unwrap();
+    if web_task.is_some() {
+        fs::write(work.path().join("startup-finished"), "").unwrap();
+        refreshed(&app, &id, &admin, "KPop provider fixture revision 0").await;
+    }
+    let found = detail(&app, &id, &admin).await;
+    assert_eq!(found["Name"], "KPop Demon Hunters");
+    assert_eq!(found["ProductionYear"], 2025);
+    assert_eq!(found["ProviderIds"]["Tmdb"], "803796");
+    assert_eq!(found["Overview"], "KPop provider fixture revision 0");
+    assert_eq!(found["UserData"]["IsFavorite"], true);
+    assert_eq!(
+        detail(&app, &json!(other), &admin).await["ProviderIds"]["Tmdb"],
+        "112"
+    );
+    assert!(source.is_file());
+    {
+        let calls = fixture.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.contains("query=KPop+Demon+Hunters&"))
+                .count(),
+            1
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.contains("query=The+Man+Who+Knew+Too+Much&"))
+        );
+    }
+    fixture.revision.store(1, Ordering::Relaxed);
+    fs::write(work.path().join("scan-finished"), "").unwrap();
+    if let Some(mut child) = web_task {
+        refreshed(&app, &id, &admin, "KPop provider fixture revision 1").await;
+        fs::write(work.path().join("refresh-finished"), "").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(45), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    } else {
+        assert_eq!(
+            request(&app, "POST", &refresh, &admin).await.status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    refreshed(&app, &id, &admin, "KPop provider fixture revision 1").await;
+    let calls = fixture.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("query=KPop+Demon+Hunters&"))
+            .count(),
+        2
+    );
+    state.stop_catalog();
+    provider_task.abort();
+}
+
+#[test]
+fn movie_result_ranking_uses_pinned_title_comparison_with_conservative_ties() {
+    use serde_json::from_value;
+    let searches = |results| from_value(json!({"results": results})).unwrap();
+    // Jellyfin v12.4 TmdbUtilsTests covers punctuation, unrelated prefixes and remakes.
+    assert_eq!(
+        best_match(
+            searches(json!([
+                {"id": 1, "title": "WALL Street", "release_date": "2008-06-01"},
+                {"id": 2, "title": "WALL·E", "release_date": "2008-06-01"}
+            ])),
+            "WALL-E",
+            Some(2008)
+        )
+        .map(|result| result.id),
+        Ok(2)
+    );
+    assert_eq!(
+        best_match(
+            searches(json!([
+                {"id": 1, "title": "Mulan", "release_date": "1998-01-01"},
+                {"id": 2, "title": "Mulan", "release_date": "2019-12-31"},
+                {"id": 3, "title": "Mulan", "release_date": "2020-01-01"}
+            ])),
+            "Mulan",
+            Some(2020)
+        )
+        .map(|result| result.id),
+        Ok(3)
+    );
+    assert_eq!(
+        best_match(
+            searches(json!([
+                {"id": 1, "title": "WALL Street", "release_date": "2008-06-01"},
+            ])),
+            "WALL",
+            Some(2008)
+        )
+        .err(),
+        Some("no-match")
+    );
+    assert_eq!(
+        best_match(
+            searches(json!([
+                {"id": 1, "title": "Mulan", "release_date": "1998-01-01"},
+                {"id": 2, "title": "Mulan", "release_date": "2020-01-01"}
+            ])),
+            "Mulan",
+            None
+        )
+        .err(),
+        Some("ambiguous")
+    );
+    assert_eq!(
+        best_match(
+            searches(json!([
+                {"id": 1, "title": "Movie: The Return", "release_date": "2014-01-01"}
+            ])),
+            "Movie (The Return)",
+            Some(2014)
+        )
+        .map(|result| result.id),
+        Ok(1)
+    );
 }

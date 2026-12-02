@@ -45,8 +45,8 @@ def control(browser, text, selector="button,[role=menuitem]"):
         f"[e.innerText.trim(), e.title, e.getAttribute('aria-label')].includes({json.dumps(text)}))")
 
 
-def dashboard(browser, admin):
-    web_login(browser, admin)
+def dashboard(browser, admin, **credentials):
+    web_login(browser, admin, **credentials)
     until("Administrator did not sign in", lambda: browser.js("location.hash.startsWith('#/home')"))
     browser.invoke("Page.navigate", url=admin.origin + "/web/#/dashboard/libraries")
     until("Libraries dashboard did not load", lambda: browser.js(

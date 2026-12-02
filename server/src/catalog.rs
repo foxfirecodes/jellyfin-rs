@@ -20,12 +20,12 @@ use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{Arc, RwLock, RwLockWriteGuard},
+    sync::{Arc, Mutex, RwLock, RwLockWriteGuard},
     time::{Duration, Instant},
 };
 pub use subtitles::{Subtitle, SubtitleFormat, cultures};
@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 const METADATA_WORKERS: u32 = 4;
+const MAX_PENDING_ITEM_REFRESHES: usize = 128;
 
 #[derive(Clone, Default)]
 pub struct Catalog {
@@ -47,6 +48,7 @@ pub struct CatalogState {
     current: RwLock<Arc<Catalog>>,
     changes: Arc<LibraryNotifications>,
     refreshes: Arc<tokio::sync::Semaphore>,
+    pending_item_refreshes: Mutex<BTreeSet<String>>,
     store: Arc<Store>,
     remux: Option<Arc<Remux>>,
     tmdb: Option<Tmdb>,
@@ -144,6 +146,9 @@ impl ScanState {
                 self.request = Some(ScanRequest::new(mode));
                 true
             }
+            (Some(request), ScanStart::Scheduled) if request.mode == ScanStart::Startup => {
+                !std::mem::replace(&mut request.follow_up, true)
+            }
             (Some(_), ScanStart::Startup | ScanStart::Scheduled) => false,
             (Some(request), ScanStart::Refresh) => {
                 let queued = !std::mem::replace(&mut request.follow_up, true);
@@ -174,6 +179,12 @@ pub enum RefreshError {
     Missing,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ItemRefreshMode {
+    Scan,
+    Missing,
+}
+
 impl CatalogState {
     pub fn new(
         catalog: Catalog,
@@ -192,6 +203,7 @@ impl CatalogState {
             current: RwLock::new(Arc::new(catalog)),
             changes: LibraryNotifications::new(),
             refreshes: Arc::new(tokio::sync::Semaphore::new(METADATA_WORKERS as usize)),
+            pending_item_refreshes: Mutex::new(BTreeSet::new()),
             store,
             remux,
             tmdb,
@@ -306,15 +318,13 @@ impl CatalogState {
         Ok(())
     }
 
-    pub fn queue_item_refresh(self: &Arc<Self>, id: &str) -> Result<(), RefreshError> {
-        let slot = self
-            .refreshes
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| RefreshError::Busy)?;
-        // A scan holds all slots through publication. Look up the item after taking a slot.
-        let catalog = self.snapshot();
-        let item = catalog
+    pub fn queue_item_refresh(
+        self: &Arc<Self>,
+        id: &str,
+        mode: ItemRefreshMode,
+    ) -> Result<(), RefreshError> {
+        let item = self
+            .snapshot()
             .items
             .get(id)
             .cloned()
@@ -325,23 +335,66 @@ impl CatalogState {
         {
             return Ok(());
         }
-        let root = catalog.library_root(&item).clone();
+        let mut pending = self
+            .pending_item_refreshes
+            .lock()
+            .expect("item refresh queue");
+        if pending.contains(id) {
+            eprintln!("INFO Item refresh coalesced item={id} mode={mode:?}");
+            return Ok(());
+        }
+        if pending.len() >= MAX_PENDING_ITEM_REFRESHES || self.shutdown.is_cancelled() {
+            eprintln!(
+                "WARN Item refresh rejected item={id} mode={mode:?} reason=queue-unavailable"
+            );
+            return Err(RefreshError::Busy);
+        }
+        let id = item.id.clone();
+        pending.insert(id.clone());
+        eprintln!("INFO Item refresh queued item={id} mode={mode:?}");
         let owner = self.clone();
         tokio::spawn(async move {
-            let _slot = slot;
-            if let Err(error) = owner.refresh_item(&item, &root).await
-                && !owner.shutdown.is_cancelled()
-            {
-                report::warn(
-                    format_args!("Media refresh failed item={}", item.id),
-                    format_args!("{error:#}"),
-                );
+            // The scan owns all permits until its latest catalogue is published.
+            if let Ok(_slot) = owner.refreshes.acquire().await {
+                let catalog = owner.snapshot();
+                if let Some(item) = catalog.items.get(&id) {
+                    let provider = if owner.tmdb.is_some() {
+                        "online"
+                    } else {
+                        "disabled"
+                    };
+                    eprintln!(
+                        "INFO Item refresh started item={id} mode={mode:?} provider={provider}"
+                    );
+                    match owner.refresh_item(item, catalog.library_root(item)).await {
+                        Ok(true) => {
+                            eprintln!("INFO Item refresh finished item={id} result=updated")
+                        }
+                        Ok(false) => {
+                            eprintln!("INFO Item refresh finished item={id} result=unchanged")
+                        }
+                        Err(error) if !owner.shutdown.is_cancelled() => report::warn(
+                            format_args!("Media refresh failed item={id}"),
+                            format_args!("{error:#}"),
+                        ),
+                        Err(_) => eprintln!("INFO Item refresh cancelled item={id}"),
+                    }
+                } else {
+                    eprintln!("INFO Item refresh skipped item={id} reason=removed");
+                }
+            } else {
+                eprintln!("INFO Item refresh cancelled item={id}");
             }
+            owner
+                .pending_item_refreshes
+                .lock()
+                .expect("item refresh queue")
+                .remove(&id);
         });
         Ok(())
     }
 
-    async fn refresh_item(&self, item: &Item, location: &LibraryRoot) -> Result<()> {
+    async fn refresh_item(&self, item: &Item, location: &LibraryRoot) -> Result<bool> {
         location.verify()?;
         let root = &location.path;
         let last = item.video().context("item has no video")?;
@@ -367,7 +420,7 @@ impl CatalogState {
         // their cache writes and catalogue publication in lookup order.
         let _provider_refresh = if let Some(provider) = &self.tmdb {
             tokio::select! {
-                _ = self.shutdown.cancelled() => return Ok(()),
+                _ = self.shutdown.cancelled() => anyhow::bail!("media refresh cancelled"),
                 lock = provider.refresh.lock() => Some(lock),
             }
         } else {
@@ -387,11 +440,11 @@ impl CatalogState {
                     {
                         current_artwork.backdrops = backdrops;
                     }
-                    let stem = path
-                        .file_stem()
-                        .context("movie filename")?
-                        .to_string_lossy();
-                    pass.title(&current_artwork, &stem).await
+                    current_artwork.year = sidecar
+                        .as_ref()
+                        .and_then(|sidecar| sidecar.metadata.year)
+                        .or(item.year);
+                    pass.movie(&current_artwork, root, path).await
                 }
                 Kind::Episode(..) => {
                     let season = catalog.parent(item).context("episode has no season")?;
@@ -426,7 +479,7 @@ impl CatalogState {
             Kind::Movie(current) | Kind::Episode(_, current) => *current = video.clone(),
             _ => unreachable!("refresh an indexed video"),
         }
-        if let Some(online) = online {
+        if let Some(online) = online.filter(|online| online.id.is_some()) {
             updated.online = online;
         }
         if let Some(sidecar) = sidecar {
@@ -477,7 +530,8 @@ impl CatalogState {
                 ),
             }
         }
-        if !updated.same_metadata(previous) {
+        let changed = !updated.same_metadata(previous);
+        if changed {
             let library = current.library_of(previous);
             durable::checkpoint(&self.store, &library.id, [library, &updated]);
             let updated = Arc::new(updated);
@@ -489,7 +543,7 @@ impl CatalogState {
                     .record(&current, [Published::Updated(&updated)]);
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub fn queue_scan(self: &Arc<Self>, mode: ScanStart) {
@@ -500,6 +554,9 @@ impl CatalogState {
             }
             let idle = !state.running();
             let changed = state.request_start(mode);
+            if changed && !idle && mode == ScanStart::Scheduled {
+                eprintln!("INFO Scheduled library scan queued after startup reconciliation");
+            }
             start = idle && changed;
             changed
         });
@@ -566,10 +623,15 @@ impl CatalogState {
                 let owner = self.clone();
                 let built = tokio::task::spawn_blocking(move || {
                     let count = previous.libraries().count();
+                    let provider = match (owner.tmdb.is_some(), initial) {
+                        (false, _) => "disabled",
+                        (true, true) => "cache-only",
+                        (true, false) => "online-when-due",
+                    };
                     if initial {
-                        eprintln!("INFO Initial library scan started libraries={count} provider=cache-only");
+                        eprintln!("INFO Initial library scan started libraries={count} provider={provider}");
                     } else {
-                        eprintln!("INFO Validating media library libraries={count}");
+                        eprintln!("INFO Validating media library libraries={count} provider={provider}");
                     }
                     runtime.block_on(previous.rescan(&owner, &cancel, initial)).map(|next| {
                         let rows = if cancel.is_cancelled() { None } else { Some(next.encode_catalogue()) };
@@ -1784,7 +1846,13 @@ impl Catalog {
                     }
                 };
             if let Some(metadata) = metadata {
-                movie.online = metadata.title(&movie, &stem).await;
+                movie.online = metadata.movie(&movie, &root.path, path).await;
+                if movie.online.id.is_none()
+                    && metadata.preserve_previous()
+                    && let Some(old) = previous.items.get(&id)
+                {
+                    movie.online = old.online.clone();
+                }
             }
             let movie = Arc::new(movie);
             if !previous.items.contains_key(&id)
@@ -1911,7 +1979,7 @@ impl Catalog {
                     .collect();
                 item.thumb = Artwork::find(&series_id, root, &["thumb", "landscape"]);
                 if let Some(metadata) = metadata {
-                    item.online = metadata.title(&item, &name.to_string_lossy()).await;
+                    item.online = metadata.series(&item, &name.to_string_lossy()).await;
                 }
                 series = Some(Arc::new(item));
             }

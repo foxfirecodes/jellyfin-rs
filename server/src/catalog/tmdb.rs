@@ -1,5 +1,5 @@
-use super::{Artwork, Item, Kind, title_from_filename};
-use crate::store::stable_id;
+use super::{Artwork, Item, Kind, dedicated_movie_directory, title_from_filename};
+use crate::{report, store::stable_id};
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, Url, header::HeaderValue, redirect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -12,6 +12,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod movie_name;
 #[cfg(test)]
 mod tests;
 
@@ -162,6 +163,10 @@ impl Tmdb {
 }
 
 impl Pass<'_> {
+    pub(super) fn preserve_previous(&self) -> bool {
+        self.lookup == Lookup::Cached || self.unavailable.load(Ordering::Relaxed)
+    }
+
     async fn fetch(
         &self,
         request: reqwest::RequestBuilder,
@@ -215,7 +220,8 @@ impl Pass<'_> {
 
     fn failure(&self, error: anyhow::Error) {
         if !self.unavailable.swap(true, Ordering::Relaxed) {
-            eprintln!("TMDb lookup stopped for this refresh: {error:#}");
+            // Request errors have their URL removed in fetch().
+            eprintln!("WARN TMDb lookup stopped for this pass: {error:#}");
         }
     }
 
@@ -231,6 +237,7 @@ impl Pass<'_> {
         endpoint: &str,
         query: &[(&str, &str)],
         key: &str,
+        legacy_positive: Option<&str>,
         select: impl FnOnce(R) -> Option<T>,
     ) -> Option<T>
     where
@@ -238,7 +245,8 @@ impl Pass<'_> {
         R: DeserializeOwned,
     {
         let path = self.provider.cache.join(format!("{key}.json"));
-        let cached = fs::File::open(&path).ok().and_then(|file| {
+        let read = |path: &Path| {
+            let file = fs::File::open(path).ok()?;
             let age = file.metadata().ok()?.modified().ok()?.elapsed().ok();
             let mut bytes = Vec::new();
             file.take(METADATA_BYTES as u64 + 1)
@@ -249,6 +257,11 @@ impl Pass<'_> {
             }
             let value: Option<T> = serde_json::from_slice(&bytes).ok()?;
             Some((value, age))
+        };
+        let cached = read(&path).or_else(|| {
+            let legacy = legacy_positive?;
+            read(&self.provider.cache.join(format!("{legacy}.json")))
+                .filter(|(value, _)| value.is_some())
         });
         let fresh = cached.as_ref().is_some_and(|(value, age)| {
             let ttl = if value.is_some() {
@@ -259,6 +272,14 @@ impl Pass<'_> {
             age.is_some_and(|age| age < ttl)
         });
         if !self.network_allowed() || (self.lookup == Lookup::Due && fresh) {
+            if report::debug_enabled() {
+                let outcome = match &cached {
+                    Some((Some(_), _)) => "hit",
+                    Some((None, _)) => "cached-no-match",
+                    None => "miss",
+                };
+                eprintln!("DEBUG TMDb cache result={outcome}");
+            }
             return cached.and_then(|(value, _)| value);
         }
         let query = self
@@ -297,18 +318,67 @@ impl Pass<'_> {
         }
     }
 
-    pub(super) async fn title(&self, item: &Item, source_name: &str) -> Online {
+    pub(super) async fn movie(&self, item: &Item, root: &Path, path: &Path) -> Online {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let (title, file_year) = movie_name::parse(&stem);
+        if dedicated_movie_directory(root, path).unwrap_or(false)
+            && let Some(folder) = path.parent().and_then(Path::file_name)
+        {
+            let folder = folder.to_string_lossy();
+            let (folder_title, folder_year) = movie_name::parse(&folder);
+            if !folder_title.eq_ignore_ascii_case(title) {
+                let online = self
+                    .title(
+                        item,
+                        "movie",
+                        folder_title,
+                        item.year.or(file_year).or(folder_year),
+                    )
+                    .await;
+                if online.id.is_some() {
+                    return online;
+                }
+            }
+        }
+        self.title(item, "movie", title, item.year.or(file_year))
+            .await
+    }
+
+    pub(super) async fn series(&self, item: &Item, source_name: &str) -> Online {
         let (title, year) = title_from_filename(source_name);
-        let year = item.year.or(year);
+        self.title(item, "tv", title, item.year.or(year)).await
+    }
+
+    async fn title(&self, item: &Item, kind: &str, title: &str, year: Option<u16>) -> Online {
+        let query_title = if kind == "movie" && !title.chars().any(char::is_whitespace) {
+            title.replace('.', " ")
+        } else {
+            title.to_owned()
+        };
+        let title = query_title.trim();
         if title.is_empty() || title.len() > 512 {
             return Online::default();
         }
-        let (kind, year_field) = match item.kind {
-            Kind::Movie(_) => ("movie", "primary_release_year"),
-            Kind::Series => ("tv", "first_air_date_year"),
-            _ => unreachable!("TMDb title lookup requires a movie or series"),
+        let year_field = match kind {
+            "movie" => "primary_release_year",
+            _ => "first_air_date_year",
         };
-        let key = stable_id(kind, format!("{}\0{year:?}", normalized(title)).as_bytes());
+        let legacy_title = title
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let legacy_key = stable_id(kind, format!("{legacy_title}\0{year:?}").as_bytes());
+        let key = stable_id(
+            "tmdb-title-v2",
+            format!("{kind}\0{legacy_title}\0{year:?}").as_bytes(),
+        );
+        if self.network_allowed() && report::debug_enabled() {
+            eprintln!(
+                "DEBUG TMDb query item={} kind={kind} title={title:?} year={year:?}",
+                item.id
+            );
+        }
         let year_value = year.map(|year| year.to_string());
         let mut query = vec![
             ("query", title),
@@ -323,7 +393,23 @@ impl Pass<'_> {
                 &format!("search/{kind}"),
                 &query,
                 &key,
-                |response: Search| unique_match(response, title, year),
+                Some(&legacy_key),
+                |response: Search| match best_match(response, title, year) {
+                    Ok(found) => {
+                        eprintln!(
+                            "INFO TMDb match item={} kind={kind} provider_id={}",
+                            item.id, found.id
+                        );
+                        Some(found)
+                    }
+                    Err(result) => {
+                        eprintln!(
+                            "INFO TMDb search item={} kind={kind} result={result}",
+                            item.id
+                        );
+                        None
+                    }
+                },
             )
             .await
         else {
@@ -349,7 +435,7 @@ impl Pass<'_> {
     pub(super) async fn season(&self, series: u32, number: u16) -> Option<Season> {
         let endpoint = format!("tv/{series}/season/{number}");
         let key = stable_id("tmdb-season", endpoint.as_bytes());
-        self.metadata(&endpoint, &[("language", "en-US")], &key, Some)
+        self.metadata(&endpoint, &[("language", "en-US")], &key, None, Some)
             .await
     }
 
@@ -464,29 +550,75 @@ fn nonempty(value: Option<String>) -> Option<String> {
 }
 
 fn normalized(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut result = String::new();
+    let mut separated = false;
+    for c in value.chars() {
+        if c.is_alphanumeric() || (unicode_ident::is_xid_continue(c) && !matches!(c, '_' | '·')) {
+            if separated && !result.is_empty() {
+                result.push(' ');
+            }
+            result.extend(c.to_lowercase());
+            separated = false;
+        } else if c != '\'' && c != '’' {
+            separated = true;
+        }
+    }
+    result
 }
 
-fn unique_match(response: Search, title: &str, year: Option<u16>) -> Option<Title> {
+fn best_match(response: Search, title: &str, year: Option<u16>) -> Result<Title, &'static str> {
     let title = normalized(title);
-    let mut exact = response.results.into_iter().filter(|found| {
-        year.is_none_or(|year| found.year() == Some(year))
-            && [
-                &found.title,
-                &found.original_title,
-                &found.name,
-                &found.original_name,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|name| normalized(name) == title)
-    });
-    let first = exact.next()?;
-    exact.next().is_none().then_some(first)
+    let mut best: Option<((u8, u8), Title)> = None;
+    let mut ambiguous = false;
+    for found in response.results {
+        let date_rank = match (year, found.year()) {
+            (Some(expected), Some(actual)) if expected == actual => 2,
+            (Some(expected), Some(actual)) if expected.abs_diff(actual) == 1 => 1,
+            (Some(_), _) => continue,
+            (None, _) => 0,
+        };
+        if title.is_empty() {
+            break;
+        }
+        let rank = [
+            &found.title,
+            &found.original_title,
+            &found.name,
+            &found.original_name,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|name| {
+            let name = normalized(name);
+            if name == title {
+                return Some((2, date_rank));
+            }
+            // A shortened title is only useful with a matching release year.
+            (date_rank == 2
+                && title.contains(' ')
+                && name
+                    .strip_prefix(&title)
+                    .is_some_and(|tail| tail.starts_with(' ')))
+            .then_some((1, date_rank))
+        })
+        .max();
+        let Some(rank) = rank else { continue };
+        match &best {
+            Some((previous, winner)) if *previous == rank => {
+                ambiguous |= found.id != winner.id;
+            }
+            Some((previous, _)) if *previous > rank => {}
+            _ => {
+                best = Some((rank, found));
+                ambiguous = false;
+            }
+        }
+    }
+    if ambiguous {
+        Err("ambiguous")
+    } else {
+        best.map(|(_, found)| found).ok_or("no-match")
+    }
 }
 
 fn image_path(source: &str) -> Option<(&str, &str)> {

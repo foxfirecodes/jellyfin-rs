@@ -2,7 +2,7 @@ use super::{
     ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, UNAUTHORIZED, check_user, key,
 };
 use crate::{
-    catalog::{Catalog, Item, Kind, RefreshError, Track},
+    catalog::{Catalog, Item, ItemRefreshMode, Kind, RefreshError, Track},
     store::{PlaybackPreferences, Watch},
 };
 use axum::{
@@ -373,15 +373,16 @@ pub(super) async fn refresh_item(
 ) -> ApiResult<StatusCode> {
     scope.require_admin()?;
     let item = scope.item(&id)?;
-    let scan = |field| {
-        scope
-            .query
-            .get(field)
-            .is_none_or(|mode| mode.eq_ignore_ascii_case("Default"))
+    let non_destructive = |field| {
+        scope.query.get(field).is_none_or(|mode| {
+            ["Default", "FullRefresh"]
+                .iter()
+                .any(|allowed| mode.eq_ignore_ascii_case(allowed))
+        })
     };
     if !item.is_video()
-        || !scan("metadatarefreshmode")
-        || !scan("imagerefreshmode")
+        || !non_destructive("metadatarefreshmode")
+        || !non_destructive("imagerefreshmode")
         || [
             "replaceallmetadata",
             "replaceallimages",
@@ -390,12 +391,25 @@ pub(super) async fn refresh_item(
         .into_iter()
         .any(|field| scope.query.flag(field) == Some(true))
     {
+        eprintln!(
+            "INFO Item refresh rejected item={} reason=unsupported-options",
+            item.id
+        );
         return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
     }
+    let mode = if scope
+        .query
+        .get("metadatarefreshmode")
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("FullRefresh"))
+    {
+        ItemRefreshMode::Missing
+    } else {
+        ItemRefreshMode::Scan
+    };
     state
         .0
         .catalog
-        .queue_item_refresh(&item.id)
+        .queue_item_refresh(&item.id, mode)
         .map_err(|error| match error {
             RefreshError::Busy => ApiError(StatusCode::SERVICE_UNAVAILABLE),
             RefreshError::Missing => NOT_FOUND,

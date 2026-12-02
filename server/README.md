@@ -72,7 +72,7 @@ secrets:
     file: ./secrets/tmdb-read-token
 ```
 
-After recreating the container, use **Dashboard → Libraries → Scan All Libraries**. Movies, Shows and Anime can use online titles, overviews and artwork wherever the local files leave fields missing. The server looks up names and years and stores results under `/data/tmdb-v1`. Keep the token file out of Git. Fresh lookups require outbound HTTPS to the TMDB API and image CDN. [Matching, refresh and caching behavior](../specs/media-server.md#online-metadata)
+After recreating the `jellyfin-rs` service, use **Dashboard → Libraries → Scan All Libraries** when the startup scan is idle. For one movie, use its **⋯ → Refresh metadata → Search for missing metadata** action, then reopen the details page after the item refresh completes. Movies, Shows and Anime can use online titles, overviews and artwork wherever local fields are missing. The server looks up names and years and stores results under `/data/tmdb-v1`. Keep the token file out of Git. Fresh lookups require outbound HTTPS to the TMDB API and image CDN. `docker compose logs --tail=100 jellyfin-rs` shows the lookup outcome. `JELLYFIN_RS_LOG=debug` adds the exact search title and year to those private logs. [Matching, refresh and caching behavior](../specs/media-server.md#online-metadata)
 
 ## Smoke test a local image
 

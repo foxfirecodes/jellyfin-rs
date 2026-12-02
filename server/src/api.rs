@@ -110,6 +110,11 @@ impl State {
     pub async fn drain_catalog(&self) {
         self.0.catalog.drained().await;
     }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_for_test(&self) -> &crate::catalog::CatalogState {
+        &self.0.catalog
+    }
 }
 
 pub fn router(state: State) -> Router {
