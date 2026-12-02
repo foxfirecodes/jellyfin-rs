@@ -2852,7 +2852,16 @@ impl Artwork {
         match path.symlink_metadata() {
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // Adding an artwork suffix to a valid media name can make the
+            // generated filename too long. Keep looking for folder artwork.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
         }
         let source = Source::open(path)?;
