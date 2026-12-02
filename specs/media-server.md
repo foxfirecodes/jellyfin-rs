@@ -2,6 +2,8 @@
 
 The Rust server implements the Jellyfin 12.4 API used to sign in, browse movies and shows, direct-play a video, and resume it on another client. `jellyfin-server` builds independently of the native client and its player dependencies. `jellyfin-protocol` carries the shared playback report and 100 ns tick units.
 
+For the Linux amd64 container, see the [Docker and Traefik runbook](../server/README.md).
+
 ## Run locally
 
 Install FFmpeg with `ffprobe`, the native AAC encoder, and libx264 on the server. `ffprobe` indexes media and `ffmpeg` provides HLS packaging and conversion. The server checks for each software encoder before offering its conversion. Use an empty data directory to create a new instance and separate directories containing movies and shows.

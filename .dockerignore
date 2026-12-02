@@ -1,0 +1,13 @@
+**
+!Cargo.lock
+!Cargo.toml
+!build.rs
+!server/Cargo.toml
+!server/src/**/*.rs
+!server/src/catalog/subtitle-languages.tsv
+!crates/jellyfin-protocol/Cargo.toml
+!crates/jellyfin-protocol/src/**/*.rs
+!src/lib.rs
+!src/main.rs
+!vendor/winit/Cargo.toml
+!vendor/winit/src/lib.rs

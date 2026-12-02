@@ -1,0 +1,39 @@
+services:
+  jellyfin:
+    image: "${JELLYFIN_IMAGE:?Set the image tag or digest}"
+    platform: linux/amd64
+    user: "${JELLYFIN_UID:-1000}:${JELLYFIN_GID:-1000}"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    volumes:
+      - type: bind
+        source: "${JELLYFIN_DATA:?Set the persistent data directory}"
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${JELLYFIN_TRANSCODES:?Set the writable transcode directory}"
+        target: /transcodes
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${JELLYFIN_MEDIA:?Set the media directory}"
+        target: /media
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: "${TRAEFIK_NETWORK:?Set the external Traefik network}"
+      traefik.http.routers.jellyfin-rs.rule: "Host(`${JELLYFIN_HOSTNAME:?Set the Jellyfin hostname}`)"
+      traefik.http.routers.jellyfin-rs.entrypoints: "${TRAEFIK_HTTPS_ENTRYPOINT:-websecure}"
+      traefik.http.routers.jellyfin-rs.tls: "true"
+      traefik.http.routers.jellyfin-rs.service: "jellyfin-rs"
+      traefik.http.services.jellyfin-rs.loadbalancer.server.port: "8096"
+
+networks:
+  proxy:
+    external: true
+    name: "${TRAEFIK_NETWORK:?Set the external Traefik network}"

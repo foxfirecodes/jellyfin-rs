@@ -512,7 +512,7 @@ pub enum TextAsset {
 
 impl Remux {
     pub fn open(
-        data: &Path,
+        transcode_dir: &Path,
         vaapi_device: Option<PathBuf>,
         allow_av1_encoding: bool,
         store: Arc<Store>,
@@ -646,7 +646,10 @@ impl Remux {
             );
         }
         Ok(Some(Self {
-            scratch: tempfile::Builder::new().prefix("remux-").tempdir_in(data)?,
+            scratch: tempfile::Builder::new()
+                .prefix("remux-")
+                .tempdir_in(transcode_dir)
+                .context("create temporary transcode directory")?,
             registry: Mutex::default(),
             indexes: IndexCache::new(store),
             slots: Arc::new(Semaphore::new(WORKER_SLOTS as usize)),

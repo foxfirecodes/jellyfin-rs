@@ -43,6 +43,9 @@ enum Action {
         /// Directory containing an already built Jellyfin Web distribution.
         #[arg(long)]
         web: Option<PathBuf>,
+        /// Existing writable directory for temporary transcodes. Defaults to the data directory.
+        #[arg(long)]
+        transcode_dir: Option<PathBuf>,
         /// Use this VA-API render device for supported HEVC Main10, AV1 and VP9 conversion.
         #[arg(long, value_name = "RENDER_NODE")]
         vaapi_device: Option<PathBuf>,
@@ -80,6 +83,7 @@ fn main() -> Result<()> {
             movies,
             shows,
             web,
+            transcode_dir,
             vaapi_device,
             allow_av1_encoding,
             live_ts,
@@ -94,8 +98,13 @@ fn main() -> Result<()> {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
+            let data = data.canonicalize()?;
+            let transcode_dir = match transcode_dir {
+                Some(dir) => dir.canonicalize().context("open --transcode-dir")?,
+                None => data.clone(),
+            };
             let remux = remux::Remux::open(
-                &data.canonicalize()?,
+                &transcode_dir,
                 vaapi_device,
                 allow_av1_encoding,
                 store.clone(),
@@ -123,9 +132,10 @@ fn main() -> Result<()> {
                     "--web must contain index.html"
                 );
                 ensure!(
-                    !data.canonicalize()?.starts_with(dir)
+                    !data.starts_with(dir)
+                        && !transcode_dir.starts_with(dir)
                         && catalog.roots().all(|root| !root.starts_with(dir)),
-                    "the data directory and movie library must be outside the public Web directory"
+                    "data, transcode and library directories must be outside the public Web directory"
                 );
             }
             eprintln!("Indexed {} library item(s)", catalog.items.len());
