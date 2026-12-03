@@ -6,7 +6,9 @@ use crate::platform::PlayerPreferences;
 #[cfg(target_os = "linux")]
 use crate::platform::mpris;
 use crate::{
-    jellyfin::{Client, Item, PlayMethod, PlaybackPosition, ReportKind, Stream},
+    jellyfin::{
+        Client, Item, NoCompatibleStream, PlayMethod, PlaybackPosition, ReportKind, Stream,
+    },
     job::Job,
     platform::{Player, PlayerStatus},
 };
@@ -49,7 +51,7 @@ pub struct Opening {
 }
 
 impl Opening {
-    fn end(&self, error: Option<String>) -> Update {
+    fn end(&self, error: Option<String>, rejected_subtitle: Option<i32>) -> Update {
         #[cfg(target_os = "android")]
         if let Some(player) = &self.player {
             player.stop();
@@ -58,6 +60,7 @@ impl Opening {
             item_id: self.item.id.clone(),
             completed: false,
             error,
+            rejected_subtitle,
             sync: self.sync,
         })
     }
@@ -115,6 +118,7 @@ pub struct Ended {
     pub item_id: String,
     pub completed: bool,
     pub error: Option<String>,
+    pub rejected_subtitle: Option<i32>,
     pub sync: bool,
 }
 
@@ -390,7 +394,7 @@ impl Playback {
                         ) {
                             Ok(player) => opening.player = Some(player),
                             Err(error) => {
-                                let ended = opening.end(Some(format!("{error:#}")));
+                                let ended = opening.end(Some(format!("{error:#}")), None);
                                 *self = Self::Idle;
                                 return ended;
                             }
@@ -399,7 +403,7 @@ impl Playback {
                     if let PlayerStatus::Finished { error, .. } =
                         opening.player.as_ref().unwrap().status()
                     {
-                        let ended = opening.end(error);
+                        let ended = opening.end(error, None);
                         *self = Self::Idle;
                         return ended;
                     }
@@ -473,7 +477,12 @@ impl Playback {
                         });
                     }
                     Err(error) => {
-                        let ended = opening.end(Some(format!("{error:#}")));
+                        let rejected_subtitle = opening
+                            .item
+                            .playback_options
+                            .subtitle
+                            .filter(|index| *index >= 0 && error.is::<NoCompatibleStream>());
+                        let ended = opening.end(Some(format!("{error:#}")), rejected_subtitle);
                         *self = Self::Idle;
                         return ended;
                     }
@@ -539,6 +548,7 @@ impl Playback {
                                     item_id: active.item.id.clone(),
                                     completed,
                                     error,
+                                    rejected_subtitle: None,
                                     sync: active.sync,
                                 };
                                 *self = Self::Idle;
@@ -553,6 +563,7 @@ impl Playback {
                                 item_id: active.item.id.clone(),
                                 completed,
                                 error,
+                                rejected_subtitle: None,
                                 sync: active.sync,
                             };
                             *self = Self::Saving { done, retry, ended };
@@ -574,6 +585,7 @@ impl Playback {
                             item_id: std::mem::take(&mut ended.item_id),
                             completed: ended.completed,
                             error,
+                            rejected_subtitle: None,
                             sync: ended.sync,
                         };
                         *self = Self::Idle;

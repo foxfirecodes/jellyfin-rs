@@ -6,6 +6,7 @@
 | Seek while the group is paused | Align to the new position and hold it until the group resumes. |
 | A playing client buffers or its playhead stops moving | Treat it as stalled until playback advances. After recovery, align to the current group position and continue. |
 | A client stalls on a seek beyond its buffer and cannot recover | Release that client's wait after 20 seconds so the group can continue. The stalled client stops local playback and stays in the group. |
+| PlaybackInfo rejects a locally selected subtitle with `NoCompatibleStream` | Stop local playback and release the peer's wait while preserving membership. Offer **Resume without subtitles** for the current item. Keep the selected version and audio, and resume from the group's position. |
 | The connection drops during playback, then returns | Rejoin the same group and recover its current item, position, and play or pause state. Late commands for an earlier item or group must leave the current state intact. |
 
 ## Verification
@@ -45,6 +46,8 @@ uv run --offline --script qa/server/syncplay_native.py \
 ```
 
 For fixed latency use `--rtt-ms 250`. The jitter replay schedules one-way delays of 35, 125 and 185 ms, preserves TCP byte order, and limits desktop media delivery to 750,000 bytes/s to keep deep seeks outside its buffer. The focused HTTP and WebSocket check also sends obsolete Ready, Buffering and NextItem messages after a queue change. The native timing tests cover obsolete transport commands.
+
+Run the local subtitle recovery replay with `uv run --offline --script qa/server/syncplay_native.py --subtitle-retry fixed --evidence .private/server-qa/syncplay-subtitle-retry/fixed`. Rust Desktop on X11 selects an external English SRT on the synthetic episode. Its embedded-subtitle profile receives `NoCompatibleStream` for that selection while the stock Web peer plays the same episode and renders the cue. The replay checks Home after rejection, local retry with subtitles off, both clocks advancing, Back, continuous membership until explicit Leave, and Quit from the rejection dialog. The peer continues after Leave and Quit. The libmpv player starts with explicit Off even when the episode has an embedded default track. Tesseract checks that its cue stays hidden after retry and appears when selected in the player.
 
 The focused Android replay pairs Media3 on the Android 37 x86_64 emulator with stock Web from the pinned 12.4 image, both signed in to the Rust server. It exercises both start directions and cuts only Android's control socket after a paused seek. It reads the timecode from Android's rendered frame with Tesseract and compares it with Chromium's video clock. Use a current x86_64 APK and the [Android emulator QA setup](../qa/visual/README.md#android-playback-lifecycle-replays).
 

@@ -13,6 +13,7 @@ import tempfile
 import time
 
 from syncplay import SyncTrace, control, menu, mouse, position
+from movie_srt import LABEL, caption_at, image_text, web_select
 from growing_ts import stage_web
 from smoke import (
     OBSERVER, OBSERVER_PASSWORD, ROOT, SIGNAL, WORK, chromium, cleanup_on_signal,
@@ -24,6 +25,8 @@ from flow_desktop import Candidate, wait_for
 from syncplay_network import Network
 
 GROUP = f"{fixture.USER}'s group"
+SUBTITLE_CUE = "SYNTHETIC WATCH PARTY CAPTION"
+EMBEDDED_CUE = "NATIVE SUBTITLE CHECK"
 
 
 def native_click(client, label, *, group=None):
@@ -38,6 +41,131 @@ def native_click(client, label, *, group=None):
 def desktop_ui(client, label):
     return wait_for(client.snapshot, lambda s: s["screen"] == label and s["ready"],
                     f"Desktop {label}", timeout=18, settle=False)
+
+
+def subtitle_retry(args, work, evidence, server):
+    """Start the episode with a rejected local track while stock Web can play it."""
+    server.sign_in()
+    movie = signal_item(server)["Id"]
+    rows = {}
+
+    def group():
+        return next((g for g in server.call("/SyncPlay/List") if g["GroupName"] == GROUP), None)
+
+    with ExitStack() as stack:
+        browser = stack.enter_context(chromium(args.chromium, work, evidence, server.origin, browser_type=SyncTrace))
+        desktop = Candidate(stack, args.native, evidence, (1280, 900), server.origin,
+                            username=OBSERVER, password=OBSERVER_PASSWORD, profile=work / "desktop")
+        web_login(browser, server)
+        browser.open_movie(movie, SIGNAL)
+        desktop_ui(desktop, "home")
+        menu(browser)
+        control(browser, "Create a new group", within="#app-sync-play-menu")
+        initial = until("Stock Web did not create a group", group)
+        native_click(desktop, "SyncPlay")
+        native_click(desktop, f"Join {GROUP}")
+        until("Desktop did not join", lambda: OBSERVER in (group() or {}).get("Participants", []))
+
+        def playing_peer():
+            start = until("Web did not start the episode", lambda: (p := position(browser))
+                          and p["width"] and not p["paused"] and p)
+            return until("Web did not advance", lambda: (p := position(browser))
+                         and p["frames"] > start["frames"] and p["seconds"] > start["seconds"] + .25 and p)
+
+        def available(label):
+            return next((c for c in desktop.snapshot()["controls"]
+                         if c["name"] == label and c["enabled"] and c["point"]), None)
+
+        def reject_episode():
+            native_click(desktop, "Shows", group="header")
+            native_click(desktop, "Night Shift")
+            native_click(desktop, "Season 1", group="Seasons")
+            native_click(desktop, "Arrival")
+            native_click(desktop, "Subtitles", group="Playback options")
+            native_click(desktop, LABEL, group="Subtitles")
+            native_click(desktop, "Resume" if available("Resume") else "Play", group="Details actions")
+
+        try:
+            baseline = args.subtitle_retry == "baseline"
+            resume = "Resume local playback" if baseline else "Resume without subtitles"
+            reject_episode()
+            until("Desktop did not report a rejected selection", lambda: available(resume))
+            rows["peer_after_rejection"] = playing_peer()
+            (evidence / "subtitle-rejected.png").write_bytes(desktop.screenshot())
+            web_select(browser, LABEL)
+            rows["web_caption"] = caption_at(browser, 1, SUBTITLE_CUE, margin=75)
+            if not baseline:
+                native_click(desktop, "Close")
+                native_click(desktop, "Home", group="header")
+                desktop_ui(desktop, "home")
+                rows["home_after_rejection"] = True
+                native_click(desktop, "SyncPlay")
+            log = evidence / "candidate.log"
+            ignores = log.read_text().count("SyncPlay request SetIgnoreWait")
+            native_click(desktop, resume)
+            if baseline:
+                until("The original client did not get stuck retrying the rejected choice",
+                      lambda: log.read_text().count("SyncPlay request SetIgnoreWait") >= ignores + 2
+                      and available(resume))
+                rows["peer_after_repeat"] = playing_peer()
+                assert not desktop.snapshot()["playback"]
+                native_click(desktop, "Close")
+            else:
+                desktop_ui(desktop, "playback")
+                start = desktop.snapshot()["playback"]["position_ms"]
+                rows["native_after_recovery"] = until("Desktop did not advance after retry", lambda:
+                    (p := desktop.snapshot()["playback"]) and not p["paused"]
+                    and p["position_ms"] >= start + 300 and p)
+                rows["web_at_recovery"] = position(browser)
+                rows["gap_at_recovery_s"] = round(abs(
+                    rows["web_at_recovery"]["seconds"] - rows["native_after_recovery"]["position_ms"]/1000), 3)
+                assert rows["gap_at_recovery_s"] < 1.5, rows["gap_at_recovery_s"]
+                recovered = evidence / "subtitle-recovered.png"
+                recovered.write_bytes(desktop.screenshot())
+                assert EMBEDDED_CUE not in image_text(recovered), "Retry showed the embedded default track"
+                desktop.window.xdo("mousemove", "--window", desktop.window.window, 850, 800)
+                native_click(desktop, "Subtitles")
+                native_click(desktop, EMBEDDED_CUE, group="Subtitles")
+                embedded = evidence / "native-embedded-caption.png"
+
+                def has_embedded_cue():
+                    embedded.write_bytes(desktop.screenshot())
+                    return EMBEDDED_CUE in image_text(embedded)
+
+                until("The supported embedded subtitle did not render", has_embedded_cue)
+                rows["native_embedded_caption"] = True
+                desktop.window.xdo("key", "Escape")
+                rows["back_after_retry"] = True
+            if baseline:
+                native_click(desktop, "Home", group="header")
+            desktop_ui(desktop, "home")
+            assert group()["GroupId"] == initial["GroupId"] and OBSERVER in group()["Participants"]
+            browser.js("true")
+            member_events = [event["Data"] for event in browser.sync
+                             if event.get("Data", {}).get("Type") in {"UserJoined", "UserLeft"}
+                             and event["Data"].get("Data") == OBSERVER]
+            assert [event["Type"] for event in member_events] == ["UserJoined"], member_events
+            rows["membership_before_leave"] = member_events
+            native_click(desktop, "SyncPlay")
+            native_click(desktop, "Leave group")
+            until("Desktop did not leave", lambda: OBSERVER not in group()["Participants"])
+            rows["peer_after_leave"] = playing_peer()
+            if not baseline:
+                native_click(desktop, "SyncPlay")
+                native_click(desktop, f"Join {GROUP}")
+                desktop_ui(desktop, "playback")
+                desktop.window.xdo("key", "Escape")
+                desktop_ui(desktop, "home")
+                reject_episode()
+                until("Second refusal did not open the retry menu", lambda: available(resume))
+                rows["quit_from_rejected_selection"] = True
+            desktop.window.close_window()
+            until("Desktop did not quit", lambda: desktop.window.process.poll() is not None, timeout=5)
+            rows["quit_exit"] = desktop.window.process.returncode
+            if not baseline:
+                rows["peer_after_quit"] = playing_peer()
+        finally:
+            (evidence / "subtitle-retry.json").write_text(json.dumps(rows, indent=2) + "\n")
 
 
 def replay(args, work, evidence, server, *, pinned):
@@ -291,9 +419,12 @@ def main():
     parser.add_argument("--jitter", action="store_true")
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--native-pair", action="store_true")
+    parser.add_argument("--subtitle-retry", choices=("baseline", "fixed"))
     args = parser.parse_args()
     if args.native_pair and (args.pinned or args.rtt_ms or args.impair or args.jitter or args.mixed):
         parser.error("--native-pair is a focused Rust-hosted loopback check")
+    if args.subtitle_retry and (args.pinned or args.native_pair or args.rtt_ms or args.impair or args.jitter or args.mixed):
+        parser.error("--subtitle-retry is a focused Rust-hosted loopback check")
     evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
@@ -307,6 +438,17 @@ def main():
         create_sink("syncplay-qa")
         media = work / "media"
         prepare(media)
+        if args.subtitle_retry:
+            arrival = next((media / "Shows").rglob("*S01E01.mp4"))
+            embedded = work / "embedded.srt"
+            embedded.write_text(f"1\n00:00:00,500 --> 00:01:20,000\n{EMBEDDED_CUE}\n")
+            long_episode = arrival.with_suffix(".mkv")
+            fixture.render("-stream_loop", "-1", "-i", str(arrival), "-i", str(embedded),
+                           "-map", "0:v:0", "-map", "1:s:0", "-t", "90", "-c", "copy",
+                           "-metadata:s:s:0", f"title={EMBEDDED_CUE}", "-disposition:s:0", "default",
+                           str(long_episode))
+            arrival.unlink()
+            arrival.with_suffix(".eng.srt").write_text(f"1\n00:00:01,000 --> 00:01:20,000\n{SUBTITLE_CUE}\n")
         if args.impair:
             signal = next((media / "Movies").rglob("Signal*.mp4"))
             replacement = signal.with_suffix(".heavy.mp4")
@@ -333,6 +475,8 @@ def main():
                              shows=media / "Shows") as server:
                 if args.native_pair:
                     native_pair(args, work, evidence, server)
+                elif args.subtitle_retry:
+                    subtitle_retry(args, work, evidence, server)
                 else:
                     replay(args, work, evidence, server, pinned=False)
 

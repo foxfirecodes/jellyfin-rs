@@ -171,6 +171,10 @@ impl Player {
         let ctx = ctx.clone();
         let url = stream.url.as_str().to_owned();
         let audio_only = stream.audio_only;
+        let mpv_options = mpv::Options {
+            audio_only,
+            subtitles_off: stream.subtitles_off,
+        };
         let _worker = std::thread::Builder::new()
             .name("playback".into())
             .spawn(move || {
@@ -191,7 +195,7 @@ impl Player {
                     ),
                     _ => mpv::play(
                         &url,
-                        audio_only,
+                        mpv_options,
                         &mut position,
                         &worker_state,
                         &worker_frames,

@@ -771,7 +771,9 @@ impl eframe::App for App {
                 #[cfg(not(target_os = "android"))]
                 self.settings.player,
             ) {
-                self.message.clone_from(&ended.error);
+                if !ended.sync {
+                    self.message.clone_from(&ended.error);
+                }
                 session.refresh_after_playback(ctx, &ended.item_id);
                 if ended.sync {
                     session.syncplay.ended(&mut session.playback, &ended);

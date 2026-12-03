@@ -13,15 +13,24 @@ use std::{
 mod video;
 use video::{RenderApi, Video};
 
+pub(super) struct Options {
+    pub audio_only: bool,
+    pub subtitles_off: bool,
+}
+
 pub(super) fn play(
     url: &str,
-    audio_only: bool,
+    options: Options,
     position: &mut PlaybackPosition,
     state: &Mutex<State>,
     frames: &FrameSlot,
     commands: mpsc::Receiver<Command>,
     ctx: &egui::Context,
 ) -> Result<bool> {
+    let Options {
+        audio_only,
+        subtitles_off,
+    } = options;
     let trace = std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some();
     if trace {
         eprintln!("Playback initializing libmpv at {} ms", position.millis);
@@ -44,6 +53,9 @@ pub(super) fn play(
     mpv.option(c"ao", c"pipewire,pulse,alsa")?;
     if audio_only {
         mpv.option(c"vid", c"no")?;
+    }
+    if subtitles_off {
+        mpv.option(c"sid", c"no")?;
     }
     if position.paused {
         mpv.option(c"pause", c"yes")?;

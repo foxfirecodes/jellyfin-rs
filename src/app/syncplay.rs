@@ -287,9 +287,16 @@ impl SyncPlay {
             if self.following && playback.in_sync() {
                 actions.push(("Stop local playback", MenuAction::Halt));
             } else if !self.following
-                && self.playlist.as_ref().and_then(Playlist::current).is_some()
+                && let Some(entry) = self.playlist.as_ref().and_then(Playlist::current)
             {
-                actions.push(("Resume local playback", MenuAction::Follow));
+                let label = if self.playback_options.as_ref().is_some_and(|(id, options)| {
+                    *id == entry.item_id && options.subtitle == Some(-1)
+                }) {
+                    "Resume without subtitles"
+                } else {
+                    "Resume local playback"
+                };
+                actions.push((label, MenuAction::Follow));
             }
             if self
                 .group
@@ -653,10 +660,29 @@ impl SyncPlay {
         } else {
             self.halt(playback);
             if let Some(error) = &ended.error {
-                self.error = Some(error.clone());
+                let retry_without_subtitles = self.discard_rejected_subtitle(ended);
+                self.error = Some(if retry_without_subtitles {
+                    format!("{error}. You can retry with subtitles off.")
+                } else {
+                    error.clone()
+                });
                 self.menu_open = true;
             }
         }
+    }
+
+    fn discard_rejected_subtitle(&mut self, ended: &Ended) -> bool {
+        let Some(index) = ended.rejected_subtitle else {
+            return false;
+        };
+        let Some((id, options)) = &mut self.playback_options else {
+            return false;
+        };
+        if *id != ended.item_id || options.subtitle != Some(index) {
+            return false;
+        }
+        options.subtitle = Some(-1);
+        true
     }
 
     fn next(&mut self) {
@@ -1263,6 +1289,40 @@ fn catch_up_rate(drift_ms: i64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_turns_off_only_the_rejected_subtitle_for_this_item() {
+        use crate::jellyfin::PlaybackOptions;
+        let mut sync = SyncPlay {
+            playback_options: Some((
+                "episode".into(),
+                PlaybackOptions {
+                    source: Some("version".into()),
+                    audio: Some(2),
+                    subtitle: Some(5),
+                },
+            )),
+            ..Default::default()
+        };
+        let mut ended = Ended {
+            item_id: "another episode".into(),
+            completed: false,
+            error: None,
+            rejected_subtitle: Some(5),
+            sync: true,
+        };
+        assert!(!sync.discard_rejected_subtitle(&ended));
+        ended.item_id = "episode".into();
+        ended.rejected_subtitle = Some(6);
+        assert!(!sync.discard_rejected_subtitle(&ended));
+        ended.rejected_subtitle = Some(5);
+        assert!(sync.discard_rejected_subtitle(&ended));
+        assert!(!sync.discard_rejected_subtitle(&ended));
+        let (_, options) = sync.playback_options.unwrap();
+        assert_eq!(options.source.as_deref(), Some("version"));
+        assert_eq!(options.audio, Some(2));
+        assert_eq!(options.subtitle, Some(-1));
+    }
 
     #[test]
     fn an_unpaused_frozen_playhead_stays_stalled_until_it_moves() {

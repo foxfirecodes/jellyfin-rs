@@ -444,6 +444,9 @@ struct PlaybackInfo {
 impl PlaybackInfo {
     fn source(&self, requested: Option<&str>, direct: bool) -> Result<&MediaSource> {
         if let Some(code) = &self.error_code {
+            if code == "NoCompatibleStream" {
+                return Err(NoCompatibleStream.into());
+            }
             bail!("Jellyfin could not play this item ({code})");
         }
         let sources = self
@@ -462,6 +465,17 @@ impl PlaybackInfo {
             .context("The server did not offer a compatible video stream")
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct NoCompatibleStream;
+
+impl std::fmt::Display for NoCompatibleStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Jellyfin could not play this item (NoCompatibleStream)")
+    }
+}
+
+impl std::error::Error for NoCompatibleStream {}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -506,6 +520,8 @@ pub struct Stream {
     pub details: PlaybackDetails,
     #[cfg(not(target_os = "android"))]
     pub audio_only: bool,
+    #[cfg(not(target_os = "android"))]
+    pub subtitles_off: bool,
     #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
     pub wayland_subtitles: Option<WaylandSubtitles>,
     #[cfg(target_os = "android")]
@@ -1043,6 +1059,8 @@ impl Client {
             },
             #[cfg(not(target_os = "android"))]
             audio_only,
+            #[cfg(not(target_os = "android"))]
+            subtitles_off: choices.subtitle == Some(-1),
             #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
             wayland_subtitles: (wayland && !audio_only).then(|| {
                 self.wayland_subtitles(
