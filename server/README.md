@@ -90,18 +90,11 @@ After recreating the `jellyfin-rs` service, use **Dashboard → Libraries → Sc
 
 ### Series metadata providers
 
-To opt in, place `series-metadata.json` under the server data directory (`/data` in Docker). Keys are your Shows-type library names, matched case-insensitively. The provider list is tried in order. Keep `tmdb` in that list to use configured TMDB as a fallback. Libraries without an entry still use configured TMDB.
+In stock Jellyfin Web, open **Dashboard → Libraries → ⋯ → Manage library**. For Anime, put **AniList** first under **Metadata downloaders (TV Shows)** and enable **TheTVDB** under **Metadata downloaders (Episodes)**. For Shows, you can put **TheTVDB** first under **TV Shows** as well. Keep **TheMovieDb** enabled for fallback if you configured its token. Save, then scan the library. Settings are stored in `server.db` and take effect without a restart.
 
-```json
-{
-  "Shows": { "providers": ["tvdb", "tmdb"] },
-  "Anime": { "providers": ["anilist", "tvdb", "tmdb"], "absolute_episodes": true }
-}
-```
+**Identify** on a series accepts the IDs of its enabled series providers. Each library opts in before any titles are sent to AniList or TheTVDB. Media can stay mounted read-only. Cached series artwork lives under `/data/series-metadata-v1`.
 
-Restart the service to read this file. Use **Dashboard → Libraries → Scan All Libraries**, or refresh one series with **Search for missing metadata**. **Identify** on a series accepts the IDs of its enabled providers. The library must explicitly opt in before a title is sent to either new provider. Media can stay mounted read-only. Cached series artwork lives under `/data/series-metadata-v1`.
-
-With both providers enabled, an AniList series keeps its title, overview and artwork from AniList. A library scan fills episode titles, summaries, dates and stills from TheTVDB where the bundled AniBridge index gives a single aired episode. You can also refresh an individual episode. Group files under the folder for their AniList entry and use that entry's episode numbering for a flat folder or Season 1. An explicitly filed later season or special can use its mapped TheTVDB aired numbers. Local NFO metadata and artwork take precedence. Coverage depends on the available one-to-one ranges. [Episode mapping rules](../specs/media-server.md#thetvdb-and-anilist-for-shows)
+An AniList series keeps its title, overview and artwork from AniList. TheTVDB supplies episode titles, summaries, dates and stills where the bundled AniBridge index gives a single aired episode. Group files under the folder for their AniList entry and use that entry's episode numbering for a flat folder or Season 1. An explicitly filed later season or special can use its mapped TheTVDB aired numbers. Local NFO metadata and artwork take precedence. [Episode mapping rules](../specs/media-server.md#thetvdb-and-anilist-for-shows)
 
 Recurring library scans are opt-in under **Dashboard → Scheduled Tasks → Scan Media Library**. Timer runs reconcile the files and look up eligible metadata gaps. A healthy saved item makes no provider requests. Use **Replace all metadata** when you want to renew a saved match. [Automatic scan behavior](../specs/media-server.md#automatic-scan-provider-policy)
 

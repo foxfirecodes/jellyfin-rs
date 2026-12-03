@@ -10,13 +10,53 @@ from pathlib import Path
 import shutil
 from types import SimpleNamespace
 
-from named_libraries import check_response, dashboard
+from named_libraries import check_response, control, dashboard
 from smoke import chromium, cleanup_on_signal, until
 
 
 def more(browser, action):
     browser.select("[...document.querySelectorAll('[data-action=menu], .btnMoreCommands')].find(e => e.checkVisibility())")
     browser.click("button, [role=option]", text=action)
+
+
+def manage_anime(browser):
+    browser.select("""[...document.querySelectorAll('button')].find(b => b.checkVisibility() &&
+        b.classList.contains('MuiIconButton-root') &&
+        b.closest('[data-name="Anime"], .card, .MuiCard-root')?.innerText.includes('Anime'))""")
+    control(browser, "Manage library")
+
+
+def set_anime_providers(browser):
+    manage_anime(browser)
+    series = '.dlg-libraryeditor .metadataFetcher[data-type="Series"]'
+    episode = '.dlg-libraryeditor .metadataFetcher[data-type="Episode"]'
+    ani_up = f'{series} [data-pluginname="AniList"] .btnSortableMoveUp'
+    tvdb_checkbox = f'{episode} label:has(input[data-pluginname="TheTVDB"])'
+    settings = f"""(() => {{
+        const rows = document.querySelectorAll({json.dumps(series + ' .metadataFetcherItem')});
+        const tvdb = document.querySelector({json.dumps(tvdb_checkbox + ' input')});
+        return {{order: [...rows].map(row => row.dataset.pluginname), tvdb: tvdb?.checked}};
+    }})()"""
+    until("Anime settings did not hydrate", lambda: browser.js(settings) == {
+        "order": ["TheMovieDb", "AniList", "TheTVDB"], "tvdb": False
+    })
+    browser.click(ani_up)
+    browser.click(tvdb_checkbox)
+    changed = browser.js(settings)
+    assert changed["order"][0] == "AniList" and changed["tvdb"], changed
+    before = len(browser.network)
+    browser.click('.dlg-libraryeditor .btnSubmit')
+    response = check_response(browser, "/Library/VirtualFolders/LibraryOptions", before)
+    until("The provider settings dialog stayed open", lambda: not browser.js(
+        "document.querySelector('.dlg-libraryeditor')?.checkVisibility()"))
+    after_save = next(i for i, row in enumerate(browser.network) if row is response)
+    until("Libraries dashboard did not refetch after saving", lambda: browser.js("true") and any(
+        row["path"].lower() == "/library/virtualfolders" and row.get("status") == 200
+        for row in browser.network[after_save + 1:]))
+    manage_anime(browser)
+    until("Saved provider choices did not reload", lambda: browser.js(settings) == changed)
+    browser.click('.dlg-libraryeditor .btnCancel')
+    return changed
 
 
 def refresh_missing(browser, item):
@@ -70,6 +110,7 @@ def main():
                   final_snapshot=False) as browser:
         dashboard(browser, SimpleNamespace(origin=args.origin),
                   username="operator", password="test-fixture-password")
+        saved_settings = set_anime_providers(browser)
         before = len(browser.network)
         browser.select("""[...document.querySelectorAll('button')].find(e =>
             e.checkVisibility() && !e.disabled && e.innerText.includes('Scan All Libraries'))""")
@@ -116,6 +157,7 @@ def main():
             identify(browser, item, provider, provider_id, selected, args.evidence)
             results.append({"library": library, "series": name, "episode": chapter, "chosen_id": provider_id,
                             "provider": provider, "visible_after_identify": selected})
+        results[1]["reopened_provider_settings"] = saved_settings
         (args.evidence / "results.json").write_text(json.dumps(results, indent=2) + "\n")
 
 

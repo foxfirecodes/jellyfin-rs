@@ -82,7 +82,7 @@ pub(super) async fn external_ids(
     let providers: Vec<_> = state
         .0
         .catalog
-        .identification_providers(item)
+        .identification_providers(item)?
         .into_iter()
         .map(|provider| {
             let url = match provider {

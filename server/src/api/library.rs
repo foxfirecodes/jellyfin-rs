@@ -628,26 +628,36 @@ pub(super) async fn refresh_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn virtual_folders(scope: Scope) -> ApiResult<Json<Vec<Value>>> {
+pub(super) async fn virtual_folders(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Vec<Value>>> {
     scope.require_admin()?;
-    let folders = scope
-        .catalog
-        .views()
-        .into_iter()
-        .filter_map(|view| {
-            let Kind::Library(library, _) = &view.kind else {
-                return None;
-            };
-            let locations: Vec<_> = view.locations().iter().map(|root| root.path.to_string_lossy()).collect();
-            let path_infos: Vec<_> = locations.iter().map(|path| json!({"Path":path})).collect();
-            Some(json!({
-                "Name": view.display_name(), "ItemId": view.id, "Locations": locations,
-                "PrimaryImageItemId": view.primary().map(|_| &view.id),
-                "CollectionType": library.collection_type(),
-                "LibraryOptions": {"Enabled": true, "EnableRealtimeMonitor": false, "PathInfos":path_infos},
-            }))
-        })
-        .collect();
+    let mut folders = Vec::new();
+    for view in scope.catalog.views() {
+        let Kind::Library(library, _) = view.kind else {
+            continue;
+        };
+        let locations: Vec<_> = view
+            .locations()
+            .iter()
+            .map(|root| root.path.to_string_lossy())
+            .collect();
+        let path_infos: Vec<_> = locations.iter().map(|path| json!({"Path":path})).collect();
+        let metadata = state.0.store.library_metadata(&view.id)?;
+        let type_options = super::library_admin::saved_metadata_options(library, &metadata, &state);
+        folders.push(json!({
+            "Name": view.display_name(), "ItemId": view.id, "Locations": locations,
+            "PrimaryImageItemId": view.primary().map(|_| &view.id),
+            "CollectionType": library.collection_type(),
+            "LibraryOptions": {
+                "Enabled": true, "EnableRealtimeMonitor": false,
+                "PathInfos": path_infos, "TypeOptions": type_options,
+                // Stock Web reads both arrays before wiring up the provider controls.
+                "CustomTagDelimiters": ["/", "|", ";", "\\"], "DelimiterWhitelist": [],
+            },
+        }));
+    }
     Ok(Json(folders))
 }
 

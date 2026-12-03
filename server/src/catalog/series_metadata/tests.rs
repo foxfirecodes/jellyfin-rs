@@ -303,11 +303,14 @@ async fn configured_series_providers_scan_identify_and_restart() {
         .unwrap();
     for (name, path) in [("Anime", anime.clone()), ("Unconfigured", unconfigured)] {
         store
-            .add_library(&LibrarySpec {
-                name: name.to_owned(),
-                kind: Library::Shows,
-                path,
-            })
+            .add_library(
+                &LibrarySpec {
+                    name: name.to_owned(),
+                    kind: Library::Shows,
+                    path,
+                },
+                None,
+            )
             .unwrap();
     }
     let (operator, admin) = store
@@ -318,14 +321,6 @@ async fn configured_series_providers_scan_identify_and_restart() {
         .sign_in("viewer", "test-fixture-password", &Default::default())
         .unwrap()
         .unwrap();
-    fs::write(
-        data.join("series-metadata.json"),
-        r#"{
-        "Shows":{"providers":["tvdb","tmdb"]},
-        "Anime":{"providers":["anilist","tvdb","tmdb"],"absolute_episodes":true}
-    }"#,
-    )
-    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let fixture = Arc::new(Fixture {
@@ -337,7 +332,6 @@ async fn configured_series_providers_scan_identify_and_restart() {
     let provider_task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
     let configured = || {
         let mut settings = SeriesMetadata {
-            libraries: SeriesMetadata::read_options(&data).unwrap(),
             episode_mappings: Some(anime_episodes::AnimeEpisodes::parse(
                 "202\t1\t12\t91\t2\t13\n203\t1\t12\t92\t2\t25",
             )),
@@ -371,6 +365,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
     };
     let web = env::var_os("JELLYFIN_QA_SERIES_WEB").map(PathBuf::from);
     let start = || {
+        let store = Arc::new(Store::open(&data).unwrap());
         let tmdb = tmdb();
         let catalog = series_catalog(&store, &shows, &tmdb);
         api::State::new(
@@ -384,17 +379,91 @@ async fn configured_series_providers_scan_identify_and_restart() {
         )
     };
     let state = start();
+    let app = api::router(state.clone());
+    let views = rows(&app, "/UserViews", &admin).await;
+    let library_id = |name| {
+        views.iter().find(|item| item["Name"] == name).unwrap()["Id"]
+            .as_str()
+            .unwrap()
+    };
+    let anime_view = library_id("Anime");
+    let shows_view = library_id("Shows");
+    let movies = work.join("Offline Movies");
+    clip(&movies.join("Offline Signal.mp4"), &seed);
+    assert_eq!(
+        post_json(&app, "/Library/VirtualFolders?name=Offline%20Movies&collectionType=movies", &admin, json!({
+            "LibraryOptions":{"PathInfos":[{"Path":movies}],"TypeOptions":[{"Type":"Movie","MetadataFetchers":[]}]}
+        })).await.status(),
+        StatusCode::NO_CONTENT,
+    );
+    let options_route = "/Libraries/AvailableOptions?LibraryContentType=tvshows";
+    assert_eq!(
+        request(&app, "GET", options_route, &viewer_token)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let options = read_json(&app, options_route, &admin).await;
+    let episodes = options["TypeOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["Type"] == "Episode")
+        .unwrap();
+    assert_eq!(
+        episodes["MetadataFetchers"],
+        json!([
+            {"Name":"TheMovieDb","DefaultEnabled":true},
+            {"Name":"TheTVDB","DefaultEnabled":false},
+        ])
+    );
+    let save = |id: &str, options: Value| {
+        let app = app.clone();
+        let admin = admin.clone();
+        let body = json!({"Id":id,"LibraryOptions":{"TypeOptions":options}});
+        async move {
+            post_json(&app, "/Library/VirtualFolders/LibraryOptions", &admin, body)
+                .await
+                .status()
+        }
+    };
+    // Index absolute filenames during the cache-only pass. The episode provider is enabled separately.
+    assert_eq!(
+        save(
+            anime_view,
+            json!([{
+                "Type":"Series", "MetadataFetchers":["AniList","TheMovieDb"],
+                "MetadataFetcherOrder":["TheMovieDb","AniList","TheTVDB"]
+            }])
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        save(
+            shows_view,
+            json!([
+                {"Type":"Series","MetadataFetchers":["TheTVDB","TheMovieDb"]},
+                {"Type":"Episode","MetadataFetchers":["TheTVDB","TheMovieDb"]}
+            ])
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        save(
+            anime_view,
+            json!([{"Type":"Episode","MetadataFetchers":["AniList"]}])
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
     state.start_catalog();
     state.drain_catalog().await;
     assert!(
         fixture.paths.lock().unwrap().is_empty(),
         "startup sent library data"
     );
-    let app = api::router(state.clone());
-    let views = rows(&app, "/UserViews", &admin).await;
-    let anime_view = views.iter().find(|item| item["Name"] == "Anime").unwrap()["Id"]
-        .as_str()
-        .unwrap();
     store
         .set_user_policy(
             &store.authorize(&admin).unwrap().unwrap(),
@@ -456,7 +525,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
         });
         let evidence =
             env::var_os("JELLYFIN_QA_SERIES_EVIDENCE").expect("set series evidence location");
-        let task = tokio::process::Command::new("uv")
+        let mut task = tokio::process::Command::new("uv")
             .args([
                 "run",
                 "--offline",
@@ -474,15 +543,31 @@ async fn configured_series_providers_scan_identify_and_restart() {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        browser = Some((serve, task));
         tokio::time::timeout(Duration::from_secs(50), async {
             while !work.join("scan-submitted").exists() {
+                assert_eq!(
+                    task.try_wait().unwrap(),
+                    None,
+                    "stock Web replay exited before starting the scan"
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
         .expect("stock Web started provider scan");
+        browser = Some((serve, task));
     } else {
+        assert_eq!(
+            save(
+                anime_view,
+                json!([
+                    {"Type":"Series","MetadataFetchers":["AniList","TheMovieDb"]},
+                    {"Type":"Episode","MetadataFetchers":["TheMovieDb","TheTVDB"]}
+                ])
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
         assert_eq!(
             request(&app, "POST", "/Library/Refresh", &admin)
                 .await
@@ -565,6 +650,12 @@ async fn configured_series_providers_scan_identify_and_restart() {
     )
     .await;
     assert!(found.iter().any(|item| item["ProviderIds"]["Tmdb"] == "82"));
+    let movies = rows(&app, "/Items?Recursive=true&IncludeItemTypes=Movie", &admin).await;
+    assert_eq!(movies[0]["Name"], "Offline Signal");
+    assert_eq!(
+        detail(&app, &movies[0]["Id"], &admin).await["ProviderIds"],
+        json!({})
+    );
     {
         let calls = fixture.paths.lock().unwrap();
         assert_eq!(
@@ -595,6 +686,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
                 .iter()
                 .any(|path| path.contains("/tvdb/search") && path.contains("Local+Control"))
         );
+        assert!(!calls.iter().any(|path| path.starts_with("/3/search/movie")));
     }
     let refresh = |id: &Value| {
         format!(
@@ -644,12 +736,21 @@ async fn configured_series_providers_scan_identify_and_restart() {
     );
     clip(&anime.join("Quiet Orbit/S01E01.mp4"), &seed);
     run_one_timer(&app, &state, &admin).await;
-    let after_miss = fixture.paths.lock().unwrap().len();
-    assert_eq!(
-        after_miss - request_count,
-        3,
-        "one request for each enabled provider on the new unmatched series"
-    );
+    let after_miss = {
+        let paths = fixture.paths.lock().unwrap();
+        let new = &paths[request_count..];
+        assert!(new.iter().any(|path| path == "/anilist/"), "{new:?}");
+        assert!(
+            new.iter().any(|path| path.contains("Quiet+Orbit")),
+            "{new:?}"
+        );
+        assert!(
+            new.iter().all(|path| !path.starts_with("/tvdb/")),
+            "{new:?}"
+        );
+        assert_eq!(new.len(), 2, "{new:?}");
+        paths.len()
+    };
     run_one_timer(&app, &state, &admin).await;
     assert_eq!(
         fixture.paths.lock().unwrap().len(),
@@ -762,6 +863,29 @@ async fn configured_series_providers_scan_identify_and_restart() {
     restarted.drain_catalog().await;
     assert_eq!(fixture.paths.lock().unwrap().len(), calls);
     let fresh = api::router(restarted.clone());
+    let folders = read_json(&fresh, "/Library/VirtualFolders", &admin).await;
+    let anime_options = folders
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|folder| folder["ItemId"] == anime_view)
+        .unwrap()["LibraryOptions"]["TypeOptions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        anime_options
+            .iter()
+            .find(|option| option["Type"] == "Series")
+            .unwrap()["MetadataFetcherOrder"][0],
+        "AniList"
+    );
+    assert_eq!(
+        anime_options
+            .iter()
+            .find(|option| option["Type"] == "Episode")
+            .unwrap()["MetadataFetchers"],
+        json!(["TheMovieDb", "TheTVDB"])
+    );
     assert_eq!(
         detail(&fresh, &tv_id, &admin).await["ProviderIds"]["Tvdb"],
         "63"
@@ -800,28 +924,47 @@ async fn configured_series_providers_scan_identify_and_restart() {
         );
     }
     println!(
-        "Series provider timer counts: aged healthy 0, new miss through three providers 3, immediate retry 0, new TVDB/AniList calls after restart 0"
+        "Series provider timer counts: aged healthy 0, new miss through two series providers {}, immediate retry 0, new TVDB/AniList calls after restart 0",
+        after_miss - request_count
     );
-    restarted.stop_catalog();
-    restarted.drain_catalog().await;
     let calls = fixture.paths.lock().unwrap().len();
-    fs::write(
-        data.join("series-metadata.json"),
-        r#"{
-        "Shows":{"providers":["tvdb","tmdb"]},
-        "Anime":{"providers":["anilist","tmdb"],"absolute_episodes":true}
-    }"#,
-    )
-    .unwrap();
-    let disabled = start();
-    disabled.start_catalog();
-    disabled.drain_catalog().await;
-    let app = api::router(disabled.clone());
-    let detached = detail(&app, absolute_id, &viewer_token).await;
+    let options = json!({"Id":anime_view,"LibraryOptions":{"TypeOptions":[
+        {"Type":"Episode","MetadataFetchers":[]}
+    ]}});
+    assert_eq!(
+        post_json(
+            &fresh,
+            "/Library/VirtualFolders/LibraryOptions",
+            &viewer_token,
+            options.clone()
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_json(
+            &fresh,
+            "/Library/VirtualFolders/LibraryOptions",
+            &admin,
+            options
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        request(&fresh, "POST", &refresh(absolute_id), &admin)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    refreshed(&restarted).await;
+    let detached = detail(&fresh, absolute_id, &viewer_token).await;
     assert_eq!(detached["ProviderIds"], json!({}));
     assert_eq!(detached["UserData"]["IsFavorite"], true);
     assert_eq!(
-        detail(&app, &anime_id, &viewer_token).await["ProviderIds"]["AniList"],
+        detail(&fresh, &anime_id, &viewer_token).await["ProviderIds"]["AniList"],
         "203"
     );
     assert_eq!(
@@ -829,8 +972,8 @@ async fn configured_series_providers_scan_identify_and_restart() {
         calls,
         "provider opt-out sent a request"
     );
-    disabled.stop_catalog();
-    disabled.drain_catalog().await;
+    restarted.stop_catalog();
+    restarted.drain_catalog().await;
     let checks = [&episode1, &episode2, &absolute, &private];
     let seed_bytes = fs::read(&seed).unwrap();
     for file in checks {

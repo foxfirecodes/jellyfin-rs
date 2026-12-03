@@ -321,11 +321,14 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
         .add_user("anime-viewer", "test-fixture-password", false)
         .unwrap();
     store
-        .add_library(&LibrarySpec {
-            name: "Anime".into(),
-            kind: Library::Shows,
-            path: anime.clone(),
-        })
+        .add_library(
+            &LibrarySpec {
+                name: "Anime".into(),
+                kind: Library::Shows,
+                path: anime.clone(),
+            },
+            None,
+        )
         .unwrap();
     let (operator, admin) = store
         .sign_in("operator", "test-fixture-password", &Default::default())

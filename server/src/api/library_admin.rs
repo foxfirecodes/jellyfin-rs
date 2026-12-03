@@ -1,5 +1,8 @@
 use super::{ApiError, ApiResult, BAD_REQUEST, FORBIDDEN, NOT_FOUND, Scope, State};
-use crate::catalog::{Kind, Library, LibraryError, LibrarySpec, ScanStart};
+use crate::catalog::{
+    Kind, Library, LibraryError, LibraryMetadata, LibrarySpec, MetadataKind, Provider,
+    ProviderSelection, ScanStart,
+};
 use axum::{Json, extract::State as ExtractState, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,11 +26,84 @@ pub(super) struct AddFolder {
     library_options: Option<FolderOptions>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct FolderOptions {
+    path_infos: Option<Vec<FolderPath>>,
     #[serde(default)]
-    path_infos: Vec<FolderPath>,
+    type_options: Vec<TypeOptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TypeOptions {
+    #[serde(rename = "Type")]
+    item_type: String,
+    metadata_fetchers: Option<Vec<String>>,
+    #[serde(default)]
+    metadata_fetcher_order: Vec<String>,
+}
+
+fn metadata_options(library: Library, kinds: Vec<TypeOptions>) -> ApiResult<LibraryMetadata> {
+    let mut settings = LibraryMetadata::default();
+    for option in kinds {
+        let Some(kind) = MetadataKind::for_library(library)
+            .iter()
+            .copied()
+            .find(|kind| kind.name().eq_ignore_ascii_case(&option.item_type))
+        else {
+            continue;
+        };
+        let Some(enabled) = option.metadata_fetchers else {
+            continue;
+        };
+        let read = |names: Vec<String>| -> ApiResult<Vec<Provider>> {
+            let mut providers = Vec::new();
+            for name in names {
+                let provider = kind
+                    .providers()
+                    .iter()
+                    .copied()
+                    .find(|provider| provider.name().eq_ignore_ascii_case(&name))
+                    .ok_or(BAD_REQUEST)?;
+                if !providers.contains(&provider) {
+                    providers.push(provider);
+                }
+            }
+            Ok(providers)
+        };
+        let enabled = read(enabled)?;
+        let mut order = read(option.metadata_fetcher_order)?;
+        for provider in enabled.iter().chain(kind.providers()) {
+            if !order.contains(provider) {
+                order.push(*provider);
+            }
+        }
+        if settings
+            .0
+            .insert(kind, ProviderSelection { order, enabled })
+            .is_some()
+        {
+            return Err(BAD_REQUEST);
+        }
+    }
+    Ok(settings)
+}
+
+pub(super) fn saved_metadata_options(
+    library: Library,
+    settings: &LibraryMetadata,
+    state: &State,
+) -> Vec<Value> {
+    MetadataKind::for_library(library).iter().map(|&kind| {
+        let order = settings.0.get(&kind).map_or(kind.providers(), |value| value.order.as_slice());
+        let displayed: Vec<_> = order.iter().copied().filter(|&provider| state.0.catalog.provider_available(provider)).collect();
+        json!({
+            "Type": kind,
+            "MetadataFetchers": displayed.iter().copied().filter(|&provider| settings.enabled(kind, provider)).map(Provider::name).collect::<Vec<_>>(),
+            "MetadataFetcherOrder": displayed.into_iter().map(Provider::name).collect::<Vec<_>>(),
+        })
+    }).collect()
 }
 
 #[derive(Deserialize)]
@@ -56,6 +132,9 @@ pub(super) async fn add(
         Some(value) if value.eq_ignore_ascii_case("tvshows") => Library::Shows,
         _ => return Err(BAD_REQUEST),
     };
+    let options = body
+        .and_then(|Json(body)| body.library_options)
+        .unwrap_or_default();
     let path = if scope.query.get("paths").is_some() {
         let mut paths = scope.query.list("paths");
         let path = paths.next().ok_or(BAD_REQUEST)?;
@@ -64,18 +143,16 @@ pub(super) async fn add(
         }
         PathBuf::from(path)
     } else {
-        let Json(body) = body.ok_or(BAD_REQUEST)?;
-        let options = body.library_options.ok_or(BAD_REQUEST)?;
-        let [entry] = options.path_infos.as_slice() else {
+        let Some([entry]) = options.path_infos.as_deref() else {
             return Err(BAD_REQUEST);
         };
         entry.path.clone()
     };
     let path = directory(&path)?;
-    state
-        .0
-        .catalog
-        .add_library(LibrarySpec { name, kind, path })?;
+    state.0.catalog.add_library(
+        LibrarySpec { name, kind, path },
+        &metadata_options(kind, options.type_options)?,
+    )?;
     if scope.query.flag("refreshlibrary") == Some(true) {
         state.0.catalog.queue_scan(ScanStart::LibraryAdded);
     }
@@ -146,10 +223,16 @@ pub(super) async fn add_path(
         .or(body.path)
         .ok_or(BAD_REQUEST)?;
     let new_path = normalize_root(&state, &new_path)?;
-    set_paths(&state, &scope, &view.id, move |paths| {
-        paths.push(new_path);
-        Ok(())
-    })
+    set_options(
+        &state,
+        &scope,
+        &view.id,
+        &LibraryMetadata::default(),
+        move |paths| {
+            paths.push(new_path);
+            Ok(())
+        },
+    )
 }
 
 pub(super) async fn remove_path(
@@ -164,14 +247,20 @@ pub(super) async fn remove_path(
         .find(|view| view.display_name().eq_ignore_ascii_case(name))
         .ok_or(NOT_FOUND)?;
     let remove = PathBuf::from(scope.query.get("path").ok_or(BAD_REQUEST)?);
-    set_paths(&state, &scope, &view.id, move |paths| {
-        let existing = paths
-            .iter()
-            .position(|path| path == &remove)
-            .ok_or(LibraryError::Missing)?;
-        paths.remove(existing);
-        Ok(())
-    })
+    set_options(
+        &state,
+        &scope,
+        &view.id,
+        &LibraryMetadata::default(),
+        move |paths| {
+            let existing = paths
+                .iter()
+                .position(|path| path == &remove)
+                .ok_or(LibraryError::Missing)?;
+            paths.remove(existing);
+            Ok(())
+        },
+    )
 }
 
 pub(super) async fn library_options(
@@ -181,39 +270,47 @@ pub(super) async fn library_options(
 ) -> ApiResult<StatusCode> {
     scope.require_admin()?;
     let view = scope.item(&body.id)?;
-    if !matches!(view.kind, Kind::Library(..)) {
+    let Kind::Library(library, _) = view.kind else {
         return Err(NOT_FOUND);
-    }
+    };
+    let metadata = metadata_options(library, body.library_options.type_options)?;
     let paths = body
         .library_options
         .path_infos
-        .into_iter()
-        .map(|info| {
-            if view.locations().iter().any(|root| root.path == info.path) {
-                Ok(info.path)
-            } else {
-                normalize_root(&state, &info.path)
-            }
+        .map(|paths| {
+            paths
+                .into_iter()
+                .map(|info| {
+                    if view.locations().iter().any(|root| root.path == info.path) {
+                        Ok(info.path)
+                    } else {
+                        normalize_root(&state, &info.path)
+                    }
+                })
+                .collect::<ApiResult<Vec<_>>>()
         })
-        .collect::<ApiResult<Vec<_>>>()?;
-    if view.locations().iter().map(|loc| &loc.path).eq(&paths) {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    set_paths(&state, &scope, &view.id, move |roots| {
-        *roots = paths;
+        .transpose()?;
+    set_options(&state, &scope, &view.id, &metadata, move |roots| {
+        if let Some(paths) = paths {
+            *roots = paths;
+        }
         Ok(())
     })
 }
 
-fn set_paths(
+fn set_options(
     state: &State,
     scope: &Scope,
     id: &str,
+    metadata: &LibraryMetadata,
     edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
 ) -> ApiResult<StatusCode> {
-    {
+    let paths_changed = {
         let _offers = state.0.playback_access.lock().expect("playback access");
-        state.0.catalog.change_library_locations(id, edit)?;
+        state.0.catalog.change_library_options(id, edit, metadata)?
+    };
+    if !paths_changed {
+        return Ok(StatusCode::NO_CONTENT);
     }
     if scope.query.flag("refreshlibrary").unwrap_or(true) {
         state.0.catalog.queue_scan(ScanStart::LibraryAdded);
@@ -295,10 +392,32 @@ pub(super) async fn validate_path(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn available_options(scope: Scope) -> ApiResult<Json<Value>> {
+pub(super) async fn available_options(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
     scope.require_admin()?;
+    let kinds = match scope.query.get("librarycontenttype") {
+        Some(value) if value.eq_ignore_ascii_case("movies") => {
+            MetadataKind::for_library(Library::Movies)
+        }
+        Some(value) if value.eq_ignore_ascii_case("tvshows") => {
+            MetadataKind::for_library(Library::Shows)
+        }
+        _ => &[],
+    };
+    let options: Vec<_> = kinds.iter().map(|kind| json!({
+        "Type": kind,
+        "MetadataFetchers": kind.providers().iter().copied()
+            .filter(|&provider| state.0.catalog.provider_available(provider))
+            .map(|provider| json!({"Name":provider.name(), "DefaultEnabled":provider == Provider::Tmdb}))
+            .collect::<Vec<_>>(),
+        "ImageFetchers": [],
+        "SimilarItemProviders": [],
+        "SupportedImageTypes": [],
+    })).collect();
     Ok(Json(json!({
         "MetadataReaders": [], "MetadataSavers": [], "SubtitleFetchers": [], "LyricFetchers": [],
-        "MediaSegmentProviders": [], "TypeOptions": []
+        "MediaSegmentProviders": [], "TypeOptions": options
     })))
 }

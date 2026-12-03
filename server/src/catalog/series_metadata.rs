@@ -1,5 +1,5 @@
 use super::{
-    Artwork, Item,
+    Artwork, Item, Library,
     anime_episodes::{self, TvdbEpisodePosition},
     tmdb::{Lookup, Online, record_retry, retry_remaining},
 };
@@ -10,7 +10,7 @@ use reqwest::{Client, RequestBuilder, StatusCode, Url, header, redirect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     env, fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -26,7 +26,6 @@ mod tests;
 const MAX_JSON: usize = 1024 * 1024;
 const MAX_IMAGE: usize = 8 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(6 * 60 * 60);
-const TMDB_ONLY: &[Provider] = &[Provider::Tmdb];
 // TheTVDB v4 project identifier issued for Jellyfin Rust. Subscriber PINs and login tokens are private.
 const TVDB_PROJECT_KEY: &str = "97912059-db09-4ef7-b6ce-e625ed9ff1af";
 
@@ -62,17 +61,76 @@ pub struct ProviderId {
     pub id: u32,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LibraryOptions {
-    providers: Vec<Provider>,
-    #[serde(default)]
-    absolute_episodes: bool,
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MetadataKind {
+    Movie,
+    Series,
+    Season,
+    Episode,
+}
+
+impl MetadataKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Movie => "Movie",
+            Self::Series => "Series",
+            Self::Season => "Season",
+            Self::Episode => "Episode",
+        }
+    }
+
+    pub fn for_library(library: Library) -> &'static [Self] {
+        match library {
+            Library::Movies => &[Self::Movie],
+            Library::Shows => &[Self::Series, Self::Season, Self::Episode],
+        }
+    }
+
+    pub fn providers(self) -> &'static [Provider] {
+        match self {
+            Self::Movie | Self::Season => &[Provider::Tmdb],
+            Self::Series => &[Provider::Tmdb, Provider::Tvdb, Provider::AniList],
+            Self::Episode => &[Provider::Tmdb, Provider::Tvdb],
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ProviderSelection {
+    pub order: Vec<Provider>,
+    pub enabled: Vec<Provider>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct LibraryMetadata(pub BTreeMap<MetadataKind, ProviderSelection>);
+
+impl LibraryMetadata {
+    pub fn enabled(&self, kind: MetadataKind, provider: Provider) -> bool {
+        self.0
+            .get(&kind)
+            .map_or(provider == Provider::Tmdb, |saved| {
+                saved.enabled.contains(&provider)
+            })
+    }
+
+    pub(super) fn series_order(&self) -> Vec<Provider> {
+        self.0.get(&MetadataKind::Series).map_or_else(
+            || vec![Provider::Tmdb],
+            |selection| {
+                selection
+                    .order
+                    .iter()
+                    .copied()
+                    .filter(|provider| selection.enabled.contains(provider))
+                    .collect()
+            },
+        )
+    }
 }
 
 #[derive(Default)]
 pub struct SeriesMetadata {
-    libraries: BTreeMap<String, LibraryOptions>,
     tvdb: Option<Remote>,
     anilist: Option<Remote>,
     #[cfg(test)]
@@ -81,13 +139,8 @@ pub struct SeriesMetadata {
 
 impl SeriesMetadata {
     pub fn configured(data: &Path) -> Result<Self> {
-        let libraries = Self::read_options(data)?;
-        let enabled: BTreeSet<_> = libraries
-            .values()
-            .flat_map(|options| options.providers.iter().copied())
-            .collect();
-        let tvdb = if enabled.contains(&Provider::Tvdb) {
-            Some(Remote::new(
+        Ok(Self {
+            tvdb: Some(Remote::new(
                 data,
                 "https://api4.thetvdb.com/v4/".parse()?,
                 Some(Credentials {
@@ -96,61 +149,15 @@ impl SeriesMetadata {
                     pin: secret_file("JELLYFIN_RS_TVDB_PIN_FILE")?,
                     token: Mutex::default(),
                 }),
-            )?)
-        } else {
-            None
-        };
-        let anilist = if enabled.contains(&Provider::AniList) {
-            Some(Remote::new(
+            )?),
+            anilist: Some(Remote::new(
                 data,
                 "https://graphql.anilist.co/".parse()?,
                 None,
-            )?)
-        } else {
-            None
-        };
-        Ok(Self {
-            libraries,
-            tvdb,
-            anilist,
+            )?),
             #[cfg(test)]
             episode_mappings: None,
         })
-    }
-
-    fn read_options(data: &Path) -> Result<BTreeMap<String, LibraryOptions>> {
-        let file = match fs::File::open(data.join("series-metadata.json")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new());
-            }
-            Err(error) => return Err(error).context("open series-metadata.json"),
-        };
-        let mut bytes = Vec::new();
-        file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= 64 * 1024,
-            "series-metadata.json exceeds 64 KiB"
-        );
-        let options: BTreeMap<String, LibraryOptions> =
-            serde_json::from_slice(&bytes).context("decode series-metadata.json")?;
-        let mut libraries = BTreeMap::new();
-        for (name, options) in options {
-            ensure!(
-                !name.trim().is_empty(),
-                "empty series metadata library name"
-            );
-            let unique: BTreeSet<_> = options.providers.iter().copied().collect();
-            ensure!(
-                unique.len() == options.providers.len(),
-                "duplicate series metadata provider"
-            );
-            ensure!(
-                libraries.insert(name.to_lowercase(), options).is_none(),
-                "duplicate series metadata library name"
-            );
-        }
-        Ok(libraries)
     }
 
     pub fn cache_root(data: &Path) -> PathBuf {
@@ -180,18 +187,6 @@ impl SeriesMetadata {
             .flatten()
             .map(|remote| remote.requests.load(Ordering::Relaxed))
             .sum()
-    }
-
-    pub fn order(&self, name: &str) -> &[Provider] {
-        self.libraries
-            .get(&name.to_lowercase())
-            .map_or(TMDB_ONLY, |options| &options.providers)
-    }
-
-    pub fn absolute_episodes(&self, name: &str) -> bool {
-        self.libraries
-            .get(&name.to_lowercase())
-            .is_some_and(|options| options.absolute_episodes)
     }
 
     pub(super) fn remote(&self, provider: Provider) -> Option<&Remote> {

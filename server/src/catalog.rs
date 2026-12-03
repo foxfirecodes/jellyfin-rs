@@ -21,7 +21,9 @@ use movie_name::MovieName;
 use nfo::MovieNfo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub use series_metadata::{Provider, ProviderId, SeriesMetadata};
+pub use series_metadata::{
+    LibraryMetadata, MetadataKind, Provider, ProviderId, ProviderSelection, SeriesMetadata,
+};
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -512,8 +514,11 @@ impl CatalogState {
         Ok(true)
     }
 
-    fn series_order<'a>(&'a self, catalog: &Catalog, item: &Item) -> &'a [Provider] {
-        self.series_metadata.order(&catalog.library_of(item).name)
+    pub fn provider_available(&self, provider: Provider) -> bool {
+        match provider {
+            Provider::Tmdb => self.tmdb.is_some(),
+            _ => self.series_metadata.remote(provider).is_some(),
+        }
     }
 
     async fn series_fields(
@@ -545,7 +550,8 @@ impl CatalogState {
                     ..
                 }
         );
-        let fixed = pinned.or_else(|| keep_identity.then_some(saved).flatten());
+        let fixed =
+            pinned.or_else(|| saved.filter(|id| keep_identity && order.contains(&id.provider)));
         let mut previous = item.online.clone();
         let (name, year) = series_metadata::series_name(folder_name);
         let year = item.year.or(year);
@@ -626,7 +632,7 @@ impl CatalogState {
     async fn external_episode(
         &self,
         series: &Item,
-        order: &[Provider],
+        settings: &LibraryMetadata,
         item: &Item,
         season: u16,
         lookup: Lookup,
@@ -637,10 +643,11 @@ impl CatalogState {
         let identity = series
             .online
             .external
-            .filter(|_| order.contains(&Provider::Tvdb));
+            .filter(|_| settings.enabled(MetadataKind::Episode, Provider::Tvdb));
         let joined = identity
             .filter(|identity| {
-                identity.provider == Provider::AniList && order.contains(&Provider::AniList)
+                identity.provider == Provider::AniList
+                    && settings.enabled(MetadataKind::Series, Provider::AniList)
             })
             .and_then(|identity| {
                 self.series_metadata.mapped_episode(
@@ -703,18 +710,21 @@ impl CatalogState {
         }
     }
 
-    pub fn identification_providers(&self, item: &Item) -> Vec<Provider> {
-        if matches!(item.kind, Kind::Series) {
-            self.series_order(&self.snapshot(), item)
-                .iter()
-                .copied()
-                .filter(|&provider| {
-                    provider == Provider::Tmdb || self.series_metadata.remote(provider).is_some()
-                })
-                .collect()
+    pub fn identification_providers(&self, item: &Item) -> Result<Vec<Provider>> {
+        let catalog = self.snapshot();
+        let settings = self.store.library_metadata(&catalog.library_of(item).id)?;
+        let providers = if matches!(item.kind, Kind::Series) {
+            settings.series_order()
         } else {
-            vec![Provider::Tmdb]
-        }
+            [Provider::Tmdb]
+                .into_iter()
+                .filter(|&provider| settings.enabled(MetadataKind::Movie, provider))
+                .collect()
+        };
+        Ok(providers
+            .into_iter()
+            .filter(|&provider| self.provider_available(provider))
+            .collect())
     }
 
     pub async fn search_identification(
@@ -730,10 +740,10 @@ impl CatalogState {
             .acquire()
             .await
             .context("lookup service stopped")?;
-        let order = item.map_or_else(
-            || vec![Provider::Tmdb],
-            |item| self.identification_providers(item),
-        );
+        let order = match item {
+            Some(item) => self.identification_providers(item)?,
+            None => vec![Provider::Tmdb],
+        };
         let mut previews = Vec::new();
         let mut available = false;
         for provider in order
@@ -795,10 +805,9 @@ impl CatalogState {
             .get(id)
             .filter(|item| item.can_identify())
             .ok_or(IdentifyError::Missing)?;
-        if matches!(item.kind, Kind::Series)
-            && !self
-                .series_order(&catalog, item)
-                .contains(&identity.provider)
+        if !self
+            .identification_providers(item)?
+            .contains(&identity.provider)
         {
             return Err(IdentifyError::Disabled);
         }
@@ -976,20 +985,25 @@ impl CatalogState {
         self.changes.record(&previous, removals);
     }
 
-    pub fn add_library(&self, spec: LibrarySpec) -> Result<(), LibraryError> {
+    pub fn add_library(
+        &self,
+        spec: LibrarySpec,
+        metadata: &LibraryMetadata,
+    ) -> Result<(), LibraryError> {
         let mut current = self.current.write().expect("published catalogue");
         let view = Arc::new(current.library_view(&spec, &self.store.server_id, true, None)?);
-        self.store.add_library(&spec)?;
+        self.store.add_library(&spec, Some((&view.id, metadata)))?;
         Arc::make_mut(&mut current).insert(view.clone());
         self.changes.record(&current, [Published::Added(&view)]);
         Ok(())
     }
 
-    pub fn change_library_locations(
+    pub fn change_library_options(
         &self,
         id: &str,
         edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
-    ) -> Result<(), LibraryError> {
+        metadata: &LibraryMetadata,
+    ) -> Result<bool, LibraryError> {
         let _slots = self
             .refreshes
             .try_acquire_many(METADATA_WORKERS)
@@ -1006,6 +1020,11 @@ impl CatalogState {
             .map(|root| root.path.clone())
             .collect();
         edit(&mut paths)?;
+        if view.locations().iter().map(|root| &root.path).eq(&paths) {
+            self.store
+                .save_library_options(id, None, &BTreeSet::new(), metadata)?;
+            return Ok(false);
+        }
         if paths.is_empty() || paths.len() > 32 {
             return Err(LibraryError::InvalidPath);
         }
@@ -1053,12 +1072,12 @@ impl CatalogState {
             .cloned()
             .collect();
         self.store
-            .save_library_locations(id, &locations, &removed)?;
+            .save_library_options(id, Some(&locations), &removed, metadata)?;
         if let Some(remux) = &self.remux {
             remux.stop_items(&removed);
         }
         self.publish_catalogue(next, current);
-        Ok(())
+        Ok(true)
     }
 
     pub fn remove_library(&self, name: &str) -> Result<(), LibraryError> {
@@ -1236,6 +1255,7 @@ impl CatalogState {
             "series directory changed"
         );
         let lookup = mode.lookup();
+        let settings = self.store.library_metadata(&catalog.library_of(item).id)?;
         let tmdb = self
             .tmdb
             .as_ref()
@@ -1244,7 +1264,7 @@ impl CatalogState {
             .series_fields(
                 item,
                 &folder.to_string_lossy(),
-                self.series_order(catalog, item),
+                &settings.series_order(),
                 tmdb.as_ref(),
                 lookup,
                 &self.shutdown,
@@ -1344,13 +1364,17 @@ impl CatalogState {
             None
         };
         let lookup = mode.lookup();
+        let catalog = self.snapshot();
+        let settings = self.store.library_metadata(&catalog.library_of(item).id)?;
         let pass = self
             .tmdb
             .as_ref()
             .map(|provider| provider.pass(lookup, &self.shutdown));
         let online = match item.kind {
             Kind::Movie(_) => {
-                if let Some(pass) = &pass {
+                if let Some(pass) = &pass
+                    && settings.enabled(MetadataKind::Movie, Provider::Tmdb)
+                {
                     let mut current_artwork = item.clone();
                     if let Ok(primary) = Artwork::movie_primary(&item.id, path) {
                         current_artwork.primary = primary;
@@ -1371,14 +1395,13 @@ impl CatalogState {
                 }
             }
             Kind::Episode(..) => {
-                let catalog = self.snapshot();
                 let season = catalog.parent(item).context("episode has no season")?;
                 let series = catalog.parent(season).context("episode has no series")?;
                 let number = season.kind.index().context("episode season has no index")?;
                 if series.online.external.is_some() {
                     self.external_episode(
                         series,
-                        self.series_order(&catalog, series),
+                        &settings,
                         item,
                         number,
                         lookup,
@@ -1387,6 +1410,7 @@ impl CatalogState {
                     )
                     .await
                 } else if let (Some(pass), Some(series_id)) = (&pass, series.online.id)
+                    && settings.enabled(MetadataKind::Episode, Provider::Tmdb)
                     && !item.absolute_episode
                     && !pass.complete(item)
                     && let Some(season) = pass.season(series_id, number).await
@@ -3042,6 +3066,9 @@ impl Catalog {
         let Kind::Library(library, anchor) = &view.kind else {
             unreachable!("scan a library view");
         };
+        let settings = owner.store.library_metadata(&view.id)?;
+        let movie_metadata =
+            metadata.filter(|_| settings.enabled(MetadataKind::Movie, Provider::Tmdb));
         let mut scanned = Self::default();
         for root in view.locations() {
             let mut branch = Self::default();
@@ -3056,7 +3083,14 @@ impl Catalog {
                     Library::Movies => {
                         branch
                             .scan_movies(
-                                &view.id, &namespace, root, self, cancel, owner, remux, metadata,
+                                &view.id,
+                                &namespace,
+                                root,
+                                self,
+                                cancel,
+                                owner,
+                                remux,
+                                movie_metadata,
                                 progress,
                             )
                             .await?
@@ -3065,7 +3099,7 @@ impl Catalog {
                         branch
                             .scan_shows(
                                 &view.id, &namespace, root, self, cancel, owner, remux, metadata,
-                                lookup, progress,
+                                &settings, lookup, progress,
                             )
                             .await?
                     }
@@ -3452,6 +3486,7 @@ impl Catalog {
         owner: &CatalogState,
         remux: Option<&Remux>,
         metadata: Option<&Pass<'_>>,
+        settings: &LibraryMetadata,
         lookup: Lookup,
         progress: &ScanProgress,
     ) -> Result<()> {
@@ -3475,6 +3510,7 @@ impl Catalog {
                     owner,
                     remux,
                     metadata,
+                    settings,
                     lookup,
                     progress,
                 )
@@ -3495,14 +3531,16 @@ impl Catalog {
         owner: &CatalogState,
         remux: Option<&Remux>,
         metadata: Option<&Pass<'_>>,
+        settings: &LibraryMetadata,
         lookup: Lookup,
         progress: &ScanProgress,
     ) -> Result<()> {
         let name = root.file_name().context("series directory name")?;
         let series_id = stable_id(namespace, name.as_encoded_bytes());
-        let view = &previous.items[library];
-        let order = owner.series_metadata.order(&view.name);
-        let absolute_names = owner.series_metadata.absolute_episodes(&view.name);
+        let order = settings.series_order();
+        let absolute_names = settings.enabled(MetadataKind::Series, Provider::AniList);
+        let tmdb_seasons = settings.enabled(MetadataKind::Season, Provider::Tmdb);
+        let tmdb_episodes = settings.enabled(MetadataKind::Episode, Provider::Tmdb);
         let old_series = previous.items.get(&series_id);
         let mut series = None::<Arc<Item>>;
         let mut seasons = BTreeMap::<u16, (Arc<Item>, Option<Option<tmdb::Season>>)>::new();
@@ -3539,7 +3577,15 @@ impl Catalog {
                 .season
                 .or(numbers.map(|(season, _)| season))
                 .or(season_folder.map(|(_, number)| number));
-            let absolute = if absolute_names && nfo.episode.is_none() && numbers.is_none() {
+            let id = stable_id(
+                &series_id,
+                path.strip_prefix(root)?.as_os_str().as_encoded_bytes(),
+            );
+            let old = previous.items.get(&id);
+            let absolute = if (absolute_names || old.is_some_and(|item| item.absolute_episode))
+                && nfo.episode.is_none()
+                && numbers.is_none()
+            {
                 series_metadata::absolute_number(&stem, &name.to_string_lossy())
             } else {
                 None
@@ -3552,10 +3598,6 @@ impl Catalog {
             let (Some(season), Some(episode)) = (season, episode) else {
                 continue;
             };
-            let id = stable_id(
-                &series_id,
-                path.strip_prefix(root)?.as_os_str().as_encoded_bytes(),
-            );
             let Some(video) = previous
                 .open_video(path, &id, cancel, remux, owner, library, &library_root.path)
                 .await
@@ -3587,7 +3629,7 @@ impl Catalog {
                     .series_fields(
                         &item,
                         &name.to_string_lossy(),
-                        order,
+                        &order,
                         metadata,
                         lookup,
                         cancel,
@@ -3636,17 +3678,18 @@ impl Catalog {
             }
             if let Some(metadata) = metadata
                 && let Some(series_id) = series.online.id
-                && (!metadata.complete(season_item) || !metadata.complete(&item))
+                && (tmdb_seasons && !metadata.complete(season_item)
+                    || tmdb_episodes && !item.absolute_episode && !metadata.complete(&item))
             {
                 if record.is_none() {
                     let fetched = metadata.season(series_id, season).await;
-                    if let Some(fetched) = &fetched {
+                    if tmdb_seasons && let Some(fetched) = &fetched {
                         let online = metadata.season_fields(season_item, fetched).await;
                         Arc::make_mut(season_item).online = online;
                         if let Some(published) = self.items.get_mut(&season_item.id) {
                             *published = season_item.clone();
                         }
-                    } else if lookup.automatic() && metadata.network_allowed() {
+                    } else if tmdb_seasons && lookup.automatic() && metadata.network_allowed() {
                         Arc::make_mut(season_item).online.checked_at = Some(jiff::Timestamp::now());
                         if let Some(published) = self.items.get_mut(&season_item.id) {
                             *published = season_item.clone();
@@ -3654,11 +3697,13 @@ impl Catalog {
                     }
                     *record = Some(fetched);
                 }
-                if !item.absolute_episode
+                if tmdb_episodes
+                    && !item.absolute_episode
                     && let Some(Some(record)) = record
                 {
                     item.online = metadata.episode(&item, record).await;
-                } else if !item.absolute_episode
+                } else if tmdb_episodes
+                    && !item.absolute_episode
                     && lookup.automatic()
                     && !metadata.complete(&item)
                     && metadata.network_allowed()
@@ -3666,7 +3711,7 @@ impl Catalog {
                     item.online.checked_at = Some(jiff::Timestamp::now());
                 }
             } else if let Some(fields) = owner
-                .external_episode(series, order, &item, season, lookup, true, cancel)
+                .external_episode(series, settings, &item, season, lookup, true, cancel)
                 .await
             {
                 item.online = fields;

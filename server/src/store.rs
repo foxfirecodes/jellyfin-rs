@@ -1,4 +1,4 @@
-use crate::catalog::{LibraryRoot, LibrarySpec, ScanExecution, ScanTrigger};
+use crate::catalog::{LibraryMetadata, LibraryRoot, LibrarySpec, ScanExecution, ScanTrigger};
 use anyhow::{Context, Result, anyhow, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use jellyfin_protocol::PlaybackReport;
@@ -251,6 +251,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS library_locations (
                 library_id TEXT PRIMARY KEY, locations TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS library_metadata (
+                library_id TEXT PRIMARY KEY, settings TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS packet_indexes (
                 key TEXT NOT NULL UNIQUE, payload BLOB NOT NULL
              );
@@ -341,11 +344,21 @@ impl Store {
             .collect()
     }
 
-    pub fn add_library(&self, spec: &LibrarySpec) -> Result<()> {
-        self.db()?.execute(
+    pub fn add_library(
+        &self,
+        spec: &LibrarySpec,
+        metadata: Option<(&str, &LibraryMetadata)>,
+    ) -> Result<()> {
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write.execute(
             "INSERT INTO managed_libraries (name, spec) VALUES (?, ?)",
             params![spec.name, serde_json::to_string(spec)?],
         )?;
+        if let Some((id, metadata)) = metadata {
+            Self::save_library_metadata(&write, id, metadata)?;
+        }
+        write.commit()?;
         Ok(())
     }
 
@@ -357,6 +370,10 @@ impl Store {
             write.execute("DELETE FROM catalogue_v1 WHERE library_id = ?", [library])?;
             write.execute(
                 "DELETE FROM library_locations WHERE library_id = ?",
+                [library],
+            )?;
+            write.execute(
+                "DELETE FROM library_metadata WHERE library_id = ?",
                 [library],
             )?;
         }
@@ -398,18 +415,66 @@ impl Store {
             .transpose()
     }
 
-    pub fn save_library_locations(
+    pub fn library_metadata(&self, library: &str) -> Result<LibraryMetadata> {
+        let json: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT settings FROM library_metadata WHERE library_id = ?",
+                [library],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    fn save_library_metadata(
+        db: &Connection,
+        library: &str,
+        edits: &LibraryMetadata,
+    ) -> Result<()> {
+        if !edits.0.is_empty() {
+            // A library editor request may only include some of the supported item types.
+            let current: Option<String> = db
+                .query_row(
+                    "SELECT settings FROM library_metadata WHERE library_id = ?",
+                    [library],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mut settings: LibraryMetadata = current
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default();
+            settings.0.extend(edits.0.clone());
+            db.execute(
+                "INSERT INTO library_metadata VALUES (?, ?) ON CONFLICT (library_id) DO UPDATE SET settings = excluded.settings",
+                params![library, serde_json::to_string(&settings)?],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn save_library_options(
         &self,
         library: &str,
-        locations: &[LibraryRoot],
+        locations: Option<&[LibraryRoot]>,
         removed: &BTreeSet<String>,
+        metadata: &LibraryMetadata,
     ) -> Result<()> {
         let mut db = self.db()?;
         let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        write.execute(
-            "INSERT INTO library_locations VALUES (?, ?) ON CONFLICT (library_id) DO UPDATE SET locations = excluded.locations",
-            params![library, serde_json::to_string(locations)?],
-        )?;
+        if let Some(locations) = locations {
+            write.execute(
+                "INSERT INTO library_locations VALUES (?, ?) ON CONFLICT (library_id) DO UPDATE SET locations = excluded.locations",
+                params![library, serde_json::to_string(locations)?],
+            )?;
+        }
+        Self::save_library_metadata(&write, library, metadata)?;
         for id in removed {
             write.execute(
                 "DELETE FROM catalogue_v1 WHERE library_id = ? AND item_id = ?",
