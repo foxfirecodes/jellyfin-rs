@@ -92,11 +92,11 @@ Upstream [media encoding](../../original/jellyfin/MediaBrowser.MediaEncoding), [
 
 | ID | Feature / backend system | Stock | Rust | Present behavior and remaining work |
 | --- | --- | --- | --- | --- |
-| S62 | PlaybackInfo negotiation and per-device profiles | I | P | Selects direct/remux/transcode, source version, tracks, bandwidth and supported knobs. Add remaining profile types, fields and clients. |
+| S62 | PlaybackInfo negotiation and per-device profiles | I | P | Selects direct/remux/transcode, source version, tracks and bandwidth. Native video handoffs can progress from one offer to the next without another play count. Add remaining profile types, fields and clients. |
 | S63 | Static video Direct Play, ranges and HEAD | I | I | Auth-scoped static media, byte ranges and container matching. See [smoke QA](../server/smoke.py). |
 | S64 | Native/direct and universal audio endpoints, normalization and instant mix | I | N | Add audio playback/HLS, normalization, instant-mix and audio device profile handling. Audio tracks within video are already supported. |
 | S65 | Dynamic HLS playlists, segments, init, seek, cancellation and remux | I | P | Video stream copy, TS/fMP4 plans, indexed keyframes, segment generation and seek. Add remaining HLS URLs, general playlist/container variants and capabilities. See [remux QA](../server/remux.py) and [HLS TS QA](../server/hls_ts.py). |
-| S66 | Adaptive HLS and bitrate selection | I | P | Bundled Web adaptive rungs, bandwidth estimate and profile/bitrate limits. Add wider client opt-in, policy settings and adaptive compatibility. See [adaptive QA](../server/adaptive_quality.py). |
+| S66 | Adaptive HLS and bitrate selection | I | P | Bundled Web adaptive rungs and native Auto, Original and fixed bitrate limits. Add wider HLS adaptation, policy settings and format coverage. See [adaptive QA](../server/adaptive_quality.py) and [native quality](../server/native_quality.py). |
 | S67 | Software video encode and resolution/FPS controls | I | P | H.264, opt-in AV1, controlled scaling and supported color/cadence paths. Other codecs, settings and input matrices are missing. See [transcode matrix](../server/transcode_matrix.py). |
 | S68 | Audio copy, AAC conversion and multichannel/downmix | I | P | Supported audio copy/AAC plans and E-AC-3/TrueHD cases; remaining codecs, surround mappings and quality controls are unverified or absent. See [audio QA](../server/audio_conversion.py). |
 | S69 | Hardware decode/encode and tone mapping | I | P | Linux VA-API render-node path and runtime probes with software fallback. Add broader QSV, NVIDIA, AMF, VideoToolbox and other upstream hardware paths. |

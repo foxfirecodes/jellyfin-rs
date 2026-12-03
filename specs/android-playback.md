@@ -16,6 +16,8 @@
 
 Media3 advertises MPEG-TS first and fragmented MP4 second for HLS video transcoding. Pinned Jellyfin and Rust select MPEG-TS for Tenfold with this order and with the earlier TS-only profile. Direct Play uses the container, codec and bit-depth capabilities reported by the Android device and its audio decoders. [Media3 HLS container support](https://developer.android.com/media/media3/exoplayer/hls)
 
+Changing [video quality](playback-controls.md#native-video-quality) replaces the Media3 stream within the same player window. A paused replacement draws the frame at the requested position and keeps the Play control available.
+
 On Android 13 or newer, the app queries the media playback route for 48 kHz PCM. It requests up to six HLS audio channels when the routed devices advertise a compatible surround mask. Stereo is the default when that route information is unavailable or any selected device lacks surround support. Encoded passthrough capabilities are tracked separately. The Google TV Streamer replay used six-channel AAC-LC and advanced six-channel PCM through a seek on pinned 12.4 and Rust. [Android media routing API](https://developer.android.com/reference/android/media/AudioManager#getAudioDevicesForAttributes(android.media.AudioAttributes))
 
 ## Verification

@@ -81,6 +81,7 @@ final class PlaybackEngine {
     }
 
     private static final int UNSET = -2;
+    private static final String SIDECAR_PREFIX = "jellyfin-subtitle-";
     private static final String TAG = "JellyfinMedia3";
     private final ExoPlayer player;
     private final Handler handler;
@@ -97,7 +98,7 @@ final class PlaybackEngine {
     private volatile AudioDecoderRetry audioRetry;
 
     PlaybackEngine(Context context, String url, boolean audioOnly, AudioAttributes attributes,
-                         Handler handler, PlaybackTrace trace, Listener listener, String options) {
+                         Handler handler, PlaybackTrace trace, Listener listener, String options, long startMs) {
         this.handler = handler;
         this.trace = trace;
         this.listener = listener;
@@ -252,7 +253,9 @@ final class PlaybackEngine {
                     + " mediaBufferedMs=" + buffered);
             }
         });
-        player.setMediaItem(item.build());
+        MediaItem media = item.build();
+        if (startMs >= 0) player.setMediaItem(media, startMs);
+        else player.setMediaItem(media);
     }
 
     void prepareAsync() { player.prepare(); handler.post(poll); }
@@ -466,6 +469,36 @@ final class PlaybackEngine {
         return -1;
     }
 
+    long qualityTrack(int type) {
+        int ordinal = 0;
+        for (Choice choice : choices()) {
+            if (choice.group.getType() != type) continue;
+            boolean selected = choice.group.isTrackSelected(choice.track);
+            String id = type == SUBTITLE ? sidecarId(choice) : null;
+            if (id != null) {
+                if (selected) {
+                    try {
+                        return -2L - Integer.parseInt(id.substring(SIDECAR_PREFIX.length()));
+                    } catch (NumberFormatException ignored) {
+                        return -1;
+                    }
+                }
+            } else {
+                if (selected) return ordinal;
+                ordinal++;
+            }
+        }
+        return -1;
+    }
+
+    private String sidecarId(Choice choice) {
+        String id = choice.group.getTrackFormat(choice.track).id;
+        if (id == null) return null;
+        // Media3's merging period prefixes each child's Format ID with its period index.
+        String track = id.substring(id.lastIndexOf(':') + 1);
+        return track.startsWith(SIDECAR_PREFIX) ? track : null;
+    }
+
     void selectTrack(int type, int index) {
         if (type == SUBTITLE) bitmapCaptions.setCues(Collections.emptyList());
         if (index < 0 && type == SUBTITLE) {
@@ -490,8 +523,8 @@ final class PlaybackEngine {
                     applyTrack(player.getTrackSelectionParameters().buildUpon(), choice);
                 }
             } else {
-                String id = choice.group.getTrackFormat(choice.track).id;
-                if (id != null && id.startsWith("jellyfin-subtitle-")) {
+                String id = sidecarId(choice);
+                if (id != null) {
                     if (id.equals(initialSidecar)) {
                         initialSidecar = null;
                         applyTrack(player.getTrackSelectionParameters().buildUpon(), choice);

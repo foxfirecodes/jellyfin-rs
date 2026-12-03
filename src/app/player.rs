@@ -1,5 +1,6 @@
 use super::{flow_qa, timestamp};
 use crate::{
+    jellyfin::Quality,
     platform::{
         PlaybackIntent, Player, PlayerCommand as Command, PlayerControls, PlayerPreferences, Track,
     },
@@ -23,6 +24,7 @@ pub enum Action {
     Favorite,
     Skip(PlaybackIntent),
     SyncPlay,
+    Quality(Quality),
 }
 
 #[derive(Default)]
@@ -221,6 +223,17 @@ impl Overlay {
                     16.0,
                 );
             }
+        }
+        if let Some(message) = view.quality_notice {
+            egui::Area::new(Id::new("playback-quality-notice"))
+                .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -110.0))
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.label(message);
+                    });
+                });
         }
         let player = view.player.as_deref();
         let command = |command| match command {
@@ -464,12 +477,35 @@ impl Overlay {
         let settings = transport(ui, settings_x, Icon::Settings, "Settings", view.started);
         let settings = egui::Popup::menu(&settings);
         let mut menu_open = settings.is_open();
+        let mut quality_change = None;
         if view.started {
             settings.show(|ui| {
                 let aspect_ratio =
                     !view.audio_only && player.is_none_or(|player| !player.native_video());
                 settings_menu(ui, preferences, aspect_ratio, view.sync);
+                if let Some((current, options)) = view.quality {
+                    let menu = ui.menu_button("Quality", |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(350.0)
+                            .show(ui, |ui| {
+                                for &quality in options {
+                                    let label = quality.label();
+                                    let option = ui.selectable_label(quality == current, &label);
+                                    if flow_qa::control(option, &label, "option", "Quality")
+                                        .clicked()
+                                    {
+                                        quality_change = Some(quality);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+                    flow_qa::control(menu.response, "Quality", "button", "Settings");
+                }
             });
+        }
+        if let Some(quality) = quality_change {
+            return Some(Action::Quality(quality));
         }
 
         let mut right = settings_x - 50.0;
@@ -508,14 +544,20 @@ impl Overlay {
         }
         if let Some(player) = player {
             if controls.audio.len() > 1 {
-                let audio = transport(ui, right, Icon::Audio, "Audio", true);
+                let audio = transport(ui, right, Icon::Audio, "Audio", !view.quality_pending);
                 let menu = egui::Popup::menu(&audio);
                 menu_open |= menu.is_open();
                 menu.show(|ui| track_menu(ui, &controls.audio, controls.audio_id, false, player));
                 right -= 50.0;
             }
             if !controls.subtitles.is_empty() {
-                let subtitles = transport(ui, right, Icon::Subtitles, "Subtitles", true);
+                let subtitles = transport(
+                    ui,
+                    right,
+                    Icon::Subtitles,
+                    "Subtitles",
+                    !view.quality_pending,
+                );
                 let menu = egui::Popup::menu(&subtitles);
                 menu_open |= menu.is_open();
                 menu.show(|ui| {

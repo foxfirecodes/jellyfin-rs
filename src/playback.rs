@@ -7,7 +7,8 @@ use crate::platform::PlayerPreferences;
 use crate::platform::mpris;
 use crate::{
     jellyfin::{
-        Client, Item, NoCompatibleStream, PlayMethod, PlaybackPosition, ReportKind, Stream,
+        Client, Encoding, Item, NoCompatibleStream, PlayMethod, PlaybackPosition, PlaybackSource,
+        Quality, ReportKind, Stream, StreamRequest,
     },
     job::Job,
     platform::{Player, PlayerStatus},
@@ -23,8 +24,10 @@ use std::{
 use std::sync::Weak;
 #[cfg(any(target_os = "android", test))]
 mod journal;
+mod quality;
 #[cfg(target_os = "android")]
 pub use journal::Journal;
+use quality::QualityChange;
 
 pub enum Playback {
     Idle,
@@ -71,6 +74,12 @@ pub struct Active {
     #[cfg(target_os = "linux")]
     media_track: Arc<mpris::Track>,
     player: Player,
+    stream: Stream,
+    quality: Quality,
+    change: Option<QualityChange>,
+    stop_position: Option<PlaybackPosition>,
+    #[cfg(not(target_os = "android"))]
+    quality_notice: Option<(Instant, String)>,
     reporter: Reporter,
     position: PlaybackPosition,
     last_progress: Instant,
@@ -89,6 +98,9 @@ pub struct PlayerView<'a> {
     pub buffering: bool,
     pub audio_only: bool,
     pub sync: bool,
+    pub quality: Option<(Quality, &'a [Quality])>,
+    pub quality_pending: bool,
+    pub quality_notice: Option<&'a str>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -105,6 +117,9 @@ impl<'a> PlayerView<'a> {
             buffering: false,
             audio_only: item.kind.audio(),
             sync,
+            quality: None,
+            quality_pending: false,
+            quality_notice: None,
         }
     }
 }
@@ -151,7 +166,15 @@ impl Playback {
 
     pub fn solo_group_seed(&self) -> Option<(String, PlaybackPosition)> {
         match self {
-            Self::Active(active) if !active.sync && !active.item.kind.live() => {
+            Self::Active(active)
+                if !active.sync
+                    && !active.item.kind.live()
+                    && active
+                        .change
+                        .as_ref()
+                        .and_then(QualityChange::position)
+                        .is_none() =>
+            {
                 Some((active.item.id.clone(), active.position))
             }
             _ => None,
@@ -184,7 +207,12 @@ impl Playback {
         {
             active.sync = false;
             #[cfg(target_os = "android")]
-            active.player.detach_sync();
+            {
+                active.player.detach_sync();
+                active
+                    .player
+                    .set_quality(&active.stream, active.quality, true);
+            }
         }
     }
 
@@ -214,7 +242,12 @@ impl Playback {
                 client.stream(
                     &target,
                     start_ms,
-                    force_transcode,
+                    StreamRequest {
+                        force_transcode,
+                        quality: (!sync && !target.kind.audio() && !target.kind.live())
+                            .then_some(Quality::Auto),
+                        ..Default::default()
+                    },
                     #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
                     Host::native_video_requested(),
                 )
@@ -272,6 +305,14 @@ impl Playback {
             }
             Self::Active(active) => {
                 active.can_retry = false;
+                if let Some(position) = active
+                    .change
+                    .take()
+                    .as_ref()
+                    .and_then(QualityChange::position)
+                {
+                    active.stop_position = Some(position);
+                }
                 #[cfg(target_os = "android")]
                 active.player.stop_with_transition(_transition);
                 #[cfg(not(target_os = "android"))]
@@ -286,7 +327,7 @@ impl Playback {
     pub fn label(&self) -> Option<(String, bool)> {
         let (item, started) = match self {
             Self::Opening(opening) => (&opening.item, false),
-            Self::Active(active) => (&active.item, active.started),
+            Self::Active(active) => (&active.item, active.started && !active.replacing()),
             #[cfg(not(target_os = "android"))]
             Self::Saving {
                 retry: Some((item, ..)),
@@ -305,7 +346,7 @@ impl Playback {
     #[cfg(feature = "flow-qa")]
     pub fn position(&self) -> Option<PlaybackPosition> {
         match self {
-            Self::Active(active) if active.started => Some(active.position),
+            Self::Active(active) if active.started && !active.replacing() => Some(active.position),
             _ => None,
         }
     }
@@ -322,10 +363,21 @@ impl Playback {
                 item: &active.item,
                 player: Some(&mut active.player),
                 position: active.position,
-                started: active.started,
+                started: active.started
+                    && !matches!(active.change, Some(QualityChange::Loading { .. })),
                 buffering: active.buffering,
                 audio_only: active.item.kind.audio(),
                 sync: active.sync,
+                quality: (!active.sync
+                    && !active.stream.quality_options.is_empty()
+                    && !active.reporter.handoff_pending())
+                .then_some((active.quality, active.stream.quality_options.as_slice())),
+                quality_pending: active.change.is_some(),
+                quality_notice: active
+                    .quality_notice
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
+                    .map(|(_, message)| message.as_str()),
             }),
             Self::Saving {
                 retry: Some((item, start_ms, sync, _)),
@@ -343,7 +395,7 @@ impl Playback {
         let Self::Active(active) = self else {
             return None;
         };
-        active.started.then(|| mpris::NowPlaying {
+        (active.started && !active.replacing()).then(|| mpris::NowPlaying {
             track: active.media_track.clone(),
             position_ms: active.position.millis,
             duration_ms: active
@@ -411,11 +463,16 @@ impl Playback {
                 #[cfg(target_os = "android")]
                 let stream = opening.stream.get_or_insert_with(|| {
                     let (host, client, item) = (host.clone(), client.clone(), opening.item.clone());
-                    let (start_ms, force_transcode) =
-                        (opening.start_ms, opening.fallback.is_some());
+                    let start_ms = opening.start_ms;
+                    let options = StreamRequest {
+                        force_transcode: opening.fallback.is_some(),
+                        quality: (!opening.sync && !item.kind.audio() && !item.kind.live())
+                            .then_some(Quality::Auto),
+                        ..Default::default()
+                    };
                     Job::start(ctx, move || {
                         let profile = host.media3_profile()?;
-                        client.stream(&item, start_ms, force_transcode, profile)
+                        client.stream(&item, start_ms, options, profile)
                     })
                 });
                 #[cfg(not(target_os = "android"))]
@@ -449,11 +506,13 @@ impl Playback {
                 }) {
                     Ok((player, stream, can_retry)) => {
                         let item = opening.item.clone();
+                        #[cfg(target_os = "android")]
+                        player.set_quality(&stream, Quality::Auto, !opening.sync);
                         let reporter = Reporter::new(
                             ctx,
                             client.clone(),
                             item.clone(),
-                            stream,
+                            &stream,
                             #[cfg(target_os = "android")]
                             player.checkpoint_key(),
                             #[cfg(target_os = "android")]
@@ -464,6 +523,12 @@ impl Playback {
                             media_track: mpris::Track::new(item.playback_title()),
                             item,
                             player,
+                            stream,
+                            quality: Quality::Auto,
+                            change: None,
+                            stop_position: None,
+                            #[cfg(not(target_os = "android"))]
+                            quality_notice: None,
                             reporter,
                             can_retry,
                             position: PlaybackPosition {
@@ -492,7 +557,20 @@ impl Playback {
                 #[cfg(not(target_os = "android"))]
                 active.player.set_preferences(preferences, active.sync);
                 ctx.request_repaint_after(Duration::from_millis(200));
-                match active.player.status() {
+                let status = active.player.status();
+                if active.poll_quality(
+                    ctx,
+                    client,
+                    host,
+                    &status,
+                    #[cfg(not(target_os = "android"))]
+                    preferences,
+                    #[cfg(target_os = "android")]
+                    host.journal(),
+                ) {
+                    return Update::None;
+                }
+                match status {
                     PlayerStatus::Loading => active.buffering = true,
                     PlayerStatus::Playing {
                         position,
@@ -519,10 +597,13 @@ impl Playback {
                     }
                     PlayerStatus::Finished {
                         mut position,
-                        completed,
+                        mut completed,
                         error,
                     } => {
-                        if position.millis < 0 {
+                        if let Some(stopped) = active.stop_position.take() {
+                            position = stopped;
+                            completed = false;
+                        } else if position.millis < 0 {
                             position = active.position;
                         }
                         if completed {
@@ -558,7 +639,9 @@ impl Playback {
                             if !active.started {
                                 active.reporter.progress(ReportKind::Started, position);
                             }
-                            let done = active.reporter.finish(position);
+                            let done = active
+                                .reporter
+                                .finish(position, active.stream.encoding.take());
                             let ended = Ended {
                                 item_id: active.item.id.clone(),
                                 completed,
@@ -610,17 +693,24 @@ impl Playback {
                 None
             }
             Self::Active(active) if active.started => {
-                let position = match active.player.status() {
-                    PlayerStatus::Playing { position, .. }
-                    | PlayerStatus::Finished { position, .. }
-                        if position.millis >= 0 =>
-                    {
-                        position
-                    }
-                    _ => active.position,
-                };
+                let position = active
+                    .stop_position
+                    .or_else(|| active.change.as_ref().and_then(QualityChange::position))
+                    .unwrap_or_else(|| match active.player.status() {
+                        PlayerStatus::Playing { position, .. }
+                        | PlayerStatus::Finished { position, .. }
+                            if position.millis >= 0 =>
+                        {
+                            position
+                        }
+                        _ => active.position,
+                    });
                 active.player.stop();
-                Some(active.reporter.finish(position))
+                Some(
+                    active
+                        .reporter
+                        .finish(position, active.stream.encoding.take()),
+                )
             }
             Self::Saving { .. } => {
                 let Self::Saving { done, .. } = std::mem::replace(self, Self::Idle) else {
@@ -640,17 +730,27 @@ impl Playback {
 struct Reporter(Arc<ReportSender>);
 
 struct ReportSender {
-    channel: Mutex<Option<mpsc::Sender<Report>>>,
+    state: Mutex<ReportState>,
+}
+
+struct ReportState {
+    channel: Option<mpsc::Sender<Report>>,
+    source: PlaybackSource,
+    handoff_pending: bool,
     #[cfg(target_os = "android")]
     capture: Option<journal::Capture>,
+    #[cfg(target_os = "android")]
+    suspended: bool,
 }
 
 struct Report {
     kind: ReportKind,
     position: PlaybackPosition,
+    source: PlaybackSource,
+    retired: Option<Encoding>,
     completion: Option<mpsc::Sender<Result<()>>>,
     #[cfg(target_os = "android")]
-    saved: Option<uuid::Uuid>,
+    saved: Option<(journal::Capture, uuid::Uuid)>,
 }
 
 #[cfg(target_os = "android")]
@@ -663,42 +763,44 @@ pub fn checkpoint(key: i64, millis: i64, paused: bool) {
         (*active == key).then(|| sender.upgrade()).flatten()
     });
     if let Some(sender) = sender {
-        sender.send(
+        let Ok(state) = sender.state.lock() else {
+            return;
+        };
+        if state.suspended {
+            return;
+        }
+        state.send(
             ReportKind::Progress,
             PlaybackPosition { millis, paused },
+            None,
             None,
         );
     }
 }
 
-impl ReportSender {
+impl ReportState {
     fn send(
         &self,
         kind: ReportKind,
         position: PlaybackPosition,
         completion: Option<mpsc::Sender<Result<()>>>,
+        retired: Option<Encoding>,
     ) {
-        let Ok(mut channel) = self.channel.lock() else {
+        let Some(sender) = self.channel.as_ref() else {
             return;
         };
-        let Some(sender) = channel.as_ref() else {
-            return;
-        };
-        let stopped = completion.is_some();
         let _ = sender.send(Report {
             kind,
             position,
+            source: self.source.clone(),
+            retired,
             completion,
             #[cfg(target_os = "android")]
             saved: self
                 .capture
                 .as_ref()
-                .and_then(|capture| capture.record(position)),
+                .and_then(|capture| Some((capture.clone(), capture.record(position)?))),
         });
-        if stopped {
-            // An Activity pause can arrive on the Android thread while Rust is stopping.
-            *channel = None;
-        }
     }
 }
 
@@ -707,43 +809,72 @@ impl Reporter {
         ctx: &egui::Context,
         client: Client,
         item: Item,
-        stream: Stream,
+        stream: &Stream,
         #[cfg(target_os = "android")] key: i64,
         #[cfg(target_os = "android")] journal: Option<&Journal>,
     ) -> Self {
         let (channel, recv) = mpsc::channel::<Report>();
         #[cfg(target_os = "android")]
         let capture =
-            journal.and_then(|journal| journal::Capture::new(journal, &client, &item, &stream));
+            journal.and_then(|journal| journal::Capture::new(journal, &client, &item, stream));
         let send = Arc::new(ReportSender {
-            channel: Mutex::new(Some(channel)),
-            #[cfg(target_os = "android")]
-            capture: capture.clone(),
+            state: Mutex::new(ReportState {
+                channel: Some(channel),
+                source: stream.source.clone(),
+                handoff_pending: false,
+                #[cfg(target_os = "android")]
+                capture,
+                #[cfg(target_os = "android")]
+                suspended: true,
+            }),
         });
         #[cfg(target_os = "android")]
         if let Ok(mut current) = ANDROID_CHECKPOINT.lock() {
             *current = Some((key, Arc::downgrade(&send)));
         }
         let ctx = ctx.clone();
+        let owner = Arc::downgrade(&send);
         std::thread::spawn(move || {
             while let Ok(report) = recv.recv() {
+                let mut retired = report.retired;
+                if !matches!(report.kind, ReportKind::Stopped)
+                    && let Some(retired) = retired.take()
+                {
+                    retired.stop();
+                }
                 let attempt =
-                    || client.report(&item.id, &stream.source, report.kind, report.position);
+                    || client.report(&item.id, &report.source, report.kind, report.position);
                 let mut result = attempt();
-                if cfg!(target_os = "android")
-                    && result.is_err()
-                    && (report.completion.is_some() || report.position.paused)
+                if result.is_err()
+                    && (report.source.previous_play_session_id.is_some()
+                        || (cfg!(target_os = "android")
+                            && (report.completion.is_some() || report.position.paused)))
                 {
                     result = attempt();
+                }
+                if result.is_ok()
+                    && report.source.previous_play_session_id.is_some()
+                    && let Some(owner) = owner.upgrade()
+                    && let Ok(mut state) = owner.state.lock()
+                    && state.source.play_session_id == report.source.play_session_id
+                {
+                    state.handoff_pending = false;
+                    ctx.request_repaint();
                 }
                 #[cfg(target_os = "android")]
                 if result.is_ok()
                     && !matches!(report.kind, ReportKind::Started)
-                    && let (Some(capture), Some(id)) = (&capture, report.saved)
+                    && let Some((capture, id)) = report.saved
                 {
                     capture.acknowledge(id);
                 }
                 if let Some(done) = report.completion {
+                    if result.is_ok()
+                        && let Some(encoding) = &mut retired
+                    {
+                        encoding.disarm();
+                    }
+                    drop(retired);
                     let _ = done.send(result);
                     ctx.request_repaint();
                     break;
@@ -754,12 +885,56 @@ impl Reporter {
     }
 
     fn progress(&self, kind: ReportKind, position: PlaybackPosition) {
-        self.0.send(kind, position, None);
+        #[allow(unused_mut)]
+        let mut state = self.0.state.lock().expect("playback reporting");
+        state.send(kind, position, None, None);
+        #[cfg(target_os = "android")]
+        if matches!(kind, ReportKind::Started) {
+            state.suspended = false;
+        }
     }
 
-    fn finish(&self, position: PlaybackPosition) -> Job<()> {
+    fn replace(
+        &self,
+        stream: &Stream,
+        retired: Option<Encoding>,
+        position: PlaybackPosition,
+        #[cfg(target_os = "android")] capture: Option<journal::Capture>,
+    ) {
+        let mut state = self.0.state.lock().expect("playback reporting");
+        state.source = stream.source.clone();
+        state.handoff_pending = true;
+        #[cfg(target_os = "android")]
+        {
+            state.capture = capture;
+        }
+        state.send(ReportKind::Progress, position, None, retired);
+    }
+
+    fn handoff_pending(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .expect("playback reporting")
+            .handoff_pending
+    }
+
+    #[cfg(target_os = "android")]
+    fn suspend_checkpoint(&self) {
+        self.0.state.lock().expect("playback reporting").suspended = true;
+    }
+
+    #[cfg(target_os = "android")]
+    fn resume_checkpoint(&self) {
+        self.0.state.lock().expect("playback reporting").suspended = false;
+    }
+
+    fn finish(&self, position: PlaybackPosition, encoding: Option<Encoding>) -> Job<()> {
         let (send, recv) = mpsc::channel();
-        self.0.send(ReportKind::Stopped, position, Some(send));
+        let mut state = self.0.state.lock().expect("playback reporting");
+        state.send(ReportKind::Stopped, position, Some(send), encoding);
+        // An Activity pause can arrive on the Android thread while Rust is stopping.
+        state.channel = None;
         Job(recv)
     }
 }

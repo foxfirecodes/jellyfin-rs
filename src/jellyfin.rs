@@ -9,8 +9,11 @@ use uuid::Uuid;
 
 pub mod assets;
 pub mod home;
+mod quality;
 pub mod quick_connect;
 pub mod syncplay;
+
+pub use quality::Quality;
 
 pub const PAGE_SIZE: usize = 48;
 
@@ -84,10 +87,6 @@ pub struct MediaStream {
     pub language: Option<String>,
     pub is_external: Option<bool>,
     pub video_range: Option<String>,
-    #[cfg(any(
-        target_os = "android",
-        all(target_os = "linux", feature = "gstreamer-player")
-    ))]
     supports_external_stream: Option<bool>,
     #[serde(skip_serializing)]
     pub path: Option<String>,
@@ -561,6 +560,13 @@ pub struct Stream {
     pub url: Url,
     pub source: PlaybackSource,
     pub details: PlaybackDetails,
+    pub quality_options: Vec<Quality>,
+    pub tracks: StreamTracks,
+    pub encoding: Option<Encoding>,
+    #[cfg(not(target_os = "android"))]
+    pub initial_audio: Option<usize>,
+    #[cfg(not(target_os = "android"))]
+    pub initial_subtitle: Option<usize>,
     #[cfg(not(target_os = "android"))]
     pub audio_only: bool,
     #[cfg(not(target_os = "android"))]
@@ -573,6 +579,97 @@ pub struct Stream {
     pub clock: Option<(i64, std::time::Instant)>,
     #[cfg(target_os = "android")]
     pub media3_options: Option<Value>,
+}
+
+pub struct Encoding {
+    client: Client,
+    id: Option<String>,
+}
+
+impl Encoding {
+    pub fn disarm(&mut self) {
+        self.id = None;
+    }
+
+    pub fn stop(mut self) {
+        if let Some(id) = self.id.take() {
+            self.client.stop_encoding(&id);
+        }
+    }
+}
+
+impl Drop for Encoding {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let client = self.client.clone();
+            std::thread::spawn(move || client.stop_encoding(&id));
+        }
+    }
+}
+
+pub struct StreamTracks {
+    audio: Vec<i32>,
+    subtitles: Vec<i32>,
+}
+
+impl StreamTracks {
+    pub fn audio(&self, ordinal: usize) -> Option<i32> {
+        self.audio.get(ordinal).copied()
+    }
+
+    pub fn subtitle(&self, ordinal: usize) -> Option<i32> {
+        self.subtitles.get(ordinal).copied()
+    }
+}
+
+impl Stream {
+    pub fn restore_tracks(&mut self, choices: &PlaybackOptions) {
+        let ordinal = |tracks: &[i32], index| tracks.iter().position(|&track| Some(track) == index);
+        let audio = (self.source.method == PlayMethod::DirectPlay)
+            .then(|| ordinal(&self.tracks.audio, choices.audio))
+            .flatten();
+        let subtitle = ordinal(&self.tracks.subtitles, choices.subtitle);
+        #[cfg(not(target_os = "android"))]
+        {
+            self.initial_audio = audio;
+            self.initial_subtitle = subtitle;
+            if let Some(index) = choices.subtitle {
+                let id = -1 - i64::from(index);
+                self.text_subtitles.selected = self
+                    .text_subtitles
+                    .tracks
+                    .iter()
+                    .any(|track| track.id == id)
+                    .then_some(id);
+                self.subtitles_off =
+                    index < 0 || (subtitle.is_none() && self.text_subtitles.selected.is_none());
+                #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+                if let Some(wayland) = &mut self.wayland_subtitles {
+                    wayland.selected = if wayland.sidecars.iter().any(|track| track.id == id) {
+                        Some(id)
+                    } else {
+                        subtitle.map(|ordinal| ordinal as i64)
+                    };
+                }
+            }
+        }
+        #[cfg(target_os = "android")]
+        if let Some(options) = &mut self.media3_options {
+            options["audio"] = json!(audio);
+            if let Some(index) = choices.subtitle {
+                let id = format!("jellyfin-subtitle-{index}");
+                let sidecar = options["subtitles"].as_array().is_some_and(|tracks| {
+                    tracks.iter().any(|track| track["id"].as_str() == Some(&id))
+                });
+                options["sidecar"] = json!(if sidecar { &id } else { "" });
+                options["subtitle"] = if sidecar {
+                    Value::Null
+                } else {
+                    json!(subtitle.map_or(-1, |ordinal| ordinal as i32))
+                };
+            }
+        }
+    }
 }
 
 pub type PlaybackDetails = Vec<(&'static str, String)>;
@@ -761,6 +858,15 @@ pub struct PlaybackSource {
     pub play_session_id: String,
     pub method: PlayMethod,
     pub live_stream_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_play_session_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct StreamRequest {
+    pub force_transcode: bool,
+    pub quality: Option<Quality>,
+    pub quality_change: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -944,7 +1050,7 @@ impl Client {
         &self,
         item: &Item,
         position_ms: i64,
-        force_transcode: bool,
+        options: StreamRequest,
         #[cfg(all(target_os = "linux", feature = "gstreamer-player"))] wayland: bool,
         #[cfg(target_os = "android")] profile: Value,
     ) -> Result<Stream> {
@@ -957,7 +1063,9 @@ impl Client {
         };
         let audio_only = item.kind.audio();
         let choices = &item.playback_options;
-        let direct = !force_transcode && (choices.audio.is_none() || cfg!(target_os = "android"));
+        let force_transcode = options.force_transcode;
+        let direct = !force_transcode
+            && (choices.audio.is_none() || cfg!(target_os = "android") || options.quality_change);
         #[cfg(not(target_os = "android"))]
         let profile = device_profile();
         #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
@@ -995,6 +1103,9 @@ impl Client {
             "AllowAudioStreamCopy": !force_transcode,
             "DeviceProfile": profile,
         });
+        if let Some(rate) = options.quality.and_then(|quality| quality.limit(self)) {
+            request["MaxStreamingBitrate"] = json!(rate);
+        }
         let route = ["Items", item_id, "PlaybackInfo"];
         let response = send(self.post(&route, &request))?;
         #[cfg(target_os = "android")]
@@ -1009,6 +1120,15 @@ impl Client {
             .map(|date| (date.as_millisecond(), std::time::Instant::now()));
         let mut info: PlaybackInfo = read_json(response)?;
         let mut source = info.source(choices.source.as_deref(), direct)?;
+        let encoding = |info: &PlaybackInfo, source: &MediaSource| {
+            (!(direct && source.supports_direct_play) && source.transcoding_url.is_some()).then(
+                || Encoding {
+                    client: self.clone(),
+                    id: info.play_session_id.clone().filter(|id| !id.is_empty()),
+                },
+            )
+        };
+        let mut active_encoding = encoding(&info, source);
         let selected_subtitle = choices.subtitle.or(source.default_subtitle_stream_index);
         if !audio_only
             && !(direct && source.supports_direct_play)
@@ -1024,10 +1144,12 @@ impl Client {
             request["SubtitleStreamIndex"] = json!(-1);
             info = read(self.post(&route, &request))?;
             source = info.source(Some(&id), direct)?;
+            active_encoding = encoding(&info, source);
         }
         let play_session_id = info
             .play_session_id
             .as_ref()
+            .filter(|id| !id.is_empty())
             .context("The server did not create a playback session")?;
         let (url, method) = if direct && source.supports_direct_play {
             let mut url = self.url(&[
@@ -1109,7 +1231,14 @@ impl Client {
             ));
             details
         };
-        Ok(Stream {
+        let embedded = |kind| {
+            source
+                .tracks()
+                .filter(|track| track.kind == kind && track.is_external != Some(true))
+                .map(|track| track.index)
+                .collect()
+        };
+        let mut stream = Stream {
             details,
             url,
             source: PlaybackSource {
@@ -1117,13 +1246,44 @@ impl Client {
                 play_session_id: play_session_id.clone(),
                 method,
                 live_stream_id: source.live_stream_id.clone(),
+                previous_play_session_id: None,
             },
+            quality_options: if audio_only || item.kind.live() {
+                Vec::new()
+            } else {
+                Quality::bitrates(source)
+            },
+            tracks: if method == PlayMethod::DirectPlay {
+                StreamTracks {
+                    audio: embedded("Audio"),
+                    subtitles: embedded("Subtitle"),
+                }
+            } else {
+                StreamTracks {
+                    audio: choices
+                        .audio
+                        .or(source.default_audio_stream_index)
+                        .into_iter()
+                        .collect(),
+                    subtitles: Vec::new(),
+                }
+            },
+            encoding: active_encoding,
+            #[cfg(not(target_os = "android"))]
+            initial_audio: None,
+            #[cfg(not(target_os = "android"))]
+            initial_subtitle: None,
             #[cfg(not(target_os = "android"))]
             audio_only,
             #[cfg(not(target_os = "android"))]
             subtitles_off: choices.subtitle == Some(-1),
             #[cfg(not(target_os = "android"))]
-            text_subtitles: self.text_subtitles(item_id, source, selected_subtitle),
+            text_subtitles: self.text_subtitles(
+                item_id,
+                source,
+                selected_subtitle,
+                options.quality_change && method != PlayMethod::DirectPlay,
+            ),
             #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
             wayland_subtitles: (wayland && !audio_only).then(|| {
                 self.wayland_subtitles(
@@ -1145,7 +1305,11 @@ impl Client {
                     method == PlayMethod::DirectPlay,
                 )
             }),
-        })
+        };
+        if options.quality_change {
+            stream.restore_tracks(choices);
+        }
+        Ok(stream)
     }
 
     fn subtitle_url(&self, item_id: &str, source: &str, index: i32, format: &str) -> Url {
@@ -1167,13 +1331,17 @@ impl Client {
         item_id: &str,
         source: &MediaSource,
         selected: Option<i32>,
+        extracted: bool,
     ) -> TextSubtitles {
         // Libmpv's own track IDs are positive.
         let id = |index| -1 - i64::from(index);
         let tracks: Vec<_> = source
             .tracks()
             .filter(|track| {
-                track.kind == "Subtitle" && track.is_external == Some(true) && track.index >= 0
+                track.kind == "Subtitle"
+                    && track.index >= 0
+                    && (track.is_external == Some(true)
+                        || (extracted && track.supports_external_stream == Some(true)))
             })
             .filter_map(|track| {
                 let format = match track.codec.as_deref()?.to_ascii_lowercase().as_str() {
@@ -1340,6 +1508,7 @@ impl Client {
                     item_id,
                     media_source_id: Some(source.media_source_id.as_str()),
                     play_session_id: Some(source.play_session_id.as_str()),
+                    previous_play_session_id: source.previous_play_session_id.as_deref(),
                     live_stream_id: source.live_stream_id.as_deref(),
                     position_ticks: Some(position.millis.saturating_mul(TICKS_PER_MS)),
                     is_paused: Some(position.paused),
@@ -1351,6 +1520,19 @@ impl Client {
             .timeout(Duration::from_secs(3)),
         )?;
         Ok(())
+    }
+
+    fn stop_encoding(&self, session: &str) {
+        let _ = send(
+            self.http
+                .delete(self.url(&["Videos", "ActiveEncodings"]))
+                .header(reqwest::header::AUTHORIZATION, &self.authorization)
+                .query(&[
+                    ("deviceId", self.device_id.to_string()),
+                    ("playSessionId", session.into()),
+                ])
+                .timeout(Duration::from_secs(3)),
+        );
     }
 
     pub fn items_by_id(&self, ids: &[&str]) -> Result<Vec<Item>> {

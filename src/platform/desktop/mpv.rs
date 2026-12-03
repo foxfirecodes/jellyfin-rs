@@ -18,6 +18,8 @@ pub(super) struct Options {
     pub audio_only: bool,
     pub subtitles_off: bool,
     pub subtitles: TextSubtitles,
+    pub audio: Option<usize>,
+    pub subtitle: Option<usize>,
 }
 
 pub(super) fn play(
@@ -33,6 +35,8 @@ pub(super) fn play(
         audio_only,
         subtitles_off,
         subtitles,
+        audio,
+        subtitle,
     } = options;
     let mut subtitles = subtitles::Sidecars::new(subtitles);
     let trace = std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some();
@@ -60,6 +64,11 @@ pub(super) fn play(
     }
     if subtitles_off || subtitles.wants_sidecar() {
         mpv.option(c"sid", c"no")?;
+    } else if let Some(ordinal) = subtitle {
+        mpv.option(c"sid", &CString::new((ordinal + 1).to_string())?)?;
+    }
+    if let Some(ordinal) = audio {
+        mpv.option(c"aid", &CString::new((ordinal + 1).to_string())?)?;
     }
     if position.paused {
         mpv.option(c"pause", c"yes")?;

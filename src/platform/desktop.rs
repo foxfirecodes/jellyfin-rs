@@ -162,6 +162,7 @@ impl Player {
             target: (!stream.audio_only).then(|| target.clone()),
             size: wayland::size(ctx, ctx.screen_rect().size()),
             subtitles: stream.wayland_subtitles.clone(),
+            audio: stream.initial_audio,
         });
         #[cfg(not(all(target_os = "linux", feature = "gstreamer-player")))]
         let output: Option<()> = None;
@@ -176,6 +177,8 @@ impl Player {
             audio_only,
             subtitles_off: stream.subtitles_off,
             subtitles: stream.text_subtitles.clone(),
+            audio: stream.initial_audio,
+            subtitle: stream.initial_subtitle,
         };
         let _worker = std::thread::Builder::new()
             .name("playback".into())
@@ -235,8 +238,32 @@ impl Player {
         self.state.lock().unwrap().status.clone()
     }
 
+    pub fn has_video_frame(&self) -> bool {
+        self.native_video() || self.frames.lock().unwrap().is_some()
+    }
+
     pub fn controls(&self) -> Controls {
         self.state.lock().unwrap().controls.clone()
+    }
+
+    pub fn quality_tracks(&self, stream: &Stream) -> (Option<i32>, Option<i32>) {
+        let controls = self.controls();
+        let audio = controls
+            .audio
+            .iter()
+            .position(|track| Some(track.id) == controls.audio_id)
+            .and_then(|ordinal| stream.tracks.audio(ordinal));
+        let subtitle = match controls.subtitle_id {
+            None => Some(-1),
+            Some(id) if id < 0 => i32::try_from(-1 - id).ok(),
+            Some(id) => {
+                let ordinal = if self.native_video() { id } else { id - 1 };
+                usize::try_from(ordinal)
+                    .ok()
+                    .and_then(|ordinal| stream.tracks.subtitle(ordinal))
+            }
+        };
+        (audio, subtitle)
     }
 
     pub fn command(&self, command: Command) {
@@ -274,6 +301,30 @@ impl Player {
 
     pub fn stop(&self) {
         self.command(Command::Stop);
+    }
+
+    pub fn replace(
+        &mut self,
+        ctx: &egui::Context,
+        host: &Host,
+        stream: &Stream,
+        position: PlaybackPosition,
+        preferences: Preferences,
+    ) -> Result<()> {
+        self.stop();
+        #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+        if let Some(worker) = self.native_worker.take() {
+            let _ = worker.join();
+        }
+        *self = Self::open(
+            ctx,
+            host,
+            stream,
+            position.millis,
+            position.paused,
+            preferences,
+        )?;
+        Ok(())
     }
 
     pub fn native_video(&self) -> bool {

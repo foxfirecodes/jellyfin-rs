@@ -37,6 +37,7 @@ final class VideoControls extends FrameLayout {
     private final ImageButton fullscreen;
     private final ImageButton subtitles;
     private final ImageButton speed;
+    private final ImageButton quality;
     private final SeekBar timeline;
     private final TextView elapsed;
     private final TextView duration;
@@ -56,6 +57,7 @@ final class VideoControls extends FrameLayout {
         void audio();
         void subtitles();
         void speed();
+        void quality();
         void info();
         void syncPlay();
         void report();
@@ -135,12 +137,15 @@ final class VideoControls extends FrameLayout {
         tools.addView(audio, square());
         tools.addView(subtitles, square());
         tools.addView(speed, square());
+        quality = button("Quality", Icon.QUALITY, 24, actions::quality);
+        qualityAvailable(false);
+        if (!audioOnly) tools.addView(quality, square());
         tools.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1));
         tools.addView(button("Playback information", Icon.INFO, 24, actions::info), square());
         fullscreen = button("Full screen", Icon.FULLSCREEN, 26, actions::fullscreen);
         if (!audioOnly) {
             LinearLayout.LayoutParams fullscreenLayout = square();
-            fullscreenLayout.leftMargin = dp(20);
+            fullscreenLayout.leftMargin = dp(8);
             tools.addView(fullscreen, fullscreenLayout);
         }
         footer.addView(tools);
@@ -250,6 +255,10 @@ final class VideoControls extends FrameLayout {
         speed.setEnabled(prepared && !synced);
     }
 
+    void qualityAvailable(boolean available) {
+        quality.setVisibility(available ? VISIBLE : GONE);
+    }
+
     void update(int position, boolean playing) {
         boolean isPaused = !playing;
         if (paused != isPaused) {
@@ -335,7 +344,7 @@ final class VideoControls extends FrameLayout {
         return String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
     }
 
-    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, INFO, FLAG, GROUP }
+    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, QUALITY, INFO, FLAG, GROUP }
 
     private static final class Glyph extends Drawable {
         private final Icon icon;
@@ -425,6 +434,11 @@ final class VideoControls extends FrameLayout {
                     canvas.drawLine(6, 14, 10, 14, paint);
                     canvas.drawLine(12, 14, 18, 14, paint);
                     canvas.drawLine(6, 16, 18, 16, paint);
+                    break;
+                case QUALITY:
+                    canvas.drawRect(4, 14, 7, 20, paint);
+                    canvas.drawRect(10.5f, 9, 13.5f, 20, paint);
+                    canvas.drawRect(17, 4, 20, 20, paint);
                     break;
                 case SPEED:
                 case INFO:

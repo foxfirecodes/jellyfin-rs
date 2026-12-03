@@ -719,6 +719,11 @@ impl App {
                     session.syncplay.intent(intent, &mut session.playback);
                 }
             }
+            if let Some((quality, selection)) = self.host.take_quality_change() {
+                session
+                    .playback
+                    .change_quality(ctx, &session.client, quality, selection);
+            }
             if let Ok(Some(term)) = self.host.take_search() {
                 session.open_search(ctx, &term);
             }
@@ -1583,6 +1588,9 @@ impl Session {
                     }
                     Some(player::Action::Skip(intent)) => self.desktop_transport(intent),
                     Some(player::Action::SyncPlay) => self.syncplay.open_menu(ctx, &self.client),
+                    Some(player::Action::Quality(quality)) => {
+                        self.playback.change_quality(ctx, &self.client, quality);
+                    }
                     None => {}
                 }
                 self.syncplay

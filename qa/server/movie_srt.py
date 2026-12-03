@@ -274,7 +274,8 @@ def refresh_check(server, sidecar, item, *, reference, probe=None):
 
 
 @contextmanager
-def android_wire(origin, trace, *, capture_playback=False, media_dir=None, capture_timing=False):
+def android_wire(origin, trace, *, capture_playback=False, media_dir=None, capture_timing=False,
+                 reject=None):
     """Relay emulator requests to loopback while keeping tokens out of evidence."""
     class Handler(BaseHTTPRequestHandler):
         def relay(self):
@@ -282,21 +283,31 @@ def android_wire(origin, trace, *, capture_playback=False, media_dir=None, captu
             request = request_shape(self.path)
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             lower = request["path"].lower()
+            query = {key.lower(): values[0] for key, values in parse_qs(urlsplit(self.path).query).items()}
             watched = (lower.startswith("/videos/") or lower.startswith("/sessions/playing")
                        or lower.endswith("/playbackinfo") or lower == "/users/authenticatebyname")
             if lower.startswith("/sessions/playing") and body:
                 report = json.loads(body)
                 request.update(item=report.get("ItemId"), method=report.get("PlayMethod"),
-                               ticks=report.get("PositionTicks"))
+                               ticks=report.get("PositionTicks"), paused=report.get("IsPaused"),
+                               session=report.get("PlaySessionId"), previous=report.get("PreviousPlaySessionId"))
+            elif capture_playback and lower.startswith("/videos/"):
+                request["session"] = query.get("playsessionid")
             if lower.endswith("/playbackinfo") and body:
                 info = json.loads(body)
                 request["selected"] = info.get("SubtitleStreamIndex")
                 if capture_playback:
                     request["playback_request"] = {key: info.get(key) for key in (
                         "DeviceProfile", "StartTimeTicks", "EnableDirectPlay", "EnableDirectStream",
+                        "MaxStreamingBitrate", "MediaSourceId",
                         "EnableTranscoding", "AudioStreamIndex", "SubtitleStreamIndex",
                         "AllowVideoStreamCopy", "AllowAudioStreamCopy",
                     )}
+            if reject is not None and (status := reject(request)) is not None:
+                request["status"] = status
+                trace.append(request)
+                self.send_error(status)
+                return
             excluded = {"connection", "transfer-encoding", "server", "date"}
             connection = HTTPConnection("127.0.0.1", urlsplit(origin).port, timeout=15)
             try:
@@ -318,6 +329,7 @@ def android_wire(origin, trace, *, capture_playback=False, media_dir=None, captu
                         ]
                         if capture_playback:
                             request["error_code"] = info.get("ErrorCode")
+                            request["session"] = info.get("PlaySessionId")
                             request["offers"] = [
                                 {key: source.get(key) for key in (
                                     "Container", "SupportsDirectPlay", "SupportsDirectStream",
@@ -400,14 +412,14 @@ def image_text(screenshot):
 
 @contextmanager
 def android_session(android, apk, device, server, evidence, *, capture_playback=False, media_dir=None,
-                    capture_timing=False):
+                    capture_timing=False, reject=None):
     device.path = evidence
     trace = []
     device.reset_portrait()
     device.adb("uninstall", android.PACKAGE, check=False)
     device.adb("install", apk)
     with android_wire(server.origin, trace, capture_playback=capture_playback, media_dir=media_dir,
-                      capture_timing=capture_timing) as port:
+                      capture_timing=capture_timing, reject=reject) as port:
         device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
         try:
             def home_ready():
