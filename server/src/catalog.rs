@@ -309,6 +309,11 @@ struct ItemRefreshes {
     active_library: bool,
 }
 
+enum LibraryEdit {
+    SettingsSaved { providers_changed: bool },
+    PathsChanged,
+}
+
 impl CatalogState {
     pub fn new(
         catalog: Catalog,
@@ -1004,10 +1009,33 @@ impl CatalogState {
         edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
         metadata: &LibraryMetadata,
     ) -> Result<bool, LibraryError> {
-        let _slots = self
-            .refreshes
-            .try_acquire_many(METADATA_WORKERS)
-            .map_err(|_| LibraryError::Busy)?;
+        let mut result = Ok(LibraryEdit::SettingsSaved {
+            providers_changed: false,
+        });
+        // Use the same lock as scan publication, so a superseded startup pass
+        // cannot publish after the new policy has been saved.
+        self.scan.send_if_modified(|scan| {
+            let startup = scan.request.as_ref().is_some_and(|job| job.mode == ScanStart::Startup);
+            result = self.edit_library_options(id, edit, metadata, startup);
+            if startup
+                && matches!(result, Ok(LibraryEdit::SettingsSaved { providers_changed: true }))
+                && scan.request_stop(ScanStop::User)
+            {
+                eprintln!("INFO Startup library scan cancelled after provider settings changed library_id={id}");
+                return true;
+            }
+            false
+        });
+        Ok(matches!(result?, LibraryEdit::PathsChanged))
+    }
+
+    fn edit_library_options(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
+        metadata: &LibraryMetadata,
+        startup: bool,
+    ) -> Result<LibraryEdit, LibraryError> {
         let current = self.current.write().expect("published catalogue");
         let view = current
             .items
@@ -1020,10 +1048,34 @@ impl CatalogState {
             .map(|root| root.path.clone())
             .collect();
         edit(&mut paths)?;
-        if view.locations().iter().map(|root| &root.path).eq(&paths) {
+        let paths_changed = !view.locations().iter().map(|root| &root.path).eq(&paths);
+        let _slots = if !paths_changed && startup {
+            None
+        } else {
+            Some(
+                self.refreshes
+                    .try_acquire_many(METADATA_WORKERS)
+                    .map_err(|_| LibraryError::Busy)?,
+            )
+        };
+        if !paths_changed {
+            let providers_changed = if startup && !metadata.0.is_empty() {
+                let previous = self.store.library_metadata(id)?;
+                let mut updated = previous.clone();
+                updated.0.extend(metadata.0.clone());
+                metadata.0.keys().any(|&kind| {
+                    let available = |&provider: &Provider| self.provider_available(provider);
+                    !previous
+                        .provider_order(kind)
+                        .filter(available)
+                        .eq(updated.provider_order(kind).filter(available))
+                })
+            } else {
+                false
+            };
             self.store
                 .save_library_options(id, None, &BTreeSet::new(), metadata)?;
-            return Ok(false);
+            return Ok(LibraryEdit::SettingsSaved { providers_changed });
         }
         if paths.is_empty() || paths.len() > 32 {
             return Err(LibraryError::InvalidPath);
@@ -1077,7 +1129,7 @@ impl CatalogState {
             remux.stop_items(&removed);
         }
         self.publish_catalogue(next, current);
-        Ok(true)
+        Ok(LibraryEdit::PathsChanged)
     }
 
     pub fn remove_library(&self, name: &str) -> Result<(), LibraryError> {

@@ -101,7 +101,7 @@ pub struct ProviderSelection {
     pub enabled: Vec<Provider>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct LibraryMetadata(pub BTreeMap<MetadataKind, ProviderSelection>);
 
@@ -115,17 +115,16 @@ impl LibraryMetadata {
     }
 
     pub(super) fn series_order(&self) -> Vec<Provider> {
-        self.0.get(&MetadataKind::Series).map_or_else(
-            || vec![Provider::Tmdb],
-            |selection| {
-                selection
-                    .order
-                    .iter()
-                    .copied()
-                    .filter(|provider| selection.enabled.contains(provider))
-                    .collect()
-            },
-        )
+        self.provider_order(MetadataKind::Series).collect()
+    }
+
+    pub(super) fn provider_order(&self, kind: MetadataKind) -> impl Iterator<Item = Provider> + '_ {
+        self.0
+            .get(&kind)
+            .map_or(&[Provider::Tmdb][..], |selection| &selection.order)
+            .iter()
+            .copied()
+            .filter(move |&provider| self.enabled(kind, provider))
     }
 }
 
