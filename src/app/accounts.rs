@@ -589,6 +589,7 @@ impl App {
                 ctx,
                 &session.client,
                 &self.host,
+                session.segment_preferences,
                 #[cfg(target_os = "android")]
                 session.home.artwork_cache(),
                 #[cfg(not(target_os = "android"))]
@@ -639,6 +640,12 @@ impl App {
                 .cloned()
                 .unwrap_or_default();
             let quality = self.settings.playback_quality(&account);
+            let segments = self
+                .settings
+                .playback_segments
+                .get(&account)
+                .copied()
+                .unwrap_or_default();
             self.session = Some(Session::new(
                 ctx,
                 client,
@@ -646,6 +653,7 @@ impl App {
                 library_views,
                 startup,
                 quality,
+                segments,
             ));
             #[cfg(target_os = "android")]
             self.host.startup(StartupCheckpoint::SessionReady);

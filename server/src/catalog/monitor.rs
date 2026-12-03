@@ -245,6 +245,7 @@ fn affects_catalogue(kind: EventKind, path: &Path) -> bool {
         | EventKind::Remove(RemoveKind::File)
         | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_)) => {
             container(path).is_some()
+                || super::segments::is_sidecar(path)
                 || path
                     .extension()
                     .and_then(|ext| ext.to_str())

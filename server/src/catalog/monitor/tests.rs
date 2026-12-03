@@ -263,6 +263,27 @@ async fn monitor_reconciles_changed_libraries_and_keeps_scan_task_independent() 
     );
     assert!(movie(&app, &admin, "Fallback").await.is_none());
 
+    let segments = format!("/MediaSegments/{}", item["Id"].as_str().unwrap());
+    let sidecar = nested.join("Signal.mp4.segments.json");
+    fs::write(
+        &sidecar,
+        r#"[{"Type":"Intro","StartTicks":0,"EndTicks":5000000}]"#,
+    )
+    .unwrap();
+    let wait_for_segments = |count| {
+        let segments = &segments;
+        let app = &app;
+        let admin = &admin;
+        timeout(Duration::from_secs(10), async move {
+            while read_json(app, segments, admin).await["TotalRecordCount"] != count {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    wait_for_segments(1).await.unwrap();
+    fs::remove_file(sidecar).unwrap();
+    wait_for_segments(0).await.unwrap();
+
     let staged = nested.join("staged");
     fs::copy(&second, &staged).unwrap();
     fs::rename(&staged, &media).unwrap();

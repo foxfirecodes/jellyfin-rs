@@ -7,6 +7,7 @@ mod episode_name;
 mod monitor;
 mod movie_name;
 mod nfo;
+mod segments;
 mod series_metadata;
 mod subtitle_management;
 mod subtitles;
@@ -1571,6 +1572,7 @@ impl CatalogState {
             _ => unreachable!("refresh an indexed video"),
         };
 
+        let media_segments = segments::read(&video, &item.id);
         let mut current = self.current.write().expect("published catalogue");
         // A scan waits for this refresh. Other refreshes can finish first, so
         // recheck the inputs and apply the patch to the latest published item.
@@ -1587,6 +1589,7 @@ impl CatalogState {
             Kind::Movie(current) | Kind::Episode(_, current) => *current = video.clone(),
             _ => unreachable!("refresh an indexed video"),
         }
+        updated.segments = media_segments;
         if let Some(error) = sidecar
             .as_ref()
             .and_then(|sidecar| sidecar.verify(root, path).err())
@@ -2198,6 +2201,8 @@ pub struct Item {
     version_owner: Option<String>,
     #[serde(default)]
     version_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<segments::Segment>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2388,6 +2393,7 @@ impl Item {
             && self.thumb == other.thumb
             && self.subtitles == other.subtitles
             && self.managed_subtitles == other.managed_subtitles
+            && self.segments == other.segments
             && self.video() == other.video()
     }
 
@@ -2528,6 +2534,7 @@ impl Item {
             "RunTimeTicks": video.duration_ticks(), "Bitrate": video.bitrate,
             "SupportsDirectPlay": direct && file.is_some(), "SupportsDirectStream": false, "SupportsTranscoding": false,
             "IsInfiniteStream": file.is_none(),
+            "HasSegments": !self.segments.is_empty(),
             "SupportsProbing": true, "RequiresOpening": false, "RequiresClosing": false, "IsRemote": false,
             "VideoType": "VideoFile", "MediaStreams": self.media_streams(video, &selection),
             "DefaultAudioStreamIndex": audio.map(|track| self.wire_stream_index(track.index)),
@@ -2550,6 +2557,10 @@ impl Item {
             title_from_filename(name)
         };
         let browse = nfo.browse();
+        let segments = match &kind {
+            Kind::Movie(video) | Kind::Episode(_, video) => segments::read(video, &id),
+            _ => Vec::new(),
+        };
         let title_from_nfo = nfo.title.filter(|title| !title.trim().is_empty());
         let local_title = title_from_nfo.is_some();
         let added = fs::metadata(path)
@@ -2586,6 +2597,7 @@ impl Item {
             media_root: None,
             version_owner: None,
             version_label: None,
+            segments,
         }
     }
 }

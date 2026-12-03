@@ -17,6 +17,7 @@ mod playback_preferences;
 mod quality;
 pub mod quick_connect;
 pub mod search;
+pub(crate) mod segments;
 pub mod syncplay;
 pub(crate) mod timeline;
 
@@ -560,6 +561,7 @@ impl std::error::Error for NoCompatibleStream {}
 #[serde(rename_all = "PascalCase")]
 struct MediaSource {
     id: String,
+    has_segments: Option<bool>,
     container: Option<String>,
     bitrate: Option<u64>,
     transcode_reasons: Option<Vec<String>>,
@@ -600,6 +602,7 @@ pub struct Stream {
     pub quality_options: Vec<Quality>,
     pub tracks: StreamTracks,
     pub encoding: Option<Encoding>,
+    pub(crate) has_segments: bool,
     #[cfg(not(target_os = "android"))]
     pub initial_audio: Option<usize>,
     #[cfg(not(target_os = "android"))]
@@ -1303,6 +1306,7 @@ impl Client {
         let mut stream = Stream {
             details,
             url,
+            has_segments: source.has_segments.unwrap_or(false),
             source: PlaybackSource {
                 media_source_id: source.id.clone(),
                 play_session_id: play_session_id.clone(),

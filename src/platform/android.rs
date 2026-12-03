@@ -913,6 +913,31 @@ impl Player {
         });
     }
 
+    pub(crate) fn set_segment(
+        &self,
+        prompt: Option<crate::jellyfin::segments::Segment>,
+        automatic: Option<crate::jellyfin::segments::Segment>,
+    ) {
+        let segment = automatic.or(prompt);
+        let _ = self.0.with(|env, activity| {
+            let label = env.new_string(segment.map_or("", |segment| segment.kind.skip_label()))?;
+            env.call_method(
+                activity,
+                jni_str!("setPlayerSegment"),
+                jni_sig!((i64, i64, JString, i64, i64, bool) -> ()),
+                &[
+                    JValue::Long(self.1),
+                    JValue::Long(self.2),
+                    JValue::Object(&label),
+                    JValue::Long(segment.map_or(0, |segment| segment.start)),
+                    JValue::Long(segment.map_or(0, |segment| segment.end)),
+                    JValue::Bool(automatic.is_some()),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn set_quality(&self, stream: &Stream, quality: Quality, enabled: bool) {
         let options = stream
             .quality_options
