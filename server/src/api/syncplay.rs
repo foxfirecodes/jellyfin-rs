@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 const RECONNECT_GRACE: Duration = Duration::from_secs(10);
+const MAX_QUEUE_ITEMS: usize = 1000;
 
 pub(super) struct SyncPlay {
     groups: Mutex<Groups>,
@@ -210,13 +211,14 @@ impl Group {
         recipients: impl IntoIterator<Item = &'a Vec<u8>>,
         reason: &str,
     ) {
+        let now = Timestamp::now();
         self.update(events, recipients, "PlayQueue", json!({
-            "Reason": reason, "LastUpdate": self.anchor,
+            "Reason": reason, "LastUpdate": now,
             "Playlist": self.queue.iter().map(|entry| json!({
                 "ItemId": entry.item_id, "PlaylistItemId": entry.id.simple().to_string(),
             })).collect::<Vec<_>>(),
             "PlayingItemIndex": if self.queue.is_empty() { -1 } else { self.current as i64 },
-            "StartPositionTicks": self.position, "IsPlaying": matches!(self.playback, Playback::Playing),
+            "StartPositionTicks": self.position_at(now), "IsPlaying": matches!(self.playback, Playback::Playing),
             "RepeatMode": "RepeatNone", "ShuffleMode": "Sorted"
         }));
     }
@@ -302,10 +304,10 @@ impl Group {
         self.state_update(events, reason);
     }
 
-    fn reset_item(&mut self, events: &Events, ticks: i64, reason: &str) {
+    fn reset_item(&mut self, events: &Events, ticks: i64, reason: &str, resume: bool) {
         self.position = self.clamp(ticks);
         self.anchor = Timestamp::now();
-        self.waiting(true, true);
+        self.waiting(resume, true);
         self.playlist(events, self.members.keys(), reason);
         self.ready(events, "Ready");
     }
@@ -545,10 +547,24 @@ struct Request {
     start_position_ticks: Option<i64>,
     position_ticks: Option<i64>,
     playlist_item_id: Option<Uuid>,
+    #[serde(default)]
+    item_ids: Vec<String>,
+    mode: Option<QueueMode>,
+    new_index: Option<usize>,
+    #[serde(default)]
+    playlist_item_ids: Vec<Uuid>,
+    clear_playlist: Option<bool>,
+    clear_playing_item: Option<bool>,
     when: Option<Timestamp>,
     is_playing: Option<bool>,
     ignore_wait: Option<bool>,
     ping: Option<i64>,
+}
+
+#[derive(Deserialize)]
+enum QueueMode {
+    Queue,
+    QueueNext,
 }
 
 pub(super) async fn action(
@@ -626,8 +642,9 @@ pub(super) async fn action(
                 return Err(FORBIDDEN);
             }
         }
-        "setnewqueue" | "setplaylistitem" | "nextitem" | "previousitem" | "pause" | "unpause"
-        | "seek" | "stop" | "ready" | "buffering" | "setignorewait" | "ping" => {
+        "setnewqueue" | "queue" | "removefromplaylist" | "moveplaylistitem" | "setplaylistitem"
+        | "nextitem" | "previousitem" | "pause" | "unpause" | "seek" | "stop" | "ready"
+        | "buffering" | "setignorewait" | "ping" => {
             let id = groups.group_for(token).ok_or(FORBIDDEN)?;
             let group = groups.groups.get_mut(&id).expect("member's group");
             group_action(
@@ -646,6 +663,51 @@ pub(super) async fn action(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+fn queue_entries(
+    catalog: &Catalog,
+    account: &Account,
+    ids: Vec<String>,
+) -> ApiResult<(Vec<Entry>, BTreeSet<String>)> {
+    let mut libraries = BTreeSet::new();
+    let mut entries = Vec::with_capacity(ids.len());
+    for id in ids {
+        let id = key(&id).ok_or(BAD_REQUEST)?;
+        let item = catalog.items.get(&id).ok_or(NOT_FOUND)?;
+        let library = &catalog.library_of(item).id;
+        if !account.libraries.allows(library) {
+            return Err(NOT_FOUND);
+        }
+        let duration = item
+            .video()
+            .and_then(|v| v.duration_ticks())
+            .ok_or(BAD_REQUEST)?;
+        libraries.insert(library.clone());
+        entries.push(Entry {
+            item_id: id,
+            id: Uuid::new_v4(),
+            duration,
+        });
+    }
+    Ok((entries, libraries))
+}
+
+fn members_can_access(
+    group: &Group,
+    store: &Store,
+    libraries: &BTreeSet<String>,
+) -> ApiResult<bool> {
+    for member in group.members.keys() {
+        let session = store.session_by_hash(member)?.ok_or(FORBIDDEN)?;
+        if !libraries
+            .iter()
+            .all(|id| session.account.libraries.allows(id))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn group_action(
     group: &mut Group,
     events: &Events,
@@ -660,38 +722,14 @@ fn group_action(
     match action {
         "setnewqueue" => {
             let index = request.playing_item_position.unwrap_or(0);
-            if index >= request.playing_queue.len() || request.playing_queue.len() > 1000 {
+            if index >= request.playing_queue.len() || request.playing_queue.len() > MAX_QUEUE_ITEMS
+            {
                 return Err(BAD_REQUEST);
             }
-            let mut libraries = BTreeSet::new();
-            let mut queue = Vec::with_capacity(request.playing_queue.len());
-            for id in request.playing_queue {
-                let id = key(&id).ok_or(BAD_REQUEST)?;
-                let item = catalog.items.get(&id).ok_or(NOT_FOUND)?;
-                let library = &catalog.library_of(item).id;
-                if !account.libraries.allows(library) {
-                    return Err(NOT_FOUND);
-                }
-                let duration = item
-                    .video()
-                    .and_then(|v| v.duration_ticks())
-                    .ok_or(BAD_REQUEST)?;
-                libraries.insert(library.clone());
-                queue.push(Entry {
-                    item_id: id,
-                    id: Uuid::new_v4(),
-                    duration,
-                });
-            }
-            for member in group.members.keys() {
-                let session = store.session_by_hash(member)?.ok_or(FORBIDDEN)?;
-                if !libraries
-                    .iter()
-                    .all(|id| session.account.libraries.allows(id))
-                {
-                    group.update(events, [token], "LibraryAccessDenied", Value::Null);
-                    return Ok(());
-                }
+            let (queue, libraries) = queue_entries(catalog, account, request.playing_queue)?;
+            if !members_can_access(group, store, &libraries)? {
+                group.update(events, [token], "LibraryAccessDenied", Value::Null);
+                return Ok(());
             }
             group.queue = queue;
             group.libraries = Arc::new(libraries);
@@ -700,7 +738,106 @@ fn group_action(
                 events,
                 request.start_position_ticks.unwrap_or(0),
                 "NewPlaylist",
+                true,
             );
+        }
+        "queue" => {
+            if request.item_ids.is_empty() {
+                return Ok(());
+            }
+            if group.queue.len() + request.item_ids.len() > MAX_QUEUE_ITEMS {
+                return Err(BAD_REQUEST);
+            }
+            let (entries, libraries) = queue_entries(catalog, account, request.item_ids)?;
+            if !members_can_access(group, store, &libraries)? {
+                group.update(events, [token], "LibraryAccessDenied", Value::Null);
+                return Ok(());
+            }
+            let next = matches!(request.mode, Some(QueueMode::QueueNext));
+            let index = if next && current.is_some() {
+                group.current + 1
+            } else {
+                group.queue.len()
+            };
+            group.queue.splice(index..index, entries);
+            Arc::make_mut(&mut group.libraries).extend(libraries);
+            group.playlist(
+                events,
+                group.members.keys(),
+                if next { "QueueNext" } else { "Queue" },
+            );
+        }
+        "moveplaylistitem" => {
+            let id = request.playlist_item_id.ok_or(BAD_REQUEST)?;
+            let index = request.new_index.ok_or(BAD_REQUEST)?;
+            if index >= group.queue.len() {
+                return Ok(());
+            }
+            if let Some(old) = group.queue.iter().position(|entry| entry.id == id) {
+                let entry = group.queue.remove(old);
+                group.queue.insert(index, entry);
+                group.current = group
+                    .queue
+                    .iter()
+                    .position(|entry| Some(entry.id) == current)
+                    .unwrap_or(0);
+                group.playlist(events, group.members.keys(), "MoveItem");
+            }
+        }
+        "removefromplaylist" => {
+            let remove = request
+                .playlist_item_ids
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            let clear = request.clear_playlist == Some(true);
+            let clear_current = request.clear_playing_item == Some(true);
+            let prior = group.queue.len();
+            let next_index = group.queue[..group.current.min(prior)]
+                .iter()
+                .filter(|entry| !clear && !remove.contains(&entry.id))
+                .count();
+            group.queue.retain(|entry| {
+                if clear {
+                    !clear_current && Some(entry.id) == current
+                } else {
+                    !remove.contains(&entry.id)
+                }
+            });
+            if group.queue.len() == prior {
+                return Ok(());
+            }
+            group.libraries = Arc::new(
+                group
+                    .queue
+                    .iter()
+                    .filter_map(|entry| catalog.items.get(&entry.item_id))
+                    .map(|item| catalog.library_of(item).id.clone())
+                    .collect(),
+            );
+            if let Some(index) = group
+                .queue
+                .iter()
+                .position(|entry| Some(entry.id) == current)
+            {
+                group.current = index;
+                group.playlist(events, group.members.keys(), "RemoveItems");
+            } else if group.queue.is_empty() {
+                group.current = 0;
+                group.position = 0;
+                group.anchor = Timestamp::now();
+                group.playback = Playback::Idle;
+                group.playlist(events, group.members.keys(), "RemoveItems");
+                group.command(events, group.members.keys(), "Stop");
+                group.state_update(events, "Stop");
+            } else {
+                group.current = next_index.min(group.queue.len() - 1);
+                if matches!(group.playback, Playback::Idle) {
+                    group.position = 0;
+                    group.playlist(events, group.members.keys(), "RemoveItems");
+                } else {
+                    group.reset_item(events, 0, "RemoveItems", group.playback.will_play());
+                }
+            }
         }
         "setplaylistitem" | "nextitem" | "previousitem" => {
             let (index, reason) = match action {
@@ -721,7 +858,7 @@ fn group_action(
             };
             if let Some(index) = index.filter(|index| *index < group.queue.len()) {
                 group.current = index;
-                group.reset_item(events, 0, reason);
+                group.reset_item(events, 0, reason, true);
             }
         }
         "ping" => {
@@ -743,7 +880,7 @@ fn group_action(
             }
         }
         "unpause" => match group.playback {
-            Playback::Idle => group.reset_item(events, 0, "NewPlaylist"),
+            Playback::Idle => group.reset_item(events, 0, "NewPlaylist", true),
             Playback::Playing => group.command(events, [token], "Unpause"),
             _ => group.finish_wait(events, true, "Unpause"),
         },

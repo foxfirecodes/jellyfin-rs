@@ -1306,8 +1306,7 @@ impl Client {
         Ok(())
     }
 
-    #[cfg(target_os = "android")]
-    pub fn recovery_items(&self, ids: &[&str]) -> Result<Vec<Item>> {
+    pub fn items_by_id(&self, ids: &[&str]) -> Result<Vec<Item>> {
         Ok(self
             .items(
                 self.get(&["Items"])

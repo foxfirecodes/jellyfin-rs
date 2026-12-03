@@ -13,6 +13,8 @@ use crate::{
 };
 use eframe::egui;
 use serde_json::{Value, json};
+#[cfg(not(target_os = "android"))]
+use std::collections::BTreeMap;
 use std::{
     collections::VecDeque,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
@@ -52,6 +54,12 @@ pub(super) struct SyncPlay {
     requests: VecDeque<Request>,
     request: Option<(Request, Job<()>)>,
     playlist: Option<Playlist>,
+    #[cfg(not(target_os = "android"))]
+    queue_titles: BTreeMap<String, String>,
+    #[cfg(not(target_os = "android"))]
+    queue_titles_job: Option<Job<BTreeMap<String, String>>>,
+    #[cfg(not(target_os = "android"))]
+    queue_titles_failed: bool,
     media: Option<Media>,
     playback_options: Option<(String, crate::jellyfin::PlaybackOptions)>,
     command: Option<Command>,
@@ -81,6 +89,10 @@ enum MenuAction {
     Follow,
     Halt,
     StopGroup,
+    #[cfg(not(target_os = "android"))]
+    MoveQueueItem(Uuid, usize),
+    #[cfg(not(target_os = "android"))]
+    RemoveQueueItem(Uuid),
 }
 
 struct Request {
@@ -268,6 +280,10 @@ impl SyncPlay {
     pub fn open_menu(&mut self, ctx: &egui::Context, client: &Client) {
         self.menu_open = true;
         self.error = None;
+        #[cfg(not(target_os = "android"))]
+        {
+            self.queue_titles_failed = false;
+        }
         if self.link.is_none() {
             self.link = Some(Link::start(ctx, client));
         }
@@ -347,6 +363,17 @@ impl SyncPlay {
             MenuAction::StopGroup => {
                 self.menu_open = false;
                 self.send("Stop", json!({}));
+            }
+            #[cfg(not(target_os = "android"))]
+            MenuAction::MoveQueueItem(id, index) => {
+                self.send(
+                    "MovePlaylistItem",
+                    json!({"PlaylistItemId": id, "NewIndex": index}),
+                );
+            }
+            #[cfg(not(target_os = "android"))]
+            MenuAction::RemoveQueueItem(id) => {
+                self.send("RemoveFromPlaylist", json!({"PlaylistItemIds": [id]}));
             }
         }
     }
@@ -469,6 +496,8 @@ impl SyncPlay {
         if !self.menu_open {
             return;
         }
+        #[cfg(not(target_os = "android"))]
+        self.load_queue_titles(ctx, client);
         let modal = egui::Modal::new(egui::Id::new("syncplay")).show(ctx, |ui| {
             ui.set_width(300.0);
             ui.heading("SyncPlay");
@@ -493,6 +522,10 @@ impl SyncPlay {
                     if flow_qa::button(ui, label).clicked() {
                         return Some(action);
                     }
+                }
+                #[cfg(not(target_os = "android"))]
+                if let Some(action) = self.draw_queue(ui) {
+                    return Some(action);
                 }
             } else if self.handshake.is_none() {
                 if self.group_list.is_some() {
@@ -563,6 +596,134 @@ impl SyncPlay {
         if let Some(action) = modal.inner {
             self.menu_action(ctx, client, playback, _host, action);
         }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn load_queue_titles(&mut self, ctx: &egui::Context, client: &Client) {
+        let Some(playlist) = &self.playlist else {
+            return;
+        };
+        if let Some(result) = self.queue_titles_job.as_ref().and_then(Job::take) {
+            self.queue_titles_job = None;
+            match result {
+                Ok(titles) => self.queue_titles.extend(titles),
+                Err(_) => self.queue_titles_failed = true,
+            }
+            self.queue_titles
+                .retain(|id, _| playlist.playlist.iter().any(|entry| &entry.item_id == id));
+        }
+        if self.queue_titles_job.is_some() || self.queue_titles_failed {
+            return;
+        }
+        let ids: Vec<_> = playlist
+            .playlist
+            .iter()
+            .filter(|entry| !self.queue_titles.contains_key(&entry.item_id))
+            .map(|entry| entry.item_id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let client = client.clone();
+        self.queue_titles_job = Some(Job::start(ctx, move || {
+            let mut titles: BTreeMap<_, _> =
+                ids.iter().map(|id| (id.clone(), String::new())).collect();
+            for batch in ids.chunks(64) {
+                for item in
+                    client.items_by_id(&batch.iter().map(String::as_str).collect::<Vec<_>>())?
+                {
+                    titles.insert(item.id, item.name);
+                }
+            }
+            Ok(titles)
+        }));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn draw_queue(&self, ui: &mut egui::Ui) -> Option<MenuAction> {
+        let playlist = self.playlist.as_ref()?;
+        if playlist.playlist.is_empty() {
+            return None;
+        }
+        ui.separator();
+        ui.strong("Queue");
+        let mut action = None;
+        super::scroll::list(
+            ui,
+            egui::ScrollArea::vertical().max_height(180.0),
+            "sync-queue",
+            |ui| {
+                for (index, entry) in playlist.playlist.iter().enumerate() {
+                    ui.push_id(entry.playlist_item_id, |ui| {
+                        let running = index as i32 == playlist.playing_item_index;
+                        let fallback = format!("Item {}", index + 1);
+                        let title = self
+                            .queue_titles
+                            .get(&entry.item_id)
+                            .filter(|name| !name.is_empty())
+                            .map_or(fallback.as_str(), String::as_str);
+                        ui.horizontal(|ui| {
+                            let title_text = if running {
+                                egui::RichText::new(title).strong()
+                            } else {
+                                egui::RichText::new(title)
+                            };
+                            let title_response = ui
+                                .add_sized([137.0, 18.0], egui::Label::new(title_text).truncate());
+                            flow_qa::control(title_response, title, "label", "SyncPlay queue");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let mut button = |symbol, control: &str, enabled, value| {
+                                        let label = format!("{control} {title}");
+                                        let response = ui.add_enabled(
+                                            self.online && enabled,
+                                            egui::Button::new(symbol).small(),
+                                        );
+                                        if flow_qa::control(
+                                            response,
+                                            &label,
+                                            "button",
+                                            "SyncPlay queue",
+                                        )
+                                        .on_hover_text(label)
+                                        .clicked()
+                                        {
+                                            action = Some(value);
+                                        }
+                                    };
+                                    button(
+                                        "Remove",
+                                        "Remove",
+                                        true,
+                                        MenuAction::RemoveQueueItem(entry.playlist_item_id),
+                                    );
+                                    button(
+                                        "Down",
+                                        "Move down",
+                                        index + 1 < playlist.playlist.len(),
+                                        MenuAction::MoveQueueItem(
+                                            entry.playlist_item_id,
+                                            index + 1,
+                                        ),
+                                    );
+                                    button(
+                                        "Up",
+                                        "Move up",
+                                        index > 0,
+                                        MenuAction::MoveQueueItem(
+                                            entry.playlist_item_id,
+                                            index.saturating_sub(1),
+                                        ),
+                                    );
+                                },
+                            );
+                        });
+                    });
+                }
+            },
+        );
+        action
     }
 
     pub fn create(&mut self, name: String) {
@@ -715,6 +876,12 @@ impl SyncPlay {
         self.reconnect = false;
         self.last_command = None;
         self.playlist = None;
+        #[cfg(not(target_os = "android"))]
+        {
+            self.queue_titles.clear();
+            self.queue_titles_job = None;
+            self.queue_titles_failed = false;
+        }
         self.playback_options = None;
         self.requests.clear();
     }

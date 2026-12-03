@@ -55,7 +55,7 @@ impl Journal {
         };
         let ids: Vec<_> = pending.keys().map(String::as_str).collect();
         for ids in ids.chunks(PAGE_SIZE) {
-            let Ok(items) = client.recovery_items(ids) else {
+            let Ok(items) = client.items_by_id(ids) else {
                 return;
             };
             for item in items {

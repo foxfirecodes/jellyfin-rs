@@ -24,6 +24,12 @@ An authenticated session joins or creates one in-memory group through stock Web'
 
 The server sends group updates and timestamped commands over the authenticated WebSocket. A new queue, a seek, or a buffering report can hold the group while players prepare. Ready reports for the current queue entry let the server issue a shared start time or hold a paused position, and late Ready reports receive the current clock anchor. Play, pause, seek, stop, and current-item changes are server commands. HLS and direct playback are still authorized individually. The server closes a group on its last leave and allows a short same-session reconnect window. Groups are ephemeral across server restarts.
 
+### Edit the group queue
+
+From Rust Desktop, use **Add to play queue** or **Play next** on a library item while in a group. Use **SyncPlay → Queue** to see the shared order and move or remove an entry. The server applies `Queue`, `MovePlaylistItem` and `RemoveFromPlaylist` under the group lock. Only members can edit the queue, and every member must be able to access every addition. Existing entries keep their queue identities, including duplicate copies of an item. Editing other entries leaves the current item, transport clock and readiness unchanged.
+
+Run `uv run --offline --script qa/server/syncplay_native.py --queue-edits --evidence .private/server-qa/syncplay-queue` with the Linux `flow-qa` build. Add `--pinned` for the same controls against Jellyfin 12.4. The Desktop user appends and edits through the real UI. Chromium continues playing and both clients advance to the edited successor. Stock Web is the playback peer in the video flow. The `qa/server/syncplay.py --permissions-only` HTTP and WebSocket check exercises denied additions, the original queue remaining visible, and edits refused after leaving. [Pinned group queue requests](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/SyncPlayController.cs#L159-L208)
+
 ```sh
 cargo build --locked -p jellyfin-server
 uv run --offline --script qa/server/syncplay.py --evidence .private/server-qa/daily-syncplay

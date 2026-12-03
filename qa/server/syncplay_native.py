@@ -16,6 +16,7 @@ import time
 from PIL import Image
 
 from syncplay import SyncTrace, control, menu, mouse, position
+from episodes import tree
 from movie_srt import LABEL, caption_at, image_text, web_select
 from pgs import write_pgs
 from growing_ts import stage_web
@@ -297,6 +298,90 @@ def subtitle_text(browser, desktop, group, initial, playing_peer, evidence, net)
             (evidence / "subtitle-requests.json").write_text(json.dumps(routes, indent=2) + "\n")
 
 
+def queue_replay(browser, desktop, server, checkpoint, evidence):
+    shows = tree(server)
+    observations = {}
+
+    def update(reason):
+        def latest():
+            browser.js("true")
+            return next((frame["Data"]["Data"] for frame in reversed(browser.sync)
+                         if frame.get("Data", {}).get("Type") == "PlayQueue"
+                         and frame["Data"]["Data"].get("Reason") == reason), None)
+        return until(f"Web has no queue update for {reason}", latest)
+
+    def names(update):
+        titles = {item: title for title, item in shows.items()}
+        return [titles.get(entry["ItemId"], SIGNAL) for entry in update["Playlist"]]
+
+    try:
+        browser.click(".btnPlayOrResume, .btnPlay")
+        observations["initial"] = checkpoint("Both clients start Signal", False, .3, 20)
+        initial = update("NewPlaylist")
+        current = initial["Playlist"][0]["PlaylistItemId"]
+        desktop.window.xdo("key", "Escape")
+        native_click(desktop, "Shows", group="header")
+        native_click(desktop, "Night Shift")
+        native_click(desktop, "Season 1", group="Seasons")
+        native_click(desktop, "Departure")
+        native_click(desktop, "More")
+        native_click(desktop, "Add to play queue")
+        appended = update("Queue")
+        assert names(appended) == [SIGNAL, "Departure"], names(appended)
+        native_click(desktop, "Back", group="header")
+        native_click(desktop, "Return")
+        native_click(desktop, "More")
+        native_click(desktop, "Add to play queue")
+        until("Second queued item did not reach stock Web", lambda: names(update("Queue")) == [SIGNAL, "Departure", "Return"])
+        appended = update("Queue")
+        assert appended["Playlist"][appended["PlayingItemIndex"]]["PlaylistItemId"] == current
+        observations["append"] = names(appended)
+        observations["peer_after_append"] = position(browser)
+        assert not observations["peer_after_append"]["paused"]
+        native_click(desktop, "SyncPlay")
+        native_click(desktop, "Resume local playback")
+        resumed = checkpoint("Desktop rejoins the unchanged playback clock", False, 0, 70)
+
+        show_transport(desktop)
+        native_click(desktop, "SyncPlay", group="header")
+
+        def native_queue(expected):
+            def displayed():
+                return [c["name"] for c in (desktop.snapshot() or {}).get("controls", [])
+                        if c["group"] == "SyncPlay queue" and c["role"] == "label"] == expected
+            until(f"Desktop did not display {expected}", displayed)
+
+        native_queue([SIGNAL, "Departure", "Return"])
+        native_click(desktop, "Move up Return", group="SyncPlay queue")
+        moved = update("MoveItem")
+        assert names(moved) == [SIGNAL, "Return", "Departure"]
+        assert moved["Playlist"][moved["PlayingItemIndex"]]["PlaylistItemId"] == current
+        native_queue(names(moved))
+        observations["after_move"] = checkpoint("Both keep playing through reorder", False, 0, 80)
+        assert observations["after_move"]["web"]["seconds"] > resumed["web"]["seconds"]
+
+        native_click(desktop, "Remove Departure", group="SyncPlay queue")
+        removed = update("RemoveItems")
+        assert names(removed) == [SIGNAL, "Return"]
+        assert removed["Playlist"][removed["PlayingItemIndex"]]["PlaylistItemId"] == current
+        native_queue(names(removed))
+        (evidence / "desktop-edited-queue.png").write_bytes(desktop.screenshot())
+        observations["after_remove"] = checkpoint("Both keep playing through removal", False, 0, 80)
+        assert observations["after_remove"]["web"]["seconds"] > observations["after_move"]["web"]["seconds"]
+        native_click(desktop, "Close")
+        show_transport(desktop)
+        native_click(desktop, "Skip to next")
+        observations["successor"] = checkpoint("Both advance to the edited successor", False, .3, 4)
+        assert observations["successor"]["title"].endswith("Return"), observations["successor"]
+        assert names(update("NextItem")) == [SIGNAL, "Return"]
+        assert browser.js("""[...document.querySelectorAll('video')].some(v =>
+            v.checkVisibility() && new URL(v.currentSrc).pathname.toLowerCase().includes('/videos/"""
+            + shows["Return"].lower() + "/'))")
+    finally:
+        observations["wire"] = browser.sync
+        (evidence / "queue.json").write_text(json.dumps(observations, indent=2) + "\n")
+
+
 def replay(args, work, evidence, server, *, pinned):
     server.sign_in()
     if pinned:
@@ -362,6 +447,9 @@ def replay(args, work, evidence, server, *, pinned):
             native_click(desktop, "SyncPlay")
             native_click(desktop, f"Join {GROUP}")
             until("Desktop did not join", lambda: OBSERVER in (group() or {}).get("Participants", []))
+            if args.queue_edits:
+                queue_replay(browser, desktop, server, checkpoint, evidence)
+                return
             browser.click(".btnPlayOrResume, .btnPlay")
             checkpoint("Web starts desktop", False, .5, 15)
             if args.impair:
@@ -548,14 +636,15 @@ def main():
     parser.add_argument("--jitter", action="store_true")
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--native-pair", action="store_true")
-    subtitle = parser.add_mutually_exclusive_group()
-    subtitle.add_argument("--subtitle-retry", choices=("baseline", "fixed"))
-    subtitle.add_argument("--subtitle-text", action="store_true")
+    focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--subtitle-retry", choices=("baseline", "fixed"))
+    focus.add_argument("--subtitle-text", action="store_true")
+    focus.add_argument("--queue-edits", action="store_true")
     args = parser.parse_args()
     if args.native_pair and (args.pinned or args.rtt_ms or args.impair or args.jitter or args.mixed):
         parser.error("--native-pair is a focused Rust-hosted loopback check")
-    if (args.subtitle_retry or args.subtitle_text) and (args.native_pair or args.rtt_ms or args.impair or args.jitter or args.mixed):
-        parser.error("subtitle replays use an isolated loopback pairing")
+    if (args.subtitle_retry or args.subtitle_text or args.queue_edits) and (args.native_pair or args.rtt_ms or args.impair or args.jitter or args.mixed):
+        parser.error("focused replays use an isolated loopback pairing")
     if args.subtitle_retry and args.pinned:
         parser.error("--subtitle-retry uses the Rust server's unsupported bitmap combination")
     evidence = args.evidence.resolve()

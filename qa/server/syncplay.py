@@ -187,8 +187,22 @@ def access_and_reconnect(admin, viewer, viewer_id, movie, next_item, shows):
         admin.call("/SyncPlay/SetNewQueue", {"PlayingQueue": [movie], "PlayingItemPosition": 0, "StartPositionTicks": 0})
         wait_frame(host, "LibraryAccessDenied")
         assert admin.call(f"/SyncPlay/{group}")["State"] == "Idle"
+        admin.call("/SyncPlay/SetNewQueue", {"PlayingQueue": [next_item], "PlayingItemPosition": 0})
+        wait_frame(host, "PlayQueue")
+        before_queue = wait_frame(guest, "PlayQueue")["Data"]["Playlist"]
+        forbidden = {"ItemIds": [movie], "Mode": "Queue"}
+        expect_status(404, viewer.call, "/SyncPlay/Queue", forbidden)
+        admin.call("/SyncPlay/Queue", forbidden)
+        wait_frame(host, "LibraryAccessDenied")
+        viewer.call("/SyncPlay/Queue", {"ItemIds": [next_item], "Mode": "QueueNext"})
+        permitted = wait_frame(guest, "PlayQueue")["Data"]
+        assert permitted["Reason"] == "QueueNext" and permitted["Playlist"][:1] == before_queue
+        assert [entry["ItemId"] for entry in permitted["Playlist"]] == [next_item, next_item]
+        assert wait_frame(host, "PlayQueue")["Data"] == permitted
         viewer.call("/SyncPlay/Leave", method="POST")
         wait_frame(guest, "GroupLeft")
+        expect_status(403, viewer.call, "/SyncPlay/RemoveFromPlaylist",
+                      {"PlaylistItemIds": [before_queue[0]["PlaylistItemId"]]})
         admin.call("/SyncPlay/SetNewQueue", {"PlayingQueue": [movie], "PlayingItemPosition": 0, "StartPositionTicks": 0})
         entry = wait_frame(host, "PlayQueue")["Data"]["Playlist"][0]
         assert entry["ItemId"] == movie
@@ -225,7 +239,7 @@ def access_and_reconnect(admin, viewer, viewer_id, movie, next_item, shows):
         assert data["GroupId"] == group and data["Data"]["State"] == "Idle"
     until("Disconnected sole group member did not expire", lambda: admin.call("/SyncPlay/List") == [], timeout=15)
     admin.call(policy, {"SyncPlayAccess": "CreateAndJoinGroups", "EnableAllFolders": True})
-    return {"policy": "None and JoinGroups enforced", "queue": "library restrictions enforced",
+    return {"policy": "None and JoinGroups enforced", "queue": "replace and append follow all participants' library restrictions",
             "buffering": "Waiting, then Ready and Unpause", "stop": "SyncPlayCommand Stop",
             "obsolete_item": "old Ready, Buffering and NextItem leave the current queue intact", "reconnect": "same-token rejoin before grace expiry",
             "cleanup": "disconnected sole member expired"}
@@ -249,6 +263,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reference-only", action="store_true")
     mode.add_argument("--rust-only", action="store_true")
+    mode.add_argument("--permissions-only", action="store_true", help="Run only Rust's HTTP and WebSocket permission controls")
     args = parser.parse_args()
     evidence = args.evidence.resolve()
     WORK.mkdir(parents=True, exist_ok=True)
@@ -256,19 +271,29 @@ def main():
         work = Path(scratch)
         media = work / "media"
         prepare(media)
-        if not args.rust_only:
+        if not (args.rust_only or args.permissions_only):
             with upstream(work, media) as (admin, web):
                 replay(args.chromium, work, evidence / "pinned", admin, pinned=True)
         if not args.reference_only:
             if args.rust_only:
                 web = stage_web(work)
+            elif args.permissions_only:
+                web = None
             data = work / "db"
             create_accounts(args.binary, data, admin=True)
             output = evidence / "rust"
             output.mkdir(parents=True, exist_ok=True)
             with rust_server(args.binary, listen_port(), data, media / "Movies", web, output,
                              shows=media / "Shows") as admin:
-                replay(args.chromium, work, output, admin, pinned=False)
+                if args.permissions_only:
+                    admin.sign_in()
+                    viewer, viewer_id = sign_in_client(admin, OBSERVER, OBSERVER_PASSWORD)
+                    shows = tree(admin)
+                    result = access_and_reconnect(admin, viewer, viewer_id, signal_item(admin)["Id"],
+                                                  shows["Departure"], shows["library"])
+                    (output / "focused.json").write_text(json.dumps(result, indent=2) + "\n")
+                else:
+                    replay(args.chromium, work, output, admin, pinned=False)
 
 
 if __name__ == "__main__":
