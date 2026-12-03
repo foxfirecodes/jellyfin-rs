@@ -148,6 +148,12 @@ Local NFO `actor`, `director`, `writer` and `genre` entries populate the details
 
 Run `uv run --offline --script qa/server/credits_genres.py --evidence .private/server-qa/credits-genres` and repeat with `--pinned` to open a cast member and genre from a movie in real Chromium. The synthetic viewer can see credit shared with a restricted show without being able to discover the show or its exclusive credits and genre on Rust.
 
+### Uploaded posters
+
+Administrators can open **Edit images** on a movie or series and select a PNG, JPEG, or WebP file as its Primary image. Rust validates the bytes and dimensions, stores the original under the data directory, and makes it the current Primary image even when the library has a local poster. Replacing or deleting an uploaded poster cleans up the earlier upload. Deletion makes the indexed local or provider poster available again. The library files stay read-only. Uploads are capped at a 12 MiB base64 request and 16 megapixels. The remote image picker and backdrop uploads are outside this scope.
+
+Run `uv run --offline --script qa/server/artwork_upload.py --evidence .private/server-qa/artwork-upload` for two local file selections in stock Web, exact stored bytes, rendered pixels, restart, fallback and viewer access.
+
 ### Refresh an existing file
 
 Create an operator with `add-user --data /path/to/server-data --admin operator`, supplying the password on standard input as above. In stock Web, open a movie or episode and choose **Refresh metadata → Scan for new and updated files**. Web posts `/Items/{id}/Refresh` with both refresh modes set to `Default`. On both pinned Jellyfin and Rust, HTTP 204 acknowledges the background refresh. The Rust route requires an administrator and refreshes the media descriptors of an indexed movie or episode.

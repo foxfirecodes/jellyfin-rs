@@ -24,6 +24,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -322,6 +323,91 @@ impl CatalogState {
 
     pub fn snapshot(&self) -> Arc<Catalog> {
         self.current.read().expect("published catalogue").clone()
+    }
+
+    pub async fn set_uploaded_poster(
+        &self,
+        id: &str,
+        upload: Option<(Vec<u8>, &str)>,
+    ) -> Result<bool> {
+        let _slot = self
+            .refreshes
+            .acquire()
+            .await
+            .context("artwork service stopped")?;
+        let mut current = self.current.write().expect("published catalogue");
+        let Some(previous) = current
+            .items
+            .get(id)
+            .filter(|item| matches!(item.kind, Kind::Movie(_) | Kind::Series))
+        else {
+            return Ok(false);
+        };
+        let root = &self.store.artwork;
+        if root.exists() {
+            ensure!(
+                root.canonicalize()? == *root,
+                "artwork directory points outside the data directory"
+            );
+        }
+        let staged = if let Some((bytes, ext)) = upload {
+            fs::create_dir_all(root)?;
+            ensure!(
+                root.canonicalize()? == *root,
+                "artwork directory points outside the data directory"
+            );
+            let mut temporary = tempfile::Builder::new()
+                .prefix("poster-")
+                .suffix(ext)
+                .tempfile_in(root)?;
+            temporary.write_all(&bytes)?;
+            let prepared =
+                Artwork::read_cached(id, temporary.path(), root)?.context("read uploaded image")?;
+            Some((temporary, prepared))
+        } else {
+            None
+        };
+        let old = previous
+            .uploaded_primary
+            .as_ref()
+            .filter(|art| art.path.parent() == Some(root))
+            .map(|art| art.path.clone());
+        if staged.is_none() && old.is_none() {
+            return Ok(false);
+        }
+        let mut next = previous.as_ref().clone();
+        next.uploaded_primary = staged.as_ref().map(|(_, art)| art.clone());
+        let library = current.library_of(previous);
+        let payload = serde_json::to_vec(&next)?;
+        if let Some((temporary, _)) = staged {
+            let (file, path) = temporary.keep()?;
+            drop(file);
+            if let Err(error) = self
+                .store
+                .checkpoint_catalogue(&library.id, &[(id, payload)])
+            {
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+        } else {
+            self.store
+                .checkpoint_catalogue(&library.id, &[(id, payload)])?;
+        }
+        let next = Arc::new(next);
+        Arc::make_mut(&mut current)
+            .items
+            .insert(id.to_owned(), next.clone());
+        self.changes.record(&current, [Published::Updated(&next)]);
+        if let Some(old) = old
+            && let Err(error) = fs::remove_file(old)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            report::warn(
+                format_args!("Could not remove replaced poster item={id}"),
+                format_args!("{error:#}"),
+            );
+        }
+        Ok(true)
     }
 
     pub async fn search_identification(
@@ -1256,6 +1342,8 @@ pub struct Item {
     online: Online,
     #[serde(default)]
     identified_tmdb: Option<u32>,
+    #[serde(default)]
+    uploaded_primary: Option<Artwork>,
 }
 
 impl Item {
@@ -1322,7 +1410,10 @@ impl Item {
     }
 
     pub fn primary(&self) -> Option<&Artwork> {
-        self.primary.as_ref().or(self.online.primary.as_ref())
+        self.uploaded_primary
+            .as_ref()
+            .or(self.primary.as_ref())
+            .or(self.online.primary.as_ref())
     }
 
     pub fn backdrops(&self) -> &[Artwork] {
@@ -1510,6 +1601,7 @@ impl Item {
             local_title,
             online: Online::default(),
             identified_tmdb: None,
+            uploaded_primary: None,
         }
     }
 }
@@ -2131,7 +2223,7 @@ impl Catalog {
                     |saved| matches!(&saved.kind, Kind::Library(kind, _) if *kind == spec.kind),
                 )
             {
-                restored += catalog.restore_library(&view, items, tmdb);
+                restored += catalog.restore_library(&view, items, tmdb, &store.artwork);
             }
         }
         let obsolete = saved.into_keys().collect::<Vec<_>>();
@@ -2457,6 +2549,7 @@ impl Catalog {
                 browse.include(&movie.browse);
                 movie.browse = browse;
                 movie.identified_tmdb = old.identified_tmdb;
+                movie.uploaded_primary = old.uploaded_primary.clone();
             }
             movie.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
             movie.primary = match Artwork::movie_primary(&id, path) {
@@ -2620,6 +2713,10 @@ impl Catalog {
                     .items
                     .get(&series_id)
                     .and_then(|old| old.identified_tmdb);
+                item.uploaded_primary = previous
+                    .items
+                    .get(&series_id)
+                    .and_then(|old| old.uploaded_primary.clone());
                 if let Some(metadata) = metadata {
                     item.online = previous
                         .items
@@ -3933,7 +4030,7 @@ impl Artwork {
     fn read_cached(id: &str, path: &Path, root: &Path) -> Result<Option<Self>> {
         ensure!(
             path.parent() == Some(root),
-            "TMDb artwork path is outside its cache"
+            "artwork path is outside its storage directory"
         );
         Ok(Self::read_local(id, path)?.map(|mut art| {
             art.cache_root = Some(root.to_owned());

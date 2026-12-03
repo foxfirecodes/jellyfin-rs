@@ -1,9 +1,13 @@
-use super::{ApiError, ApiResult, Options};
+use super::{ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Options, Scope, State};
 use crate::{files::Source, store::stable_id};
 use axum::{
+    Json,
+    body::to_bytes,
+    extract::{Path, Request, State as ExtractState},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{
     DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits,
     codecs::jpeg::JpegEncoder, imageops::FilterType,
@@ -15,6 +19,169 @@ const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SOURCE_SIDE: u32 = 8192;
 const MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ENCODED_UPLOAD_BYTES: usize = 12 * 1024 * 1024;
+
+pub(super) async fn remote_providers(
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    scope.require_admin()?;
+    scope.item(&id)?;
+    Ok(Json(Vec::new()))
+}
+
+pub(super) async fn image_infos(
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    use serde_json::json;
+    let item = scope.item(&id)?;
+    if !scope.catalog.verify_root(item).await {
+        return Err(NOT_FOUND);
+    }
+    let mut infos = Vec::new();
+    let mut push = |kind, index, art: &crate::catalog::Artwork| {
+        let root = art.storage_root(scope.catalog.root(item));
+        if let Ok(source) = Source::open(&art.path)
+            && source.path.starts_with(root)
+            && let Ok((width, height)) = image::image_dimensions(&source.path)
+        {
+            infos.push(json!({"ImageType":kind, "ImageIndex":index, "ImageTag":art.tag, "Width":width, "Height":height}));
+        }
+    };
+    if let Some(art) = item.primary() {
+        push("Primary", None, art);
+    }
+    for (index, art) in item.backdrops().iter().enumerate() {
+        push("Backdrop", Some(index), art);
+    }
+    if let Some(art) = &item.thumb {
+        push("Thumb", None, art);
+    }
+    Ok(Json(infos))
+}
+
+pub(super) async fn upload(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path((id, kind)): Path<(String, String)>,
+    request: Request,
+) -> ApiResult<StatusCode> {
+    upload_poster(state, scope, &id, &kind, request).await
+}
+
+pub(super) async fn upload_indexed(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path((id, kind, index)): Path<(String, String, u32)>,
+    request: Request,
+) -> ApiResult<StatusCode> {
+    if index != 0 {
+        return Err(NOT_FOUND);
+    }
+    upload_poster(state, scope, &id, &kind, request).await
+}
+
+async fn upload_poster(
+    state: State,
+    scope: Scope,
+    id: &str,
+    kind: &str,
+    request: Request,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    let item = scope.item(id)?;
+    if !kind.eq_ignore_ascii_case("primary") {
+        return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+    }
+    let (format, ext) = match request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+    {
+        Some("image/png") => (ImageFormat::Png, ".png"),
+        Some("image/jpeg") => (ImageFormat::Jpeg, ".jpg"),
+        Some("image/webp") => (ImageFormat::WebP, ".webp"),
+        _ => return Err(BAD_REQUEST),
+    };
+    let body = to_bytes(request.into_body(), MAX_ENCODED_UPLOAD_BYTES)
+        .await
+        .map_err(|_| ApiError(StatusCode::PAYLOAD_TOO_LARGE))?;
+    let permit = state
+        .0
+        .artwork_workers
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE))?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let bytes = STANDARD.decode(body).map_err(|_| BAD_REQUEST)?;
+        if image::guess_format(&bytes).ok() != Some(format) {
+            return Err(BAD_REQUEST);
+        }
+        let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
+        reader.limits(image_limits());
+        let decoder = reader.into_decoder().map_err(decode_error)?;
+        let (width, height) = decoder.dimensions();
+        if u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
+            return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE));
+        }
+        DynamicImage::from_decoder(decoder).map_err(decode_error)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    if !state
+        .0
+        .catalog
+        .set_uploaded_poster(&item.id, Some((bytes, ext)))
+        .await?
+    {
+        return Err(NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn delete_uploaded(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path((id, kind)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    remove_poster(state, scope, &id, &kind).await
+}
+
+pub(super) async fn delete_uploaded_indexed(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path((id, kind, index)): Path<(String, String, u32)>,
+) -> ApiResult<StatusCode> {
+    if index != 0 {
+        return Err(NOT_FOUND);
+    }
+    remove_poster(state, scope, &id, &kind).await
+}
+
+async fn remove_poster(state: State, scope: Scope, id: &str, kind: &str) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    let item = scope.item(id)?;
+    if !kind.eq_ignore_ascii_case("primary")
+        || !state.0.catalog.set_uploaded_poster(&item.id, None).await?
+    {
+        return Err(NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_SIDE);
+    limits.max_image_height = Some(MAX_SOURCE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits
+}
 
 pub(super) struct Resize {
     max_width: Option<u32>,
@@ -202,10 +369,7 @@ fn render(source: &Source, tag: &str, headers: &HeaderMap, resize: Resize) -> Ap
         .with_guessed_format()
         .map_err(|_| ApiError(StatusCode::UNPROCESSABLE_ENTITY))?;
     let input_format = reader.format();
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SOURCE_SIDE);
-    limits.max_image_height = Some(MAX_SOURCE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    let mut limits = image_limits();
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().map_err(decode_error)?;
     let (width, height) = decoder.dimensions();

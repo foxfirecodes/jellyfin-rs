@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
 use uuid::Uuid;
@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub struct Store {
     db: Mutex<Connection>,
     pub server_id: String,
+    pub artwork: PathBuf,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -318,6 +319,7 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             server_id,
+            artwork: directory.canonicalize()?.join("artwork"),
         })
     }
 

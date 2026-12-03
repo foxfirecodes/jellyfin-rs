@@ -241,8 +241,23 @@ pub fn router(state: State) -> Router {
             "/scheduledtasks/running/{id}",
             post(tasks::start_scan_task).delete(tasks::stop_scan_task),
         )
-        .route("/items/{id}/images/{kind}", get(image))
-        .route("/items/{id}/images/{kind}/{index}", get(indexed_image))
+        .route("/items/{id}/images", get(artwork::image_infos))
+        .route(
+            "/items/{id}/remoteimages/providers",
+            get(artwork::remote_providers),
+        )
+        .route(
+            "/items/{id}/images/{kind}",
+            get(image)
+                .post(artwork::upload)
+                .delete(artwork::delete_uploaded),
+        )
+        .route(
+            "/items/{id}/images/{kind}/{index}",
+            get(indexed_image)
+                .post(artwork::upload_indexed)
+                .delete(artwork::delete_uploaded_indexed),
+        )
         .route("/items/{id}/ancestors", get(ancestors))
         .route("/items/{id}/collections", get(empty_item_page))
         .route("/items/{id}/similar", get(empty_item_page))

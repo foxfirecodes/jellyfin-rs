@@ -55,6 +55,7 @@ impl Catalog {
         root: &Arc<Item>,
         items: Vec<Item>,
         tmdb: Option<&Tmdb>,
+        uploaded_art: &Path,
     ) -> usize {
         let Kind::Library(_, location) = &root.kind else {
             unreachable!("restore a configured library")
@@ -63,6 +64,9 @@ impl Catalog {
         for mut item in items {
             if !matches!(item.kind, Kind::Library(..)) && self.restore_item(root, location, &item) {
                 validate_artwork(&mut item, &location.path, tmdb);
+                item.uploaded_primary.take_if(|art| {
+                    art.cache_root.as_deref() != Some(uploaded_art) || !inside(&art.path, uploaded_art)
+                });
                 if let Some(video) = item.video()
                     && let Some(file) = video.source.file()
                 {
