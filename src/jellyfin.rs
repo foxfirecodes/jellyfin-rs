@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 pub mod assets;
 pub mod home;
+pub mod identify;
 mod quality;
 pub mod quick_connect;
 pub mod syncplay;

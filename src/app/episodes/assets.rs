@@ -38,11 +38,19 @@ impl Kind {
                     .into_iter()
                     .map(Asset::Image)
                     .collect(),
-                Filters::Images {
-                    providers: client.image_providers(id)?,
-                    image_type: IMAGE_TYPES[0].into(),
-                    provider: String::new(),
-                    all_languages: false,
+                {
+                    let upload_types = client.image_upload_types(id)?;
+                    Filters::Images {
+                        providers: client.image_providers(id)?,
+                        image_type: upload_types
+                            .as_ref()
+                            .and_then(|types| types.first())
+                            .map_or(IMAGE_TYPES[0], String::as_str)
+                            .into(),
+                        upload_types,
+                        provider: String::new(),
+                        all_languages: false,
+                    }
                 },
             ),
             Self::Subtitles => {
@@ -269,6 +277,7 @@ enum Matches {
 enum Filters {
     Images {
         providers: Vec<ImageProvider>,
+        upload_types: Option<Vec<String>>,
         image_type: String,
         provider: String,
         all_languages: bool,
@@ -283,6 +292,14 @@ enum Filters {
 }
 
 impl Filters {
+    fn can_search(&self) -> bool {
+        !matches!(self, Self::Images { upload_types: Some(_), providers, .. } if providers.is_empty())
+    }
+
+    fn can_upload(&self) -> bool {
+        !matches!(self, Self::Images { upload_types: Some(types), .. } if types.is_empty())
+    }
+
     fn search(&self, ctx: &egui::Context, client: &Client, id: &str, offset: usize) -> View {
         let client = client.clone();
         let id = id.to_owned();
@@ -330,9 +347,13 @@ impl Filters {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui, uploading: bool) -> bool {
+        if !uploading && !self.can_search() {
+            return false;
+        }
         match self {
             Self::Images {
                 providers,
+                upload_types,
                 image_type,
                 provider,
                 all_languages,
@@ -342,7 +363,16 @@ impl Filters {
                     ui,
                     "Image type",
                     image_type,
-                    IMAGE_TYPES.iter().map(|kind| (*kind, *kind)),
+                    IMAGE_TYPES
+                        .iter()
+                        .copied()
+                        .filter(|kind| {
+                            !uploading
+                                || upload_types
+                                    .as_ref()
+                                    .is_none_or(|types| types.iter().any(|value| value == kind))
+                        })
+                        .map(|kind| (kind, kind)),
                 );
                 if previous != *image_type {
                     provider.clear();
@@ -472,10 +502,10 @@ impl Inventory {
                     return Ok(None);
                 }
                 ui.horizontal(|ui| {
-                    if button(ui, "Search").clicked() {
+                    if self.filters.can_search() && button(ui, "Search").clicked() {
                         self.view = self.filters.search(&ctx, client, id, 0);
                     }
-                    if button(ui, "Choose file").clicked() {
+                    if self.filters.can_upload() && button(ui, "Choose file").clicked() {
                         self.view = match FilePicker::open(
                             &ctx,
                             host,
@@ -654,10 +684,13 @@ impl Inventory {
                         ui.weak("Embedded");
                         return None;
                     }
-                    if control(ui.button("Remove"), &format!("Remove {title}"), "button", "").clicked() {
+                    if !matches!(asset, Asset::Image(image) if image.is_uploaded_override == Some(false))
+                        && control(ui.button("Remove"), &format!("Remove {title}"), "button", "").clicked()
+                    {
                         remove = Some(asset.clone());
                     }
                     if let Asset::Image(image) = asset
+                        && image.is_uploaded_override.is_none()
                         && image.image_type == "Backdrop"
                         && let Some(index) = image.image_index
                     {
@@ -702,7 +735,7 @@ fn list_height(ui: &egui::Ui, maximum: f32) -> f32 {
     (ui.ctx().screen_rect().height() - 224.0).clamp(54.0, maximum)
 }
 
-enum Preview {
+pub(super) enum Preview {
     Idle,
     Loading(Job<egui::ColorImage>),
     Ready(egui::TextureHandle),
@@ -710,7 +743,11 @@ enum Preview {
 }
 
 impl Preview {
-    fn draw(&mut self, ui: &mut egui::Ui, load: impl FnOnce() -> Result<Vec<u8>> + Send + 'static) {
+    pub(super) fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        load: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
+    ) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(90.0, 58.0), egui::Sense::hover());
         if !ui.is_rect_visible(rect) {
             return;
@@ -737,7 +774,7 @@ impl Preview {
         {
             *self = match result {
                 Ok(image) => Self::Ready(ui.ctx().load_texture(
-                    "episode artwork preview",
+                    "artwork preview",
                     image,
                     egui::TextureOptions::LINEAR,
                 )),

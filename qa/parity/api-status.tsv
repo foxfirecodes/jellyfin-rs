@@ -32,6 +32,8 @@ latest	P	Latest entries for supported catalog types. Upstream grouping and optio
 filters	P	Genres and years. Tags and official ratings are empty.
 language_filters	P	Audio/subtitle language and genre facets. Tags are empty.
 item	P	Supported media types and DTO fields only.
+library::edit_metadata	P	Administrator movie and series title/overview updates. Unsupported field changes are rejected.
+library::metadata_editor	P	Movie and series editor configuration for the title/overview workflow. Other settings and writable external ID fields are absent.
 set_favorite	I	Persists per-user favorite and broadcasts changes.
 set_played	I	Persists the per-user watched state and broadcasts changes.
 set_favorite_legacy	I	Per-user legacy alias.
@@ -39,7 +41,7 @@ set_played_legacy	I	Per-user legacy alias.
 refresh_item	P	Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete.
 identify::external_ids	P	Movie and series IDs for enabled providers. Other item types lack upstream provider definitions.
 identify::search	P	Searches enabled movie/series providers with supported name and ID inputs.
-identify::apply	P	Applies supported movie/series provider matches. Other media/provider workflows are absent.
+identify::apply	P	Validates and persists supported movie/series provider selections across reconciliation. Other media/provider workflows are absent.
 tasks::start_library_scan	I	Admin requests an asynchronous full-library scan.
 virtual_folders	P	Named Movies/Shows folders with supported metadata options and persisted real-time monitoring.
 library_admin::add	P	Creates Movies/Shows with local roots and supported options including real-time monitoring.
@@ -62,14 +64,14 @@ tasks::scheduled_task	P	Only the library scan task is addressable.
 tasks::set_scan_triggers	P	Timer triggers for the library scan. Broader task/trigger support is absent.
 tasks::start_scan_task	P	Starts the library scan task only.
 tasks::stop_scan_task	P	Stops the library scan task only.
-artwork::image_infos	P	Primary, backdrop and thumb records. Other image types are absent.
+artwork::image_infos	P	Primary, backdrop and thumb records with uploaded override information. Other image types are absent.
 artwork::remote_providers	N	Always empty. No manual remote image provider browser.
 image	P	Supported catalog artwork with a subset of scaling and image types.
 indexed_image	P	Supported indexed catalog artwork, primarily backdrops.
-artwork::upload	P	Primary poster PNG/JPEG/WebP only.
-artwork::upload_indexed	P	Primary poster at index zero only.
-artwork::delete_uploaded	P	Removes uploaded Primary override. Other images are read-only.
-artwork::delete_uploaded_indexed	P	Removes uploaded Primary override at index zero only.
+artwork::upload	P	Primary or single Backdrop override for local Movies/Shows. Supports PNG, JPEG and WebP.
+artwork::upload_indexed	P	Primary or Backdrop override at index zero.
+artwork::delete_uploaded	P	Removes the uploaded Primary or Backdrop override and reveals indexed art.
+artwork::delete_uploaded_indexed	P	Removes the uploaded Primary or Backdrop override at index zero.
 ancestors	I	Returns authorized catalog ancestry.
 empty_item_page	N	Empty compatibility response after item authorization.
 no_features	N	Always empty after item authorization.

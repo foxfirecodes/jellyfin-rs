@@ -7,8 +7,7 @@ use super::{
 };
 use crate::{
     jellyfin::{
-        Client, Item, ItemKind, ItemMediaSource, MediaStream, PlaybackOptions,
-        home::EpisodeMetadata,
+        Client, Item, ItemKind, ItemMediaSource, MediaStream, PlaybackOptions, home::ItemMetadata,
     },
     job::Job,
     platform::Host,
@@ -16,6 +15,7 @@ use crate::{
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Rect, Sense, pos2, vec2};
 
 mod assets;
+mod identify;
 
 const GROUP: &str = "Episodes";
 
@@ -25,6 +25,7 @@ pub(super) enum DialogKind {
     Download,
     CopyStreamUrl,
     EditMetadata,
+    Identify,
     EditImages,
     EditSubtitles,
     Delete,
@@ -57,13 +58,14 @@ enum DialogContents {
     Downloaded(anyhow::Result<std::path::PathBuf>),
     CopyStreamUrl,
     Copied(anyhow::Result<()>),
-    MetadataLoading(Job<EpisodeMetadata>),
+    MetadataLoading(Job<ItemMetadata>),
     MetadataForm {
-        original: EpisodeMetadata,
-        draft: EpisodeMetadata,
+        original: ItemMetadata,
+        draft: ItemMetadata,
     },
     MetadataSaving(Job<()>),
     MetadataSaved(anyhow::Result<()>),
+    Identify(identify::Identify),
     Assets(assets::Editor),
     DeleteConfirm,
     Deleting(Job<()>),
@@ -80,7 +82,8 @@ enum RefreshMode {
 impl Dialog {
     pub(super) fn dismissible(&self) -> bool {
         match &self.contents {
-            DialogContents::Deleting(_) => false,
+            DialogContents::Deleting(_) | DialogContents::MetadataSaving(_) => false,
+            DialogContents::Identify(editor) => !editor.applying(),
             DialogContents::Assets(editor) => !editor.busy(),
             _ => true,
         }
@@ -103,9 +106,10 @@ impl Dialog {
             DialogKind::EditMetadata => {
                 let client = client.clone();
                 let id = item.id.clone();
-                DialogContents::MetadataLoading(Job::start(ctx, move || {
-                    client.episode_metadata(&id)
-                }))
+                DialogContents::MetadataLoading(Job::start(ctx, move || client.item_metadata(&id)))
+            }
+            DialogKind::Identify => {
+                DialogContents::Identify(identify::Identify::new(ctx, client, &item))
             }
             DialogKind::Delete => DialogContents::DeleteConfirm,
             DialogKind::EditImages | DialogKind::EditSubtitles => {
@@ -167,6 +171,7 @@ impl Dialog {
                 | DialogContents::MetadataForm { .. }
                 | DialogContents::MetadataSaving(_)
                 | DialogContents::MetadataSaved(_) => "Edit metadata",
+                DialogContents::Identify(_) => "Identify",
                 DialogContents::Assets(editor) => editor.label(),
                 DialogContents::DeleteConfirm
                 | DialogContents::Deleting(_)
@@ -304,6 +309,11 @@ impl Dialog {
                         updated = Some(ItemMutation::Updated);
                     }
                 }
+                DialogContents::Identify(editor) => {
+                    if editor.draw(ui, client, &self.item) {
+                        updated = Some(ItemMutation::Updated);
+                    }
+                }
                 DialogContents::MetadataForm { original, draft } => {
                     ui.label("Title");
                     flow_qa::control(
@@ -329,7 +339,7 @@ impl Dialog {
                         let (original, draft) = (original.clone(), draft.clone());
                         self.contents =
                             DialogContents::MetadataSaving(Job::start(ctx, move || {
-                                client.update_episode_metadata(&id, &original, &draft)
+                                client.update_item_metadata(&id, &original, &draft)
                             }));
                     }
                 }

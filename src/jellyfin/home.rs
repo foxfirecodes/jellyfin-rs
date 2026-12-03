@@ -8,7 +8,7 @@ pub mod library;
 pub mod lists;
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct EpisodeMetadata {
+pub struct ItemMetadata {
     pub title: String,
     pub overview: String,
 }
@@ -18,12 +18,13 @@ pub struct EpisodeMetadata {
 pub struct ItemImage {
     pub image_type: String,
     pub image_index: Option<i32>,
+    pub is_uploaded_override: Option<bool>,
     image_tag: Option<String>,
     path: Option<String>,
     size: Option<u64>,
 }
 
-impl EpisodeMetadata {
+impl ItemMetadata {
     fn from_item(item: &Value) -> Self {
         let text = |field| {
             item.get(field)
@@ -685,6 +686,14 @@ impl Client {
         read(self.get(&["Items", id, "Images"]))
     }
 
+    pub fn image_upload_types(&self, id: &str) -> Result<Option<Vec<String>>> {
+        let data: Value = read(self.get(&["Items", id]).query(&[("userId", &self.user_id)]))?;
+        data.get("JellyfinRustImageUploadTypes")
+            .map(|types| serde_json::from_value(types.clone()))
+            .transpose()
+            .context("read image upload types")
+    }
+
     pub fn delete_item_image(&self, id: &str, image: &ItemImage) -> Result<()> {
         ensure!(
             self.item_images(id)?.contains(image),
@@ -728,22 +737,30 @@ impl Client {
         Ok(())
     }
 
-    pub fn episode_metadata(&self, id: &str) -> Result<EpisodeMetadata> {
+    pub fn item_metadata(&self, id: &str) -> Result<ItemMetadata> {
         let data: Value = read(self.get(&["Items", id]).query(&[("userId", &self.user_id)]))?;
-        Ok(EpisodeMetadata::from_item(&data))
+        if let Some(fields) = data["JellyfinRustMetadataFields"].as_array() {
+            ensure!(
+                !fields.is_empty(),
+                "This server supports title and overview edits for movies and shows"
+            );
+        }
+        Ok(ItemMetadata::from_item(&data))
     }
 
-    pub fn update_episode_metadata(
+    pub fn update_item_metadata(
         &self,
         id: &str,
-        original: &EpisodeMetadata,
-        draft: &EpisodeMetadata,
+        original: &ItemMetadata,
+        draft: &ItemMetadata,
     ) -> Result<()> {
         let mut current: Value =
             read(self.get(&["Items", id]).query(&[("userId", &self.user_id)]))?;
+        let partial = current["JellyfinRustMetadataFields"].is_array();
         let values = current
             .as_object_mut()
             .context("Jellyfin returned invalid item metadata")?;
+        let mut patch = serde_json::Map::new();
         for (field, old, new) in [
             ("Name", &original.title, &draft.title),
             ("Overview", &original.overview, &draft.overview),
@@ -759,7 +776,14 @@ impl Client {
                 live == old || live == new,
                 "{field} changed on the server. Reopen the editor."
             );
-            values.insert(field.into(), json!(new));
+            if partial {
+                patch.insert(field.into(), json!(new));
+            } else {
+                values.insert(field.into(), json!(new));
+            }
+        }
+        if partial {
+            current = Value::Object(patch);
         }
         send(self.post(&["Items", id], &current))?;
         Ok(())

@@ -1,5 +1,5 @@
 use super::{ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Options, Scope, State};
-use crate::{files::Source, store::stable_id};
+use crate::{catalog::UploadedImageKind, files::Source, store::stable_id};
 use axum::{
     Json,
     body::to_bytes,
@@ -40,23 +40,36 @@ pub(super) async fn image_infos(
         return Err(NOT_FOUND);
     }
     let mut infos = Vec::new();
-    let mut push = |kind, index, art: &crate::catalog::Artwork| {
+    let mut push = |kind, index, art: &crate::catalog::Artwork, uploaded| {
         let root = art.storage_root(scope.catalog.root(item));
         if let Ok(source) = Source::open(&art.path)
             && source.path.starts_with(root)
             && let Ok((width, height)) = image::image_dimensions(&source.path)
         {
-            infos.push(json!({"ImageType":kind, "ImageIndex":index, "ImageTag":art.tag, "Width":width, "Height":height}));
+            infos.push(json!({
+                "ImageType": kind, "ImageIndex": index, "ImageTag": art.tag,
+                "Width": width, "Height": height, "IsUploadedOverride": uploaded,
+            }));
         }
     };
     if let Some(art) = item.primary() {
-        push("Primary", None, art);
+        push(
+            "Primary",
+            None,
+            art,
+            item.uploaded_art(UploadedImageKind::Primary).is_some(),
+        );
     }
     for (index, art) in item.backdrops().iter().enumerate() {
-        push("Backdrop", Some(index), art);
+        push(
+            "Backdrop",
+            Some(index),
+            art,
+            item.uploaded_art(UploadedImageKind::Backdrop).is_some(),
+        );
     }
     if let Some(art) = &item.thumb {
-        push("Thumb", None, art);
+        push("Thumb", None, art, false);
     }
     Ok(Json(infos))
 }
@@ -67,7 +80,7 @@ pub(super) async fn upload(
     Path((id, kind)): Path<(String, String)>,
     request: Request,
 ) -> ApiResult<StatusCode> {
-    upload_poster(state, scope, &id, &kind, request).await
+    upload_artwork(state, scope, &id, &kind, request).await
 }
 
 pub(super) async fn upload_indexed(
@@ -79,10 +92,20 @@ pub(super) async fn upload_indexed(
     if index != 0 {
         return Err(NOT_FOUND);
     }
-    upload_poster(state, scope, &id, &kind, request).await
+    upload_artwork(state, scope, &id, &kind, request).await
 }
 
-async fn upload_poster(
+fn uploaded_kind(kind: &str) -> ApiResult<UploadedImageKind> {
+    if kind.eq_ignore_ascii_case("primary") {
+        Ok(UploadedImageKind::Primary)
+    } else if kind.eq_ignore_ascii_case("backdrop") {
+        Ok(UploadedImageKind::Backdrop)
+    } else {
+        Err(ApiError(StatusCode::NOT_IMPLEMENTED))
+    }
+}
+
+async fn upload_artwork(
     state: State,
     scope: Scope,
     id: &str,
@@ -91,7 +114,8 @@ async fn upload_poster(
 ) -> ApiResult<StatusCode> {
     scope.require_admin()?;
     let item = scope.item(id)?;
-    if !kind.eq_ignore_ascii_case("primary") {
+    let kind = uploaded_kind(kind)?;
+    if !item.can_identify() {
         return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
     }
     let (format, ext) = match request
@@ -137,7 +161,7 @@ async fn upload_poster(
     if !state
         .0
         .catalog
-        .set_uploaded_poster(&item.id, Some((bytes, ext)))
+        .set_uploaded_art(&item.id, kind, Some((bytes, ext)))
         .await?
     {
         return Err(NOT_FOUND);
@@ -150,7 +174,7 @@ pub(super) async fn delete_uploaded(
     scope: Scope,
     Path((id, kind)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
-    remove_poster(state, scope, &id, &kind).await
+    remove_override(state, scope, &id, &kind).await
 }
 
 pub(super) async fn delete_uploaded_indexed(
@@ -161,14 +185,23 @@ pub(super) async fn delete_uploaded_indexed(
     if index != 0 {
         return Err(NOT_FOUND);
     }
-    remove_poster(state, scope, &id, &kind).await
+    remove_override(state, scope, &id, &kind).await
 }
 
-async fn remove_poster(state: State, scope: Scope, id: &str, kind: &str) -> ApiResult<StatusCode> {
+async fn remove_override(
+    state: State,
+    scope: Scope,
+    id: &str,
+    kind: &str,
+) -> ApiResult<StatusCode> {
     scope.require_admin()?;
     let item = scope.item(id)?;
-    if !kind.eq_ignore_ascii_case("primary")
-        || !state.0.catalog.set_uploaded_poster(&item.id, None).await?
+    let kind = uploaded_kind(kind)?;
+    if !state
+        .0
+        .catalog
+        .set_uploaded_art(&item.id, kind, None)
+        .await?
     {
         return Err(NOT_FOUND);
     }

@@ -392,12 +392,12 @@ class Browser:
 
 
 @contextmanager
-def chromium(executable, scratch, evidence, origin, *, browser_type=Browser, final_snapshot=True):
+def chromium(executable, scratch, evidence, origin, *, browser_type=Browser, final_snapshot=True, temporary=None):
     import websocket
 
     # Chromium places shared-memory fallback files and download spills in TMPDIR.
     # Keep this path short for Chromium's Unix-domain sockets.
-    temporary = ROOT / "target/tmp"
+    temporary = temporary or ROOT / "target/tmp"
     temporary.mkdir(parents=True, exist_ok=True)
     scratch.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:

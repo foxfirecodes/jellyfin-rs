@@ -394,7 +394,17 @@ impl Home {
             if self.info.as_ref().is_some_and(|info| info.administrator)
                 && (video || matches!(item.kind, ItemKind::Series | ItemKind::Season))
             {
-                if video && action_menu::row(ui, action_menu::Icon::Edit, "Edit metadata") {
+                if matches!(item.kind, ItemKind::Movie | ItemKind::Series)
+                    && action_menu::row(ui, action_menu::Icon::Info, "Identify")
+                {
+                    return Some(Action::EpisodeDialog(
+                        item.clone(),
+                        super::episodes::DialogKind::Identify,
+                    ));
+                }
+                if (video || matches!(item.kind, ItemKind::Series))
+                    && action_menu::row(ui, action_menu::Icon::Edit, "Edit metadata")
+                {
                     return Some(Action::EpisodeDialog(
                         item.clone(),
                         super::episodes::DialogKind::EditMetadata,

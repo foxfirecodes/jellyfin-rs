@@ -2,7 +2,7 @@
 
 [Parity tracker](README.md) · [Server systems](server.md)
 
-431 upstream method/path entries (420 controller declarations plus 11 host entries) against 132 explicit Rust method/path bindings. Upstream entries by status are 60 implemented, 73 partially implemented, 298 not implemented, 0 not applicable. The same Rust binding can serve multiple upstream entries.
+431 upstream method/path entries (420 controller declarations plus 11 host entries) against 134 explicit Rust method/path bindings. Upstream entries by status are 60 implemented, 75 partially implemented, 296 not implemented, 0 not applicable. The same Rust binding can serve multiple upstream entries.
 
 Paths are relative to the server base URL. Case and path parameter names are normalized for comparison. Upstream rows include explicit HEAD and deprecated aliases. Framework-generated HEAD for Rust GET, CORS preflight, redirects and static asset families are represented by their owning route, so counts stay comparable between edits. Stock `/socket` is the conventional upgrade path; upstream middleware handles WebSocket upgrades independently of MVC routing. Static content contributed by plugins and routes of separately installed plugins depend on the deployment. The bundled TMDb plugin controller is included.
 
@@ -167,10 +167,10 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/` | [Root redirect](../../original/jellyfin/Jellyfin.Api/Middleware/BaseUrlRedirectionMiddleware.cs#L45) | Implemented | [web_redirect](../../server/src/api.rs#L352) | Redirects to the bundled Web entry point. |
-| GET | `/web` | [Web default-file redirect](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_redirect](../../server/src/api.rs#L353) | Redirects to the bundled Web entry point. |
-| GET | `/web/` | [Web index](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_index](../../server/src/api.rs#L354) | Serves the optional Web build with a diagnostics entry point. |
-| GET | `/web/{*path}` | [Static Web assets](../../original/jellyfin/Jellyfin.Server/Startup.cs#L214) | Implemented | [web_asset](../../server/src/api.rs#L358) | Serves assets from the configured Web directory. |
+| GET | `/` | [Root redirect](../../original/jellyfin/Jellyfin.Api/Middleware/BaseUrlRedirectionMiddleware.cs#L45) | Implemented | [web_redirect](../../server/src/api.rs#L353) | Redirects to the bundled Web entry point. |
+| GET | `/web` | [Web default-file redirect](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_redirect](../../server/src/api.rs#L354) | Redirects to the bundled Web entry point. |
+| GET | `/web/` | [Web index](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_index](../../server/src/api.rs#L355) | Serves the optional Web build with a diagnostics entry point. |
+| GET | `/web/{*path}` | [Static Web assets](../../original/jellyfin/Jellyfin.Server/Startup.cs#L214) | Implemented | [web_asset](../../server/src/api.rs#L359) | Serves assets from the configured Web directory. |
 | GET | `/robots.txt` | [Web robots redirect](../../original/jellyfin/Jellyfin.Api/Middleware/RobotsRedirectionMiddleware.cs#L36) | Not implemented | — | No matching handler. |
 | GET | `/socket` | [WebSocket upgrade](../../original/jellyfin/Jellyfin.Api/Middleware/WebSocketHandlerMiddleware.cs#L31) | Partially implemented | [tasks::socket](../../server/src/api.rs#L332) | Keepalive, scan/task, catalog, user-data and SyncPlay messages. Other subscriptions and remote commands are absent. |
 | GET | `/health` | [Health check](../../original/jellyfin/Jellyfin.Server/Startup.cs#L256) | Not implemented | — | No matching handler. |
@@ -189,12 +189,12 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | DELETE | `/UserImage` | [DeleteUserImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L205) | Not implemented | — | No matching handler. |
 | DELETE | `/Users/{userId}/Images/{imageType}` | [DeleteUserImageLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L251) | Not implemented | — | No matching handler. |
 | DELETE | `/Users/{userId}/Images/{imageType}/{index}` | [DeleteUserImageByIndexLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L274) | Not implemented | — | No matching handler. |
-| DELETE | `/Items/{itemId}/Images/{imageType}` | [DeleteItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L297) | Partially implemented | [artwork::delete_uploaded](../../server/src/api.rs#L266) | Removes uploaded Primary override. Other images are read-only. |
-| DELETE | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [DeleteItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L325) | Partially implemented | [artwork::delete_uploaded_indexed](../../server/src/api.rs#L272) | Removes uploaded Primary override at index zero only. |
-| POST | `/Items/{itemId}/Images/{imageType}` | [SetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L352) | Partially implemented | [artwork::upload](../../server/src/api.rs#L266) | Primary poster PNG/JPEG/WebP only. |
-| POST | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [SetItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L395) | Partially implemented | [artwork::upload_indexed](../../server/src/api.rs#L272) | Primary poster at index zero only. |
+| DELETE | `/Items/{itemId}/Images/{imageType}` | [DeleteItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L297) | Partially implemented | [artwork::delete_uploaded](../../server/src/api.rs#L266) | Removes the uploaded Primary or Backdrop override and reveals indexed art. |
+| DELETE | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [DeleteItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L325) | Partially implemented | [artwork::delete_uploaded_indexed](../../server/src/api.rs#L272) | Removes the uploaded Primary or Backdrop override at index zero. |
+| POST | `/Items/{itemId}/Images/{imageType}` | [SetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L352) | Partially implemented | [artwork::upload](../../server/src/api.rs#L266) | Primary or single Backdrop override for local Movies/Shows. Supports PNG, JPEG and WebP. |
+| POST | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [SetItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L395) | Partially implemented | [artwork::upload_indexed](../../server/src/api.rs#L272) | Primary or Backdrop override at index zero. |
 | POST | `/Items/{itemId}/Images/{imageType}/{imageIndex}/Index` | [UpdateItemImageIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L440) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/Images` | [GetItemImageInfos](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L467) | Partially implemented | [artwork::image_infos](../../server/src/api.rs#L261) | Primary, backdrop and thumb records. Other image types are absent. |
+| GET | `/Items/{itemId}/Images` | [GetItemImageInfos](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L467) | Partially implemented | [artwork::image_infos](../../server/src/api.rs#L261) | Primary, backdrop and thumb records with uploaded override information. Other image types are absent. |
 | GET | `/Items/{itemId}/Images/{imageType}` | [GetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L552) | Partially implemented | [image](../../server/src/api.rs#L266) | Supported catalog artwork with a subset of scaling and image types. |
 | HEAD | `/Items/{itemId}/Images/{imageType}` | [GetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L553) | Partially implemented | [image](../../server/src/api.rs#L266) | Supported catalog artwork with a subset of scaling and image types. Axum GET → HEAD. |
 | GET | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [GetItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L630) | Partially implemented | [indexed_image](../../server/src/api.rs#L272) | Supported indexed catalog artwork, primarily backdrops. |
@@ -256,7 +256,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | POST | `/Items/RemoteSearch/MusicAlbum` | [GetMusicAlbumRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L190) | Not implemented | — | No matching handler. |
 | POST | `/Items/RemoteSearch/Person` | [GetPersonRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L207) | Not implemented | — | No matching handler. |
 | POST | `/Items/RemoteSearch/Book` | [GetBookRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L225) | Not implemented | — | No matching handler. |
-| POST | `/Items/RemoteSearch/Apply/{itemId}` | [ApplySearchCriteria](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L245) | Partially implemented | [identify::apply](../../server/src/api.rs#L211) | Applies supported movie/series provider matches. Other media/provider workflows are absent. |
+| POST | `/Items/RemoteSearch/Apply/{itemId}` | [ApplySearchCriteria](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L245) | Partially implemented | [identify::apply](../../server/src/api.rs#L211) | Validates and persists supported movie/series provider selections across reconciliation. Other media/provider workflows are absent. |
 
 ## ItemRefresh
 
@@ -268,8 +268,8 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| POST | `/Items/{itemId}` | [UpdateItem](../../original/jellyfin/Jellyfin.Api/Controllers/ItemUpdateController.cs#L72) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/MetadataEditor` | [GetMetadataEditorInfo](../../original/jellyfin/Jellyfin.Api/Controllers/ItemUpdateController.cs#L145) | Not implemented | — | No matching handler. |
+| POST | `/Items/{itemId}` | [UpdateItem](../../original/jellyfin/Jellyfin.Api/Controllers/ItemUpdateController.cs#L72) | Partially implemented | [library::edit_metadata](../../server/src/api.rs#L194) | Administrator movie and series title/overview updates. Unsupported field changes are rejected. |
+| GET | `/Items/{itemId}/MetadataEditor` | [GetMetadataEditorInfo](../../original/jellyfin/Jellyfin.Api/Controllers/ItemUpdateController.cs#L145) | Partially implemented | [library::metadata_editor](../../server/src/api.rs#L350) | Movie and series editor configuration for the title/overview workflow. Other settings and writable external ID fields are absent. |
 | POST | `/Items/{itemId}/ContentType` | [UpdateItemContentType](../../original/jellyfin/Jellyfin.Api/Controllers/ItemUpdateController.cs#L207) | Not implemented | — | No matching handler. |
 
 ## Items
@@ -785,6 +785,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | GET | `/items/filters` | [filters](../../server/src/api.rs#L192) | Partially implemented | Yes | Genres and years. Tags and official ratings are empty. |
 | GET | `/items/filters2` | [language_filters](../../server/src/api.rs#L193) | Partially implemented | Yes | Audio/subtitle language and genre facets. Tags are empty. |
 | GET | `/items/{id}` | [item](../../server/src/api.rs#L194) | Partially implemented | Yes | Supported media types and DTO fields only. |
+| POST | `/items/{id}` | [library::edit_metadata](../../server/src/api.rs#L194) | Partially implemented | Yes | Administrator movie and series title/overview updates. Unsupported field changes are rejected. |
 | POST | `/userfavoriteitems/{id}` | [set_favorite](../../server/src/api.rs#L195) | Implemented | Yes | Persists per-user favorite and broadcasts changes. |
 | DELETE | `/userfavoriteitems/{id}` | [set_favorite](../../server/src/api.rs#L195) | Implemented | Yes | Persists per-user favorite and broadcasts changes. |
 | POST | `/userplayeditems/{id}` | [set_played](../../server/src/api.rs#L199) | Implemented | Yes | Persists the per-user watched state and broadcasts changes. |
@@ -796,7 +797,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | POST | `/items/{id}/refresh` | [refresh_item](../../server/src/api.rs#L208) | Partially implemented | Yes | Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete. |
 | GET | `/items/{id}/externalidinfos` | [identify::external_ids](../../server/src/api.rs#L209) | Partially implemented | Yes | Movie and series IDs for enabled providers. Other item types lack upstream provider definitions. |
 | POST | `/items/remotesearch/{kind}` | [identify::search](../../server/src/api.rs#L210) | Partially implemented | Yes | Searches enabled movie/series providers with supported name and ID inputs. |
-| POST | `/items/remotesearch/apply/{id}` | [identify::apply](../../server/src/api.rs#L211) | Partially implemented | Yes | Applies supported movie/series provider matches. Other media/provider workflows are absent. |
+| POST | `/items/remotesearch/apply/{id}` | [identify::apply](../../server/src/api.rs#L211) | Partially implemented | Yes | Validates and persists supported movie/series provider selections across reconciliation. Other media/provider workflows are absent. |
 | POST | `/library/refresh` | [tasks::start_library_scan](../../server/src/api.rs#L212) | Implemented | Yes | Admin requests an asynchronous full-library scan. |
 | GET | `/library/virtualfolders` | [virtual_folders](../../server/src/api.rs#L213) | Partially implemented | Yes | Named Movies/Shows folders with supported metadata options and persisted real-time monitoring. |
 | POST | `/library/virtualfolders` | [library_admin::add](../../server/src/api.rs#L213) | Partially implemented | Yes | Creates Movies/Shows with local roots and supported options including real-time monitoring. |
@@ -819,14 +820,14 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | POST | `/scheduledtasks/{id}/triggers` | [tasks::set_scan_triggers](../../server/src/api.rs#L253) | Partially implemented | Yes | Timer triggers for the library scan. Broader task/trigger support is absent. |
 | POST | `/scheduledtasks/running/{id}` | [tasks::start_scan_task](../../server/src/api.rs#L257) | Partially implemented | Yes | Starts the library scan task only. |
 | DELETE | `/scheduledtasks/running/{id}` | [tasks::stop_scan_task](../../server/src/api.rs#L257) | Partially implemented | Yes | Stops the library scan task only. |
-| GET | `/items/{id}/images` | [artwork::image_infos](../../server/src/api.rs#L261) | Partially implemented | Yes | Primary, backdrop and thumb records. Other image types are absent. |
+| GET | `/items/{id}/images` | [artwork::image_infos](../../server/src/api.rs#L261) | Partially implemented | Yes | Primary, backdrop and thumb records with uploaded override information. Other image types are absent. |
 | GET | `/items/{id}/remoteimages/providers` | [artwork::remote_providers](../../server/src/api.rs#L262) | Not implemented | Yes | Always empty. No manual remote image provider browser. |
 | GET | `/items/{id}/images/{kind}` | [image](../../server/src/api.rs#L266) | Partially implemented | Yes | Supported catalog artwork with a subset of scaling and image types. |
-| POST | `/items/{id}/images/{kind}` | [artwork::upload](../../server/src/api.rs#L266) | Partially implemented | Yes | Primary poster PNG/JPEG/WebP only. |
-| DELETE | `/items/{id}/images/{kind}` | [artwork::delete_uploaded](../../server/src/api.rs#L266) | Partially implemented | Yes | Removes uploaded Primary override. Other images are read-only. |
+| POST | `/items/{id}/images/{kind}` | [artwork::upload](../../server/src/api.rs#L266) | Partially implemented | Yes | Primary or single Backdrop override for local Movies/Shows. Supports PNG, JPEG and WebP. |
+| DELETE | `/items/{id}/images/{kind}` | [artwork::delete_uploaded](../../server/src/api.rs#L266) | Partially implemented | Yes | Removes the uploaded Primary or Backdrop override and reveals indexed art. |
 | GET | `/items/{id}/images/{kind}/{index}` | [indexed_image](../../server/src/api.rs#L272) | Partially implemented | Yes | Supported indexed catalog artwork, primarily backdrops. |
-| POST | `/items/{id}/images/{kind}/{index}` | [artwork::upload_indexed](../../server/src/api.rs#L272) | Partially implemented | Yes | Primary poster at index zero only. |
-| DELETE | `/items/{id}/images/{kind}/{index}` | [artwork::delete_uploaded_indexed](../../server/src/api.rs#L272) | Partially implemented | Yes | Removes uploaded Primary override at index zero only. |
+| POST | `/items/{id}/images/{kind}/{index}` | [artwork::upload_indexed](../../server/src/api.rs#L272) | Partially implemented | Yes | Primary or Backdrop override at index zero. |
+| DELETE | `/items/{id}/images/{kind}/{index}` | [artwork::delete_uploaded_indexed](../../server/src/api.rs#L272) | Partially implemented | Yes | Removes the uploaded Primary or Backdrop override at index zero. |
 | GET | `/items/{id}/ancestors` | [ancestors](../../server/src/api.rs#L278) | Implemented | Yes | Returns authorized catalog ancestry. |
 | GET | `/items/{id}/collections` | [empty_item_page](../../server/src/api.rs#L279) | Not implemented | Yes | Empty compatibility response after item authorization. |
 | GET | `/items/{id}/similar` | [empty_item_page](../../server/src/api.rs#L280) | Not implemented | Yes | Empty compatibility response after item authorization. |
@@ -878,10 +879,11 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | POST | `/backup/create` | [backup::create](../../server/src/api.rs#L347) | Partially implemented | Yes | Creates a Rust-format online database and uploaded-poster backup. Optional upstream archive sections are unsupported. |
 | GET | `/backup/manifest` | [backup::manifest](../../server/src/api.rs#L348) | Implemented | Yes | Inspects a managed Rust backup by filename or the listed path. |
 | GET | `/backup/download` | [backup::download](../../server/src/api.rs#L349) | Implemented | — | Rust extension. Streams a managed backup attachment for administrators. |
-| GET | `/` | [web_redirect](../../server/src/api.rs#L352) | Implemented | Yes | Redirects to the bundled Web entry point. |
-| GET | `/web` | [web_redirect](../../server/src/api.rs#L353) | Implemented | Yes | Redirects to the bundled Web entry point. |
-| GET | `/web/` | [web_index](../../server/src/api.rs#L354) | Implemented | Yes | Serves the optional Web build with a diagnostics entry point. |
-| GET | `/web/server-diagnostics.html` | [diagnostics::page](../../server/src/api.rs#L355) | Implemented | — | Rust administrator playback and indexing diagnostics UI. |
-| GET | `/web/server-diagnostics.js` | [diagnostics::script](../../server/src/api.rs#L356) | Implemented | — | Rust diagnostics UI script. |
-| GET | `/web/server-diagnostics.css` | [diagnostics::styles](../../server/src/api.rs#L357) | Implemented | — | Rust diagnostics UI stylesheet. |
-| GET | `/web/{*path}` | [web_asset](../../server/src/api.rs#L358) | Implemented | Yes | Serves assets from the configured Web directory. |
+| GET | `/items/{id}/metadataeditor` | [library::metadata_editor](../../server/src/api.rs#L350) | Partially implemented | Yes | Movie and series editor configuration for the title/overview workflow. Other settings and writable external ID fields are absent. |
+| GET | `/` | [web_redirect](../../server/src/api.rs#L353) | Implemented | Yes | Redirects to the bundled Web entry point. |
+| GET | `/web` | [web_redirect](../../server/src/api.rs#L354) | Implemented | Yes | Redirects to the bundled Web entry point. |
+| GET | `/web/` | [web_index](../../server/src/api.rs#L355) | Implemented | Yes | Serves the optional Web build with a diagnostics entry point. |
+| GET | `/web/server-diagnostics.html` | [diagnostics::page](../../server/src/api.rs#L356) | Implemented | — | Rust administrator playback and indexing diagnostics UI. |
+| GET | `/web/server-diagnostics.js` | [diagnostics::script](../../server/src/api.rs#L357) | Implemented | — | Rust diagnostics UI script. |
+| GET | `/web/server-diagnostics.css` | [diagnostics::styles](../../server/src/api.rs#L358) | Implemented | — | Rust diagnostics UI stylesheet. |
+| GET | `/web/{*path}` | [web_asset](../../server/src/api.rs#L359) | Implemented | Yes | Serves assets from the configured Web directory. |
