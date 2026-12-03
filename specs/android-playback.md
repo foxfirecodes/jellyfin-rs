@@ -32,7 +32,7 @@ Choose **Download for offline playback** from **More** on an eligible movie or e
 
 Open **Downloads** from the account menu. The shelf queues one transfer at a time. Cancel discards incomplete files, Retry starts the transfer from the beginning, and Delete removes the local copy. Interrupted transfers show their status on return. The app process owns the transfers.
 
-If the saved session cannot reach Jellyfin, **Downloads** is available from the saved-session screen. Only the most recently authenticated server and viewer can use their shelf. Signing out hides the shelf and retains its files for that account. A rejected saved session requires signing in again.
+If the saved session cannot reach Jellyfin, **Downloads** is available for the last authenticated server and viewer. Switching to a different [saved account](saved-accounts.md) requires online verification. Signing out hides the shelf and retains its files for that account. A rejected saved session requires signing in again.
 
 Play and Resume use the local Media3 player, downloaded sidecars, and the device's decoder support for the original file. Progress is saved locally for that download, survives restart, and resets when the video finishes. Reconnect through **Retry saved session**. Local playback leaves Jellyfin watch state alone and has independent transport from the server queue and SyncPlay.
 

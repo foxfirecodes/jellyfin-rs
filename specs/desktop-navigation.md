@@ -4,6 +4,8 @@ Follow the Jellyfin Web 12 layout used by official Jellyfin Desktop. At 900 logi
 
 The drawer overlays browsing and highlights the current destination. Selecting a row navigates and closes the drawer. Clicking the backdrop or pressing Escape closes it on the same page. Widening the window while the drawer is open switches to the header shortcuts.
 
+Open **Account → Saved servers** to connect to a remembered server or account. See [saved servers and accounts](saved-accounts.md) for switching, sign-out and restart behavior.
+
 Library grid cards and list thumbnails use the signed-in account's watch state. A positive unwatched episode count takes precedence and displays up to `99+`. Watched items show a checkmark. In-progress movies and items with no watch state have no corner badge. After a watch status change or playback, returning to a library page refreshes its badges while keeping the loaded scroll range.
 
 Individual episode cards on Home use the episode's artwork by default. If it has none, they use the series thumbnail, backdrop or poster. **Use episode images on Home** can be turned off for the account to show series artwork or a placeholder.

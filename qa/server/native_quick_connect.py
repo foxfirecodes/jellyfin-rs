@@ -64,10 +64,13 @@ class Desktop:
 
 
 def assert_viewer(server, settings, viewer):
-    assert settings["username"] == OBSERVER
-    assert settings["access_token"] not in viewer.auth
+    directory = settings["accounts"]
+    profile, = [profile for entry in directory["servers"] for profile in entry["profiles"]
+                if profile["key"] == directory["current"]]
+    assert profile["name"] == OBSERVER
+    assert profile["token"] not in viewer.auth
     client = fixture.Server(urlsplit(server.origin).port)
-    client.auth = fixture.AUTH + f', Token="{settings["access_token"]}"'
+    client.auth = fixture.AUTH + f', Token="{profile["token"]}"'
     assert client.call("/Users/Me")["Id"] == viewer.call("/Users/Me")["Id"]
     assert {item["Name"] for item in client.call("/UserViews")["Items"]} == {"Shows"}
 

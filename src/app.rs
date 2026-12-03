@@ -26,6 +26,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod accounts;
 mod action_menu;
 mod artwork;
 mod episodes;
@@ -59,7 +60,6 @@ pub struct App {
     settings_path: Option<PathBuf>,
     cache_root: Option<PathBuf>,
     settings: Settings,
-    #[cfg(not(target_os = "android"))]
     login: LoginFields,
     #[cfg(not(target_os = "android"))]
     feedback: Option<feedback::Dialog>,
@@ -67,8 +67,11 @@ pub struct App {
     first_update: bool,
     #[cfg(target_os = "android")]
     downloads: offline::Downloads,
-    sign_in: Option<Job<Option<SignIn>>>,
+    sign_in: Option<SignInJob>,
+    handoff: Option<Handoff>,
+    revoking: Option<Job<()>>,
     quick_connect: Option<quick_connect::SignIn>,
+    show_accounts: bool,
     show_credentials: bool,
     session: Option<Session>,
     message: Option<String>,
@@ -82,8 +85,20 @@ struct SignIn {
     startup: home::Startup,
 }
 
+struct SignInJob {
+    restore: Option<Uuid>,
+    work: Job<Option<SignIn>>,
+}
+
+struct Handoff {
+    next: Option<SignIn>,
+    leave: Option<Job<()>>,
+    sign_out: Option<Client>,
+}
+
 enum SessionAction {
     SignOut,
+    Accounts,
     QuickConnect,
     SaveLibraryView {
         id: String,
@@ -96,23 +111,20 @@ enum SessionAction {
     Feedback,
 }
 
-#[cfg(not(target_os = "android"))]
 struct LoginFields {
     server: String,
     username: String,
+    #[cfg(not(target_os = "android"))]
     password: String,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Settings {
     device_id: Uuid,
-    server: String,
-    username: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    access_token: Option<String>,
-    #[cfg(target_os = "android")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    download_owner: Option<String>,
+    #[serde(default)]
+    accounts: accounts::Directory,
+    #[serde(flatten, skip_serializing)]
+    legacy: accounts::Legacy,
     #[cfg(not(target_os = "android"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     control_server: Option<String>,
@@ -143,15 +155,13 @@ enum LibraryLayout {
 
 impl Settings {
     fn load(path: Option<&Path>) -> Self {
-        path.and_then(|path| std::fs::read(path).ok())
+        let mut settings = path
+            .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_else(|| Self {
                 device_id: Uuid::new_v4(),
-                server: String::new(),
-                username: String::new(),
-                access_token: None,
-                #[cfg(target_os = "android")]
-                download_owner: None,
+                accounts: accounts::Directory::default(),
+                legacy: accounts::Legacy::default(),
                 #[cfg(not(target_os = "android"))]
                 control_server: None,
                 #[cfg(not(target_os = "android"))]
@@ -159,7 +169,11 @@ impl Settings {
                 next_up: HashMap::new(),
                 library_views: HashMap::new(),
                 playback_quality: HashMap::new(),
-            })
+            });
+        settings
+            .accounts
+            .migrate(std::mem::take(&mut settings.legacy));
+        settings
     }
 
     fn save(&self, path: &Path) -> Result<()> {
@@ -417,6 +431,13 @@ impl App {
         #[cfg(target_os = "android")]
         host.startup(StartupCheckpoint::SettingsReading);
         let settings = Settings::load(settings_path.as_deref());
+        let (server, username) = settings.accounts.login_hint();
+        let login = LoginFields {
+            server: server.to_owned(),
+            username: username.to_owned(),
+            #[cfg(not(target_os = "android"))]
+            password: String::new(),
+        };
         #[cfg(target_os = "android")]
         let downloads = offline::Downloads::new(settings_path.as_deref());
         #[cfg(target_os = "android")]
@@ -425,12 +446,7 @@ impl App {
             host,
             settings_path,
             cache_root,
-            #[cfg(not(target_os = "android"))]
-            login: LoginFields {
-                server: settings.server.clone(),
-                username: settings.username.clone(),
-                password: String::new(),
-            },
+            login,
             #[cfg(not(target_os = "android"))]
             feedback: None,
             #[cfg(target_os = "android")]
@@ -438,7 +454,10 @@ impl App {
             #[cfg(target_os = "android")]
             downloads,
             sign_in: None,
+            handoff: None,
+            revoking: None,
             quick_connect: None,
+            show_accounts: false,
             show_credentials: false,
             settings,
             session: None,
@@ -450,92 +469,6 @@ impl App {
         app
     }
 
-    fn connect(&mut self, ctx: &egui::Context, server: String, username: String, password: String) {
-        let server = server.trim().to_owned();
-        let username = username.trim().to_owned();
-        if server.is_empty() || username.is_empty() {
-            self.message = Some("Enter your server address and username".into());
-            return;
-        }
-        let id = self.settings.device_id;
-        self.begin_sign_in(ctx, move || {
-            Ok((
-                Client::sign_in(&server, &username, &password, id)?,
-                username,
-            ))
-        });
-    }
-
-    fn begin_sign_in(
-        &mut self,
-        ctx: &egui::Context,
-        authenticate: impl FnOnce() -> Result<(Client, String)> + Send + 'static,
-    ) {
-        let cache_root = self.cache_root.clone();
-        self.message = None;
-        #[cfg(target_os = "android")]
-        let journal = self.host.journal().cloned();
-        self.sign_in = Some(Job::start(ctx, move || {
-            let (client, username) = authenticate()?;
-            #[cfg(target_os = "android")]
-            if let Some(journal) = journal {
-                journal.recover(&client);
-            }
-            let startup = home::Startup::load(cache_root.as_deref(), &client);
-            Ok(Some(SignIn {
-                client,
-                username,
-                startup,
-            }))
-        }));
-    }
-
-    fn restore(&mut self, ctx: &egui::Context) {
-        let Some(token) = self.settings.access_token.clone() else {
-            #[cfg(target_os = "android")]
-            self.host.startup(StartupCheckpoint::NoSavedSession);
-            return;
-        };
-        let server = self.settings.server.clone();
-        let username = self.settings.username.clone();
-        let id = self.settings.device_id;
-        let cache_root = self.cache_root.clone();
-        #[cfg(target_os = "android")]
-        let host = self.host.clone();
-        self.message = None;
-        self.show_credentials = false;
-        self.sign_in = Some(Job::start(ctx, move || {
-            #[cfg(target_os = "android")]
-            host.startup(StartupCheckpoint::RestoreRequest);
-            let restored = Client::restore(&server, token, id);
-            #[cfg(target_os = "android")]
-            host.startup(match &restored {
-                Ok(Some(_)) => StartupCheckpoint::RestoreAccepted,
-                Ok(None) => StartupCheckpoint::RestoreRejected,
-                Err(_) => StartupCheckpoint::RestoreFailed,
-            });
-            let Some(client) = restored? else {
-                return Ok(None);
-            };
-            #[cfg(target_os = "android")]
-            if let Some(journal) = host.journal() {
-                host.startup(StartupCheckpoint::PlaybackRecovery);
-                journal.recover(&client);
-                host.startup(StartupCheckpoint::PlaybackRecovered);
-            }
-            #[cfg(target_os = "android")]
-            host.startup(StartupCheckpoint::HomeCacheReading);
-            let startup = home::Startup::load(cache_root.as_deref(), &client);
-            #[cfg(target_os = "android")]
-            host.startup(StartupCheckpoint::HomeCacheRead);
-            Ok(Some(SignIn {
-                client,
-                username,
-                startup,
-            }))
-        }));
-    }
-
     fn save_settings(&self) -> Result<()> {
         match &self.settings_path {
             Some(path) => self.settings.save(path),
@@ -543,74 +476,6 @@ impl App {
             None => anyhow::bail!("Android did not provide app storage"),
             #[cfg(not(target_os = "android"))]
             None => anyhow::bail!("Could not locate the desktop settings directory"),
-        }
-    }
-
-    fn poll_sign_in(&mut self, ctx: &egui::Context) {
-        if let Some(result) = self.sign_in.as_ref().and_then(Job::take) {
-            self.sign_in = None;
-            match result {
-                Ok(Some(SignIn {
-                    client,
-                    username,
-                    startup,
-                })) => {
-                    self.show_credentials = false;
-                    #[cfg(target_os = "android")]
-                    self.host.startup(StartupCheckpoint::SessionCreating);
-                    self.settings.server = client.server().as_str().to_owned();
-                    self.settings.username = username;
-                    self.settings.access_token = Some(client.access_token().to_owned());
-                    #[cfg(target_os = "android")]
-                    {
-                        self.settings.download_owner = Some(client.download_owner());
-                    }
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        self.login.server.clone_from(&self.settings.server);
-                        self.login.username.clone_from(&self.settings.username);
-                        self.login.password.clear();
-                    }
-                    self.message = self
-                        .save_settings()
-                        .err()
-                        .map(|error| format!("Could not save your Jellyfin settings: {error}"));
-                    let account = client.account_key();
-                    let next_up = self
-                        .settings
-                        .next_up
-                        .get(&account)
-                        .copied()
-                        .unwrap_or_default();
-                    let library_views = self
-                        .settings
-                        .library_views
-                        .get(&account)
-                        .cloned()
-                        .unwrap_or_default();
-                    let quality = self.settings.playback_quality(&account);
-                    self.session = Some(Session::new(
-                        ctx,
-                        client,
-                        next_up,
-                        library_views,
-                        startup,
-                        quality,
-                    ));
-                    #[cfg(target_os = "android")]
-                    self.host.startup(StartupCheckpoint::SessionReady);
-                }
-                Ok(None) => {
-                    self.settings.access_token = None;
-                    #[cfg(target_os = "android")]
-                    {
-                        self.settings.download_owner = None;
-                    }
-                    let _ = self.save_settings();
-                    self.message = Some("Your Jellyfin session expired. Sign in again.".into());
-                }
-                Err(error) => self.message = Some(format!("{error:#}")),
-            }
         }
     }
 
@@ -629,7 +494,8 @@ impl App {
                         error_label(ui, message);
                     }
                     #[cfg(target_os = "android")]
-                    if let Some(owner) = self.settings.download_owner.as_deref()
+                    if let Some((_, _, profile)) = self.settings.accounts.current()
+                        && let Some(owner) = profile.download_owner.as_deref()
                         && flow_qa::button(ui, "Downloads").clicked()
                         && let Err(error) = self.downloads.open(owner)
                     {
@@ -641,6 +507,13 @@ impl App {
                     if flow_qa::button(ui, "Sign in").clicked() {
                         self.show_credentials = true;
                         self.message = None;
+                    }
+                    if flow_qa::button(ui, "Saved servers").clicked() {
+                        self.show_accounts = true;
+                        self.message = None;
+                    }
+                    if flow_qa::button(ui, "Sign out").clicked() {
+                        self.sign_out(ctx);
                     }
                     #[cfg(not(target_os = "android"))]
                     if flow_qa::button(ui, "Feedback").clicked() {
@@ -719,7 +592,9 @@ impl App {
                             .color(Color32::from_rgb(174, 187, 211)),
                     );
                     ui.add_space(24.0);
-                    let can_connect = self.sign_in.is_none() && self.quick_connect.is_none();
+                    let can_connect = self.sign_in.is_none()
+                        && self.quick_connect.is_none()
+                        && self.revoking.is_none();
                     ui.add_enabled_ui(can_connect, |ui| {
                         #[cfg(not(target_os = "android"))]
                         {
@@ -766,16 +641,28 @@ impl App {
                             if primary_button(ui, "Connect").clicked()
                                 && let Err(error) = self
                                     .host
-                                    .show_login(&self.settings.server, &self.settings.username)
+                                    .show_login(&self.login.server, &self.login.username)
                             {
                                 self.message = Some(error.to_string());
                             }
                         }
-                        if self.sign_in.is_none()
-                            && self.settings.access_token.is_some()
+                        if self.has_saved_session()
+                            && self.session.is_none()
                             && flow_qa::button(ui, "Retry saved session").clicked()
                         {
                             self.restore(ctx);
+                        }
+                        if self.settings.accounts.has_servers()
+                            && flow_qa::button(ui, "Saved servers").clicked()
+                        {
+                            self.show_accounts = true;
+                            self.message = None;
+                        }
+                        if self.session.is_some() && flow_qa::button(ui, "Cancel").clicked() {
+                            self.show_credentials = false;
+                            self.message = None;
+                            #[cfg(not(target_os = "android"))]
+                            self.login.password.clear();
                         }
                     });
                     if self.sign_in.is_some() {
@@ -802,7 +689,38 @@ impl App {
     #[cfg(target_os = "android")]
     fn android_input(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if self.handoff.is_some() {
+            while let Ok(Some(_)) = self.host.take_playback_intent() {}
+            let _ = self.host.take_back();
+            return;
+        }
         if self.downloads.input(&self.host) {
+            return;
+        }
+        if self.session.is_none() || self.show_credentials {
+            if self.host.take_quick_connect_cancel().unwrap_or(false) {
+                self.close_quick_connect();
+            }
+            if let Ok(Some(server)) = self.host.take_quick_connect_server() {
+                self.login.server.clone_from(&server);
+                self.start_quick_connect(ctx, server);
+            }
+            if let Ok(Some([server, name, password])) = self.host.take_credentials() {
+                self.connect(ctx, server, name, password);
+            }
+            if self.host.take_back().unwrap_or(false) {
+                if self.quick_connect.is_some() {
+                    self.close_quick_connect();
+                } else if self.show_accounts || self.show_credentials {
+                    if self.show_accounts {
+                        self.close_accounts();
+                    }
+                    self.show_credentials = false;
+                    self.message = None;
+                } else {
+                    self.host.finish();
+                }
+            }
             return;
         }
         let refresh_page = self.host.take_page_refresh().unwrap_or(false);
@@ -865,7 +783,10 @@ impl App {
             }
             session.update_search_dialog(ctx, &self.host);
             if self.host.take_back().unwrap_or(false) {
-                if egui::Popup::is_any_open(ctx) {
+                if self.show_accounts {
+                    self.close_accounts();
+                    return;
+                } else if egui::Popup::is_any_open(ctx) {
                     egui::Popup::close_all(ctx);
                     return;
                 } else if let Some(editor) = &mut session.playback_editor {
@@ -897,30 +818,6 @@ impl App {
                     && session.selected.take().is_none()
                     && !session.back(ctx)
                 {
-                    self.host.finish();
-                }
-            }
-        } else {
-            if self.host.take_quick_connect_cancel().unwrap_or(false) {
-                self.close_quick_connect();
-            }
-            if let Ok(Some(server)) = self.host.take_quick_connect_server() {
-                if self.settings.access_token.is_none() {
-                    self.settings.server.clone_from(&server);
-                }
-                self.start_quick_connect(ctx, server);
-            }
-            if let Ok(Some([server, name, password])) = self.host.take_credentials() {
-                if self.settings.access_token.is_none() {
-                    self.settings.server.clone_from(&server);
-                    self.settings.username.clone_from(&name);
-                }
-                self.connect(ctx, server, name, password);
-            }
-            if self.host.take_back().unwrap_or(false) {
-                if self.quick_connect.is_some() {
-                    self.close_quick_connect();
-                } else {
                     self.host.finish();
                 }
             }
@@ -964,12 +861,25 @@ impl eframe::App for App {
             self.android_input(ctx);
         }
         let safe = self.host.safe_area(ctx);
+        if self.revoking.as_ref().and_then(Job::take).is_some() {
+            self.revoking = None;
+        }
         self.poll_quick_connect(ctx);
         self.poll_sign_in(ctx);
+        if self.poll_handoff(ctx) {
+            startup_screen(ctx, safe, "Switching session…");
+            return;
+        }
         #[cfg(target_os = "android")]
         {
-            let owner = if self.settings.access_token.is_some() && !self.show_credentials {
-                self.settings.download_owner.as_deref()
+            let owner = if !self.show_credentials {
+                self.settings
+                    .accounts
+                    .current()
+                    .and_then(|(_, _, profile)| {
+                        profile.token.as_ref()?;
+                        profile.download_owner.as_deref()
+                    })
             } else {
                 None
             };
@@ -1015,14 +925,18 @@ impl eframe::App for App {
                 .tick(ctx, &session.client, &mut session.playback);
             #[cfg(not(target_os = "android"))]
             let previous_player = self.settings.player;
-            let action = session.draw(
-                ctx,
-                &self.host,
-                safe,
-                &mut self.message,
-                #[cfg(not(target_os = "android"))]
-                &mut self.settings.player,
-            );
+            let action = if self.show_credentials {
+                None
+            } else {
+                session.draw(
+                    ctx,
+                    &self.host,
+                    safe,
+                    &mut self.message,
+                    #[cfg(not(target_os = "android"))]
+                    &mut self.settings.player,
+                )
+            };
             #[cfg(target_os = "android")]
             if let Some(item) = session.offline_add.take()
                 && let Err(error) = self.downloads.add(&session.client, &item)
@@ -1064,27 +978,20 @@ impl eframe::App for App {
                 }
                 _ => false,
             };
-            if (next_up_changed || player_changed || library_changed)
+            let name_changed = session
+                .home
+                .server_name()
+                .is_some_and(|name| self.settings.accounts.preferred_server_name(name));
+            if (next_up_changed || player_changed || library_changed || name_changed)
                 && let Some(path) = &self.settings_path
                 && let Err(error) = self.settings.save(path)
             {
                 eprintln!("Could not save settings: {error:#}");
             }
             match action {
-                Some(SessionAction::SignOut) => {
-                    let client = session.client.clone();
-                    let token = self.settings.access_token.take();
-                    if self.settings_path.is_some()
-                        && let Err(error) = self.save_settings()
-                    {
-                        self.settings.access_token = token;
-                        self.message = Some(format!("Could not clear the saved session: {error}"));
-                        return;
-                    }
-                    std::thread::spawn(move || client.sign_out());
-                    self.session = None;
-                    #[cfg(target_os = "android")]
-                    self.downloads.retain_owner(None);
+                Some(SessionAction::SignOut) => self.sign_out(ctx),
+                Some(SessionAction::Accounts) => {
+                    self.show_accounts = true;
                     self.message = None;
                 }
                 #[cfg(target_os = "android")]
@@ -1130,11 +1037,15 @@ impl eframe::App for App {
                 }
                 Some(SessionAction::SaveLibraryView { .. }) | None => {}
             }
-        } else if self.settings.access_token.is_some() && !self.show_credentials {
+            if self.show_credentials && self.handoff.is_none() {
+                self.login_screen(ctx, safe);
+            }
+        } else if self.has_saved_session() && !self.show_credentials {
             self.saved_session_screen(ctx, safe);
         } else {
             self.login_screen(ctx, safe);
         }
+        self.draw_accounts(ctx);
         #[cfg(target_os = "linux")]
         self.host.media_keys.update(
             self.session
@@ -1146,9 +1057,11 @@ impl eframe::App for App {
         #[cfg(not(target_os = "android"))]
         self.draw_feedback(ctx);
         #[cfg(feature = "flow-qa")]
+        let has_saved_session = self.has_saved_session();
+        #[cfg(feature = "flow-qa")]
         if let Some(probe) = &mut self.probe {
             let (screen, title, ready) = match self.session.as_ref() {
-                None if self.settings.access_token.is_some() && !self.show_credentials => (
+                None if has_saved_session && !self.show_credentials => (
                     if self.sign_in.is_some() {
                         "starting"
                     } else {
@@ -2128,6 +2041,10 @@ impl Session {
                                 }
                                 if flow_qa::button(ui, "Quick Connect").clicked() {
                                     session_action = Some(SessionAction::QuickConnect);
+                                    ui.close();
+                                }
+                                if flow_qa::button(ui, "Saved servers").clicked() {
+                                    session_action = Some(SessionAction::Accounts);
                                     ui.close();
                                 }
                                 if flow_qa::button(ui, "Sign out").clicked() {

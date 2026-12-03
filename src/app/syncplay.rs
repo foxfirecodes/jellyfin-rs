@@ -233,6 +233,34 @@ impl SyncPlay {
         self.group.is_some() || self.handshake.is_some()
     }
 
+    pub(super) fn retire(
+        &mut self,
+        ctx: &egui::Context,
+        client: &Client,
+        playback: &mut Playback,
+    ) -> Option<Job<()>> {
+        let pending = self.request.take();
+        let leave = self.joined()
+            || pending
+                .as_ref()
+                .is_some_and(|(request, _)| matches!(request.route, "Join" | "New"));
+        self.link = None;
+        self.clear_group(playback);
+        if !leave && pending.is_none() {
+            return None;
+        }
+        let client = client.clone();
+        Some(Job::start(ctx, move || {
+            if let Some((_, request)) = pending {
+                let _ = request.0.recv();
+            }
+            if leave {
+                client.sync_request("Leave", &json!({}))?;
+            }
+            Ok(())
+        }))
+    }
+
     pub fn group_name(&self) -> Option<&str> {
         self.group.as_ref().map(|group| group.group_name.as_str())
     }
