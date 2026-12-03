@@ -10,10 +10,12 @@ use uuid::Uuid;
 pub mod assets;
 pub mod home;
 pub mod identify;
+mod playback_preferences;
 mod quality;
 pub mod quick_connect;
 pub mod syncplay;
 
+pub use playback_preferences::{Language, ViewerPlayback};
 pub use quality::Quality;
 
 pub const PAGE_SIZE: usize = 48;
@@ -26,6 +28,7 @@ pub struct Client {
     device_id: Uuid,
     token: String,
     user_id: String,
+    episode_autoplay: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -473,6 +476,7 @@ struct User {
     id: String,
     #[serde(default)]
     name: String,
+    configuration: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -904,6 +908,7 @@ impl Client {
             device_id,
             token: String::new(),
             user_id: String::new(),
+            episode_autoplay: true,
         })
     }
 
@@ -919,6 +924,7 @@ impl Client {
 
     fn authenticated(mut self, auth: Authentication) -> Result<(Self, String)> {
         self.set_token(auth.access_token)?;
+        self.load_viewer_preferences(&auth.user);
         self.user_id = auth.user.id;
         Ok((self, auth.user.name))
     }
@@ -928,11 +934,18 @@ impl Client {
         client.set_token(token)?;
         match read::<User>(client.get(&["Users", "Me"])) {
             Ok(user) => {
+                client.load_viewer_preferences(&user);
                 client.user_id = user.id;
                 Ok(Some(client))
             }
             Err(error) if error.is::<Unauthorized>() => Ok(None),
             Err(error) => Err(error).context("Could not restore your Jellyfin session"),
+        }
+    }
+
+    fn load_viewer_preferences(&mut self, user: &User) {
+        if let Some(configuration) = &user.configuration {
+            self.set_episode_autoplay(&ViewerPlayback::from_configuration(configuration));
         }
     }
 
@@ -1130,7 +1143,11 @@ impl Client {
             )
         };
         let mut active_encoding = encoding(&info, source);
-        let selected_subtitle = choices.subtitle.or(source.default_subtitle_stream_index);
+        let video_defaults = !audio_only && !item.kind.live();
+        let selected_subtitle = choices
+            .subtitle
+            .or(source.default_subtitle_stream_index)
+            .or(video_defaults.then_some(-1));
         if !audio_only
             && !(direct && source.supports_direct_play)
             && (selected_subtitle.is_some_and(|index| index >= 0)
@@ -1252,7 +1269,7 @@ impl Client {
             quality_options: if audio_only || item.kind.live() {
                 Vec::new()
             } else {
-                Quality::bitrates(source)
+                Quality::bitrates(source, options.quality)
             },
             tracks: if method == PlayMethod::DirectPlay {
                 StreamTracks {
@@ -1283,7 +1300,7 @@ impl Client {
                 item_id,
                 source,
                 selected_subtitle,
-                options.quality_change && method != PlayMethod::DirectPlay,
+                (video_defaults || options.quality_change) && method != PlayMethod::DirectPlay,
             ),
             #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
             wayland_subtitles: (wayland && !audio_only).then(|| {
@@ -1307,8 +1324,12 @@ impl Client {
                 )
             }),
         };
-        if options.quality_change {
-            stream.restore_tracks(choices);
+        if video_defaults || options.quality_change {
+            stream.restore_tracks(&PlaybackOptions {
+                source: None,
+                audio: choices.audio.or(source.default_audio_stream_index),
+                subtitle: selected_subtitle,
+            });
         }
         Ok(stream)
     }

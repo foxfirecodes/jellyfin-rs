@@ -503,11 +503,7 @@ impl Client {
             )?;
         }
         if start.libraries != preferences.libraries {
-            let user: Value = read(self.get(&["Users", "Me"]))?;
-            let mut config = user["Configuration"]
-                .as_object()
-                .context("Jellyfin did not return user settings")?
-                .clone();
+            let mut config = self.user_configuration()?;
             let original = serde_json::to_value(&start.libraries)?;
             let new = serde_json::to_value(&preferences.libraries)?;
             for (key, value) in new
@@ -518,10 +514,7 @@ impl Client {
                     config.insert(key.clone(), value.clone());
                 }
             }
-            send(
-                self.post(&["Users", "Configuration"], &Value::Object(config))
-                    .query(&[("userId", &self.user_id)]),
-            )?;
+            self.save_user_configuration(&config)?;
         }
         Ok(())
     }
