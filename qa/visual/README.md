@@ -141,6 +141,34 @@ Omit `--flow` to run all cases after a broad player change. The [Android release
 
 Run `mise run visual:audio-switch` on a Linux host with PipeWire, WirePlumber, and the X11 and fixture dependencies above. The replay removes a synthetic output, starts playback during the device gap, and checks that the app sends audio to a replacement and keeps advancing. It starts its own Jellyfin fixture and audio graph. Captures and the result are under `target/visual/audio-switch`.
 
+#### libmpv startup with no audio endpoint
+
+The standalone probe uses the system libmpv and a one-second synthetic AAC/H.264 clip. Run from the repository root with a C compiler, libmpv development files, and FFmpeg. Each attempt aborts after five seconds if a stage stops advancing. The last printed stage identifies where to inspect it.
+
+```sh
+(
+  set -eu
+  mkdir -p target
+  work=$(mktemp -d "$PWD/target/pw.qa.XXXXXX")
+  trap 'rm -rf -- "$work"' EXIT
+  cc $(pkg-config --cflags mpv) qa/visual/mpv_no_endpoint.c \
+    $(pkg-config --libs mpv) -o "$work/probe"
+  ffmpeg -hide_banner -loglevel error \
+    -f lavfi -i color=c=black:s=160x90:r=10 \
+    -f lavfi -i sine=frequency=400:sample_rate=48000 -t 1 \
+    -c:v libx264 -threads:v 2 -pix_fmt yuv420p -c:a aac "$work/signal.mp4"
+  printf 'autospawn = no\n' >"$work/pulse.conf"
+  printf 'pcm.!default { type hw card 999 }\n' >"$work/alsa.conf"
+  env PIPEWIRE_RUNTIME_DIR="$work" PIPEWIRE_REMOTE=pipewire-0 \
+    PULSE_SERVER="unix:$work/unused-pulse" PULSE_CLIENTCONFIG="$work/pulse.conf" \
+    ALSA_CONFIG_PATH="$work/alsa.conf" "$work/probe" "$work/signal.mp4"
+)
+```
+
+On Arch with mpv package `1:0.41.0-7` and PipeWire `1:1.6.11-1`, the default probe stalled inside `loadfile` on attempt 8. Setting `JELLYFIN_QA_UNOBSERVED_AUDIO=1` completed all 150 attempts. With observation enabled, `JELLYFIN_QA_MPV_AO=pipewire` stalled waiting for file-loaded on attempt 2 and `JELLYFIN_QA_MPV_AO=pulse,alsa` stalled inside `loadfile` on attempt 6. Libmpv enumerates compiled output drivers when reading the device list. [mpv device enumeration](https://github.com/mpv-player/mpv/blob/v0.41.0/audio/out/ao.c#L475-L522)
+
+The archived C55 build `25a6e196` also stalled with the same absent endpoints in `qa/server/native_queue.py` using `JELLYFIN_SYNCPLAY_TRACE=1`. Arrival saved its paused 62 s position. Departure returned PlaybackInfo 200 and a media range 206. The playback worker waited in synchronous `loadfile`, the libmpv core waited in `pw_thread_loop_stop`, and the PipeWire thread was in `epoll_wait`. The 28 s observation ended before Started. The earlier zero-position stall after Started remains unclassified.
+
 ### Linux Wayland playback
 
 Build with `cargo build --locked --release --features flow-qa --bin jellyfin-rs` and launch `target/release/jellyfin-rs` inside a Wayland session. The app selects the native GStreamer presenter automatically. X11 replays exercise libmpv. Use the [Linux dependencies](../../README.md#linux) to set up both paths.
