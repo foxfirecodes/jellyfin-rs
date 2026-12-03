@@ -285,7 +285,7 @@ def android_wire(origin, trace, *, capture_playback=False, media_dir=None, captu
             lower = request["path"].lower()
             download = lower.startswith("/items/") and lower.endswith("/download")
             query = {key.lower(): values[0] for key, values in parse_qs(urlsplit(self.path).query).items()}
-            watched = (lower.startswith("/videos/") or lower.startswith("/sessions/playing")
+            watched = (lower.startswith(("/videos/", "/sessions/playing", "/mediasegments/"))
                        or lower.endswith("/playbackinfo") or lower == "/users/authenticatebyname")
             watched |= download and on_download_chunk is not None
             if lower.startswith("/sessions/playing") and body:

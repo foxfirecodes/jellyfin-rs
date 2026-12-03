@@ -93,6 +93,7 @@ public final class HostActivity extends NativeActivity {
         new java.util.concurrent.ArrayBlockingQueue<>(32);
     private PlayerQueueMenu playerQueueMenu;
     private VideoControls controls;
+    private SegmentPrompt segmentPrompt;
     private PlaybackInfoPanel playerInfo;
     private PlaybackSurface video;
     private Surface mainSurface;
@@ -504,6 +505,7 @@ public final class HostActivity extends NativeActivity {
         displayedSurface = null;
         video.captionText("");
         controls.waitingForMedia();
+        if (segmentPrompt != null) segmentPrompt.setVisibility(View.GONE);
         controls.qualityAvailable(false);
         controls.update(position, false);
         setLoading(true);
@@ -516,6 +518,29 @@ public final class HostActivity extends NativeActivity {
             if (key == playbackKey && revision == playbackRevision && video != null)
                 controls.setTimeline(data);
         });
+    }
+
+    public void setPlayerSegment(long key, long revision, String label, long start, long end,
+                                 boolean automatic) {
+        runOnUiThread(() -> {
+            if (key != playbackKey || revision != playbackRevision || segmentPrompt == null) return;
+            if (automatic) skipSegment(start, end, 0);
+            else segmentPrompt.setPrompt(label, start, end);
+            updateSegmentPrompt();
+        });
+    }
+
+    private void skipSegment(long start, long end, int minimumRemaining) {
+        if (!prepared || pendingSeek >= 0 || buffering || mediaPlayer.getDuration() <= 0) return;
+        samplePosition();
+        if (start <= position && end - position > minimumRemaining)
+            userSeek((int) Math.min(end, mediaPlayer.getDuration()));
+    }
+
+    private void updateSegmentPrompt() {
+        if (segmentPrompt == null) return;
+        segmentPrompt.update(position, prepared && pendingSeek < 0 && !buffering
+            && !pip && !isInPictureInPictureMode() && !controls.locked());
     }
 
     public void setPlayerQuality(long key, String options, int selection) {
@@ -716,6 +741,15 @@ public final class HostActivity extends NativeActivity {
             }
         }, audioOnly, sync, local);
         overlay.addView(controls, new FrameLayout.LayoutParams(-1, -1));
+        segmentPrompt = null;
+        if (!local && !audioOnly) {
+            segmentPrompt = new SegmentPrompt(this, this::skipSegment);
+            FrameLayout.LayoutParams skipLayout =
+                new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+            skipLayout.setMarginEnd(dp(16));
+            skipLayout.bottomMargin = dp(96);
+            overlay.addView(segmentPrompt, skipLayout);
+        }
         playerInfo = new PlaybackInfoPanel(this);
         FrameLayout.LayoutParams infoLayout = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP | Gravity.END);
         infoLayout.setMargins(dp(12), dp(56), dp(12), dp(82));
@@ -1047,6 +1081,7 @@ public final class HostActivity extends NativeActivity {
             playWhenReady ? 0 : 1};
         controls.update(position, playing);
         controls.buffered(buffered);
+        updateSegmentPrompt();
         playerInfo.update(mediaPlayer, false);
         if (background) PlaybackService.update(this, playing, position, speed);
     }
@@ -1419,6 +1454,7 @@ public final class HostActivity extends NativeActivity {
         if (mediaPlayer != null) mediaPlayer.release();
         mediaPlayer = null;
         prepared = false;
+        if (segmentPrompt != null) segmentPrompt.setVisibility(View.GONE);
         mediaArt = null;
         // Rust can retry a failed direct stream with a transcode in the same window.
         if (keepWindow) {
@@ -1439,6 +1475,7 @@ public final class HostActivity extends NativeActivity {
         Dialog dialog = playerDialog;
         playerDialog = null;
         controls = null;
+        segmentPrompt = null;
         playerInfo = null;
         dialog.dismiss();
         updatePip();
@@ -1471,6 +1508,7 @@ public final class HostActivity extends NativeActivity {
             hideControlsForPip();
         }
         if (wasPip && !inPip) pauseHiddenVideo();
+        updateSegmentPrompt();
         updateSurface();
     }
 
@@ -1483,6 +1521,7 @@ public final class HostActivity extends NativeActivity {
 
     private void hideControlsForPip() {
         controls.setVisibility(View.INVISIBLE);
+        if (segmentPrompt != null) segmentPrompt.setVisibility(View.GONE);
         playerInfo.setVisibility(View.GONE);
         video.avoidControls(controls.bottomBarTop(), false);
     }

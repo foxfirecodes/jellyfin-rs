@@ -301,7 +301,8 @@ def replay(android, device, gate, release, fail_next, trace, evidence):
     assert not private_files(android, device, "video")
     assert not any(row["path"].lower().startswith("/sessions/playing") for row in trace)
     assert not any(row["path"].casefold().endswith("/playbackinfo")
-                   or "/trickplay/" in row["path"].casefold() for row in trace)
+                   or "/trickplay/" in row["path"].casefold()
+                   or row["path"].casefold().startswith("/mediasegments/") for row in trace)
     print("Disconnected restart, local SRT and resume, account isolation, and deletion passed.",
           flush=True)
 
@@ -321,6 +322,8 @@ def main():
         media = work / "media"
         movie_file = render_assets(media, False)
         movie_file.with_suffix(".eng.srt").write_text(f"1\n00:01:31,000 --> 00:02:05,000\n{CAPTION}\n")
+        movie_file.with_name(movie_file.name + ".segments.json").write_text(
+            '[{"Type":"Intro","StartTicks":0,"EndTicks":120000000}]')
         if args.pinned:
             server, port = stack.enter_context(upstream(work, media, prepared=True))
             server.call("/Users/New", {"Name": OBSERVER, "Password": OBSERVER_PASSWORD})
@@ -337,6 +340,7 @@ def main():
         movie = signal_item(server)["Id"]
         if not args.pinned:
             policy_and_file(server, port, movie, movie_file)
+            assert server.call(f"/Items/{movie}/PlaybackInfo")["MediaSources"][0]["HasSegments"]
         if not args.apk:
             if not args.pinned:
                 restore_old_archives(server, binary, work)

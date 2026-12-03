@@ -54,6 +54,7 @@ set_favorite_legacy	I	Per-user legacy alias.
 set_played_legacy	I	Per-user legacy alias.
 refresh_item	P	Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete.
 library::similar	P	Authorized same-type Movies/Shows matches using local genres and movie cast/director evidence. Online providers and other item kinds are outside this slice.
+media_segments::get	P	Authorized segment queries with type filters for indexed local movie and episode sidecars. Providers and detection tasks are absent.
 trickplay::tile	P	Generates or serves an authorized 320-wide JPEG tile for the current local video version.
 trickplay::manifest	P	Authorized image-only HLS manifest for the supported local video layout.
 identify::external_ids	P	Movie and series IDs for enabled providers. Other item types lack upstream provider definitions.

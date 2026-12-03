@@ -12,6 +12,7 @@ use crate::{
             lists::ListKind,
         },
         search::SearchType,
+        segments::Preferences as SegmentPreferences,
     },
     job::Job,
     platform::{Host, PlaybackIntent},
@@ -89,7 +90,7 @@ enum SessionAction {
         id: String,
         view: LibraryView,
     },
-    SavePlaybackQuality(Quality),
+    SavePlaybackDevicePreferences(Quality, SegmentPreferences),
     #[cfg(target_os = "android")]
     Downloads,
     #[cfg(not(target_os = "android"))]
@@ -125,6 +126,8 @@ struct Settings {
     library_views: HashMap<String, HashMap<String, LibraryView>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     playback_quality: HashMap<String, u32>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    playback_segments: HashMap<String, SegmentPreferences>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -159,6 +162,7 @@ impl Settings {
                 next_up: HashMap::new(),
                 library_views: HashMap::new(),
                 playback_quality: HashMap::new(),
+                playback_segments: HashMap::new(),
             })
     }
 
@@ -229,6 +233,7 @@ struct Session {
     search_dialog: Option<(String, Option<u32>)>,
     selected: Option<Item>,
     playback: Playback,
+    segment_preferences: SegmentPreferences,
     playback_refresh_page: Option<u64>,
     #[cfg(target_os = "android")]
     refresh_on_return: bool,
@@ -589,6 +594,12 @@ impl App {
                         .cloned()
                         .unwrap_or_default();
                     let quality = self.settings.playback_quality(&account);
+                    let segments = self
+                        .settings
+                        .playback_segments
+                        .get(&account)
+                        .copied()
+                        .unwrap_or_default();
                     self.session = Some(Session::new(
                         ctx,
                         client,
@@ -596,6 +607,7 @@ impl App {
                         library_views,
                         startup,
                         quality,
+                        segments,
                     ));
                     #[cfg(target_os = "android")]
                     self.host.startup(StartupCheckpoint::SessionReady);
@@ -980,15 +992,21 @@ impl eframe::App for App {
             }
         }
         if let Some(session) = &mut self.session {
-            if let Update::Ended(ended) = session.playback.poll(
+            let update = session.playback.poll(
                 ctx,
                 &session.client,
                 &self.host,
+                session.segment_preferences,
                 #[cfg(target_os = "android")]
                 session.home.artwork_cache(),
                 #[cfg(not(target_os = "android"))]
                 self.settings.player,
-            ) {
+            );
+            #[cfg(not(target_os = "android"))]
+            if let Update::SeekSegment(position) = update {
+                session.desktop_transport(ctx, PlaybackIntent::Seek(position));
+            }
+            if let Update::Ended(ended) = update {
                 if !ended.sync {
                     self.message.clone_from(&ended.error);
                 }
@@ -1105,26 +1123,41 @@ impl eframe::App for App {
                         self.message = Some(error.to_string());
                     }
                 }
-                Some(SessionAction::SavePlaybackQuality(quality)) => {
+                Some(SessionAction::SavePlaybackDevicePreferences(quality, segments)) => {
                     let previous = self
                         .settings
                         .playback_quality
                         .insert(account.clone(), quality.id());
+                    let previous_segments = self
+                        .settings
+                        .playback_segments
+                        .insert(account.clone(), segments);
                     let saved = self
                         .settings_path
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("App settings storage is unavailable"))
                         .and_then(|path| self.settings.save(path));
                     match saved {
-                        Ok(()) => session.queue.default_quality = quality,
+                        Ok(()) => {
+                            session.queue.default_quality = quality;
+                            session.segment_preferences = segments;
+                        }
                         Err(error) => {
+                            if let Some(previous) = previous_segments {
+                                self.settings
+                                    .playback_segments
+                                    .insert(account.clone(), previous);
+                            } else {
+                                self.settings.playback_segments.remove(&account);
+                            }
                             if let Some(previous) = previous {
                                 self.settings.playback_quality.insert(account, previous);
                             } else {
                                 self.settings.playback_quality.remove(&account);
                             }
-                            self.message =
-                                Some(format!("Could not save the default video quality: {error}"));
+                            self.message = Some(format!(
+                                "Could not save device playback preferences: {error}"
+                            ));
                         }
                     }
                 }
@@ -1225,6 +1258,7 @@ impl Session {
         library_views: HashMap<String, LibraryView>,
         mut startup: home::Startup,
         quality: Quality,
+        segment_preferences: SegmentPreferences,
     ) -> Self {
         let starting_home = !startup.has_home();
         let artwork = Artwork::new(
@@ -1255,6 +1289,7 @@ impl Session {
             search_dialog: None,
             selected: None,
             playback: Playback::Idle,
+            segment_preferences,
             playback_refresh_page: None,
             #[cfg(target_os = "android")]
             refresh_on_return: false,
@@ -2092,6 +2127,7 @@ impl Session {
                                         ctx,
                                         &self.client,
                                         self.queue.default_quality,
+                                        self.segment_preferences,
                                     ));
                                     ui.close();
                                 }
@@ -2561,11 +2597,14 @@ impl Session {
             match editor.draw(ctx, &self.client) {
                 playback_preferences::Outcome::Open => {}
                 playback_preferences::Outcome::Cancelled => self.playback_editor = None,
-                playback_preferences::Outcome::Saved(viewer, quality) => {
+                playback_preferences::Outcome::Saved(viewer, quality, segments) => {
                     self.client.set_episode_autoplay(&viewer);
                     self.playback_editor = None;
-                    if self.queue.default_quality != quality {
-                        session_action = Some(SessionAction::SavePlaybackQuality(quality));
+                    if self.queue.default_quality != quality || self.segment_preferences != segments
+                    {
+                        session_action = Some(SessionAction::SavePlaybackDevicePreferences(
+                            quality, segments,
+                        ));
                     }
                 }
             }

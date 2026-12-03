@@ -340,6 +340,23 @@ Put versions of the same movie in the same folder using names such as `Signal (2
 
 Favorites and resume belong to the listed movie. The catalogue transaction consolidates old per-file rows using the latest dated resume, any saved favorite or played flag, and the highest play count. This supports matching timelines for alternate encodes of the same edit. Use `uv run --offline --script qa/server/movie_versions.py --evidence .private/server-qa/movie-versions` for adding a version and playing it in stock Web. The optional `--legacy-binary` check seeds independent old IDs and watch state before upgrading. Use `--pinned` for reference picker playback.
 
+### Media segments
+
+Local, completed Movies and Episodes can opt in with a regular sibling file named after the full video filename. This example shows the contents of `Example.mp4.segments.json` for `Example.mp4`.
+
+```json
+[
+  {"Type":"Intro", "StartTicks":0, "EndTicks":160000000},
+  {"Type":"Outro", "StartTicks":380000000, "EndTicks":510000000}
+]
+```
+
+Types are `Intro`, `Outro`, `Recap`, `Preview` and `Commercial`. Bounds use integer 100 ns ticks relative to the actual media source, with inclusive starts and exclusive ends. The array is limited to 128 entries and 32 KiB. The catalogue sorts ranges by start and requires positive lengths, no overlaps, and endpoints within the video runtime. An invalid or missing sidecar provides no ranges. Media mounts can stay read-only to the server.
+
+Normal reconciliation, item refresh and enabled real-time library monitoring pick up sidecar changes. Each indexed source has its own ranges. Playback offers advertise `HasSegments` and clients read the stock `GET /MediaSegments/{itemId}` query result using the source ID. The query accepts `includeSegmentTypes`. It requires the same viewer and library access as the video. An unavailable root or a replaced source provides no old ranges while it waits for reconciliation.
+
+Keep sidecars with the source when moving or recovering the media library. Automatic detection, chapter-derived segments, provider or scheduled generation, and downloaded segment data are outside this slice. [Native playback behavior](playback-controls.md#media-segments)
+
 ### Trickplay scrub thumbnails
 
 Item details and episode lists that request `Fields=Trickplay` advertise stock `Trickplay` layouts keyed by media source and width for indexed local movies and episodes with a known duration of up to 12 hours. The 320 × 180 letterboxed frames are sampled every 10 seconds and stored in 3-column by 2-row JPEG tiles. Clients can read `/Videos/{itemId}/Trickplay/320/{index}.jpg` or the image-only HLS manifest at `/Videos/{itemId}/Trickplay/320/tiles.m3u8`. Both check the current viewer, library, selected version and source identity. Manifest links retain the viewer credential and a source-version tag. Rust native clients also request tiles with that tag. A replaced source is unavailable until indexing verifies it.

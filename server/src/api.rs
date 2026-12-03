@@ -9,6 +9,7 @@ mod identify;
 mod library;
 mod library_admin;
 mod lists;
+mod media_segments;
 mod playback_sessions;
 mod quick_connect;
 mod setup;
@@ -311,6 +312,7 @@ pub fn router(state: State) -> Router {
         .route("/items/{id}/ancestors", get(ancestors))
         .route("/items/{id}/collections", get(lists::collections_of))
         .route("/items/{id}/similar", get(library::similar))
+        .route("/mediasegments/{id}", get(media_segments::get))
         .route("/movies/{id}/similar", get(library::similar))
         .route("/shows/{id}/similar", get(library::similar))
         .route("/items/{id}/localtrailers", get(extras::local_trailers))

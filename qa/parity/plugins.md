@@ -30,7 +30,7 @@ The reviewed manifest SHA-256 is `c1d1bb0c37d91708ee771176ee7f6151040baac284913f
 | P09 | AniSearch | `6.0.0.0` / `10.11.0.0` | I | N | N | Anime metadata from AniSearch (S56). |
 | P10 | Artwork | `3.0.0.0` / `12.0.0.0` | I | N | P | Rust fetches selected metadata-provider artwork and accepts Primary uploads. Add this artwork repository and broader image types (S59–S60). |
 | P11 | Bookshelf | `13.0.0.0` / `10.11.0.0` | I | N | N | Book organization and providers (S45–S56). |
-| P12 | Chapter Segments Provider | `5.0.0.0` / `12.0.0.0` | I | N | N | Derive skip segments from identified chapters. Rust has chapter timestamps and lacks segment creation/delivery (S74–S76). |
+| P12 | Chapter Segments Provider | `5.0.0.0` / `12.0.0.0` | I | N | N | Derive skip segments from identified chapters. Rust reads pre-authored sidecars and has no chapter-derived segment generation (S74–S76). |
 | P13 | Comic Vine | `2.0.0.0` / `12.0.0.0` | I | N | N | Comic metadata and artwork provider (S45). |
 | P14 | Cover Art Archive | `10.0.0.0` / `12.0.0.0` | I | N | N | MusicBrainz-linked release artwork (S44). |
 | P15 | Discogs | `3.0.0.0` / `12.0.0.0` | I | N | N | Discogs music metadata (S44). |
