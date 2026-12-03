@@ -12,8 +12,8 @@ Upstream [Web public and user routes](../../original/jellyfin-web/src/apps/legac
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | C01 | Enter server URL, connect and reconnect | I | I | I | I | I | Native form accepts server and credentials and restores the last session. Desktop shell and Android host use different input surfaces. |
 | C02 | LAN discovery and server suggestions | P | P | I | N | N | Add service discovery, connection validation and candidate selection. Android stock checks candidates in native setup. |
-| C03 | Saved server selection and switching | I | P | I | P | P | Rust has one saved session and allows changing server after sign-out. Add saved server directory, switch/remove and connection history. |
-| C04 | Multiple identities and fast user switch | I | I | I | P | P | A user can sign out and use a different identity. Add remembered identities, profile selector and safe account switching. |
+| C03 | Saved server selection and switching | I | P | I | I | I | Native address directory, recent selection, switch and removal. See [saved servers and accounts](../../specs/saved-accounts.md). |
+| C04 | Multiple identities and fast user switch | I | I | I | I | I | Per-viewer remembered sessions, verified switching, explicit sign-out and isolated Android download shelves. See [saved servers and accounts](../../specs/saved-accounts.md). |
 | C05 | Password login and active-session recovery | I | I | I | I | I | Native login, progress/error and saved-session retry paths. |
 | C06 | Public user login tiles and forgot-password/PIN | I | I | I | N | N | Add remote public-user query, chooser and recovery flow. |
 | C07 | Quick Connect sign-in and code approval | I | I | I | I | I | Native dialogs, polling, cancel, expiry, redeem and signed-in approval. See [Quick Connect spec](../../specs/quick-connect.md). |

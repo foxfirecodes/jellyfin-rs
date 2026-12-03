@@ -32,7 +32,6 @@ pub struct Client {
     device_id: Uuid,
     token: String,
     user_id: String,
-    #[cfg(target_os = "android")]
     server_id: Option<String>,
     episode_autoplay: bool,
 }
@@ -498,7 +497,6 @@ struct User {
     #[serde(default)]
     name: String,
     configuration: Option<serde_json::Map<String, Value>>,
-    #[cfg(target_os = "android")]
     server_id: Option<String>,
 }
 
@@ -931,20 +929,32 @@ impl Client {
             device_id,
             token: String::new(),
             user_id: String::new(),
-            #[cfg(target_os = "android")]
             server_id: None,
             episode_autoplay: true,
         })
     }
 
-    pub fn sign_in(server: &str, username: &str, password: &str, device_id: Uuid) -> Result<Self> {
+    pub fn sign_in(
+        server: &str,
+        username: &str,
+        password: &str,
+        device_id: Uuid,
+    ) -> Result<(Self, String)> {
         let client = Self::new(server, device_id)?;
         let response = client.post(
             &["Users", "AuthenticateByName"],
             &json!({"Username": username, "Pw": password}),
         );
         let auth: Authentication = read(response).context("Sign-in failed")?;
-        client.authenticated(auth).map(|(client, _)| client)
+        let (client, name) = client.authenticated(auth)?;
+        Ok((
+            client,
+            if name.is_empty() {
+                username.to_owned()
+            } else {
+                name
+            },
+        ))
     }
 
     fn authenticated(mut self, auth: Authentication) -> Result<(Self, String)> {
@@ -954,14 +964,14 @@ impl Client {
         Ok((self, auth.user.name))
     }
 
-    pub fn restore(server: &str, token: String, device_id: Uuid) -> Result<Option<Self>> {
+    pub fn restore(server: &str, token: String, device_id: Uuid) -> Result<Option<(Self, String)>> {
         let mut client = Self::new(server, device_id)?;
         client.set_token(token)?;
         match read::<User>(client.get(&["Users", "Me"])) {
             Ok(user) => {
                 client.load_viewer_preferences(&user);
                 client.user_id = user.id;
-                Ok(Some(client))
+                Ok(Some((client, user.name)))
             }
             Err(error) if error.is::<Unauthorized>() => Ok(None),
             Err(error) => Err(error).context("Could not restore your Jellyfin session"),
@@ -969,7 +979,6 @@ impl Client {
     }
 
     fn load_viewer_preferences(&mut self, user: &User) {
-        #[cfg(target_os = "android")]
         self.server_id.clone_from(&user.server_id);
         if let Some(configuration) = &user.configuration {
             self.set_episode_autoplay(&ViewerPlayback::from_configuration(configuration));
@@ -993,6 +1002,14 @@ impl Client {
 
     pub fn server(&self) -> &Url {
         &self.base
+    }
+
+    pub(crate) fn server_id(&self) -> Option<&str> {
+        self.server_id.as_deref()
+    }
+
+    pub(crate) fn user_id(&self) -> &str {
+        &self.user_id
     }
 
     pub fn children(&self, parent: &str, start: usize) -> Result<ItemPage> {
@@ -1583,6 +1600,14 @@ impl Client {
         );
     }
 
+    pub(crate) fn revoke_saved(server: &str, token: String, device_id: Uuid) {
+        if let Ok(mut client) = Self::new(server, device_id)
+            && client.set_token(token).is_ok()
+        {
+            client.sign_out();
+        }
+    }
+
     fn url(&self, path: &[&str]) -> Url {
         let mut url = self.base.clone();
         url.path_segments_mut()
@@ -1626,7 +1651,7 @@ pub(crate) fn wayland_subtitle_extension(stream: &MediaStream) -> Option<&'stati
     }
 }
 
-fn server_url(server: &str) -> Result<Url> {
+pub(crate) fn server_url(server: &str) -> Result<Url> {
     let server = server.trim();
     ensure!(!server.is_empty(), "Enter the Jellyfin server address");
     let url = if server.contains("://") {

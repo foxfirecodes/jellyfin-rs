@@ -107,7 +107,7 @@ impl SignIn {
 
 impl App {
     pub(super) fn start_quick_connect(&mut self, ctx: &egui::Context, server: String) {
-        if self.sign_in.is_some() || self.quick_connect.is_some() {
+        if self.sign_in.is_some() || self.quick_connect.is_some() || self.revoking.is_some() {
             return;
         }
         self.message = None;
