@@ -1,2 +1,4 @@
-files = ["target/release/jellyfin-rs"]
-command = ["target/release/jellyfin-rs"]
+[targets.linux-x86_64]
+files = ["./dist/jellyfin-rs-linux-x86_64.AppImage"]
+command = ["./dist/jellyfin-rs-linux-x86_64.AppImage"]
+env = { APPIMAGELAUNCHER_DISABLE = "1" }
