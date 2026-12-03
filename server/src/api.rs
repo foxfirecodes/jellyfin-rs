@@ -2,6 +2,7 @@ mod accounts;
 mod artwork;
 mod backup;
 mod diagnostics;
+mod health;
 mod hls;
 mod identify;
 mod library;
@@ -9,9 +10,12 @@ mod library_admin;
 mod lists;
 mod playback_sessions;
 mod quick_connect;
+mod setup;
 mod subtitle_management;
 mod syncplay;
 mod tasks;
+
+pub(crate) use self::setup::Setup;
 
 use self::library::{
     ancestors, empty_admin_page, empty_item_page, empty_page, episodes, filters, item, items,
@@ -22,7 +26,7 @@ use self::library::{
 use crate::{
     catalog::{
         Artwork, Catalog, CatalogState, EmbeddedSubtitle, FrameSize, H264Input, Item, Kind,
-        MONITOR_SETTLE, Main10Color, SubtitleFormat, Track, Video, cultures,
+        MONITOR_SETTLE, Main10Color, SubtitleFormat, Track, Video,
     },
     files,
     remux::{
@@ -65,6 +69,7 @@ struct Server {
     store: Arc<Store>,
     catalog: Arc<CatalogState>,
     web: Option<PathBuf>,
+    setup: Option<Setup>,
     name: String,
     password_checks: Arc<Semaphore>,
     artwork_workers: Arc<Semaphore>,
@@ -100,6 +105,7 @@ impl State {
             store,
             catalog,
             web,
+            setup: None,
             name,
             password_checks: Arc::new(Semaphore::new(4)),
             artwork_workers: Arc::new(Semaphore::new(2)),
@@ -121,6 +127,13 @@ impl State {
         Arc::get_mut(&mut self.0)
             .expect("configure an unshared server")
             .open_subtitles = provider;
+        self
+    }
+
+    pub(crate) fn with_setup(mut self, setup: Option<Setup>) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure an unshared server")
+            .setup = setup;
         self
     }
 
@@ -189,14 +202,9 @@ pub fn router(state: State) -> Router {
             "/system/configuration/network",
             get(accounts::network_config),
         )
-        .route(
-            "/localization/cultures",
-            get(|_: Scope| async { Json(cultures()) }),
-        )
-        .route(
-            "/localization/countries",
-            get(|_: Scope| async { Json(Vec::<Value>::new()) }),
-        )
+        .route("/localization/cultures", get(setup::cultures))
+        .route("/localization/countries", get(setup::countries))
+        .route("/localization/options", get(setup::localization_options))
         .route("/users/{user}/items", get(library::user_items))
         .route("/users/{user}/items/{id}", get(user_item))
         .route("/users/{user}/items/{id}/intros", get(user_intros))
@@ -409,6 +417,23 @@ pub fn router(state: State) -> Router {
             "/collections/{id}/items",
             post(lists::collection_members).delete(lists::collection_members),
         )
+        .route("/system/ping", get(health::ping).post(health::ping))
+        .route("/health", get(health::health))
+        .route(
+            "/setup",
+            get(setup::entry)
+                .post(setup::claim)
+                .layer(axum::middleware::map_response(setup::entry_response)),
+        )
+        .route(
+            "/startup/configuration",
+            get(setup::configuration).post(setup::configure),
+        )
+        .route("/startup/user", get(setup::user).post(setup::create_user))
+        .route("/startup/firstuser", get(setup::user))
+        .route("/startup/remoteaccess", post(setup::remote_access))
+        .route("/startup/complete", post(setup::complete))
+        .route("/health/ready", get(health::readiness))
         .with_state(state.clone());
     Router::new()
         .route("/", get(web_redirect))
@@ -733,16 +758,27 @@ fn check_user(id: &str, account: &Account) -> ApiResult<()> {
     }
 }
 
+const PRODUCT_NAME: &str = "Jellyfin Server";
+
 fn public_dto(server: &Server) -> Value {
     json!({
         "Id": server.store.server_id, "ServerName": server.name, "Version": COMPAT_VERSION,
-        "ProductName": "Jellyfin Server", "OperatingSystem": std::env::consts::OS,
+        "ProductName": PRODUCT_NAME, "OperatingSystem": std::env::consts::OS,
         "StartupWizardCompleted": true,
     })
 }
 
-async fn public_info(ExtractState(state): ExtractState<State>) -> Json<Value> {
-    Json(public_dto(&state.0))
+async fn public_info(
+    ExtractState(state): ExtractState<State>,
+    headers: HeaderMap,
+) -> (HeaderMap, Json<Value>) {
+    let mut info = public_dto(&state.0);
+    if setup::browser_setup_pending(&state, &headers) {
+        info["StartupWizardCompleted"] = json!(false);
+    }
+    let mut response_headers = setup::no_store();
+    response_headers.insert(header::VARY, "Cookie".parse().expect("valid header"));
+    (response_headers, Json(info))
 }
 
 async fn system_info(ExtractState(state): ExtractState<State>, _: Scope) -> Json<Value> {

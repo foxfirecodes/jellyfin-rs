@@ -42,6 +42,8 @@ The bundled Docker Web build applies the Home card change to the pinned 12.4 ass
 
 The server loads the last committed catalogue from the data directory, validates local configuration and runs bounded FFmpeg capability checks before listening. The database read performs no media probes. HTTP, stock Web, sign-in and administrator routes run while the server reconciles the folders in the background. A fresh database or a missing catalogue record starts with the configured library views and any records that can be restored. Item IDs and account watch state are independent of catalogue checkpoints.
 
+Use unauthenticated `GET` or `POST /System/Ping` for the stock plain-text application name. `GET /health` returns HTTP 200 with `Healthy` when the process can query its initialized SQLite database, or 503 with `Unhealthy`. `GET /health/ready` returns JSON with `Status` and `Indexing`. It returns 200 with `Ready` once the database is usable and has an enabled account, including while a catalogue scan is active. It returns 503 with `SetupRequired` if there are no enabled accounts, `Unavailable` if the database probe fails, or `Stopping` during shutdown while requests are still served. `Indexing` reports activity of the main library scan task. Check the scheduled task for its outcome and per-library progress, especially if media or FFprobe is unavailable.
+
 SQLite schema 7 adds versioned catalogue rows for configured roots and their movies, series, seasons and episodes. Rows include browse metadata, stream descriptors, artwork and external subtitle references. An unchanged Unix source reuses its stored descriptors across restarts. A malformed record is skipped and can be rebuilt. No live source sessions, transcoding offers or SyncPlay rooms are restored. A completed pass commits removals and reconciled metadata atomically. A verified new movie or episode is checkpointed as it appears, and an explicit item refresh checkpoints its result. Interrupted passes retain their already committed additions.
 
 The saved root identity protects against an inaccessible mount or an empty substitute directory. A known unavailable root retains its last browse results, while access to local media and artwork requires that the root still has its saved identity. PlaybackInfo and media requests also check the current source version, so a replaced or missing movie can appear in a warm list until reconciliation without serving the wrong media. When the original root returns, retry the scan. A deliberate managed root replacement can be registered by removing and re-adding it in the dashboard. Removing a managed library purges its catalogue records in the same transaction as its registration. Fresh configuration with an unknown invalid root still fails.
@@ -57,6 +59,23 @@ Run `uv run --offline --script qa/server/scan_schedule.py --evidence .private/se
 Run `uv run --offline --script qa/server/startup_provider_settings.py` with a built server and the pinned Web image available. The stock Web replay holds a warm startup FFprobe, saves changed and unchanged provider settings, exercises scheduled Start and Stop, and checks that one queued pass reads the new options. It verifies retained resume state and reaped probes.
 
 Container logs report when the listener is ready and when the scan starts or finishes. Each library reports media files checked and prepared, elapsed time, and a progress line every ten seconds while waiting on an asynchronous probe. Default scan diagnostics use library names and item IDs. Known media probe failures also report a redacted reason such as invalid media, denied access, or a probe timeout. `JELLYFIN_RS_LOG=debug` includes diagnostic file paths and tool details. [Compose logging](../server/README.md#startup-and-logs)
+
+### Browser first-run setup
+
+For a new data directory, start `serve` with stock Web 12.4 and enable browser setup explicitly.
+
+```sh
+target/debug/jellyfin-server serve --data /path/to/server-data --web /path/to/built/jellyfin-web \
+  --setup --setup-media-root /path/to/media
+```
+
+In a browser on the operator's trusted connection, open `http://127.0.0.1:8096/setup#CAPABILITY` using the value in `setup-capability` in the private data directory. Keep this value private. The server writes the file with owner-only permissions. The entry page exchanges the fragment once for a same-origin, HTTP-only setup cookie, then opens the stock wizard. The capability and the resulting session each expire after 30 minutes. The file is removed when claimed and a fresh process invalidates prior capabilities and cookies. Requests without the setup cookie continue to see normal server discovery and sign-in.
+
+Create the first administrator with a password. The account is saved at the User step and subsequent submissions cannot replace it. Add Movies or Shows libraries using a folder inside the configured scope. The supplied absolute setup root is canonicalized and must be separate from server data, Web assets, and transcodes. When `--setup-media-root` is omitted, the filesystem picker is limited to the exact roots already supplied with `--movies` and `--shows`. Configure an explicit scope when there are no CLI roots. The existing authenticated dashboard handles further library edits and account management.
+
+Finish retires setup, starts indexing the libraries, and returns Web to normal sign-in. If the process restarts after the User step, sign in with the created administrator and finish configuring libraries in the dashboard. Servers with existing accounts and headless `add-user --admin` installations use ordinary sign-in. The wizard exposes the supported English (US) setup defaults. Durable server naming, metadata defaults, and remote access are controlled by the service's CLI, library settings and deployment. Use `--name` for the durable server name.
+
+Run `uv run --offline --script qa/server/browser_setup.py` with the built server, Chromium, FFmpeg and pinned Web image to replay setup through playback with synthetic media. The replay also checks an actively held index, atomic first-user creation, path restrictions, retired credentials, and standalone CLI setup.
 
 ### Managed backups and restore
 

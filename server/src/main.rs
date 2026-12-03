@@ -75,6 +75,12 @@ enum Action {
         /// Directory containing an already built Jellyfin Web distribution.
         #[arg(long, env = "JELLYFIN_RS_WEB_DIR")]
         web: Option<PathBuf>,
+        /// Enable browser bootstrap for an empty account database.
+        #[arg(long, requires = "web")]
+        setup: bool,
+        /// Directory available to the wizard. Defaults to the supplied Movies and Shows roots.
+        #[arg(long, requires = "setup")]
+        setup_media_root: Option<PathBuf>,
         /// Existing writable directory for temporary transcodes. Defaults to the data directory.
         #[arg(long, env = "JELLYFIN_RS_TRANSCODE_DIR")]
         transcode_dir: Option<PathBuf>,
@@ -136,6 +142,8 @@ fn main() -> Result<()> {
             movies,
             shows,
             web,
+            setup,
+            setup_media_root,
             transcode_dir,
             vaapi_device,
             allow_av1_encoding,
@@ -182,6 +190,16 @@ fn main() -> Result<()> {
                     "data, transcode and library directories must be outside the public Web directory"
                 );
             }
+            let bootstrap = api::Setup::configure(
+                &store,
+                &data,
+                setup,
+                setup_media_root
+                    .map(|root| vec![root])
+                    .unwrap_or_else(|| [movies, shows].into_iter().flatten().collect()),
+                web.as_deref(),
+                &transcode_dir,
+            )?;
             let libraries = catalog.libraries().count();
             eprintln!(
                 "INFO Configuration loaded libraries={libraries} web={} tmdb={} series_providers={}; checking playback tools",
@@ -215,7 +233,8 @@ fn main() -> Result<()> {
                 tmdb,
                 series_metadata,
             )
-            .with_open_subtitles(open_subtitles);
+            .with_open_subtitles(open_subtitles)
+            .with_setup(bootstrap);
             let app = api::router(state.clone());
             runtime.block_on(async {
                 let listener = TcpListener::bind(listen)

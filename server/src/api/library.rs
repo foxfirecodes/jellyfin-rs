@@ -787,35 +787,45 @@ pub(super) async fn refresh_item(
 
 pub(super) async fn virtual_folders(
     ExtractState(state): ExtractState<State>,
-    scope: Scope,
-) -> ApiResult<Json<Vec<Value>>> {
-    scope.require_admin()?;
-    let mut folders = Vec::new();
-    for view in scope.catalog.views() {
-        let Kind::Library(library, _) = view.kind else {
-            continue;
-        };
-        let locations: Vec<_> = view
-            .locations()
-            .iter()
-            .map(|root| root.path.to_string_lossy())
-            .collect();
-        let path_infos: Vec<_> = locations.iter().map(|path| json!({"Path":path})).collect();
-        let metadata = state.0.store.library_metadata(&view.id)?;
-        let type_options = super::library_admin::saved_metadata_options(library, &metadata, &state);
-        folders.push(json!({
-            "Name": view.display_name(), "ItemId": view.id, "Locations": locations,
-            "PrimaryImageItemId": view.primary().map(|_| &view.id),
-            "CollectionType": library.collection_type(),
-            "LibraryOptions": {
-                "Enabled": true, "EnableRealtimeMonitor": view.enable_realtime_monitor,
-                "PathInfos": path_infos, "TypeOptions": type_options,
-                // Stock Web reads both arrays before wiring up the provider controls.
-                "CustomTagDelimiters": ["/", "|", ";", "\\"], "DelimiterWhitelist": [],
-            },
-        }));
-    }
-    Ok(Json(folders))
+    access: super::library_admin::LibraryAccess,
+) -> ApiResult<(HeaderMap, Json<Vec<Value>>)> {
+    access.run(&state, |_, setup| {
+        let mut folders = Vec::new();
+        for view in state.0.catalog.snapshot().views() {
+            let Kind::Library(library, _) = view.kind else {
+                continue;
+            };
+            if let Some(setup) = setup
+                && view
+                    .locations()
+                    .iter()
+                    .any(|location| setup.directory(&location.path).is_err())
+            {
+                continue;
+            }
+            let locations: Vec<_> = view
+                .locations()
+                .iter()
+                .map(|root| root.path.to_string_lossy())
+                .collect();
+            let path_infos: Vec<_> = locations.iter().map(|path| json!({"Path":path})).collect();
+            let metadata = state.0.store.library_metadata(&view.id)?;
+            let type_options =
+                super::library_admin::saved_metadata_options(library, &metadata, &state);
+            folders.push(json!({
+                "Name": view.display_name(), "ItemId": view.id, "Locations": locations,
+                "PrimaryImageItemId": view.primary().map(|_| &view.id),
+                "CollectionType": library.collection_type(),
+                "LibraryOptions": {
+                    "Enabled": true, "EnableRealtimeMonitor": view.enable_realtime_monitor,
+                    "PathInfos": path_infos, "TypeOptions": type_options,
+                    // Stock Web reads both arrays before wiring up the provider controls.
+                    "CustomTagDelimiters": ["/", "|", ";", "\\"], "DelimiterWhitelist": [],
+                },
+            }));
+        }
+        Ok((super::setup::no_store(), Json(folders)))
+    })
 }
 
 pub(super) fn related(catalog: &Catalog, parent: &Item, item: &Item, recursive: bool) -> bool {

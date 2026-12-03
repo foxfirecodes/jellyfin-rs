@@ -48,9 +48,25 @@ Sign in at `https://jellyfin-rs.example.test/web/`. In **Dashboard → Libraries
 
 Use **Dashboard → Users → Add User** to create additional accounts and select their libraries. The same dashboard manages their passwords, administrator role, disabled status and SyncPlay access. [Account behavior](../specs/media-server.md#account-management)
 
+### Browser bootstrap
+
+As an alternative to `add-user --admin`, use a one-off container with a fresh data directory and a loopback-published port. Run as the same UID/GID and use the same media mounts you intend to use in Compose.
+
+```sh
+docker run --rm --user 1000:1000 -p 127.0.0.1:8096:8096 \
+  --mount type=bind,source=/srv/jellyfin-rs/config,target=/data \
+  --mount type=bind,source=/srv/jellyfin-rs/cache,target=/transcodes \
+  --mount type=bind,source=/srv/media,target=/media,readonly \
+  "$image" serve --listen 0.0.0.0:8096 --setup --setup-media-root /media
+```
+
+Read `setup-capability` from the host data mount and open `http://127.0.0.1:8096/setup#CAPABILITY` privately in your browser. Add the first administrator and libraries, finish the wizard, then stop the one-off container and start the regular service with the same data and media binds. Keep bootstrap on a trusted operator connection. If an administrator uses an HTTPS reverse proxy for setup, keep Web and the setup endpoints on the same origin and preserve the original `Host` header. Forwarded headers confer no setup authorization. The wizard's remote-access step leaves network exposure under operator control. [Setup and interrupted recovery](../specs/media-server.md#browser-first-run-setup)
+
 ## Startup and logs
 
 HTTP and sign-in become available while configured libraries reconcile. The server restores its saved browse data from `/data/server.db`. New media appears as it is verified, including episodes in Shows or Anime. Open **Dashboard → Scheduled Tasks → Scan Media Library** to check progress. A fresh library may be temporarily empty. A replaced file may be visible before its new media version is ready to play.
+
+Use `GET /health` for the HTTP and database liveness check and `GET /health/ready` to check that accounts can sign in. A ready server can report `Indexing: true` while media is being loaded. [Probe responses](../specs/media-server.md#startup-and-readiness)
 
 ```sh
 docker compose logs --timestamps --tail=100 --follow jellyfin-rs

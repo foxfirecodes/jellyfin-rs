@@ -72,13 +72,13 @@
 | `#/tv` | [Legacy](../../original/jellyfin-web/src/apps/legacy/routes/legacyRoutes/user.ts#L65), [Modern](../../original/jellyfin-web/src/apps/modern/routes/asyncRoutes/user.ts#L19) | P | P | P | Native Shows, series/season/episode and tabs. Rust backend has Seasons/Episodes/Next Up; upcoming and some tab types are absent. |
 | `#/userprofile` | [Legacy](../../original/jellyfin-web/src/apps/legacy/routes/asyncRoutes/user.ts#L7), [Modern](../../original/jellyfin-web/src/apps/modern/routes/asyncRoutes/user.ts#L20) | N | N | P | No native profile/password/image page. Hosted Web can change supported password fields; profile artwork and other settings are missing. |
 | `#/video` | [Legacy](../../original/jellyfin-web/src/apps/legacy/routes/legacyRoutes/user.ts#L71), [Modern](../../original/jellyfin-web/src/apps/modern/routes/routes.tsx#L30) | P | P | P | Native player/transport on both. Hosted video playback works for supported video streams; device, playback segments and trickplay remain gaps. |
-| `#/wizard` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L69) | — | — | N | Upstream server setup. Rust bootstrap uses the CLI. |
-| `#/wizard/finish` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L20) | — | — | N | No Rust Web wizard finish endpoint. |
-| `#/wizard/library` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L28) | — | — | N | Rust setup does not offer the upstream first-run library page. Libraries work in the dashboard after bootstrap. |
-| `#/wizard/remoteaccess` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L12) | — | — | N | No wizard remote-access write endpoint. |
-| `#/wizard/settings` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L36) | — | — | N | No wizard settings write endpoint. |
-| `#/wizard/start` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L44) | — | — | N | Startup wizard disabled by fixed completion state. |
-| `#/wizard/user` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L52) | — | — | N | First local administrator is created through CLI. |
+| `#/wizard` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L69) | — | — | P | Pinned first-run flow after explicit one-time browser bootstrap. |
+| `#/wizard/finish` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L20) | — | — | I | Retires the one-time setup session, starts indexing, then returns to sign-in. |
+| `#/wizard/library` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L28) | — | — | P | Adds Movies and Shows inside the setup scope. Further edits use the dashboard after sign-in. |
+| `#/wizard/remoteaccess` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L12) | — | — | P | Wizard proceeds. Operator deployment controls remote exposure. |
+| `#/wizard/settings` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L36) | — | — | P | Metadata step uses English/US setup defaults. Durable metadata policy stays operator-configured. |
+| `#/wizard/start` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L44) | — | — | P | Starts with the configured server name and the English (US) locale. Change the durable name with CLI. |
+| `#/wizard/user` | [Wizard](../../original/jellyfin-web/src/apps/wizard/routes/routes.tsx#L52) | — | — | I | Creates the first password-protected administrator at the User step. |
 
 ## Library tabs
 

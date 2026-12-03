@@ -1,5 +1,16 @@
 # Rust handler or METHOD /path<TAB>I/P/N/A<TAB>source assessment
-public_info	I	Returns server identity, compatibility version and completed startup state.
+public_info	I	Returns server identity and compatibility version. Startup is pending for a claimed setup browser.
+health::ping	I	Stock application name as plain text.
+health::health	I	SQLite liveness check with stock Healthy/Unhealthy response.
+health::readiness	I	Rust extension. Reports account availability and activity of the main library scan.
+setup::entry	I	Rust extension. No-store bootstrap entry exchanges the fragment via POST.
+setup::claim	I	Rust extension. Validates the one-time private capability and issues the setup cookie.
+setup::configuration	P	Claimed browser reads the wizard configuration with supported locale defaults.
+setup::configure	P	Wizard form saves transient setup choices. Durable naming and defaults remain operator configuration.
+setup::user	I	Claimed browser reads the current first-user name.
+setup::create_user	I	Atomically creates the password-protected first administrator.
+setup::remote_access	P	Completes the wizard step while leaving deployment network policy under operator control.
+setup::complete	I	Retires setup authorization and starts library indexing.
 backup::list	I	Lists administrator-visible Rust backup manifests.
 backup::create	P	Creates a Rust-format online database and uploaded-poster backup. Optional upstream archive sections are unsupported.
 backup::manifest	I	Inspects a managed Rust backup by filename or the listed path.
@@ -21,8 +32,9 @@ accounts::save_policy	P	Admin, disabled, library ACL, collection management, Syn
 accounts::auth_providers	P	Single built-in provider. No authentication provider extensions.
 accounts::password_reset_providers	N	Returns a provider descriptor, while password recovery endpoints are absent.
 accounts::network_config	P	Fixed remote-access field only. No read/write upstream network settings.
-GET /localization/cultures	I	Language culture list used by metadata and subtitle selectors.
-GET /localization/countries	N	Always empty.
+setup::cultures	I	Language culture list used by metadata and subtitle selectors.
+setup::countries	P	United States setup default only. Other callers receive the empty compatibility list.
+setup::localization_options	P	English (United States) startup localization option only.
 library::user_items	P	Viewer-scoped browse of supported catalog types and query options.
 user_item	P	Viewer-scoped detail for supported catalog types.
 user_intros	N	Always empty after scope check.
@@ -45,7 +57,7 @@ identify::search	P	Searches enabled movie/series providers with supported name a
 identify::apply	P	Validates and persists supported movie/series provider selections across reconciliation. Other media/provider workflows are absent.
 tasks::start_library_scan	I	Admin requests an asynchronous full-library scan.
 virtual_folders	P	Named Movies/Shows folders with supported metadata options and persisted real-time monitoring.
-library_admin::add	P	Creates Movies/Shows with local roots and supported options including real-time monitoring.
+library_admin::add	P	Creates Movies/Shows with supported options and real-time monitoring. Setup is limited to operator-approved local roots.
 library_admin::remove	I	Removes a configured named library.
 library_admin::add_path	I	Adds a validated local media location to a library.
 library_admin::remove_path	I	Removes a local media location from a library.

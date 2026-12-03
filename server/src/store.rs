@@ -416,6 +416,20 @@ impl Store {
             .map_err(|_| anyhow!("server database lock was poisoned"))
     }
 
+    pub(crate) fn has_accounts(&self) -> Result<bool> {
+        Ok(self
+            .db()?
+            .query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |row| row.get(0))?)
+    }
+
+    pub(crate) fn probe(&self) -> Result<bool> {
+        Ok(self.db()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE NOT disabled) FROM server WHERE slot = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn snapshot_database(&self, path: &Path) -> Result<()> {
         self.db()?.backup(rusqlite::MAIN_DB, path, None)?;
         Ok(())
@@ -831,13 +845,40 @@ impl Store {
         if let Some(actor) = actor {
             authorize_user_write(&db, actor, None)?;
         }
+        Self::insert_user(&db, name, &password, administrator)
+    }
+
+    pub(crate) fn create_first_admin(&self, name: &str, password: &str) -> Result<Option<Account>> {
+        validate_name(name)?;
+        if password.trim().is_empty() {
+            return Err(UserError::Invalid.into());
+        }
+        let password = hash_password(password)?;
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if write.query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Ok(None);
+        }
+        let account = Self::insert_user(&write, name, &password, true)?;
+        write.commit()?;
+        Ok(Some(account))
+    }
+
+    fn insert_user(
+        db: &Connection,
+        name: &str,
+        password: &str,
+        administrator: bool,
+    ) -> Result<Account> {
         let id = new_id();
         db.execute(
             "INSERT INTO users (id, name, password, administrator) VALUES (?, ?, ?, ?)",
             params![id, name, password, administrator],
         )
         .map_err(user_write_error)?;
-        read_account_by_id(&db, &id)
+        read_account_by_id(db, &id)
     }
 
     pub fn sign_in(
@@ -1365,7 +1406,7 @@ fn device_key(user: &str, client: &ClientDevice) -> String {
     }
 }
 
-fn new_access_token() -> Result<String> {
+pub(crate) fn new_access_token() -> Result<String> {
     let mut secret = [0; 32];
     SystemRandom::new()
         .fill(&mut secret)

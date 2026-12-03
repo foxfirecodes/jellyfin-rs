@@ -1695,6 +1695,10 @@ impl CatalogState {
             .send_if_modified(|state| state.request_stop(ScanStop::User))
     }
 
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
     pub fn scan_state(&self) -> ScanState {
         self.scan.borrow().clone()
     }

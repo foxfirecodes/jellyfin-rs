@@ -65,10 +65,10 @@
 /tv	PPP	Native Shows, series/season/episode and tabs. Rust backend has Seasons/Episodes/Next Up; upcoming and some tab types are absent.
 /userprofile	NNP	No native profile/password/image page. Hosted Web can change supported password fields; profile artwork and other settings are missing.
 /video	PPP	Native player/transport on both. Hosted video playback works for supported video streams; device, playback segments and trickplay remain gaps.
-/wizard	AAN	Upstream server setup. Rust bootstrap uses the CLI.
-/wizard/finish	AAN	No Rust Web wizard finish endpoint.
-/wizard/library	AAN	Rust setup does not offer the upstream first-run library page. Libraries work in the dashboard after bootstrap.
-/wizard/remoteaccess	AAN	No wizard remote-access write endpoint.
-/wizard/settings	AAN	No wizard settings write endpoint.
-/wizard/start	AAN	Startup wizard disabled by fixed completion state.
-/wizard/user	AAN	First local administrator is created through CLI.
+/wizard	AAP	Pinned first-run flow after explicit one-time browser bootstrap.
+/wizard/finish	AAI	Retires the one-time setup session, starts indexing, then returns to sign-in.
+/wizard/library	AAP	Adds Movies and Shows inside the setup scope. Further edits use the dashboard after sign-in.
+/wizard/remoteaccess	AAP	Wizard proceeds. Operator deployment controls remote exposure.
+/wizard/settings	AAP	Metadata step uses English/US setup defaults. Durable metadata policy stays operator-configured.
+/wizard/start	AAP	Starts with the configured server name and the English (US) locale. Change the durable name with CLI.
+/wizard/user	AAI	Creates the first password-protected administrator at the User step.
