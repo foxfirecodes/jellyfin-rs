@@ -94,6 +94,12 @@ Rename preserves the account ID, password, watch history and sessions. Setting a
 
 SQLite schema 6 adds the disabled flag with an enabled default for existing users. Existing IDs, hashed credentials, tokens, policies and watch rows are preserved. Run `uv run --offline --script qa/server/accounts.py IMAGE --pinned --evidence .private/server-qa/accounts` with the previous revision image and Chromium available. The replay takes a disposable SQLite copy from that prior image and checks saved state and stock Web account administration in the new image. The optional pinned leg replays the same Web controls.
 
+### Per-viewer episode autoplay
+
+In stock Web, open the account menu and choose **Settings → Playback → Play next episode automatically**. Rust stores `EnableNextEpisodeAutoPlay` with the viewer's playback configuration. The choice survives restart and a separate subtitle configuration update. Accounts without a stored choice keep Rust's existing Off behavior. The authenticated System Info response supplies an empty list of configured Cast receivers so the stock Playback form can finish loading.
+
+Run `uv run --offline --script qa/server/autoplay.py --evidence .private/server-qa/episode-autoplay`. The Chromium replay saves each choice through the UI, restarts Rust, and plays the same synthetic episode from two separately signed-in profiles. The On account reaches the successor. The Off account returns from playback after the first episode. The HTTP negative checks a viewer attempting to change another account's preference. [Pinned playback settings](https://github.com/jellyfin/jellyfin-web/blob/v12.4/src/components/playbackSettings/playbackSettings.js)
+
 ### Account library access
 
 An administrator can open **Dashboard → Users**, select an account, and use its **Access** tab. Clearing **Enable access to all libraries** exposes each configured movie or show library. Saving uses `POST /Users/{id}/Policy` with `EnableAllFolders` and `EnabledFolders`. Rust persists those choices in SQLite. Accounts default to all configured libraries until a restriction is saved. An empty selection with all-library access off grants no libraries. The policy route also preserves or updates the [SyncPlay permission](syncplay.md#rust-media-server).

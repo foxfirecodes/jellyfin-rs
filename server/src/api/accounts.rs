@@ -39,7 +39,8 @@ fn user_dto(server: &Server, user: &Account) -> Value {
             "PlayDefaultAudioTrack": user.playback.play_default_audio_track,
             "AudioLanguagePreference": user.playback.audio_language_preference,
             "SubtitleLanguagePreference": user.playback.subtitle_language_preference.as_deref().unwrap_or_default(),
-            "SubtitleMode": user.playback.subtitle_mode, "EnableNextEpisodeAutoPlay": false,
+            "SubtitleMode": user.playback.subtitle_mode,
+            "EnableNextEpisodeAutoPlay": user.playback.enable_next_episode_auto_play.unwrap_or(false),
             "RememberSubtitleSelections": user.playback.remember_subtitle_selections,
             "OrderedViews": [], "GroupedFolders": [], "LatestItemsExcludes": [], "MyMediaExcludes": [],
             "HidePlayedInLatest": true

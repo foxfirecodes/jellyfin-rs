@@ -59,6 +59,8 @@ pub struct PlaybackPreferences {
     pub play_default_audio_track: bool,
     pub subtitle_mode: SubtitleMode,
     pub remember_subtitle_selections: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_next_episode_auto_play: Option<bool>,
 }
 
 impl Default for PlaybackPreferences {
@@ -69,6 +71,7 @@ impl Default for PlaybackPreferences {
             play_default_audio_track: true,
             subtitle_mode: SubtitleMode::None,
             remember_subtitle_selections: true,
+            enable_next_episode_auto_play: None,
         }
     }
 }
@@ -513,7 +516,8 @@ impl Store {
         let db = self.db()?;
         authorize_user_write(&db, actor, Some(id))?;
         if db.execute(
-            "UPDATE users SET name = ?, playback_preferences = COALESCE(?, playback_preferences) WHERE id = ?",
+            "UPDATE users SET name = ?, playback_preferences = CASE WHEN ?2 IS NULL THEN playback_preferences
+             ELSE json_patch(CASE WHEN json_valid(playback_preferences) THEN playback_preferences ELSE '{}' END, ?2) END WHERE id = ?3",
             params![name, preferences, id],
         ).map_err(user_write_error)? == 0 {
             return Err(UserError::Missing.into());
@@ -632,7 +636,8 @@ impl Store {
 
     pub fn set_playback_preferences(&self, id: &str, prefs: &PlaybackPreferences) -> Result<bool> {
         Ok(self.db()?.execute(
-            "UPDATE users SET playback_preferences = ? WHERE id = ?",
+            "UPDATE users SET playback_preferences = json_patch(
+                CASE WHEN json_valid(playback_preferences) THEN playback_preferences ELSE '{}' END, ?) WHERE id = ?",
             params![serde_json::to_string(prefs)?, id],
         )? != 0)
     }

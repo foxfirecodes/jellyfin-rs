@@ -589,7 +589,10 @@ async fn public_info(ExtractState(state): ExtractState<State>) -> Json<Value> {
 }
 
 async fn system_info(ExtractState(state): ExtractState<State>, _: Scope) -> Json<Value> {
-    Json(public_dto(&state.0))
+    let mut info = public_dto(&state.0);
+    // Stock Playback settings enumerate this array before enabling the form.
+    info["CastReceiverApplications"] = json!([]);
+    Json(info)
 }
 
 async fn endpoint(
