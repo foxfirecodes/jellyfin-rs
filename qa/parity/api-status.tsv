@@ -27,10 +27,11 @@ library::user_items	P	Viewer-scoped browse of supported catalog types and query 
 user_item	P	Viewer-scoped detail for supported catalog types.
 user_intros	N	Always empty after scope check.
 views	P	Named authorized libraries. Upstream virtual views, grouping options and types are incomplete.
-items	P	Supported media types with paging, search, filters and sort subset. Full upstream query contract is larger.
+items	P	Supported media types with paging, term, sort, facets and alphabet. Video facets include genre, year, audio and subtitle language. Full upstream query contract is larger.
+library::search_hints	P	Authorized Movie, Series and Episode title hints with type/parent scope and stable paging. Named entities, other media types and program flags are absent.
 latest	P	Latest entries for supported catalog types. Upstream grouping and options have broader coverage.
 filters	P	Genres and years. Tags and official ratings are empty.
-language_filters	P	Audio/subtitle language and genre facets. Tags are empty.
+language_filters	P	Genre IDs and Name/Value audio/subtitle language options. Show and season options include descendant video tracks. Tags are empty.
 item	P	Supported media types and DTO fields only.
 library::edit_metadata	P	Administrator movie and series title/overview updates. Unsupported field changes are rejected.
 library::metadata_editor	P	Movie and series editor configuration for the title/overview workflow. Other settings and writable external ID fields are absent.

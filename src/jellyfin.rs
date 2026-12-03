@@ -12,6 +12,7 @@ pub mod home;
 pub mod identify;
 mod quality;
 pub mod quick_connect;
+pub mod search;
 pub mod syncplay;
 
 pub use quality::Quality;
@@ -963,17 +964,6 @@ impl Client {
         self.items(
             self.get(&["Items"])
                 .query(&[("parentId", parent), ("sortBy", "SortName")]),
-            start,
-        )
-    }
-
-    pub fn search(&self, term: &str, start: usize) -> Result<ItemPage> {
-        self.items(
-            self.get(&["Items"]).query(&[
-                ("searchTerm", term),
-                ("recursive", "true"),
-                ("includeItemTypes", "Movie,Series,Episode,Video"),
-            ]),
             start,
         )
     }

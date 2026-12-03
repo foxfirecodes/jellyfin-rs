@@ -3,7 +3,7 @@ use super::{
     key,
 };
 use crate::{
-    catalog::{Catalog, Credit, Item, ItemRefreshMode, Kind, RefreshError, Track},
+    catalog::{Catalog, Credit, Item, ItemRefreshMode, Kind, RefreshError},
     store::{Account, PlaybackPreferences, Watch},
 };
 use axum::{
@@ -20,6 +20,10 @@ use std::{
 };
 
 type WatchHistory = HashMap<String, Watch>;
+
+mod facets;
+mod hints;
+pub(super) use hints::search_hints;
 
 fn person_id(name: &str) -> String {
     super::stable_id("person", name.to_lowercase().as_bytes())
@@ -821,6 +825,13 @@ fn browse_name(value: &str) -> String {
     if name.is_empty() { normalized } else { name }
 }
 
+fn search_text(value: &str) -> String {
+    browse_text(value)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn numeric_sort_name(value: &str) -> String {
     let mut key = String::with_capacity(value.len());
     for group in value
@@ -875,7 +886,10 @@ fn matching<'a>(
     let ids = query
         .get("ids")
         .map(|_| query.list("ids").filter_map(key).collect::<HashSet<_>>());
-    let search = query.get("searchterm").map(str::to_lowercase);
+    let search = query
+        .get("searchterm")
+        .filter(|term| !term.trim().is_empty())
+        .map(search_text);
     let prefix = query.get("namestartswith").map(browse_text);
     let lower = query.get("namestartswithorgreater").map(browse_text);
     let upper = query.get("namelessthan").map(browse_text);
@@ -887,6 +901,8 @@ fn matching<'a>(
     });
     let genre_ids: HashSet<_> = query.list("genreids").filter_map(key).collect();
     let genre_names: HashSet<_> = query.list("genres").map(str::to_lowercase).collect();
+    let audio_languages = facets::requested(query, "audiolanguages");
+    let subtitle_languages = facets::requested(query, "subtitlelanguages");
     let person_ids: HashSet<_> = query.list("personids").filter_map(key).collect();
     let person = query.get("person");
     let filters: Vec<_> = query.list("filters").map(str::to_ascii_lowercase).collect();
@@ -906,7 +922,6 @@ fn matching<'a>(
     Ok(scope
         .visible_items()
         .filter(|item| {
-            let name = item.display_name().to_lowercase();
             let watch = history.get(&item.id);
             parent.is_none_or(|parent| related(catalog, parent, item, recursive))
                 && includes("includeitemtypes", item.kind.name())
@@ -945,7 +960,13 @@ fn matching<'a>(
                         .iter()
                         .any(|credit| credit.name.eq_ignore_ascii_case(name))
                 })
-                && search.as_ref().is_none_or(|term| name.contains(term))
+                && search.as_ref().is_none_or(|term| {
+                    !term.is_empty()
+                        && (search_text(item.display_name()).contains(term)
+                            || search_text(item.sort_title()).contains(term))
+                })
+                && facets::matches(catalog, item, "audio", &audio_languages)
+                && facets::matches(catalog, item, "subtitle", &subtitle_languages)
                 && ((prefix.is_none() && lower.is_none() && upper.is_none()) || {
                     let name = browse_name(item.sort_title());
                     prefix
@@ -994,6 +1015,9 @@ pub(super) async fn items(
             "namelessthan",
             "genres",
             "genreids",
+            "years",
+            "audiolanguages",
+            "subtitlelanguages",
             "personids",
             "person",
         ]
@@ -1342,6 +1366,7 @@ pub(super) async fn filters(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
 ) -> ApiResult<Json<Value>> {
+    check_query_user(&scope)?;
     let watch = state.0.store.watch(&scope.session.account.id)?;
     let items = matching(&scope, &watch, true)?;
     let years: BTreeSet<_> = items
@@ -1358,26 +1383,29 @@ pub(super) async fn language_filters(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
 ) -> ApiResult<Json<Value>> {
+    check_query_user(&scope)?;
     let watch = state.0.store.watch(&scope.session.account.id)?;
-    let items = matching(&scope, &watch, true)?;
-    let videos: Vec<_> = items.iter().filter_map(|item| item.video()).collect();
-    let languages = |kind| {
-        videos
-            .iter()
-            .flat_map(|video| &video.tracks)
-            .filter(|track| track.codec_type == kind)
-            .filter_map(Track::language)
-            .collect::<BTreeSet<_>>()
-    };
-    let mut subtitles = languages("subtitle");
-    subtitles.extend(items.iter().flat_map(|item| {
-        item.subtitles
-            .iter()
-            .filter_map(|track| track.language.as_deref())
-    }));
+    let recursive = scope.query.flag("recursive") != Some(false)
+        || scope
+            .query
+            .get("parentid")
+            .and_then(|id| scope.item(id).ok())
+            .is_some_and(|item| matches!(item.kind, Kind::Library(..)));
+    let items = matching(&scope, &watch, recursive)?;
     Ok(Json(json!({
         "Genres": named_values(items.iter().copied(), false).into_iter()
             .map(|name| json!({"Name": name, "Id": genre_id(name)})).collect::<Vec<_>>(),
-        "Tags": [], "AudioLanguages": languages("audio"), "SubtitleLanguages": subtitles
+        "Tags": [],
+        "AudioLanguages": facets::options(&scope.catalog, &items, "audio"),
+        "SubtitleLanguages": facets::options(&scope.catalog, &items, "subtitle"),
     })))
+}
+
+fn check_query_user(scope: &Scope) -> ApiResult<()> {
+    if let Some(id) = scope.query.get("userid")
+        && key(id).as_deref() != Some("00000000000000000000000000000000")
+    {
+        check_user(id, &scope.session.account)?;
+    }
+    Ok(())
 }

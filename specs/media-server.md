@@ -151,6 +151,16 @@ The item query keeps the order of repeated or comma-separated `SortBy` fields. C
 
 Run `uv run --offline --script qa/server/library_browse.py --evidence .private/server-qa/library-browse` and repeat with `--pinned`. The Chromium replay clicks B, `#` and Community Rating and checks the visible movie cards. The HTTP checks cover multi-letter prefix, full release date ordering within one year, and paginated Rust rating and shuffle results. [Pinned sort-name rules](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Controller/Entities/BaseItem.cs#L937-L1024)
 
+### Video search and library filters
+
+`GET /Search/Hints` requires a signed-in account and a nonempty `SearchTerm`. It searches visible movies, shows and episodes by normalized display and sort titles. It supports parent scope, included/excluded types, media type and `IncludeMedia`. The stock `IsSeries` flag describes programs, so use `IncludeItemTypes=Series` to select show folders. Exact titles precede title prefixes, word prefixes and substrings, with item ID breaking ties. `TotalRecordCount` counts all matching authorized items before applying `StartIndex` and `Limit`. Rust bounds a hint page to 100. People, genres, studios, artists and program flags are outside the hint subset. The native result page still uses `/Items` and supports paging with or without hints. [Pinned SearchController](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/SearchController.cs)
+
+For movie and show browse, use genre IDs from `/Items/Filters2`, years from `/Items/Filters` and the `Value` from each `Name`/`Value` language pair in `/Items/Filters2`. `/Items` accepts `GenreIds`, `Years`, `AudioLanguages` and `SubtitleLanguages` together. Selections within a facet are OR conditions. Different facets combine with AND, including watched, favorite and alphabet filters. Sorting and the resulting count apply before paging. Rust accepts known language aliases and represents untagged tracks with `und`. Named studio, music genre, tag and parental rating facets remain open. [Pinned FilterController](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/FilterController.cs)
+
+The selected library and signed-in account scope facet choices and results. Movies use streams from the movie and its available versions. Show and season language filters use their episodes. A show can match audio on one episode and subtitles on another. An episode matches only streams for that episode. Indexed sidecars and managed external subtitles both contribute choices. Adding or removing an upload leaves the other track indices in place.
+
+Run `uv run --offline --script qa/server/search_facets.py` after building the server. Repeat with `--pinned` to compare the same synthetic catalog with stock Jellyfin 12.4. Add `--desktop target/debug/jellyfin-rs` for the Linux native replay with a `flow-qa` build.
+
 ### Online metadata
 
 Set `JELLYFIN_RS_TMDB_TOKEN_FILE` to a readable file containing a TMDB API Read Access Token, or supply `JELLYFIN_RS_TMDB_TOKEN` in the service environment. The file takes precedence. With neither set, indexing uses local metadata. [TMDB application authentication](https://developer.themoviedb.org/docs/authentication-application) · [Docker setup and credits](../server/README.md#online-metadata)

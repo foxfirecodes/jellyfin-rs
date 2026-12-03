@@ -54,7 +54,7 @@ impl Catalog {
         }
     }
 
-    pub fn load(&self, client: &Client, start: usize, options: BrowseOptions) -> Result<ItemPage> {
+    pub fn load(&self, client: &Client, start: usize, options: &BrowseOptions) -> Result<ItemPage> {
         match self {
             Self::NextUp(options) => client.next_up(*options, start, PAGE_SIZE),
             Self::Latest(view) => Ok(ItemPage {

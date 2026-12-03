@@ -298,14 +298,15 @@ impl Host {
         })
     }
 
-    pub fn show_search(&self, term: &str) -> Result<()> {
+    pub fn show_search(&self, dialog: &str, term: &str) -> Result<()> {
         self.with(|env, activity| {
+            let dialog = env.new_string(dialog)?;
             let term = env.new_string(term)?;
             env.call_method(
                 activity,
                 jni_str!("showSearch"),
-                jni_sig!((JString) -> ()),
-                &[JValue::Object(&term)],
+                jni_sig!((JString, JString) -> ()),
+                &[JValue::Object(&dialog), JValue::Object(&term)],
             )?;
             Ok(())
         })
@@ -319,6 +320,19 @@ impl Host {
                 jni_str!("showControl"),
                 jni_sig!((JString) -> ()),
                 &[JValue::Object(&screen)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn render_search_hints(&self, hints: &str) -> Result<()> {
+        self.with(|env, activity| {
+            let hints = env.new_string(hints)?;
+            env.call_method(
+                activity,
+                jni_str!("renderSearchHints"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&hints)],
             )?;
             Ok(())
         })

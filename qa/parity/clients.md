@@ -38,7 +38,7 @@ Upstream [legacy controllers](../../original/jellyfin-web/src/apps/legacy/contro
 | C19 | Home settings, row order and per-library defaults | I | I | I | P | P | Native section choices, library order/grouping, visibility, landing screen and Next Up options. Verify remaining behavior and all supported configurations. |
 | C20 | Favorites overview and category-specific lists | I | I | I | I | I | Native favorites categories for videos, TV, people, studios, music, playlists, books and collections. Server must return the relevant types. |
 | C21 | Search results and result navigation | I | I | I | I | I | Paged term search with an entry point in each shell. |
-| C22 | Search hints, typed categories and advanced filtering | I | I | I | N | N | Add hints and category-aware filters/grouping. |
+| C22 | Search hints, typed categories and advanced filtering | I | I | I | P | P | Movie/show/episode suggestions and result types. Term search works without hints. Other hint types, richer grouping and advanced search facets remain open. |
 | C23 | Movie library tabs | I | I | I | P | P | Movies, Suggestions, Favorites, Collections, Genres, Studios and Playlists. Suggestions currently uses latest and remaining tab-specific controls are incomplete. |
 | C24 | Series library tabs | I | I | I | P | P | Shows, Suggestions, Upcoming, Genres, Studios, Episodes, Collections and Playlists. Add richer recommendations, upcoming filters and broader controls. |
 | C25 | Music library tabs | I | I | I | P | P | Albums, Suggestions, Album Artists, Artists, Playlists, Songs, Genres and Collections. Add complete music-first layout, controls and relationship/detail views. |
@@ -47,7 +47,7 @@ Upstream [legacy controllers](../../original/jellyfin-web/src/apps/legacy/contro
 | C28 | Music Videos and mixed libraries | I | I | I | P | P | Native Folders/Suggestions/Videos/Playlists and mixed Media/Collections tabs. Add upstream browsing layouts and filters. |
 | C29 | Collections/Box Sets and Playlist library views | I | I | I | P | P | Native tabs and folder navigation with playlist items endpoint. Dedicated route layouts, ownership/editing and reorder are incomplete. |
 | C30 | Grid/list, sort direction, alphabetical jump and paging | I | I | I | I | I | Movie/show pages support grid/list, sort, A–Z/Numeric, incremental loading and per-account/library preferences. |
-| C31 | Rich filter facets and views across media types | I | I | I | P | P | Favorite/watched and movie/show sort subset. Add genres, studios, ratings, tracks, years, tags, and upstream view variants where applicable. |
+| C31 | Rich filter facets and views across media types | I | I | I | P | P | Movie/show genre, year, audio and subtitle language combine with existing sort, alphabet and watch filters. Studios, tags, parental ratings and other media views remain open. |
 | C32 | Movies and generic video details | I | I | I | P | P | Artwork, title, synopsis, transport, version/tracks, watched/favorite, action menu. Add broader credits, provider links, ratings, extras and metadata. |
 | C33 | Series, season and episode details | I | I | I | P | P | Show/season/episode navigation, episode strips, Next Up and playback entry. Add missing cast, extras and finer layout/actions. See [episode route](../visual/episode-route.md). |
 | C34 | Cast/crew/person, studio, genre, artist and album detail | I | I | I | P | P | Related-item browse by supported kinds. Add complete biography, filmography, relationships and native album/artist metadata. |

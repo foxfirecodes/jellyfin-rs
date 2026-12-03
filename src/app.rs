@@ -10,6 +10,7 @@ use crate::{
             LiveView, NextUpOptions,
             library::{BrowseOptions, LibrarySort, is_video_library},
         },
+        search::SearchType,
     },
     job::Job,
     platform::{Host, PlaybackIntent},
@@ -31,6 +32,7 @@ mod episodes;
 mod feedback;
 mod flow_qa;
 mod home;
+mod library_facets;
 #[cfg(not(target_os = "android"))]
 mod navigation;
 mod play_queue;
@@ -38,6 +40,7 @@ mod play_queue;
 mod player;
 mod quick_connect;
 mod scroll;
+mod search;
 #[cfg(all(target_os = "linux", feature = "flow-qa"))]
 pub(crate) use scroll::calibration::run as run_scroll_calibration;
 mod syncplay;
@@ -108,7 +111,7 @@ struct Settings {
     library_views: HashMap<String, HashMap<String, LibraryView>>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 struct LibraryView {
     browse: BrowseOptions,
@@ -162,6 +165,9 @@ struct Session {
     queue: Queue,
     artwork: Artwork,
     search: String,
+    search_draft: search::Draft,
+    #[cfg(target_os = "android")]
+    search_dialog: Option<(String, Option<u32>)>,
     selected: Option<Item>,
     playback: Playback,
     playback_refresh_page: Option<u64>,
@@ -198,7 +204,10 @@ enum Destination {
         series: String,
         season: String,
     },
-    Search(String),
+    Search {
+        term: String,
+        kind: SearchType,
+    },
 }
 
 impl Destination {
@@ -208,7 +217,7 @@ impl Destination {
             Self::HomeList(catalog) => catalog.title(),
             Self::Details(item) | Self::Related(item) | Self::Folder(item) => item.name.clone(),
             Self::Series { name, .. } | Self::Season { name, .. } => name.clone(),
-            Self::Search(_) => "Search results".into(),
+            Self::Search { .. } => "Search results".into(),
         }
     }
 
@@ -224,7 +233,7 @@ impl Destination {
         }
     }
 
-    fn load(&self, client: &Client, start: usize, options: BrowseOptions) -> Result<ItemPage> {
+    fn load(&self, client: &Client, start: usize, options: &BrowseOptions) -> Result<ItemPage> {
         match self {
             Self::Home => unreachable!("Home loads its own feeds"),
             Self::HomeList(catalog) => catalog.load(client, start, options),
@@ -237,7 +246,7 @@ impl Destination {
                 client.playlist_items(&item.id, start)
             }
             Self::Folder(item) if is_video_library(item) => {
-                client.library_children(&item.id, start, options)
+                client.library_children(item, start, options)
             }
             Self::Folder(item) => client.children(&item.id, start),
             Self::Series { id, .. } if start == 0 => {
@@ -253,7 +262,7 @@ impl Destination {
             }
             Self::Series { id, .. } => client.episodes(id, None, start),
             Self::Season { series, season, .. } => client.episodes(series, Some(season), start),
-            Self::Search(term) => client.search(term, start),
+            Self::Search { term, kind } => client.search(term, *kind, start),
         }
     }
 }
@@ -265,6 +274,7 @@ struct Page {
     episode_rail: Vec<Item>,
     playback_options: PlaybackOptions,
     library_options: BrowseOptions,
+    library_facets: library_facets::Panel,
     request: Option<Job<LoadedPage>>,
     error: Option<String>,
     offset: usize,
@@ -289,6 +299,7 @@ impl Page {
             episode_rail: Vec::new(),
             playback_options: PlaybackOptions::default(),
             library_options: BrowseOptions::default(),
+            library_facets: library_facets::Panel::default(),
             request: None,
             error: None,
             offset: 0,
@@ -549,7 +560,7 @@ impl App {
             None => "login",
             Some(Destination::Home) => "home",
             Some(Destination::Details(_)) => "details",
-            Some(Destination::Search(_)) => "search",
+            Some(Destination::Search { .. }) => "search",
             Some(_) => "browse",
         };
         self.feedback = Some(feedback::Dialog::new(address, screen));
@@ -741,9 +752,7 @@ impl App {
                     .playback
                     .change_quality(ctx, &session.client, quality, selection);
             }
-            if let Ok(Some(term)) = self.host.take_search() {
-                session.open_search(ctx, &term);
-            }
+            session.update_search_dialog(ctx, &self.host);
             if self.host.take_back().unwrap_or(false) {
                 if egui::Popup::is_any_open(ctx) {
                     egui::Popup::close_all(ctx);
@@ -910,7 +919,7 @@ impl eframe::App for App {
                         .library_views
                         .entry(account)
                         .or_default()
-                        .insert(id.clone(), *view);
+                        .insert(id.clone(), view.clone());
                     true
                 }
                 _ => false,
@@ -1066,6 +1075,9 @@ impl Session {
             preparing: None,
             queue: Queue::default(),
             search: String::new(),
+            search_draft: search::Draft::default(),
+            #[cfg(target_os = "android")]
+            search_dialog: None,
             selected: None,
             playback: Playback::Idle,
             playback_refresh_page: None,
@@ -1122,7 +1134,7 @@ impl Session {
                 Destination::HomeList(_)
                     | Destination::Folder(_)
                     | Destination::Related(_)
-                    | Destination::Search(_)
+                    | Destination::Search { .. }
             )
         {
             self.refresh_watch_page(ctx);
@@ -1172,18 +1184,18 @@ impl Session {
         if options != self.page.library_options {
             self.page.contents.items.clear();
             self.page.contents.next = None;
-            self.page.library_options = options;
+            self.page.library_options = options.clone();
         }
         self.page.error = None;
         self.page.offset = offset;
         self.page.request = Some(Job::start(ctx, move || {
-            let mut contents = destination.load(&client, offset, options)?;
+            let mut contents = destination.load(&client, offset, &options)?;
             // A background refresh keeps enough results for the current scroll position.
             let mut loaded_offset = offset;
             while contents.items.len() < minimum_items
                 && let Some(next) = contents.next.filter(|&next| next > loaded_offset)
             {
-                let more = destination.load(&client, next, options)?;
+                let more = destination.load(&client, next, &options)?;
                 contents.items.extend(more.items);
                 contents.next = more.next;
                 loaded_offset = next;
@@ -1224,6 +1236,7 @@ impl Session {
     }
 
     fn navigate(&mut self, ctx: &egui::Context, destination: Destination) {
+        self.close_search();
         let previous = std::mem::replace(&mut self.destination, destination);
         let page = std::mem::replace(&mut self.page, Page::new(self.next_page_id));
         self.next_page_id += 1;
@@ -1232,10 +1245,11 @@ impl Session {
     }
 
     fn library_view(&self, id: &str) -> LibraryView {
-        self.library_views.get(id).copied().unwrap_or_default()
+        self.library_views.get(id).cloned().unwrap_or_default()
     }
 
     fn back(&mut self, ctx: &egui::Context) -> bool {
+        self.close_search();
         if let Some((destination, page)) = self.history.pop() {
             self.destination = destination;
             self.page = page;
@@ -1264,10 +1278,16 @@ impl Session {
             return;
         }
         self.search = term.to_owned();
-        if matches!(self.destination(), Destination::Search(_)) {
+        if matches!(self.destination(), Destination::Search { .. }) {
             self.back(ctx);
         }
-        self.navigate(ctx, Destination::Search(term.to_owned()));
+        self.navigate(
+            ctx,
+            Destination::Search {
+                term: term.to_owned(),
+                kind: SearchType::All,
+            },
+        );
     }
 
     fn open_item(&mut self, ctx: &egui::Context, item: Item) {
@@ -1836,7 +1856,7 @@ impl Session {
                                         }
                                         Destination::Home => "home",
                                         Destination::Details(_) => "details",
-                                        Destination::Search(_) => "search",
+                                        Destination::Search { .. } => "search",
                                         _ => "browse",
                                     };
                                     if let Err(error) = _host.show_control(screen) {
@@ -1869,29 +1889,25 @@ impl Session {
                             }
                             let search_button = header_icon(ui, HeaderIcon::Search);
                             #[cfg(not(target_os = "android"))]
-                            egui::Popup::menu(&search_button).show(|ui| {
-                                let field = ui.add(
-                                    egui::TextEdit::singleline(&mut self.search)
-                                        .desired_width(230.0)
-                                        .hint_text("Search library"),
-                                );
-                                if search_button.clicked() {
-                                    field.request_focus();
-                                }
-                                if ui.button("Search").clicked()
-                                    || (field.lost_focus()
-                                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                                {
-                                    self.open_search(ctx, &self.search.clone());
-                                    *message = None;
-                                    ui.close();
-                                }
-                            });
+                            if let Some(action) = self.search_draft.popup(
+                                ui,
+                                &search_button,
+                                &self.client,
+                                &mut self.search,
+                            ) {
+                                self.apply_search(ctx, action);
+                                *message = None;
+                            }
                             #[cfg(target_os = "android")]
-                            if search_button.clicked()
-                                && let Err(error) = _host.show_search(&self.search)
-                            {
-                                *message = Some(error.to_string());
+                            if search_button.clicked() {
+                                let dialog = Uuid::new_v4().to_string();
+                                match _host.show_search(&dialog, &self.search) {
+                                    Ok(()) => {
+                                        self.search_draft.close();
+                                        self.search_dialog = Some((dialog, None));
+                                    }
+                                    Err(error) => *message = Some(error.to_string()),
+                                }
                             }
                             #[cfg(not(target_os = "android"))]
                             if header_icon(
@@ -2070,27 +2086,32 @@ impl Session {
                 {
                     ui.heading(RichText::new(self.page_title()).size(27.0).strong());
                 }
-                if let Destination::Search(term) = self.destination() {
-                    ui.label(term);
+                if let Destination::Search { term, kind } = &mut self.destination {
+                    ui.label(term.as_str());
+                    if search::types(ui, kind) {
+                        self.page = Page::new(self.next_page_id);
+                        self.next_page_id += 1;
+                        self.fetch(ctx, 0);
+                    }
                 }
                 let mut layout = LibraryLayout::Grid;
-                if let Some(library) = self.destination().video_library() {
-                    let library = library.id.clone();
-                    let previous = self.library_view(&library);
-                    let mut view = previous;
+                if let Some(library) = self.destination().video_library().cloned() {
+                    let previous = self.library_view(&library.id);
+                    let mut view = previous.clone();
                     let ready = self.page.request.is_none() && !self.page.contents.items.is_empty();
                     let play = library_controls(
                         ui,
                         &mut view,
                         ready,
                         self.page.contents.items.len() > 1 || self.page.contents.next.is_some(),
+                        (&mut self.page.library_facets, &self.client, &library),
                     );
                     layout = view.layout;
                     if view != previous {
-                        self.library_views.insert(library.clone(), view);
+                        self.library_views.insert(library.id.clone(), view.clone());
                         session_action = Some(SessionAction::SaveLibraryView {
-                            id: library.clone(),
-                            view,
+                            id: library.id.clone(),
+                            view: view.clone(),
                         });
                     }
                     if view.browse != previous.browse {
@@ -2100,7 +2121,7 @@ impl Session {
                         let client = self.client.clone();
                         let options = view.browse;
                         self.preparing = Some(Job::start(ctx, move || {
-                            let items = client.library_queue(&library, options)?;
+                            let items = client.library_queue(&library, &options)?;
                             Ok((play.selection(items), play))
                         }));
                     }
@@ -2470,6 +2491,7 @@ fn library_controls(
     view: &mut LibraryView,
     ready: bool,
     can_shuffle: bool,
+    facets: (&mut library_facets::Panel, &Client, &Item),
 ) -> Option<Play> {
     let mut play = None;
     let options = &mut view.browse;
@@ -2512,7 +2534,7 @@ fn library_controls(
                 }
             });
         let filter = flow_qa::button(ui, "Filter");
-        egui::Popup::menu(&filter)
+        let shown = egui::Popup::menu(&filter)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 for (value, label) in [
@@ -2534,7 +2556,12 @@ fn library_controls(
                     "button",
                     "Filter",
                 );
+                ui.separator();
+                facets.0.draw(ui, facets.1, facets.2, &mut options.facets);
             });
+        if shown.is_none() {
+            facets.0.close();
+        }
         let settings = flow_qa::button(ui, "View settings");
         egui::Popup::menu(&settings).show(|ui| {
             for (layout, label) in [

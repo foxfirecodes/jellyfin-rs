@@ -2394,7 +2394,7 @@ impl Item {
         index + self.subtitles.len() as i32
     }
 
-    fn external_subtitles(&self) -> impl Iterator<Item = (i32, &Subtitle)> {
+    pub(crate) fn external_subtitles(&self) -> impl Iterator<Item = (i32, &Subtitle)> {
         self.subtitles
             .iter()
             .enumerate()

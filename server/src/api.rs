@@ -374,6 +374,7 @@ pub fn router(state: State) -> Router {
             "/items/{id}/remotesearch/subtitles/{value}",
             get(subtitle_management::search).post(subtitle_management::download),
         )
+        .route("/search/hints", get(library::search_hints))
         .with_state(state.clone());
     Router::new()
         .route("/", get(web_redirect))

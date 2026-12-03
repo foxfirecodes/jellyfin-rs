@@ -66,6 +66,7 @@ public final class HostActivity extends NativeActivity {
     private AlertDialog quickConnectApproval;
     private EditText quickConnectApprovalCode;
     private final AtomicReference<String> search = new AtomicReference<>();
+    private SearchDialog searchDialog;
     private final AtomicReference<String> syncGroupName = new AtomicReference<>();
     private final AtomicReference<String> syncMenuAction = new AtomicReference<>();
     private final AtomicReference<long[]> qualityChange = new AtomicReference<>();
@@ -307,16 +308,20 @@ public final class HostActivity extends NativeActivity {
         });
     }
 
-    public void showSearch(String current) {
+    public void showSearch(String id, String current) {
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (searchDialog != null) searchDialog.dismiss();
             LinearLayout fields = form();
             EditText term = field(fields, "Movies, shows, episodes", InputType.TYPE_CLASS_TEXT, current);
-            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Search").setView(fields)
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Search", (view, which) -> search.set(term.getText().toString())).create();
-            term.requestFocus();
-            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-            dialog.show();
+            searchDialog = new SearchDialog(id, fields, term, search);
+            searchDialog.show();
+        });
+    }
+
+    public void renderSearchHints(String hints) {
+        runOnUiThread(() -> {
+            if (searchDialog != null) searchDialog.render(hints);
         });
     }
 

@@ -2,7 +2,7 @@
 
 [Parity tracker](README.md) · [Server systems](server.md)
 
-431 upstream method/path entries (420 controller declarations plus 11 host entries) against 138 explicit Rust method/path bindings. Upstream entries by status are 60 implemented, 79 partially implemented, 292 not implemented, 0 not applicable. The same Rust binding can serve multiple upstream entries.
+431 upstream method/path entries (420 controller declarations plus 11 host entries) against 139 explicit Rust method/path bindings. Upstream entries by status are 60 implemented, 80 partially implemented, 291 not implemented, 0 not applicable. The same Rust binding can serve multiple upstream entries.
 
 Paths are relative to the server base URL. Case and path parameter names are normalized for comparison. Upstream rows include explicit HEAD and deprecated aliases. Framework-generated HEAD for Rust GET, CORS preflight, redirects and static asset families are represented by their owning route, so counts stay comparable between edits. Stock `/socket` is the conventional upgrade path; upstream middleware handles WebSocket upgrades independently of MVC routing. Static content contributed by plugins and routes of separately installed plugins depend on the deployment. The bundled TMDb plugin controller is included.
 
@@ -144,7 +144,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/Items/Filters` | [GetQueryFiltersLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/FilterController.cs#L53) | Partially implemented | [filters](../../server/src/api.rs#L205) | Genres and years. Tags and official ratings are empty. |
-| GET | `/Items/Filters2` | [GetQueryFilters](../../original/jellyfin/Jellyfin.Api/Controllers/FilterController.cs#L112) | Partially implemented | [language_filters](../../server/src/api.rs#L206) | Audio/subtitle language and genre facets. Tags are empty. |
+| GET | `/Items/Filters2` | [GetQueryFilters](../../original/jellyfin/Jellyfin.Api/Controllers/FilterController.cs#L112) | Partially implemented | [language_filters](../../server/src/api.rs#L206) | Genre IDs and Name/Value audio/subtitle language options. Show and season options include descendant video tracks. Tags are empty. |
 
 ## Genres
 
@@ -167,10 +167,10 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/` | [Root redirect](../../original/jellyfin/Jellyfin.Api/Middleware/BaseUrlRedirectionMiddleware.cs#L45) | Implemented | [web_redirect](../../server/src/api.rs#L379) | Redirects to the bundled Web entry point. |
-| GET | `/web` | [Web default-file redirect](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_redirect](../../server/src/api.rs#L380) | Redirects to the bundled Web entry point. |
-| GET | `/web/` | [Web index](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_index](../../server/src/api.rs#L381) | Serves the optional Web build with a diagnostics entry point. |
-| GET | `/web/{*path}` | [Static Web assets](../../original/jellyfin/Jellyfin.Server/Startup.cs#L214) | Implemented | [web_asset](../../server/src/api.rs#L385) | Serves assets from the configured Web directory. |
+| GET | `/` | [Root redirect](../../original/jellyfin/Jellyfin.Api/Middleware/BaseUrlRedirectionMiddleware.cs#L45) | Implemented | [web_redirect](../../server/src/api.rs#L380) | Redirects to the bundled Web entry point. |
+| GET | `/web` | [Web default-file redirect](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_redirect](../../server/src/api.rs#L381) | Redirects to the bundled Web entry point. |
+| GET | `/web/` | [Web index](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_index](../../server/src/api.rs#L382) | Serves the optional Web build with a diagnostics entry point. |
+| GET | `/web/{*path}` | [Static Web assets](../../original/jellyfin/Jellyfin.Server/Startup.cs#L214) | Implemented | [web_asset](../../server/src/api.rs#L386) | Serves assets from the configured Web directory. |
 | GET | `/robots.txt` | [Web robots redirect](../../original/jellyfin/Jellyfin.Api/Middleware/RobotsRedirectionMiddleware.cs#L36) | Not implemented | — | No matching handler. |
 | GET | `/socket` | [WebSocket upgrade](../../original/jellyfin/Jellyfin.Api/Middleware/WebSocketHandlerMiddleware.cs#L31) | Partially implemented | [tasks::socket](../../server/src/api.rs#L345) | Keepalive, scan/task, catalog, user-data and SyncPlay messages. Other subscriptions and remote commands are absent. |
 | GET | `/health` | [Health check](../../original/jellyfin/Jellyfin.Server/Startup.cs#L256) | Not implemented | — | No matching handler. |
@@ -276,7 +276,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Items` | [GetItems](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L171) | Partially implemented | [items](../../server/src/api.rs#L203) | Supported media types with paging, search, filters and sort subset. Full upstream query contract is larger. |
+| GET | `/Items` | [GetItems](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L171) | Partially implemented | [items](../../server/src/api.rs#L203) | Supported media types with paging, term, sort, facets and alphabet. Video facets include genre, year, audio and subtitle language. Full upstream query contract is larger. |
 | GET | `/Users/{userId}/Items` | [GetItemsByUserIdLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L721) | Partially implemented | [library::user_items](../../server/src/api.rs#L199) | Viewer-scoped browse of supported catalog types and query options. |
 | GET | `/UserItems/Resume` | [GetResumeItems](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L921) | Partially implemented | [resume](../../server/src/api.rs#L297) | Real resume data for supported video types with narrower filters. |
 | GET | `/Users/{userId}/Items/Resume` | [GetResumeItemsLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L1027) | Not implemented | — | No matching handler. |
@@ -520,7 +520,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Search/Hints` | [GetSearchHints](../../original/jellyfin/Jellyfin.Api/Controllers/SearchController.cs#L80) | Not implemented | — | No matching handler. |
+| GET | `/Search/Hints` | [GetSearchHints](../../original/jellyfin/Jellyfin.Api/Controllers/SearchController.cs#L80) | Partially implemented | [library::search_hints](../../server/src/api.rs#L377) | Authorized Movie, Series and Episode title hints with type/parent scope and stable paging. Named entities, other media types and program flags are absent. |
 
 ## Session
 
@@ -780,10 +780,10 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | GET | `/users/{user}/items/{id}` | [user_item](../../server/src/api.rs#L200) | Partially implemented | Yes | Viewer-scoped detail for supported catalog types. |
 | GET | `/users/{user}/items/{id}/intros` | [user_intros](../../server/src/api.rs#L201) | Not implemented | Yes | Always empty after scope check. |
 | GET | `/userviews` | [views](../../server/src/api.rs#L202) | Partially implemented | Yes | Named authorized libraries. Upstream virtual views, grouping options and types are incomplete. |
-| GET | `/items` | [items](../../server/src/api.rs#L203) | Partially implemented | Yes | Supported media types with paging, search, filters and sort subset. Full upstream query contract is larger. |
+| GET | `/items` | [items](../../server/src/api.rs#L203) | Partially implemented | Yes | Supported media types with paging, term, sort, facets and alphabet. Video facets include genre, year, audio and subtitle language. Full upstream query contract is larger. |
 | GET | `/items/latest` | [latest](../../server/src/api.rs#L204) | Partially implemented | Yes | Latest entries for supported catalog types. Upstream grouping and options have broader coverage. |
 | GET | `/items/filters` | [filters](../../server/src/api.rs#L205) | Partially implemented | Yes | Genres and years. Tags and official ratings are empty. |
-| GET | `/items/filters2` | [language_filters](../../server/src/api.rs#L206) | Partially implemented | Yes | Audio/subtitle language and genre facets. Tags are empty. |
+| GET | `/items/filters2` | [language_filters](../../server/src/api.rs#L206) | Partially implemented | Yes | Genre IDs and Name/Value audio/subtitle language options. Show and season options include descendant video tracks. Tags are empty. |
 | GET | `/items/{id}` | [item](../../server/src/api.rs#L207) | Partially implemented | Yes | Supported media types and DTO fields only. |
 | POST | `/items/{id}` | [library::edit_metadata](../../server/src/api.rs#L207) | Partially implemented | Yes | Administrator movie and series title/overview updates. Unsupported field changes are rejected. |
 | POST | `/userfavoriteitems/{id}` | [set_favorite](../../server/src/api.rs#L208) | Implemented | Yes | Persists per-user favorite and broadcasts changes. |
@@ -884,10 +884,11 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | DELETE | `/videos/{id}/subtitles/{index}` | [subtitle_management::remove](../../server/src/api.rs#L369) | Partially implemented | Yes | Admin removes a service-owned subtitle by stream index. Indexed library sidecars remain read-only. |
 | GET | `/items/{id}/remotesearch/subtitles/{value}` | [subtitle_management::search](../../server/src/api.rs#L373) | Partially implemented | Yes | Admin searches opt-in Open Subtitles for movies and episodes with optional fingerprint-match filtering. |
 | POST | `/items/{id}/remotesearch/subtitles/{value}` | [subtitle_management::download](../../server/src/api.rs#L373) | Partially implemented | Yes | Admin saves a recent Open Subtitles result for the same indexed media source as managed SRT. |
-| GET | `/` | [web_redirect](../../server/src/api.rs#L379) | Implemented | Yes | Redirects to the bundled Web entry point. |
-| GET | `/web` | [web_redirect](../../server/src/api.rs#L380) | Implemented | Yes | Redirects to the bundled Web entry point. |
-| GET | `/web/` | [web_index](../../server/src/api.rs#L381) | Implemented | Yes | Serves the optional Web build with a diagnostics entry point. |
-| GET | `/web/server-diagnostics.html` | [diagnostics::page](../../server/src/api.rs#L382) | Implemented | — | Rust administrator playback and indexing diagnostics UI. |
-| GET | `/web/server-diagnostics.js` | [diagnostics::script](../../server/src/api.rs#L383) | Implemented | — | Rust diagnostics UI script. |
-| GET | `/web/server-diagnostics.css` | [diagnostics::styles](../../server/src/api.rs#L384) | Implemented | — | Rust diagnostics UI stylesheet. |
-| GET | `/web/{*path}` | [web_asset](../../server/src/api.rs#L385) | Implemented | Yes | Serves assets from the configured Web directory. |
+| GET | `/search/hints` | [library::search_hints](../../server/src/api.rs#L377) | Partially implemented | Yes | Authorized Movie, Series and Episode title hints with type/parent scope and stable paging. Named entities, other media types and program flags are absent. |
+| GET | `/` | [web_redirect](../../server/src/api.rs#L380) | Implemented | Yes | Redirects to the bundled Web entry point. |
+| GET | `/web` | [web_redirect](../../server/src/api.rs#L381) | Implemented | Yes | Redirects to the bundled Web entry point. |
+| GET | `/web/` | [web_index](../../server/src/api.rs#L382) | Implemented | Yes | Serves the optional Web build with a diagnostics entry point. |
+| GET | `/web/server-diagnostics.html` | [diagnostics::page](../../server/src/api.rs#L383) | Implemented | — | Rust administrator playback and indexing diagnostics UI. |
+| GET | `/web/server-diagnostics.js` | [diagnostics::script](../../server/src/api.rs#L384) | Implemented | — | Rust diagnostics UI script. |
+| GET | `/web/server-diagnostics.css` | [diagnostics::styles](../../server/src/api.rs#L385) | Implemented | — | Rust diagnostics UI stylesheet. |
+| GET | `/web/{*path}` | [web_asset](../../server/src/api.rs#L386) | Implemented | Yes | Serves assets from the configured Web directory. |

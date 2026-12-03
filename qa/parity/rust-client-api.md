@@ -22,6 +22,8 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | GET, POST | `/DisplayPreferences/usersettings` | Load/save stock-compatible Home settings. [Home API](../../src/jellyfin/home.rs) |
 | POST | `/Users/Configuration` | Persist library preferences through user configuration. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/Items` | Children, search, libraries, favorites, related and ID batch queries. [Client API](../../src/jellyfin.rs), [Home API](../../src/jellyfin/home.rs), [Library API](../../src/jellyfin/home/library.rs) |
+| GET | `/Search/Hints` | Movie, show and episode suggestions for the active search. [Search API](../../src/jellyfin/search.rs) |
+| GET | `/Items/Filters2`, `/Items/Filters` | Library genres and language choices, and production years. [Library API](../../src/jellyfin/home/library.rs) |
 | GET | `/Items/{id}` | Details and fresh metadata before mutations. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/Items/Latest` | Latest Media and native library suggestions. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/UserItems/Resume` | Continue Watching. [Home API](../../src/jellyfin/home.rs) |
