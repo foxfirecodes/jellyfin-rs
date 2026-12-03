@@ -2,6 +2,7 @@ mod anime_episodes;
 mod changes;
 mod durable;
 mod episode_name;
+mod monitor;
 mod movie_name;
 mod nfo;
 mod series_metadata;
@@ -45,6 +46,7 @@ use walkdir::WalkDir;
 
 const METADATA_WORKERS: u32 = 4;
 const MAX_PENDING_ITEM_REFRESHES: usize = 128;
+pub const MONITOR_SETTLE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
 pub struct Catalog {
@@ -63,6 +65,7 @@ pub struct CatalogState {
     tmdb: Option<Tmdb>,
     series_metadata: SeriesMetadata,
     scan: tokio::sync::watch::Sender<ScanState>,
+    monitor: monitor::LibraryMonitor,
     shutdown: CancellationToken,
     scan_issues: Mutex<BTreeMap<PathBuf, ScanIssue>>,
 }
@@ -295,6 +298,13 @@ impl ItemRefreshMode {
             Self::Replace { metadata, images } => Lookup::Replace { metadata, images },
         }
     }
+
+    fn library_lookup(self) -> Lookup {
+        match self {
+            Self::Scan => Lookup::Due,
+            other => other.lookup(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -351,6 +361,7 @@ impl CatalogState {
                 last,
                 triggers,
             }),
+            monitor: monitor::LibraryMonitor::default(),
             shutdown: CancellationToken::new(),
             scan_issues: Mutex::default(),
         }
@@ -1004,11 +1015,15 @@ impl CatalogState {
     pub fn add_library(
         &self,
         spec: LibrarySpec,
-        metadata: &LibraryMetadata,
+        options: &LibraryOptions,
     ) -> Result<(), LibraryError> {
         let mut current = self.current.write().expect("published catalogue");
-        let view = Arc::new(current.library_view(&spec, &self.store.server_id, true, None)?);
-        self.store.add_library(&spec, Some((&view.id, metadata)))?;
+        let mut view = current.library_view(&spec, &self.store.server_id, true, None)?;
+        view.enable_realtime_monitor = options.enable_realtime_monitor.unwrap_or_default();
+        self.store.add_library(&spec, Some((&view.id, options)))?;
+        self.monitor
+            .set_library(&view.id, view.monitored_locations());
+        let view = Arc::new(view);
         Arc::make_mut(&mut current).insert(view.clone());
         self.changes.record(&current, [Published::Added(&view)]);
         Ok(())
@@ -1018,7 +1033,7 @@ impl CatalogState {
         &self,
         id: &str,
         edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
-        metadata: &LibraryMetadata,
+        options: &LibraryOptions,
     ) -> Result<bool, LibraryError> {
         let mut result = Ok(LibraryEdit::SettingsSaved {
             providers_changed: false,
@@ -1027,7 +1042,7 @@ impl CatalogState {
         // cannot publish after the new policy has been saved.
         self.scan.send_if_modified(|scan| {
             let startup = scan.request.as_ref().is_some_and(|job| job.mode == ScanStart::Startup);
-            result = self.edit_library_options(id, edit, metadata, startup);
+            result = self.edit_library_options(id, edit, options, startup);
             if startup
                 && matches!(result, Ok(LibraryEdit::SettingsSaved { providers_changed: true }))
                 && scan.request_stop(ScanStop::User)
@@ -1044,10 +1059,10 @@ impl CatalogState {
         &self,
         id: &str,
         edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
-        metadata: &LibraryMetadata,
+        options: &LibraryOptions,
         startup: bool,
     ) -> Result<LibraryEdit, LibraryError> {
-        let current = self.current.write().expect("published catalogue");
+        let mut current = self.current.write().expect("published catalogue");
         let view = current
             .items
             .get(id)
@@ -1060,7 +1075,11 @@ impl CatalogState {
             .collect();
         edit(&mut paths)?;
         let paths_changed = !view.locations().iter().map(|root| &root.path).eq(&paths);
-        let _slots = if !paths_changed && startup {
+        let monitor_enabled = options
+            .enable_realtime_monitor
+            .unwrap_or(view.enable_realtime_monitor);
+        let monitor_changed = monitor_enabled != view.enable_realtime_monitor;
+        let _slots = if !paths_changed && !monitor_changed && startup {
             None
         } else {
             Some(
@@ -1070,6 +1089,7 @@ impl CatalogState {
             )
         };
         if !paths_changed {
+            let metadata = &options.metadata;
             let providers_changed = if startup && !metadata.0.is_empty() {
                 let previous = self.store.library_metadata(id)?;
                 let mut updated = previous.clone();
@@ -1085,7 +1105,15 @@ impl CatalogState {
                 false
             };
             self.store
-                .save_library_options(id, None, &BTreeSet::new(), metadata)?;
+                .save_library_options(id, None, &BTreeSet::new(), options)?;
+            if monitor_changed {
+                let mut updated = (**view).clone();
+                updated.enable_realtime_monitor = monitor_enabled;
+                self.monitor.set_library(id, updated.monitored_locations());
+                Arc::make_mut(&mut current)
+                    .items
+                    .insert(id.to_owned(), Arc::new(updated));
+            }
             return Ok(LibraryEdit::SettingsSaved { providers_changed });
         }
         if paths.is_empty() || paths.len() > 32 {
@@ -1115,8 +1143,10 @@ impl CatalogState {
         };
         let mut updated = view.as_ref().clone();
         updated.library_locations = Some(locations.clone());
+        updated.enable_realtime_monitor = monitor_enabled;
         updated.primary = Artwork::find(&view.id, &locations[0].path, &["folder", "poster"]);
-        next.insert(Arc::new(updated));
+        let updated = Arc::new(updated);
+        next.insert(updated.clone());
         for library in current.libraries().filter(|library| library.id != id) {
             current.copy_subtree(library, &mut next);
         }
@@ -1135,7 +1165,8 @@ impl CatalogState {
             .cloned()
             .collect();
         self.store
-            .save_library_options(id, Some(&locations), &removed, metadata)?;
+            .save_library_options(id, Some(&locations), &removed, options)?;
+        self.monitor.set_library(id, updated.monitored_locations());
         if let Some(remux) = &self.remux {
             remux.stop_items(&removed);
         }
@@ -1163,6 +1194,7 @@ impl CatalogState {
         if !self.store.remove_library(&view.name, &view.id)? {
             return Err(LibraryError::StartupRoot);
         }
+        self.monitor.set_library(&view.id, &[]);
         if let Some(remux) = &self.remux {
             remux.stop_library(&view.id);
         }
@@ -1246,7 +1278,7 @@ impl CatalogState {
                     );
                     let result = if library {
                         owner
-                            .refresh_library(catalog.clone(), &id, mode)
+                            .refresh_library(catalog.clone(), &id, mode.library_lookup())
                             .await
                             .map(|_| "completed")
                     } else if series {
@@ -1342,13 +1374,8 @@ impl CatalogState {
         self: &Arc<Self>,
         previous: Arc<Catalog>,
         id: &str,
-        mode: ItemRefreshMode,
+        lookup: Lookup,
     ) -> Result<()> {
-        let lookup = match mode {
-            ItemRefreshMode::Scan => Lookup::Due,
-            ItemRefreshMode::Missing => Lookup::Missing,
-            ItemRefreshMode::Replace { metadata, images } => Lookup::Replace { metadata, images },
-        };
         let owner = self.clone();
         let target = id.to_owned();
         let runtime = tokio::runtime::Handle::current();
@@ -1626,7 +1653,7 @@ impl CatalogState {
         result
     }
 
-    pub async fn run_schedule(self: Arc<Self>) {
+    async fn run_schedule(self: Arc<Self>) {
         let mut scan = self.subscribe_scan();
         loop {
             let next = {
@@ -1657,6 +1684,11 @@ impl CatalogState {
         }
     }
 
+    pub fn start_background_tasks(self: &Arc<Self>, settle: Duration) {
+        self.monitor.start(self, settle);
+        tokio::spawn(self.clone().run_schedule());
+    }
+
     pub fn subscribe_scan(&self) -> tokio::sync::watch::Receiver<ScanState> {
         self.scan.subscribe()
     }
@@ -1680,6 +1712,7 @@ impl CatalogState {
             .wait_for(|state| !state.running())
             .await;
         if self.shutdown.is_cancelled() {
+            self.monitor.drain().await;
             let _ = self
                 .item_refreshes
                 .subscribe()
@@ -1696,6 +1729,19 @@ impl CatalogState {
         self.tmdb.as_ref().map_or(0, Tmdb::request_count) + self.series_metadata.request_count()
     }
 
+    fn automatic_lookup(&self) -> Lookup {
+        // Spread retries across several daily runs without moving a configured time.
+        let seed = self
+            .store
+            .server_id
+            .get(..8)
+            .and_then(|id| u64::from_str_radix(id, 16).ok())
+            .unwrap_or_default();
+        Lookup::Automatic {
+            stagger: seed % (3 * 86_400),
+        }
+    }
+
     async fn run_scans(self: Arc<Self>) {
         loop {
             let (mode, cancel) = {
@@ -1704,20 +1750,24 @@ impl CatalogState {
                 (request.mode, request.cancel.clone())
             };
             let initial = mode == ScanStart::Startup;
+            if initial {
+                let owner = self.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let current = owner.current.read().expect("published catalogue");
+                    for view in current.libraries() {
+                        if owner.shutdown.is_cancelled() {
+                            break;
+                        }
+                        owner
+                            .monitor
+                            .set_library(&view.id, view.monitored_locations());
+                    }
+                })
+                .await;
+            }
             let lookup = match mode {
                 ScanStart::Startup => Lookup::Cached,
-                ScanStart::Automatic => {
-                    // Spread retries across several daily runs without moving a configured time.
-                    let seed = self
-                        .store
-                        .server_id
-                        .get(..8)
-                        .and_then(|id| u64::from_str_radix(id, 16).ok())
-                        .unwrap_or_default();
-                    Lookup::Automatic {
-                        stagger: seed % (3 * 86_400),
-                    }
-                }
+                ScanStart::Automatic => self.automatic_lookup(),
                 _ => Lookup::Due,
             };
             let requested = jiff::Timestamp::now();
@@ -1968,6 +2018,12 @@ pub struct LibrarySpec {
     pub path: PathBuf,
 }
 
+#[derive(Default)]
+pub struct LibraryOptions {
+    pub metadata: LibraryMetadata,
+    pub enable_realtime_monitor: Option<bool>,
+}
+
 #[derive(Debug)]
 pub enum LibraryError {
     Busy,
@@ -2058,6 +2114,8 @@ pub struct Item {
     uploaded_primary: Option<Artwork>,
     #[serde(default)]
     library_locations: Option<Vec<LibraryRoot>>,
+    #[serde(skip)]
+    pub enable_realtime_monitor: bool,
     #[serde(default)]
     media_root: Option<LibraryRoot>,
     #[serde(default)]
@@ -2082,6 +2140,14 @@ impl Item {
         self.library_locations
             .as_deref()
             .unwrap_or(std::slice::from_ref(original))
+    }
+
+    fn monitored_locations(&self) -> &[LibraryRoot] {
+        if self.enable_realtime_monitor {
+            self.locations()
+        } else {
+            &[]
+        }
     }
 
     pub fn display_name(&self) -> &str {
@@ -2365,6 +2431,7 @@ impl Item {
             episode_end: None,
             uploaded_primary: None,
             library_locations: None,
+            enable_realtime_monitor: false,
             media_root: None,
             version_owner: None,
             version_label: None,
@@ -2985,6 +3052,8 @@ impl Catalog {
             };
             let anchor = anchor.path.clone();
             view.library_locations = store.library_locations(&view.id)?;
+            view.enable_realtime_monitor =
+                store.library_monitor_enabled(&view.id)?.unwrap_or(!managed);
             ensure!(
                 !view.locations().is_empty() && view.locations().len() <= 32,
                 "invalid library locations"

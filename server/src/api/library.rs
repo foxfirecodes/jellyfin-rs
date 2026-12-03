@@ -654,7 +654,7 @@ pub(super) async fn virtual_folders(
             "PrimaryImageItemId": view.primary().map(|_| &view.id),
             "CollectionType": library.collection_type(),
             "LibraryOptions": {
-                "Enabled": true, "EnableRealtimeMonitor": false,
+                "Enabled": true, "EnableRealtimeMonitor": view.enable_realtime_monitor,
                 "PathInfos": path_infos, "TypeOptions": type_options,
                 // Stock Web reads both arrays before wiring up the provider controls.
                 "CustomTagDelimiters": ["/", "|", ";", "\\"], "DelimiterWhitelist": [],

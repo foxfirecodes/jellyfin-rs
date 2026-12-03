@@ -1,7 +1,7 @@
 use super::{ApiError, ApiResult, BAD_REQUEST, FORBIDDEN, NOT_FOUND, Scope, State};
 use crate::catalog::{
-    Kind, Library, LibraryError, LibraryMetadata, LibrarySpec, MetadataKind, Provider,
-    ProviderSelection, ScanStart,
+    Kind, Library, LibraryError, LibraryMetadata, LibraryOptions, LibrarySpec, MetadataKind,
+    Provider, ProviderSelection, ScanStart,
 };
 use axum::{Json, extract::State as ExtractState, http::StatusCode};
 use serde::Deserialize;
@@ -30,6 +30,7 @@ pub(super) struct AddFolder {
 #[serde(rename_all = "PascalCase")]
 struct FolderOptions {
     path_infos: Option<Vec<FolderPath>>,
+    enable_realtime_monitor: Option<bool>,
     #[serde(default)]
     type_options: Vec<TypeOptions>,
 }
@@ -151,7 +152,10 @@ pub(super) async fn add(
     let path = directory(&path)?;
     state.0.catalog.add_library(
         LibrarySpec { name, kind, path },
-        &metadata_options(kind, options.type_options)?,
+        &LibraryOptions {
+            metadata: metadata_options(kind, options.type_options)?,
+            enable_realtime_monitor: options.enable_realtime_monitor,
+        },
     )?;
     if scope.query.flag("refreshlibrary") == Some(true) {
         state.0.catalog.queue_scan(ScanStart::LibraryAdded);
@@ -227,7 +231,7 @@ pub(super) async fn add_path(
         &state,
         &scope,
         &view.id,
-        &LibraryMetadata::default(),
+        &LibraryOptions::default(),
         move |paths| {
             paths.push(new_path);
             Ok(())
@@ -251,7 +255,7 @@ pub(super) async fn remove_path(
         &state,
         &scope,
         &view.id,
-        &LibraryMetadata::default(),
+        &LibraryOptions::default(),
         move |paths| {
             let existing = paths
                 .iter()
@@ -273,10 +277,16 @@ pub(super) async fn library_options(
     let Kind::Library(library, _) = view.kind else {
         return Err(NOT_FOUND);
     };
-    let metadata = metadata_options(library, body.library_options.type_options)?;
-    let paths = body
-        .library_options
-        .path_infos
+    let FolderOptions {
+        path_infos,
+        type_options,
+        enable_realtime_monitor,
+    } = body.library_options;
+    let options = LibraryOptions {
+        metadata: metadata_options(library, type_options)?,
+        enable_realtime_monitor,
+    };
+    let paths = path_infos
         .map(|paths| {
             paths
                 .into_iter()
@@ -290,7 +300,7 @@ pub(super) async fn library_options(
                 .collect::<ApiResult<Vec<_>>>()
         })
         .transpose()?;
-    set_options(&state, &scope, &view.id, &metadata, move |roots| {
+    set_options(&state, &scope, &view.id, &options, move |roots| {
         if let Some(paths) = paths {
             *roots = paths;
         }
@@ -302,12 +312,12 @@ fn set_options(
     state: &State,
     scope: &Scope,
     id: &str,
-    metadata: &LibraryMetadata,
+    options: &LibraryOptions,
     edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
 ) -> ApiResult<StatusCode> {
     let paths_changed = {
         let _offers = state.0.playback_access.lock().expect("playback access");
-        state.0.catalog.change_library_options(id, edit, metadata)?
+        state.0.catalog.change_library_options(id, edit, options)?
     };
     if !paths_changed {
         return Ok(StatusCode::NO_CONTENT);

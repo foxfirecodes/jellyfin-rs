@@ -74,6 +74,16 @@ Run `uv run --offline --script qa/server/named_libraries.py --evidence .private/
 
 Add `--during-scan` and use a fresh evidence directory to hold a Movies probe while adding Shows in Web. The replay checks the original scan completes, one automatic follow-up indexes Shows, and a restart preserves both libraries and watch data.
 
+### Real-time library monitoring
+
+Use **Dashboard → Libraries → Manage library → Enable real time monitoring** to watch local folders for a Movies or Shows library. New libraries created in stock Web have the checkbox selected by default. Existing dashboard-created libraries and API additions that omit `EnableRealtimeMonitor` start with monitoring off. After upgrading, enable it on each existing dashboard-created library you want to watch. Rust enables monitoring by default for the `--movies` and `--shows` roots. The saved setting overrides that default and takes effect when the editor saves it. Partial API updates that omit the field preserve the saved setting.
+
+Additions, removals, renames, replacement media and supported sidecar changes trigger reconciliation of the affected library after 60 seconds without relevant changes. Events across that library's configured folders share the quiet window. Folder edits update which paths are watched. A watcher pass waits for the existing scan and refresh gate and leaves the **Scan Media Library** task state and history untouched. It uses the automatic metadata provider policy described below. Browse results, progress logs, cached probes and library change notifications follow the same rules as a library-card scan. Shutdown cancels pending and active watcher work.
+
+Manual, startup and scheduled scans still reconcile the configured folders. Configure a recurring scan for mounts that cannot be watched or do not reliably deliver events. A watcher registration failure is logged, and the root stays configured for scans. Re-enable monitoring or restart after the filesystem becomes available to retry registration. [Pinned watcher](https://github.com/jellyfin/jellyfin/blob/v12.4/Emby.Server.Implementations/IO/LibraryMonitor.cs) · [Pinned quiet-window default](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Model/Configuration/ServerConfiguration.cs#L172)
+
+Run `cargo test --locked -p jellyfin-server catalog::monitor` with FFmpeg and FFprobe on PATH. The Linux replay uses native filesystem events and the authenticated HTTP routes with a shorter quiet window. It covers continued writes, add, replace, rename, remove, watch settings, folder changes, task overlap, schedule fallback, and shutdown.
+
 ### Library alphabet and sort order
 
 Stock Web sends an exact `NameStartsWith` for a letter and `NameLessThan=A` for `#`. Filtering uses the sortable title. Rust's default sort keys apply the English article, punctuation and numeric rules and fold combining marks. Its scope covers the default library configuration. Local NFO `sorttitle`, release date, community/critic rating and parental rating fields supplement browse data. TMDB supplies release dates and community ratings when available. Parental ranking uses the recognized US ratings.

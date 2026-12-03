@@ -19,7 +19,7 @@ use self::library::{
 use crate::{
     catalog::{
         Artwork, Catalog, CatalogState, EmbeddedSubtitle, FrameSize, H264Input, Item, Kind,
-        Main10Color, SubtitleFormat, Track, Video, cultures,
+        MONITOR_SETTLE, Main10Color, SubtitleFormat, Track, Video, cultures,
     },
     files,
     remux::{
@@ -112,7 +112,7 @@ impl State {
     }
 
     pub fn start_catalog(&self) {
-        tokio::spawn(self.0.catalog.clone().run_schedule());
+        self.0.catalog.start_background_tasks(MONITOR_SETTLE);
         if self.0.catalog.snapshot().libraries().next().is_some() {
             self.0
                 .catalog
@@ -127,7 +127,7 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(crate) fn catalog_for_test(&self) -> &crate::catalog::CatalogState {
+    pub(crate) fn catalog_for_test(&self) -> &Arc<crate::catalog::CatalogState> {
         &self.0.catalog
     }
 }
@@ -678,6 +678,7 @@ async fn public_info(ExtractState(state): ExtractState<State>) -> Json<Value> {
 
 async fn system_info(ExtractState(state): ExtractState<State>, _: Scope) -> Json<Value> {
     let mut info = public_dto(&state.0);
+    info["SupportsLibraryMonitor"] = json!(true);
     // Stock Playback settings enumerate this array before enabling the form.
     info["CastReceiverApplications"] = json!([]);
     Json(info)

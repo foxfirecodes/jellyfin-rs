@@ -1,6 +1,6 @@
 # Rust handler or METHOD /path<TAB>I/P/N/A<TAB>source assessment
 public_info	I	Returns server identity, compatibility version and completed startup state.
-system_info	P	Basic identity only. Upstream installation, restart, update, storage and device state is missing.
+system_info	P	Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing.
 endpoint	P	Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping.
 GET /system/configuration/encoding	P	Fixed fallback-font flag only.
 accounts::public_users	N	Always empty. There is no public user picker data.
@@ -37,12 +37,12 @@ identify::external_ids	P	Movie and series IDs for enabled providers. Other item 
 identify::search	P	Searches enabled movie/series providers with supported name and ID inputs.
 identify::apply	P	Applies supported movie/series provider matches. Other media/provider workflows are absent.
 tasks::start_library_scan	I	Admin requests an asynchronous full-library scan.
-virtual_folders	P	Named folders and supported library options; catalog limited to Movies/Shows.
-library_admin::add	P	Creates Movies/Shows with local roots and supported options.
+virtual_folders	P	Named Movies/Shows folders with supported metadata options and persisted real-time monitoring.
+library_admin::add	P	Creates Movies/Shows with local roots and supported options including real-time monitoring.
 library_admin::remove	I	Removes a configured named library.
 library_admin::add_path	I	Adds a validated local media location to a library.
 library_admin::remove_path	I	Removes a local media location from a library.
-library_admin::library_options	P	Persists the supported metadata settings. General upstream scan, image, subtitle and media options are missing.
+library_admin::library_options	P	Persists supported metadata settings, folder locations and real-time monitoring. Other upstream scan, image, subtitle and media options are missing.
 library_admin::available_options	P	Advertises supported types and providers only.
 library_admin::drives	P	Browseable filesystem roots; narrower platform and drive enumeration.
 library_admin::default_directory_browser	I	Returns default browse path.

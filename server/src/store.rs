@@ -1,4 +1,6 @@
-use crate::catalog::{LibraryMetadata, LibraryRoot, LibrarySpec, ScanExecution, ScanTrigger};
+use crate::catalog::{
+    LibraryMetadata, LibraryOptions, LibraryRoot, LibrarySpec, ScanExecution, ScanTrigger,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use jellyfin_protocol::PlaybackReport;
@@ -254,6 +256,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS library_metadata (
                 library_id TEXT PRIMARY KEY, settings TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS library_monitoring (
+                library_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS packet_indexes (
                 key TEXT NOT NULL UNIQUE, payload BLOB NOT NULL
              );
@@ -347,7 +352,7 @@ impl Store {
     pub fn add_library(
         &self,
         spec: &LibrarySpec,
-        metadata: Option<(&str, &LibraryMetadata)>,
+        options: Option<(&str, &LibraryOptions)>,
     ) -> Result<()> {
         let mut db = self.db()?;
         let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -355,8 +360,8 @@ impl Store {
             "INSERT INTO managed_libraries (name, spec) VALUES (?, ?)",
             params![spec.name, serde_json::to_string(spec)?],
         )?;
-        if let Some((id, metadata)) = metadata {
-            Self::save_library_metadata(&write, id, metadata)?;
+        if let Some((id, options)) = options {
+            Self::write_library_options(&write, id, options)?;
         }
         write.commit()?;
         Ok(())
@@ -374,6 +379,10 @@ impl Store {
             )?;
             write.execute(
                 "DELETE FROM library_metadata WHERE library_id = ?",
+                [library],
+            )?;
+            write.execute(
+                "DELETE FROM library_monitoring WHERE library_id = ?",
                 [library],
             )?;
         }
@@ -431,6 +440,17 @@ impl Store {
             .unwrap_or_default())
     }
 
+    pub fn library_monitor_enabled(&self, library: &str) -> Result<Option<bool>> {
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT enabled FROM library_monitoring WHERE library_id = ?",
+                [library],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     fn save_library_metadata(
         db: &Connection,
         library: &str,
@@ -459,12 +479,27 @@ impl Store {
         Ok(())
     }
 
+    fn write_library_options(
+        db: &Connection,
+        library: &str,
+        options: &LibraryOptions,
+    ) -> Result<()> {
+        Self::save_library_metadata(db, library, &options.metadata)?;
+        if let Some(enabled) = options.enable_realtime_monitor {
+            db.execute(
+                "INSERT INTO library_monitoring VALUES (?, ?) ON CONFLICT (library_id) DO UPDATE SET enabled = excluded.enabled",
+                params![library, enabled],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn save_library_options(
         &self,
         library: &str,
         locations: Option<&[LibraryRoot]>,
         removed: &BTreeSet<String>,
-        metadata: &LibraryMetadata,
+        options: &LibraryOptions,
     ) -> Result<()> {
         let mut db = self.db()?;
         let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -474,7 +509,7 @@ impl Store {
                 params![library, serde_json::to_string(locations)?],
             )?;
         }
-        Self::save_library_metadata(&write, library, metadata)?;
+        Self::write_library_options(&write, library, options)?;
         for id in removed {
             write.execute(
                 "DELETE FROM catalogue_v1 WHERE library_id = ? AND item_id = ?",

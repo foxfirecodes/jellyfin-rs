@@ -319,14 +319,14 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Library/VirtualFolders` | [GetVirtualFolders](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L72) | Partially implemented | [virtual_folders](../../server/src/api.rs#L210) | Named folders and supported library options; catalog limited to Movies/Shows. |
-| POST | `/Library/VirtualFolders` | [AddVirtualFolder](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L89) | Partially implemented | [library_admin::add](../../server/src/api.rs#L210) | Creates Movies/Shows with local roots and supported options. |
+| GET | `/Library/VirtualFolders` | [GetVirtualFolders](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L72) | Partially implemented | [virtual_folders](../../server/src/api.rs#L210) | Named Movies/Shows folders with supported metadata options and persisted real-time monitoring. |
+| POST | `/Library/VirtualFolders` | [AddVirtualFolder](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L89) | Partially implemented | [library_admin::add](../../server/src/api.rs#L210) | Creates Movies/Shows with local roots and supported options including real-time monitoring. |
 | DELETE | `/Library/VirtualFolders` | [RemoveVirtualFolder](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L120) | Implemented | [library_admin::remove](../../server/src/api.rs#L210) | Removes a configured named library. |
 | POST | `/Library/VirtualFolders/Name` | [RenameVirtualFolder](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L144) | Not implemented | — | No matching handler. |
 | POST | `/Library/VirtualFolders/Paths` | [AddMediaPath](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L364) | Implemented | [library_admin::add_path](../../server/src/api.rs#L216) | Adds a validated local media location to a library. |
 | POST | `/Library/VirtualFolders/Paths/Update` | [UpdateMediaPath](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L407) | Not implemented | — | No matching handler. |
 | DELETE | `/Library/VirtualFolders/Paths` | [RemoveMediaPath](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L429) | Implemented | [library_admin::remove_path](../../server/src/api.rs#L216) | Removes a local media location from a library. |
-| POST | `/Library/VirtualFolders/LibraryOptions` | [UpdateLibraryOptions](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L474) | Partially implemented | [library_admin::library_options](../../server/src/api.rs#L220) | Persists the supported metadata settings. General upstream scan, image, subtitle and media options are missing. |
+| POST | `/Library/VirtualFolders/LibraryOptions` | [UpdateLibraryOptions](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L474) | Partially implemented | [library_admin::library_options](../../server/src/api.rs#L220) | Persists supported metadata settings, folder locations and real-time monitoring. Other upstream scan, image, subtitle and media options are missing. |
 
 ## LiveTv
 
@@ -615,7 +615,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/System/Info` | [GetSystemInfo](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L67) | Partially implemented | [system_info](../../server/src/api.rs#L138) | Basic identity only. Upstream installation, restart, update, storage and device state is missing. |
+| GET | `/System/Info` | [GetSystemInfo](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L67) | Partially implemented | [system_info](../../server/src/api.rs#L138) | Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing. |
 | GET | `/System/Info/Storage` | [GetSystemStorage](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L80) | Not implemented | — | No matching handler. |
 | GET | `/System/Info/Public` | [GetPublicSystemInfo](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L92) | Implemented | [public_info](../../server/src/api.rs#L137) | Returns server identity, compatibility version and completed startup state. |
 | GET | `/System/Ping` | [PingSystem](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L102) | Not implemented | — | No matching handler. |
@@ -754,7 +754,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | Method | Rust path | Rust handler | Status | Matched upstream above | Behavior |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/system/info/public` | [public_info](../../server/src/api.rs#L137) | Implemented | Yes | Returns server identity, compatibility version and completed startup state. |
-| GET | `/system/info` | [system_info](../../server/src/api.rs#L138) | Partially implemented | Yes | Basic identity only. Upstream installation, restart, update, storage and device state is missing. |
+| GET | `/system/info` | [system_info](../../server/src/api.rs#L138) | Partially implemented | Yes | Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing. |
 | GET | `/system/endpoint` | [endpoint](../../server/src/api.rs#L139) | Partially implemented | Yes | Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping. |
 | GET | `/system/configuration/encoding` | [inline](../../server/src/api.rs#L140) | Partially implemented | Yes | Fixed fallback-font flag only. |
 | GET | `/users/public` | [accounts::public_users](../../server/src/api.rs#L144) | Not implemented | Yes | Always empty. There is no public user picker data. |
@@ -798,12 +798,12 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | POST | `/items/remotesearch/{kind}` | [identify::search](../../server/src/api.rs#L207) | Partially implemented | Yes | Searches enabled movie/series providers with supported name and ID inputs. |
 | POST | `/items/remotesearch/apply/{id}` | [identify::apply](../../server/src/api.rs#L208) | Partially implemented | Yes | Applies supported movie/series provider matches. Other media/provider workflows are absent. |
 | POST | `/library/refresh` | [tasks::start_library_scan](../../server/src/api.rs#L209) | Implemented | Yes | Admin requests an asynchronous full-library scan. |
-| GET | `/library/virtualfolders` | [virtual_folders](../../server/src/api.rs#L210) | Partially implemented | Yes | Named folders and supported library options; catalog limited to Movies/Shows. |
-| POST | `/library/virtualfolders` | [library_admin::add](../../server/src/api.rs#L210) | Partially implemented | Yes | Creates Movies/Shows with local roots and supported options. |
+| GET | `/library/virtualfolders` | [virtual_folders](../../server/src/api.rs#L210) | Partially implemented | Yes | Named Movies/Shows folders with supported metadata options and persisted real-time monitoring. |
+| POST | `/library/virtualfolders` | [library_admin::add](../../server/src/api.rs#L210) | Partially implemented | Yes | Creates Movies/Shows with local roots and supported options including real-time monitoring. |
 | DELETE | `/library/virtualfolders` | [library_admin::remove](../../server/src/api.rs#L210) | Implemented | Yes | Removes a configured named library. |
 | POST | `/library/virtualfolders/paths` | [library_admin::add_path](../../server/src/api.rs#L216) | Implemented | Yes | Adds a validated local media location to a library. |
 | DELETE | `/library/virtualfolders/paths` | [library_admin::remove_path](../../server/src/api.rs#L216) | Implemented | Yes | Removes a local media location from a library. |
-| POST | `/library/virtualfolders/libraryoptions` | [library_admin::library_options](../../server/src/api.rs#L220) | Partially implemented | Yes | Persists the supported metadata settings. General upstream scan, image, subtitle and media options are missing. |
+| POST | `/library/virtualfolders/libraryoptions` | [library_admin::library_options](../../server/src/api.rs#L220) | Partially implemented | Yes | Persists supported metadata settings, folder locations and real-time monitoring. Other upstream scan, image, subtitle and media options are missing. |
 | GET | `/libraries/availableoptions` | [library_admin::available_options](../../server/src/api.rs#L224) | Partially implemented | Yes | Advertises supported types and providers only. |
 | GET | `/environment/drives` | [library_admin::drives](../../server/src/api.rs#L228) | Partially implemented | Yes | Browseable filesystem roots; narrower platform and drive enumeration. |
 | GET | `/environment/defaultdirectorybrowser` | [library_admin::default_directory_browser](../../server/src/api.rs#L229) | Implemented | Yes | Returns default browse path. |
