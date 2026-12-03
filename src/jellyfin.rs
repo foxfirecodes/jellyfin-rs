@@ -8,6 +8,7 @@ use std::{collections::HashMap, io::Read, time::Duration};
 use uuid::Uuid;
 
 pub mod assets;
+pub(crate) mod details;
 pub mod home;
 pub mod identify;
 mod playback_preferences;
@@ -56,6 +57,10 @@ pub struct Item {
     pub image_tags: Option<HashMap<String, String>>,
     pub user_data: Option<UserData>,
     pub overview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) people: Option<Vec<details::Credit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) external_urls: Option<Vec<details::ExternalLink>>,
     pub media_streams: Option<Vec<MediaStream>>,
     #[serde(rename = "JellyfinRustSubtitleManagement", skip_serializing)]
     pub subtitle_management: Option<assets::SubtitleManagement>,

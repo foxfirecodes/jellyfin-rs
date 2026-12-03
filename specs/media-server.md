@@ -308,9 +308,15 @@ Run `uv run --offline --script qa/server/user_data.py --evidence .private/server
 
 ### Credits, filmographies and genres
 
-Local NFO `actor`, `director`, `writer` and `genre` entries populate the details page. Stock Web opens a credited person's filmography and genre listings from the same controls as pinned Jellyfin. Filmography counts, filtered movies and series, and names exposed by genre and person queries come from libraries the current viewer can access. This slice uses local NFO names and roles. It does not fetch person biographies, headshots or credits absent from the NFO.
+Local NFO `actor`, `director`, `writer` and `genre` entries populate the details page. Stock Web opens a credited person's filmography and genre listings. Native clients open a credited person's movies, shows and episodes from **Cast & crew**. Filmography and similarity queries filter results by the viewer's library access. The server uses local NFO names and roles. External person biographies, headshots and credits remain outside this slice.
+
+Movie and show details link to IMDb, TMDB and TVDB when the item has a supported ID. Local NFO `uniqueid` and provider-specific tags supply validated links. TMDB and TVDB use the effective provider selection when one is published. Title and overview overrides follow the existing metadata policy. Native clients open HTTP and HTTPS links returned by the server.
+
+**More like this** uses the stock Similar route for movies and shows. Rust ranks matches among accessible indexed titles of the same kind using shared genres. Movie similarity also weights shared directors and actors. Titles without matching local evidence get an empty result. Provider recommendations, studio and tag matching, and personalization remain outside this slice.
 
 Run `uv run --offline --script qa/server/credits_genres.py --evidence .private/server-qa/credits-genres` and repeat with `--pinned` to open a cast member and genre from a movie in real Chromium. The synthetic viewer can see credit shared with a restricted show without being able to discover the show or its exclusive credits and genre on Rust.
+
+Run `uv run --offline --script qa/server/item_details.py --desktop target/debug/jellyfin-rs` for provider links, similar movies, and cast navigation in stock Web and Linux Desktop. Repeat with `--pinned` for stock Server. The HTTP cases check incomplete metadata and a restricted viewer.
 
 ### Movie versions
 

@@ -21,8 +21,10 @@ use std::{
 
 type WatchHistory = HashMap<String, Watch>;
 
+mod details;
 mod facets;
 mod hints;
+pub(super) use details::similar;
 pub(super) use hints::search_hints;
 
 fn person_id(name: &str) -> String {
@@ -304,12 +306,8 @@ pub(super) fn dto(
     }
     if let Some(identity) = item.additional_provider_id() {
         data["ProviderIds"][identity.provider.key()] = json!(identity.id.to_string());
-        if identity.provider == crate::catalog::Provider::Tvdb {
-            data["ExternalUrls"] = json!([
-                {"Name": "Metadata provided by TheTVDB", "Url": "https://thetvdb.com/"}
-            ]);
-        }
     }
+    details::provider_links(item, &mut data);
     if let Some(art) = item.primary() {
         data["ImageTags"]["Primary"] = json!(art.tag);
         data["PrimaryImageAspectRatio"] = json!(art.aspect_ratio);

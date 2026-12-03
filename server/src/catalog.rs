@@ -2293,6 +2293,10 @@ impl Item {
         self.online.external
     }
 
+    pub fn local_provider_links(&self) -> &ProviderLinks {
+        &self.browse.provider_links
+    }
+
     fn online_identity(&self) -> Option<ProviderId> {
         self.online.external.or_else(|| {
             self.online.id.map(|id| ProviderId {
@@ -2834,6 +2838,11 @@ struct Nfo {
     rating: Option<String>,
     criticrating: Option<String>,
     mpaa: Option<String>,
+    imdbid: Option<String>,
+    tmdbid: Option<String>,
+    tvdbid: Option<String>,
+    #[serde(default, rename = "uniqueid")]
+    provider_ids: Vec<NfoProviderId>,
     #[serde(default, rename = "genre")]
     genres: Vec<String>,
     #[serde(default, rename = "actor")]
@@ -2848,6 +2857,21 @@ struct Nfo {
 struct NfoActor {
     name: Option<String>,
     role: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NfoProviderId {
+    #[serde(rename = "@type")]
+    kind: Option<String>,
+    #[serde(rename = "$text")]
+    value: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLinks {
+    pub imdb: Option<String>,
+    pub tmdb: Option<u32>,
+    pub tvdb: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2865,6 +2889,29 @@ pub enum CreditKind {
 }
 
 impl Nfo {
+    fn provider_links(&self) -> ProviderLinks {
+        let ids = |provider: &'static str| {
+            self.provider_ids.iter().filter_map(move |id| {
+                id.kind
+                    .as_deref()
+                    .filter(|kind| kind.eq_ignore_ascii_case(provider))
+                    .and(id.value.as_deref())
+            })
+        };
+        let numeric = |value: &str| value.trim().parse::<u32>().ok().filter(|id| *id != 0);
+        let imdb = ids("imdb").chain(self.imdbid.as_deref()).find_map(|value| {
+            let value = value.trim();
+            let digits = value.strip_prefix("tt")?;
+            ((7..=12).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| value.to_owned())
+        });
+        ProviderLinks {
+            imdb,
+            tmdb: ids("tmdb").chain(self.tmdbid.as_deref()).find_map(numeric),
+            tvdb: ids("tvdb").chain(self.tvdbid.as_deref()).find_map(numeric),
+        }
+    }
+
     fn browse(&self) -> BrowseMetadata {
         let text = |value: Option<&str>| {
             value
@@ -2924,6 +2971,7 @@ impl Nfo {
             official_rating: text(self.mpaa.as_deref()),
             genres,
             credits,
+            provider_links: self.provider_links(),
         }
     }
 
@@ -2953,6 +3001,8 @@ struct BrowseMetadata {
     genres: Vec<String>,
     #[serde(default)]
     credits: Vec<Credit>,
+    #[serde(default)]
+    provider_links: ProviderLinks,
 }
 
 impl BrowseMetadata {
@@ -2971,6 +3021,7 @@ impl BrowseMetadata {
         if !incoming.credits.is_empty() {
             self.credits.clone_from(&incoming.credits);
         }
+        self.provider_links.clone_from(&incoming.provider_links);
     }
 }
 

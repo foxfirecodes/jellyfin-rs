@@ -33,6 +33,7 @@ mod episodes;
 mod feedback;
 mod flow_qa;
 mod home;
+mod item_details;
 mod library_facets;
 mod list_management;
 #[cfg(not(target_os = "android"))]
@@ -239,7 +240,11 @@ enum Destination {
     Home,
     HomeList(Catalog),
     Details(Item),
-    Related(Item),
+    Related {
+        id: String,
+        name: String,
+        kind: ItemKind,
+    },
     Folder(Item),
     Series {
         id: String,
@@ -261,7 +266,8 @@ impl Destination {
         match self {
             Self::Home => "Home".into(),
             Self::HomeList(catalog) => catalog.title(),
-            Self::Details(item) | Self::Related(item) | Self::Folder(item) => item.name.clone(),
+            Self::Details(item) | Self::Folder(item) => item.name.clone(),
+            Self::Related { name, .. } => name.clone(),
             Self::Series { name, .. } | Self::Season { name, .. } => name.clone(),
             Self::Search { .. } => "Search results".into(),
         }
@@ -300,7 +306,7 @@ impl Destination {
                 items: vec![client.live_item_details(item)?],
                 next: None,
             }),
-            Self::Related(item) => client.related(item, start),
+            Self::Related { id, kind, .. } => client.related(*kind, id, start),
             Self::Folder(item) if item.kind == ItemKind::Playlist => {
                 client.playlist_items(&item.id, start)
             }
@@ -331,6 +337,7 @@ struct Page {
     contents: ItemPage,
     summary: Option<Item>,
     episode_rail: Vec<Item>,
+    details: item_details::Panel,
     playback_options: PlaybackOptions,
     library_options: BrowseOptions,
     library_facets: library_facets::Panel,
@@ -356,6 +363,7 @@ impl Page {
             },
             summary: None,
             episode_rail: Vec::new(),
+            details: item_details::Panel::default(),
             playback_options: PlaybackOptions::default(),
             library_options: BrowseOptions::default(),
             library_facets: library_facets::Panel::default(),
@@ -1273,7 +1281,7 @@ impl Session {
                 self.destination(),
                 Destination::HomeList(_)
                     | Destination::Folder(_)
-                    | Destination::Related(_)
+                    | Destination::Related { .. }
                     | Destination::Search { .. }
             )
         {
@@ -1482,7 +1490,11 @@ impl Session {
             | ItemKind::Studio
             | ItemKind::Genre
             | ItemKind::MusicGenre
-            | ItemKind::MusicArtist => Destination::Related(item),
+            | ItemKind::MusicArtist => Destination::Related {
+                id: item.id,
+                name: item.name,
+                kind: item.kind,
+            },
             _ if item.collection_type.as_deref() == Some("livetv") => {
                 Destination::HomeList(Catalog::Live(LiveView::Programs))
             }
@@ -1500,6 +1512,7 @@ impl Session {
                     self.page.contents = page.contents;
                     self.page.summary = page.summary;
                     self.page.episode_rail = page.episode_rail;
+                    self.page.details = item_details::Panel::default();
                     self.page.watch_state_stale = false;
                 }
                 Ok(page) => {
@@ -1713,6 +1726,14 @@ impl Session {
             HomeAction::OpenSeries { id, name } => {
                 self.navigate(ctx, Destination::Series { id, name })
             }
+            HomeAction::OpenPerson { id, name } => self.navigate(
+                ctx,
+                Destination::Related {
+                    id,
+                    name,
+                    kind: ItemKind::Person,
+                },
+            ),
             HomeAction::OpenSeason {
                 series,
                 season,
@@ -2320,6 +2341,14 @@ impl Session {
                                 );
                                 action = selected;
                                 browse = open_folder.then(|| item.clone());
+                                if let Some(selected) = self.page.details.draw(
+                                    ui,
+                                    &mut self.artwork,
+                                    &self.client,
+                                    item,
+                                ) {
+                                    action = Some(selected);
+                                }
                                 if self.page.episode_rail.len() > 1 {
                                     let title = item.season_name.as_deref().map_or_else(
                                         || "More episodes".into(),
@@ -2376,6 +2405,16 @@ impl Session {
                             } else if !items.is_empty()
                                 && let Some(selected) =
                                     self.home.season_rail(ui, &mut self.artwork, items)
+                            {
+                                action = Some(selected);
+                            }
+                            if let Some(summary) = &self.page.summary
+                                && let Some(selected) = self.page.details.draw(
+                                    ui,
+                                    &mut self.artwork,
+                                    &self.client,
+                                    summary,
+                                )
                             {
                                 action = Some(selected);
                             }
