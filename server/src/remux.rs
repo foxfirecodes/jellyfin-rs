@@ -113,17 +113,20 @@ pub struct Plan {
     fixed_duration: Option<i64>,
     resume_seconds: f64,
     cancel: CancellationToken,
-    timeline: OnceCell<Timeline>,
+    timeline: Arc<OnceCell<Timeline>>,
     init: OnceCell<Initialization>,
     ts_started: AtomicBool,
     pending: Mutex<PendingFragments>,
-    observation: Mutex<PlaybackObservation>,
+    observation: Arc<Mutex<PlaybackObservation>>,
+    adaptive_web: bool,
+    lower: OnceLock<Arc<Plan>>,
 }
 
 #[derive(Default)]
 struct PlaybackObservation {
     fragment: Option<(Duration, FragmentStages)>,
     wait: Option<(Duration, Option<&'static str>)>,
+    last_delivery_lower: bool,
 }
 
 struct FragmentStages {
@@ -163,6 +166,7 @@ enum PlaybackSource {
     Live(live::Live),
 }
 
+#[derive(Clone)]
 pub struct OfferOwner {
     pub user_id: String,
     pub library_id: String,
@@ -1367,7 +1371,89 @@ fn worker_result<T>(cancel: &CancellationToken, result: Result<T>) -> Result<T, 
 }
 
 impl Plan {
-    pub fn note_delivery(&self, started: Instant, error: Option<&RemuxError>) {
+    pub fn adaptive_web(mut self, enabled: bool) -> Self {
+        self.adaptive_web = enabled;
+        self
+    }
+
+    pub fn lower_rendition(&self) -> Option<&Arc<Self>> {
+        if !self.adaptive_web || self.container != HlsContainer::Fmp4 || self.subtitle.is_some() {
+            return None;
+        }
+        let HlsVideo::H264 {
+            index,
+            bitrate,
+            bandwidth,
+            level,
+            max_level,
+            mut sizing,
+            ..
+        } = self.video
+        else {
+            return None;
+        };
+        let PlaybackSource::File(file) = &self.source else {
+            return None;
+        };
+        let high = self.output.get()?;
+        if bitrate < 1_500_000 || high.size.height <= 540 {
+            return None;
+        }
+        let limit = (bitrate / 3).min(2_500_000);
+        sizing.profile = sizing.profile.tighten(SizeLimits {
+            width: Some(high.size.width.min(854)),
+            height: Some(high.size.height.min(480)),
+        });
+        sizing.normalization_bitrate = None;
+        // Levels share the same cadence and source-time cuts, including the first resume window.
+        sizing.frame_rate = high.frame_rate;
+        sizing.allow_slower = false;
+        let lower = self.lower.get_or_init(|| {
+            Arc::new(Self {
+                item_id: self.item_id.clone(),
+                owner: self.owner.clone(),
+                source: PlaybackSource::File(file.clone()),
+                source_bitrate: self.source_bitrate,
+                video: HlsVideo::H264 {
+                    index,
+                    bitrate: limit,
+                    bandwidth: bandwidth - ((bitrate - limit) * 100 / 95),
+                    level,
+                    max_level,
+                    sizing,
+                },
+                output: OnceLock::new(),
+                container: self.container,
+                audio: self.audio,
+                reasons: self.reasons.clone(),
+                subtitle: None,
+                fixed_duration: self.fixed_duration,
+                resume_seconds: self.resume_seconds,
+                cancel: self.cancel.child_token(),
+                timeline: self.timeline.clone(),
+                init: OnceCell::new(),
+                ts_started: AtomicBool::new(false),
+                pending: Mutex::default(),
+                observation: self.observation.clone(),
+                adaptive_web: false,
+                lower: OnceLock::new(),
+            })
+        });
+        Some(lower)
+    }
+
+    pub fn rendition_attributes(&self) -> Option<(FrameSize, f64)> {
+        self.output
+            .get()
+            .map(|output| (output.size, output.frame_rate))
+    }
+
+    pub fn note_delivery(
+        &self,
+        started: Instant,
+        error: Option<&RemuxError>,
+        media_rendition_lower: Option<bool>,
+    ) {
         let failure = error.map(|error| match error {
             RemuxError::Cancelled => "Cancelled",
             RemuxError::Busy => "Worker busy",
@@ -1375,8 +1461,11 @@ impl Plan {
             RemuxError::NoSuchSegment => "Fragment unavailable",
             RemuxError::Failed(_) => "Packaging failed",
         });
-        self.observation.lock().expect("playback observation").wait =
-            Some((started.elapsed(), failure));
+        let mut observed = self.observation.lock().expect("playback observation");
+        observed.wait = Some((started.elapsed(), failure));
+        if let Some(lower) = media_rendition_lower.filter(|_| error.is_none()) {
+            observed.last_delivery_lower = lower;
+        }
     }
 
     pub fn observed_playback(&self) -> Value {
@@ -1423,6 +1512,15 @@ impl Plan {
     }
 
     pub fn transcoding_info(&self, video: &Video) -> Value {
+        if let Some(lower) = self.lower.get()
+            && self
+                .observation
+                .lock()
+                .expect("playback observation")
+                .last_delivery_lower
+        {
+            return lower.transcoding_info(video);
+        }
         let track = |index| video.tracks.iter().find(|track| track.index == index);
         let picture = track(self.video.index());
         let (size, video_rate) = match self.video {
@@ -1483,6 +1581,13 @@ impl Plan {
     }
 
     pub fn initialized(&self) -> bool {
+        if self
+            .lower
+            .get()
+            .is_some_and(|variant| variant.initialized())
+        {
+            return true;
+        }
         if self.is_live() {
             return self.ts_started.load(Ordering::Relaxed);
         }
@@ -1650,11 +1755,13 @@ impl Plan {
                 0.0
             },
             cancel: CancellationToken::new(),
-            timeline: OnceCell::new(),
+            timeline: Arc::default(),
             init: OnceCell::new(),
             ts_started: AtomicBool::new(false),
             pending: Mutex::default(),
-            observation: Mutex::default(),
+            observation: Arc::default(),
+            adaptive_web: false,
+            lower: OnceLock::new(),
         }
     }
 

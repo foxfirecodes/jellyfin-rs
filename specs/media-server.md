@@ -428,6 +428,14 @@ Each fragment request starts FFmpeg near the requested keyframe and packages its
 
 Concurrent requests for the same fragment share a worker. The worker keeps running while it has a requester. Disconnecting the last requester cancels and reaps it. A stop report, an active-encoding cancellation, logout, idle expiration, or graceful shutdown cancels the session's jobs. Failed requests can be retried. Idle sessions expire after 30 minutes. Sparse keyframes make individual fragments larger. Input seek efficiency depends on the file's seek index and demuxer.
 
+#### Adaptive HLS for bundled Web
+
+For eligible bundled Web VOD sessions encoding H.264 to fMP4, the master playlist offers the negotiated rendition first and one lower rendition. The primary must be taller than 540 pixels and have at least a 1.5 Mbps video budget. The lower output fits within 854×480 and one third of the primary video budget, capped at 2.5 Mbps. Its cadence, selected audio, timeline, authorization and play session are shared. Each rendition has its own init segment and starts bounded FFmpeg work on demand. Stopping the session cancels work for both.
+
+Stock Web's HLS player chooses when to switch. A healthy seek in Chromium stayed at 1080p. A controlled link slowdown and a separate delay before high-quality FFmpeg jobs triggered a switch to 480p as playback advanced from its existing position. The encoder impairment took over 50 seconds to recover with the tested player's retries. In a two-viewer SyncPlay replay, the impaired viewer switched while the other kept its rendition. Both stayed in the same group and resumed aligned playback. Initial stalls before a first picture and other client players remain unverified. The current scope covers H.264 video encoding without subtitle burn-in. Playback Info's target describes the last prepared rendition, which can be ahead of the frame on screen.
+
+Run the stock Web replay with `PYTHONDONTWRITEBYTECODE=1 uv run --offline --script qa/server/adaptive_quality.py --syncplay --evidence .private/server-qa/adaptive-group`. For the single-viewer worker-delay case, replace `--syncplay` with `--impairment encoder`. [Replay script](../qa/server/adaptive_quality.py).
+
 #### Future work: shared HLS encodes
 
 In a SyncPlay watch party, several viewers may request the same encoded segment. Today a configured live TCP feed can share its upstream connection while each playback offer owns its encoding worker. The proposal is to share one FFmpeg job and its output across eligible sessions requesting the same rendition and segment.

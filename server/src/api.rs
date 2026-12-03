@@ -2227,7 +2227,16 @@ async fn get_playback_info(
             start_ticks,
             burn_in,
         )
-        .with_reasons(reasons);
+        .with_reasons(reasons)
+        .adaptive_web(
+            scope.web_request
+                && profile.codec_conditions("Video", "h264").all(|condition| {
+                    !matches!(
+                        condition.property.as_str(),
+                        "Width" | "Height" | "VideoBitrate"
+                    ) || condition.condition == "LessThanEqual"
+                }),
+        );
         if !plan.allows(session.account.transcode) {
             return Ok(no_stream());
         }

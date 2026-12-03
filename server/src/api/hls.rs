@@ -1,4 +1,4 @@
-use std::{fmt::Write, time::Instant};
+use std::{fmt::Write, sync::Arc, time::Instant};
 
 use super::{
     ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, key, stable_id, video_item,
@@ -103,6 +103,14 @@ fn playlist(body: String) -> Response {
         .into_response()
 }
 
+fn chosen_rendition(plan: &Arc<Plan>, scope: &Scope) -> ApiResult<Arc<Plan>> {
+    match scope.query.get("rendition") {
+        None => Ok(plan.clone()),
+        Some("lower") => plan.lower_rendition().cloned().ok_or(NOT_FOUND),
+        Some(_) => Err(NOT_FOUND),
+    }
+}
+
 pub(super) async fn hls_playlist(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
@@ -123,9 +131,16 @@ pub(super) async fn hls_playlist(
         .find(&play, &scope.session.token_hash, &item.id)
         .filter(|plan| plan.allows(scope.session.account.transcode))
         .ok_or(NOT_FOUND)?;
-    let auth = playlist_auth(&play, &scope.token) + &select_output(&plan, &scope)?;
+    let plan = chosen_rendition(&plan, &scope)?;
+    let mut auth = playlist_auth(&play, &scope.token) + &select_output(&plan, &scope)?;
+    if scope.query.get("rendition") == Some("lower") {
+        auth.push_str("&Rendition=lower");
+    }
     match kind {
         Playlist::Master => {
+            if scope.query.get("rendition").is_some() {
+                return Err(NOT_FOUND);
+            }
             plan.verify_source().await?;
             let bandwidth = plan
                 .bandwidth()
@@ -137,9 +152,31 @@ pub(super) async fn hls_playlist(
             let codecs = plan
                 .av1_codec_string()
                 .map_or_else(String::new, |codecs| format!(",CODECS=\"{codecs}\""));
-            Ok(playlist(format!(
-                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}{video_range}{codecs}\nmain.m3u8?{auth}\n"
-            )))
+            let mut master =
+                format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}{video_range}{codecs}");
+            if let Some(low) = plan.lower_rendition()
+                && low.select_output(
+                    SizeLimits {
+                        width: None,
+                        height: None,
+                    },
+                    None,
+                )
+                && let (Some((high, rate)), Some((size, _))) =
+                    (plan.rendition_attributes(), low.rendition_attributes())
+            {
+                writeln!(
+                    master,
+                    ",RESOLUTION={}x{},FRAME-RATE={rate:.3}\nmain.m3u8?{auth}",
+                    high.width, high.height
+                )
+                .expect("write master");
+                let bandwidth = low.bandwidth().unwrap_or(2_000_000);
+                writeln!(master, "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth}{video_range},RESOLUTION={}x{},FRAME-RATE={rate:.3}\nmain.m3u8?{auth}&Rendition=lower", size.width, size.height).expect("write variant");
+            } else {
+                writeln!(master, "\nmain.m3u8?{auth}").expect("write master");
+            }
+            Ok(playlist(master))
         }
         Playlist::Media => {
             if plan.is_live() {
@@ -241,6 +278,7 @@ pub(super) async fn media(
         .find(&play, &scope.session.token_hash, &item.id)
         .filter(|plan| plan.allows(scope.session.account.transcode))
         .ok_or(NOT_FOUND)?;
+    let plan = chosen_rendition(&plan, &scope)?;
     select_output(&plan, &scope)?;
     if !plan.encoder_accepts_size() {
         // An effective odd height fails the upstream encoder before it can serve media.
@@ -266,7 +304,7 @@ pub(super) async fn media(
     if file == "-1.mp4" && plan.container == HlsContainer::Fmp4 {
         let started = Instant::now();
         let result = remux.init(&plan).await;
-        plan.note_delivery(started, result.as_ref().err());
+        plan.note_delivery(started, result.as_ref().err(), None);
         let init = result?;
         return Ok((
             [
@@ -286,7 +324,11 @@ pub(super) async fn media(
         .ok_or(NOT_FOUND)?;
     let started = Instant::now();
     let result = remux.segment(&plan, ordinal).await;
-    plan.note_delivery(started, result.as_ref().err());
+    plan.note_delivery(
+        started,
+        result.as_ref().err(),
+        Some(scope.query.get("rendition") == Some("lower")),
+    );
     let fragment = result?;
     let directory = fragment.directory();
     Ok(files::serve(
