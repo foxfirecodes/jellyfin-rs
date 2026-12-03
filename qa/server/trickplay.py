@@ -16,6 +16,7 @@ import tempfile
 from urllib.parse import urlencode
 
 from PIL import Image
+from episodes import tree
 from growing_ts import stage_web
 from native_quality import Desktop
 from flow_desktop import Candidate, wait_for
@@ -95,16 +96,23 @@ exec {shlex.quote(shutil.which("ffmpeg"))} "$@"
     return {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]}, count
 
 
-def web_first(args, work, server, item, count):
+def web_first(args, work, server, item, count, *, show=None):
+    start_count = count.read_bytes().count(b"\n")
     with tempfile.TemporaryDirectory(prefix="jfthumbnails-") as temporary:
         alias = Path(temporary) / "run"
         alias.symlink_to(work, target_is_directory=True)
         with chromium(args.chromium, alias, work, server.origin, temporary=alias) as browser:
             web_login(browser, server)
-            browser.open_movie(item, SIGNAL)
-            browser.click(".btnPlayOrResume, .btnPlay")
+            if show is None:
+                browser.open_movie(item, SIGNAL)
+                browser.click(".btnPlayOrResume, .btnPlay")
+            else:
+                browser.click("a", text="Shows")
+                browser.click(f"a[href*='{show['series']}']", text="Night Shift")
+                browser.click(f"a[href*='{show['season']}']", text="Season 1")
+                browser.click(f".listItem[data-id='{item}'] .listItemImageButton")
             until("Web never presented video", lambda: (browser.time() or 0) > .25)
-            assert not count.read_bytes(), "opening playback must not generate a tile"
+            assert count.read_bytes().count(b"\n") == start_count, "opening playback must not generate a tile"
             for seconds, color in ((13, "green"), (24, "blue")):
                 browser.invoke("Input.dispatchMouseEvent", type="mouseMoved", x=850, y=746)
                 slider = until("Seek slider did not show", lambda: browser.js("""
@@ -131,7 +139,7 @@ def web_first(args, work, server, item, count):
 
                 until(f"Stock Web did not display the {color} preview", rendered, timeout=15)
             assert browser.time() < 10, "hover must leave the playback position alone"
-            assert count.read_bytes().count(b"\n") == 1
+            assert count.read_bytes().count(b"\n") == start_count + 1
             browser.click('button[aria-label="Next chapter"]')
             until("Stock Web did not jump to the embedded chapter",
                   lambda: 10 <= (browser.time() or 0) < 12)
@@ -272,6 +280,7 @@ def main():
         else:
             alternate = source.with_stem(source.stem + " - Alternate")
             movie(alternate, work, ("blue", "green", "red"), (0, 7, 17))
+            movie(next((media / "Shows").rglob("*S01E02.mp4")), work)
             web = stage_web(work)
             data = work / "db"
             create_accounts(args.server, data, admin=True)
@@ -280,7 +289,17 @@ def main():
                              shows=media / "Shows", env=env) as server:
                 server.sign_in()
                 item = signal_item(server)["Id"]
+                show = tree(server)
+                episode = show["Departure"]
+                route = f"/Shows/{show['series']}/Episodes?StartItemId={episode}&Limit=1"
+                unrequested, = server.call(route)["Items"]
+                assert not unrequested.get("Trickplay")
+                episode_row, = server.call(route + "&Fields=Chapters,MediaSources,Trickplay")["Items"]
+                assert episode_row["Id"] == episode
+                assert episode_row["Trickplay"] == server.call(f"/Items/{episode}")["Trickplay"]
+                assert episode_row["Trickplay"][episode]["320"]["ThumbnailCount"] == 7
                 web_first(args, work, server, item, count)
+                web_first(args, work, server, episode, count, show=show)
                 if args.desktop:
                     desktop(args, work, server, check_alternate=True)
                 rust_http(server, source, work, count, item)

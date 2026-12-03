@@ -402,7 +402,7 @@ pub(super) fn page(
 
 fn item_page(
     scope: &Scope,
-    server_id: &str,
+    server: &super::Server,
     history: &WatchHistory,
     items: &[&Item],
 ) -> Json<Value> {
@@ -412,15 +412,23 @@ fn item_page(
     let detailed = query.list("fields").any(|field| {
         field.eq_ignore_ascii_case("MediaSources") || field.eq_ignore_ascii_case("MediaStreams")
     });
+    let trickplay = server.remux.is_some()
+        && query
+            .list("fields")
+            .any(|field| field.eq_ignore_ascii_case("Trickplay"));
     page(
         items.iter().skip(start).take(limit).map(|item| {
-            dto(
+            let mut data = dto(
                 &scope.catalog,
-                server_id,
+                &server.store.server_id,
                 item,
                 history,
                 detailed.then_some(&scope.session.account.playback),
-            )
+            );
+            if trickplay {
+                data["Trickplay"] = super::trickplay::layout(scope, item);
+            }
+            data
         }),
         items.len(),
         start,
@@ -469,7 +477,7 @@ pub(super) async fn media_folders(
     scope.require_admin()?;
     Ok(item_page(
         &scope,
-        &state.0.store.server_id,
+        &state.0,
         &HashMap::new(),
         &scope.catalog.views(),
     ))
@@ -1151,7 +1159,7 @@ pub(super) async fn items(
     });
     let lists = super::lists::listings(server, &scope, &watch, None)?;
     if lists.is_empty() {
-        return Ok(item_page(&scope, &server.store.server_id, &watch, &items));
+        return Ok(item_page(&scope, server, &watch, &items));
     }
     // Explicit list queries typically contain only lists. For a mixed query apply
     // the normal catalog sort first and then append the sorted list records.
@@ -1180,12 +1188,7 @@ pub(super) async fn seasons(
     let series = scope.series(&id)?;
     let history = server.store.watch(&scope.session.account.id)?;
     let seasons: Vec<_> = catalog.children(&series.id).collect();
-    Ok(item_page(
-        &scope,
-        &server.store.server_id,
-        &history,
-        &seasons,
-    ))
+    Ok(item_page(&scope, server, &history, &seasons))
 }
 
 pub(super) async fn episodes(
@@ -1217,12 +1220,7 @@ pub(super) async fn episodes(
                 .is_some_and(|start| start.as_deref() != Some(&episode.id))
         })
         .collect();
-    Ok(item_page(
-        &scope,
-        &server.store.server_id,
-        &history,
-        &episodes,
-    ))
+    Ok(item_page(&scope, server, &history, &episodes))
 }
 
 pub(super) async fn latest(
@@ -1269,7 +1267,7 @@ pub(super) async fn resume(
     let mut items = matching(&scope, &history, true)?;
     items.retain(|item| item.is_video() && history.get(&item.id).is_some_and(|row| row.ticks > 0));
     items.sort_by_key(|item| Reverse(watched_at(&history, item)));
-    Ok(item_page(&scope, &server.store.server_id, &history, &items))
+    Ok(item_page(&scope, server, &history, &items))
 }
 
 fn watched_at(history: &WatchHistory, item: &Item) -> Option<i64> {
@@ -1364,7 +1362,7 @@ pub(super) async fn next_up(
         }
     }
     let items: Vec<_> = next.into_iter().map(|(episode, _)| episode).collect();
-    Ok(item_page(&scope, &server.store.server_id, &history, &items))
+    Ok(item_page(&scope, server, &history, &items))
 }
 
 pub(super) async fn empty_item_page(
