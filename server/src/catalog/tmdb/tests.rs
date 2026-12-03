@@ -968,6 +968,24 @@ async fn movie_release_evidence_survives_lookup_and_restart() {
     let library = views["Items"][0]["Id"].as_str().unwrap().to_owned();
     let first_id = stable_id(&library, movies_to_check[0].0.as_bytes());
     store.set_favorite(&account.id, &first_id, true).unwrap();
+    let issues = read_json(&app, "/ServerDiagnostics", &token).await;
+    let issues = issues["Attention"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|row| row["Reason"] == "TMDB found no eligible match")
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|row| row["Reason"] == "TMDB returned ambiguous matches")
+    );
+    assert!(
+        issues
+            .iter()
+            .filter(|row| row["Reason"].as_str().unwrap_or("").starts_with("TMDB"))
+            .all(|row| row["IdentifyId"].is_string())
+    );
     let verify = |app: Router| {
         let token = &token;
         let library = &library;

@@ -208,6 +208,7 @@ fn end_sessions(server: &Server, revoked: Vec<Vec<u8>>) {
         server.sessions_revoked.send_replace(());
     }
     for token in revoked {
+        server.playback_sessions.remove(&token);
         server.syncplay.logout(&token);
         if let Some(remux) = &server.remux {
             remux.stop(&token, None, None);

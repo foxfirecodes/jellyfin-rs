@@ -1,4 +1,4 @@
-use std::fmt::Write;
+use std::{fmt::Write, time::Instant};
 
 use super::{
     ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, key, stable_id, video_item,
@@ -264,7 +264,10 @@ pub(super) async fn media(
         return Ok(reply);
     }
     if file == "-1.mp4" && plan.container == HlsContainer::Fmp4 {
-        let init = remux.init(&plan).await?;
+        let started = Instant::now();
+        let result = remux.init(&plan).await;
+        plan.note_delivery(started, result.as_ref().err());
+        let init = result?;
         return Ok((
             [
                 (header::CONTENT_TYPE, "video/mp4"),
@@ -281,7 +284,10 @@ pub(super) async fn media(
         .map(|(number, _)| number)
         .and_then(|value| value.parse::<usize>().ok())
         .ok_or(NOT_FOUND)?;
-    let fragment = remux.segment(&plan, ordinal).await?;
+    let started = Instant::now();
+    let result = remux.segment(&plan, ordinal).await;
+    plan.note_delivery(started, result.as_ref().err());
+    let fragment = result?;
     let directory = fragment.directory();
     Ok(files::serve(
         directory,

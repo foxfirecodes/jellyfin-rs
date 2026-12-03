@@ -117,6 +117,21 @@ pub struct Plan {
     init: OnceCell<Initialization>,
     ts_started: AtomicBool,
     pending: Mutex<PendingFragments>,
+    observation: Mutex<PlaybackObservation>,
+}
+
+#[derive(Default)]
+struct PlaybackObservation {
+    fragment: Option<(Duration, FragmentStages)>,
+    wait: Option<(Duration, Option<&'static str>)>,
+}
+
+struct FragmentStages {
+    video_decode: &'static str,
+    scale: Option<&'static str>,
+    tone_map: Option<&'static str>,
+    video_encode: &'static str,
+    audio: &'static str,
 }
 
 #[derive(Default)]
@@ -548,6 +563,35 @@ pub enum TextAsset {
 }
 
 impl Remux {
+    pub fn playback_capabilities(&self) -> Value {
+        let vaapi = self.vaapi_device.as_ref().map(|device| {
+            json!({
+                "Device": device.path,
+                "H264ScaleEncodeProbe": true,
+                "Hdr10ToSdrProbe": device.hdr10_tonemap,
+                "HevcHdr10DecodeEncodeAdvertised": self.hevc_hdr10_vaapi,
+                "Av1EncodeEnabled": self.allow_av1_encoding,
+                "DecodeProfiles": {
+                    "Av1Profile0": self.av1_vaapi,
+                    "Vp9Profile0": self.vp9_vaapi,
+                    "Vp9Profile2": self.vp9_hdr_vaapi,
+                    "HevcMain10": self.hevc_main10_vaapi,
+                    "HevcMain": self.sdr8_vaapi.contains(&Sdr8Decoder::HevcMain),
+                    "H264High": self.sdr8_vaapi.contains(&Sdr8Decoder::AvcHigh),
+                },
+            })
+        });
+        json!({
+            "Mode": if vaapi.is_some() { "VA-API" } else { "Software" },
+            "Hardware": vaapi,
+            "Software": {
+                "H264": self.software_h264, "HevcMain10": self.software_hevc, "AAC": self.software_aac,
+                "ToneMap": self.software_tonemap, "DolbyVisionToneMap": self.dovi_tonemap,
+                "Deinterlace": self.software_deinterlace, "ASSBurnIn": self.software_ass, "PGSBurnIn": self.software_pgs,
+            },
+        })
+    }
+
     pub async fn open(
         transcode_dir: &Path,
         vaapi_device: Option<PathBuf>,
@@ -1277,6 +1321,7 @@ impl Remux {
             let _slot = slot;
             let result = async {
                 plan.verify_source().await?;
+                let started = Instant::now();
                 let result = package_fragment(
                     &plan,
                     segment,
@@ -1288,7 +1333,12 @@ impl Remux {
                 )
                 .await;
                 plan.verify_source().await?;
-                worker_result(&cancel, result).map(|()| Arc::new(Fragment { directory }))
+                let stages = worker_result(&cancel, result)?;
+                plan.observation
+                    .lock()
+                    .expect("playback observation")
+                    .fragment = Some((started.elapsed(), stages));
+                Ok(Arc::new(Fragment { directory }))
             }
             .await;
             let _ = send.send(Some(result));
@@ -1317,6 +1367,45 @@ fn worker_result<T>(cancel: &CancellationToken, result: Result<T>) -> Result<T, 
 }
 
 impl Plan {
+    pub fn note_delivery(&self, started: Instant, error: Option<&RemuxError>) {
+        let failure = error.map(|error| match error {
+            RemuxError::Cancelled => "Cancelled",
+            RemuxError::Busy => "Worker busy",
+            RemuxError::SourceChanged => "Media changed",
+            RemuxError::NoSuchSegment => "Fragment unavailable",
+            RemuxError::Failed(_) => "Packaging failed",
+        });
+        self.observation.lock().expect("playback observation").wait =
+            Some((started.elapsed(), failure));
+    }
+
+    pub fn observed_playback(&self) -> Value {
+        let observation = self.observation.lock().expect("playback observation");
+        json!({
+            "LastFragmentWaitMs": observation.wait.map(|(wait, _)| wait.as_millis() as u64),
+            "LastFragmentError": observation.wait.and_then(|(_, message)| message),
+            "LastSuccessfulJob": observation.fragment.as_ref().map(|(elapsed, stages)| json!({
+                "WorkerMs": elapsed.as_millis() as u64,
+                "VideoDecode": stages.video_decode,
+                "Scale": stages.scale,
+                "ToneMap": stages.tone_map,
+                "VideoEncode": stages.video_encode,
+                "Audio": stages.audio,
+            })),
+        })
+    }
+
+    pub fn transport(&self) -> jellyfin_protocol::PlayMethod {
+        use jellyfin_protocol::PlayMethod;
+        if matches!(self.video, HlsVideo::Copy { .. })
+            && !matches!(self.audio, HlsAudio::Aac { .. })
+        {
+            PlayMethod::DirectStream
+        } else {
+            PlayMethod::Transcode
+        }
+    }
+
     pub fn allows(&self, policy: crate::store::TranscodePolicy) -> bool {
         policy.allows(
             !matches!(self.video, HlsVideo::Copy { .. }),
@@ -1565,6 +1654,7 @@ impl Plan {
             init: OnceCell::new(),
             ts_started: AtomicBool::new(false),
             pending: Mutex::default(),
+            observation: Mutex::default(),
         }
     }
 
@@ -1966,7 +2056,7 @@ async fn package_fragment(
     (vaapi_device, device_decode): (Option<&VaapiDevice>, bool),
     subtitle: Option<&Path>,
     software_decoder: Option<&str>,
-) -> Result<()> {
+) -> Result<FragmentStages> {
     let mut command = media_command("ffmpeg");
     let subtitle = plan
         .subtitle
@@ -2482,6 +2572,52 @@ async fn package_fragment(
         .unwrap_or(segment.start.unwrap_or_default() + segment.duration)
         .max(segment.duration)
         + 10.0;
+    let arguments = command
+        .as_std()
+        .get_args()
+        .filter_map(|arg| arg.to_str())
+        .collect::<Vec<_>>();
+    let has_filter = |name: &str| arguments.iter().any(|arg| arg.contains(name));
+    let stages = FragmentStages {
+        video_decode: if !plan.video.encodes() {
+            "Copy"
+        } else if vaapi.is_some() {
+            "VA-API"
+        } else {
+            "CPU"
+        },
+        scale: if has_filter("scale_vaapi=") {
+            Some("VA-API")
+        } else if has_filter("scale=") {
+            Some("CPU")
+        } else {
+            None
+        },
+        tone_map: if has_filter("tonemap_vaapi=") {
+            Some("VA-API")
+        } else if has_filter("tonemapx=") {
+            Some("CPU")
+        } else {
+            None
+        },
+        video_encode: arguments
+            .windows(2)
+            .find(|pair| pair[0] == "-c:v")
+            .and_then(|pair| match pair[1] {
+                "libx264" => Some("libx264 (CPU)"),
+                "libx265" => Some("libx265 (CPU)"),
+                "h264_vaapi" => Some("h264_vaapi"),
+                "hevc_vaapi" => Some("hevc_vaapi"),
+                "av1_vaapi" => Some("av1_vaapi"),
+                _ => None,
+            })
+            .unwrap_or("Copy"),
+        audio: match plan.audio {
+            HlsAudio::Aac { .. } => "AAC (CPU)",
+            HlsAudio::Copy { .. } => "Copy",
+            HlsAudio::Silent => "None",
+        },
+    };
     let mut child = command
         .args([
             "-f",
@@ -2512,7 +2648,7 @@ async fn package_fragment(
             && !tokio::fs::try_exists(directory.join(format!("segment-1.{ext}"))).await?,
         "FFmpeg must deliver one fragment per requested segment"
     );
-    Ok(())
+    Ok(stages)
 }
 
 fn aac_cut_sample(seconds: f64) -> i64 {

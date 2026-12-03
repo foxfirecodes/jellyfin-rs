@@ -1,9 +1,11 @@
 mod accounts;
 mod artwork;
+mod diagnostics;
 mod hls;
 mod identify;
 mod library;
 mod library_admin;
+mod playback_sessions;
 mod quick_connect;
 mod syncplay;
 mod tasks;
@@ -68,6 +70,7 @@ struct Server {
     quick_connect: quick_connect::QuickConnect,
     watch_changes: tokio::sync::broadcast::Sender<Arc<library::WatchChange>>,
     sessions_revoked: tokio::sync::watch::Sender<()>,
+    playback_sessions: playback_sessions::PlaybackSessions,
 }
 
 impl State {
@@ -98,6 +101,7 @@ impl State {
             quick_connect: quick_connect::QuickConnect::default(),
             watch_changes: tokio::sync::broadcast::channel(128).0,
             sessions_revoked: tokio::sync::watch::channel(()).0,
+            playback_sessions: playback_sessions::PlaybackSessions::default(),
         }))
     }
 
@@ -313,7 +317,8 @@ pub fn router(state: State) -> Router {
         )
         .route("/playback/bitratetest", get(bitrate_test))
         .route("/sessions/playing", post(started))
-        .route("/sessions", get(hls::own_playback_session))
+        .route("/sessions", get(playback_sessions::sessions))
+        .route("/serverdiagnostics", get(diagnostics::report))
         .route("/sessions/playing/progress", post(progress))
         .route("/sessions/playing/stopped", post(stopped))
         .route("/sessions/capabilities", post(capabilities))
@@ -338,6 +343,9 @@ pub fn router(state: State) -> Router {
         .route("/", get(web_redirect))
         .route("/web", get(web_redirect))
         .route("/web/", get(web_index))
+        .route("/web/server-diagnostics.html", get(diagnostics::page))
+        .route("/web/server-diagnostics.js", get(diagnostics::script))
+        .route("/web/server-diagnostics.css", get(diagnostics::styles))
         .route("/web/{*path}", get(web_asset))
         .fallback_service(
             ServiceBuilder::new()
@@ -462,6 +470,7 @@ struct Scope {
     query: Options,
     token: String,
     device_id: Option<String>,
+    client: crate::store::ClientDevice,
     web_request: bool,
 }
 
@@ -482,15 +491,14 @@ impl FromRequestParts<State> for Scope {
         if !selects_account && let Some(user) = query.get("userid") {
             check_user(user, &session.account)?;
         }
+        let client = client_device(&parts.headers);
         Ok(Self {
             catalog: state.0.catalog.snapshot(),
             session,
             query,
             token,
-            device_id: media_browser_authorization(&parts.headers)
-                .and_then(|value| media_browser_parameter(value, "deviceid"))
-                .filter(|value| !value.is_empty() && value.len() <= 256)
-                .map(str::to_owned),
+            device_id: (!client.id.is_empty()).then(|| client.id.clone()),
+            client,
             web_request: state.0.web.is_some()
                 && parts
                     .headers
@@ -2066,6 +2074,14 @@ async fn get_playback_info(
     let auth = hls::playlist_auth(&play, &scope.token);
     let source = &item.id;
     let mut reasons = Vec::new();
+    if request.device_profile.as_ref().is_some_and(|profile| {
+        !profile.direct_play_profiles.iter().any(|entry| {
+            entry.kind.eq_ignore_ascii_case("video")
+                && profile_contains(entry.container.as_deref(), &video.container)
+        })
+    }) {
+        reasons.push("ContainerNotSupported");
+    }
     let video_options = match output {
         HlsVideo::Copy { .. } => String::new(),
         HlsVideo::Av1 {
@@ -2312,7 +2328,7 @@ fn report(
         .as_ref()
         .and_then(|(remux, play)| remux.find(play, &scope.session.token_hash, &item.id));
     let initialized = plan.as_ref().is_some_and(|plan| plan.initialized());
-    let duration = if plan.is_some_and(|plan| plan.is_live()) {
+    let duration = if plan.as_ref().is_some_and(|plan| plan.is_live()) {
         None
     } else {
         video.duration_ticks()
@@ -2322,7 +2338,6 @@ fn report(
     {
         remux.stop(&scope.session.token_hash, Some(play), Some(&item.id));
     }
-    let stopping = event == PlaybackEvent::Stop;
     let saved = server.store.playback(
         &scope.session,
         &item.id,
@@ -2343,8 +2358,18 @@ fn report(
                 })
         },
     )?;
-    if stopping && saved {
-        library::notify_watch(server, &scope, [&item.id], true);
+    if saved {
+        if event == PlaybackEvent::Stop {
+            library::notify_watch(server, &scope, [&item.id], true);
+        }
+        server.playback_sessions.reported(
+            &scope,
+            &server.store.server_id,
+            &item.id,
+            &report,
+            event,
+            plan.as_deref(),
+        );
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Server diagnostics</title>
+    <link rel="stylesheet" href="./server-diagnostics.css">
+    <script src="./server-diagnostics.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <nav><a href="./#/dashboard">Dashboard</a></nav>
+      <h1>Server diagnostics</h1>
+      <p id="status" aria-live="polite"></p>
+      <section id="report" hidden>
+        <h2>Playback configuration</h2>
+        <dl id="configuration"></dl>
+        <h2>Now playing</h2>
+        <p id="idle" hidden>No active playback.</p>
+        <div id="players"></div>
+        <h2>Library attention</h2>
+        <p id="no-issues" hidden>No scan or matching issues recorded.</p>
+        <div id="issues"></div>
+      </section>
+    </main>
+  </body>
+</html>

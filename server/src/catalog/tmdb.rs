@@ -63,6 +63,27 @@ pub(super) struct Online {
     pub rating: Option<f64>,
     pub primary: Option<Artwork>,
     pub backdrops: Vec<Artwork>,
+    #[serde(default)]
+    pub match_note: Option<MatchNote>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(super) enum MatchNote {
+    NoMatch,
+    Ambiguous,
+    ProviderOrder,
+    Unavailable,
+}
+
+impl MatchNote {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::NoMatch => "TMDB found no eligible match",
+            Self::Ambiguous => "TMDB returned ambiguous matches",
+            Self::ProviderOrder => "TMDB match selected by provider order",
+            Self::Unavailable => "TMDB lookup failed",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -270,7 +291,12 @@ impl Pass<'_> {
     fn reconcile(&self, item: &Item, mut incoming: Online) -> Online {
         let saved = &item.online;
         if incoming.id.is_none() && self.preserve_previous() {
-            return saved.clone();
+            let mut previous = saved.clone();
+            previous.match_note = incoming.match_note.or(previous.match_note);
+            return previous;
+        }
+        if self.lookup == Lookup::Cached && incoming.id == saved.id {
+            incoming.match_note = incoming.match_note.or(saved.match_note);
         }
         if matches!(
             self.lookup,
@@ -486,17 +512,26 @@ impl Pass<'_> {
             .as_deref()
             .map(|title| title_words(title, TitleForm::MovieQuery))
             .filter(|folder| !folder.is_empty() && folder.to_lowercase() != title.to_lowercase());
+        let mut note = None;
         if let Some(folder) = folder.as_deref() {
             let online = self.title(item, "movie", folder, item.year).await;
             if online.id.is_some() {
                 return self.reconcile(item, online);
             }
+            note = online.match_note;
         }
-        let online = self.title(item, "movie", &title, item.year).await;
+        let mut online = self.title(item, "movie", &title, item.year).await;
         let found = match (online.id, item.year) {
             (None, Some(year)) => {
-                self.provider_order_movie(item, folder.as_deref().unwrap_or(&title), year)
-                    .await
+                let fallback = self
+                    .provider_order_movie(item, folder.as_deref().unwrap_or(&title), year)
+                    .await;
+                if fallback.id.is_some() {
+                    fallback
+                } else {
+                    online.match_note = online.match_note.max(note);
+                    online
+                }
             }
             _ => online,
         };
@@ -657,6 +692,7 @@ impl Pass<'_> {
         if let Some(year) = &year_value {
             query.push((year_field, year));
         }
+        let mut note = None;
         let Some(found) = self
             .metadata(
                 &format!("search/{kind}"),
@@ -681,6 +717,11 @@ impl Pass<'_> {
                             Some(found)
                         }
                         Err(result) => {
+                            note = Some(if result == "ambiguous" {
+                                MatchNote::Ambiguous
+                            } else {
+                                MatchNote::NoMatch
+                            });
                             eprintln!(
                                 "INFO TMDb search item={} kind={kind} result={result}",
                                 item.id
@@ -692,7 +733,14 @@ impl Pass<'_> {
             )
             .await
         else {
-            return Online::default();
+            return Online {
+                match_note: note.or_else(|| {
+                    self.unavailable
+                        .load(Ordering::Relaxed)
+                        .then_some(MatchNote::Unavailable)
+                }),
+                ..Online::default()
+            };
         };
         self.online(item, found).await
     }
@@ -731,7 +779,11 @@ impl Pass<'_> {
             )
             .await
         {
-            Some(found) => self.online(item, found).await,
+            Some(found) => {
+                let mut online = self.online(item, found).await;
+                online.match_note = Some(MatchNote::ProviderOrder);
+                online
+            }
             None => Online::default(),
         }
     }
@@ -773,6 +825,7 @@ impl Pass<'_> {
             overview: nonempty(found.overview),
             primary,
             backdrops: backdrop.into_iter().collect(),
+            match_note: None,
         }
     }
 

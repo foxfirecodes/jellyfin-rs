@@ -200,7 +200,7 @@ pub struct Watch {
     pub favorite: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackEvent {
     Start,
     Progress,

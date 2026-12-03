@@ -1,0 +1,9 @@
+:root { color-scheme: light dark; font: 16px/1.45 system-ui, sans-serif; }
+body { margin: 0; }
+main { padding: 2rem max(1rem, calc((100vw - 58rem) / 2)); }
+h2 { margin-top: 2rem; }
+dl { display: grid; grid-template-columns: minmax(9rem, max-content) 1fr; gap: .3rem 1rem; }
+dt { font-weight: 600; }
+dd { margin: 0; overflow-wrap: anywhere; }
+article { border-top: 1px solid GrayText; padding: .75rem 0; }
+@media (max-width: 40rem) { dl { grid-template-columns: 1fr; } dd { margin-bottom: .5rem; } }

@@ -28,7 +28,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{Arc, RwLock, RwLockWriteGuard},
+    sync::{Arc, Mutex, RwLock, RwLockWriteGuard},
     time::{Duration, Instant},
 };
 pub use subtitles::{Subtitle, SubtitleFormat, cultures};
@@ -57,6 +57,14 @@ pub struct CatalogState {
     tmdb: Option<Tmdb>,
     scan: tokio::sync::watch::Sender<ScanState>,
     shutdown: CancellationToken,
+    scan_issues: Mutex<BTreeMap<PathBuf, ScanIssue>>,
+}
+
+struct ScanIssue {
+    library: String,
+    item: Option<String>,
+    root: PathBuf,
+    reason: &'static str,
 }
 
 #[derive(Clone, Default)]
@@ -318,11 +326,87 @@ impl CatalogState {
                 triggers,
             }),
             shutdown: CancellationToken::new(),
+            scan_issues: Mutex::default(),
         }
     }
 
     pub fn snapshot(&self) -> Arc<Catalog> {
         self.current.read().expect("published catalogue").clone()
+    }
+
+    pub fn attention(&self, access: &crate::store::LibraryAccess) -> Vec<Value> {
+        let catalog = self.snapshot();
+        let scan = self.scan_issues.lock().expect("scan issues");
+        let mut issues: Vec<_> = scan
+            .iter()
+            .filter_map(|(path, issue)| {
+                let library = catalog.items.get(&issue.library)?;
+                if !access.allows(&issue.library)
+                    || !library
+                        .locations()
+                        .iter()
+                        .any(|root| root.path == issue.root)
+                {
+                    return None;
+                }
+                let item = issue.item.as_ref().and_then(|id| catalog.items.get(id));
+                Some(json!({
+                    "Name": item.map(|item| Cow::Borrowed(item.display_name()))
+                        .or_else(|| path.file_name().map(|name| name.to_string_lossy())),
+                    "Library": library.display_name(),
+                    "RetryId": item.map_or(&issue.library, |item| &item.id),
+                    "IdentifyId": item.filter(|item| item.can_identify()).map(|item| &item.id),
+                    "Reason": issue.reason,
+                }))
+            })
+            .take(128)
+            .collect();
+        drop(scan);
+        issues.extend(
+            catalog
+                .items
+                .values()
+                .filter_map(|item| {
+                    let library = catalog.library_of(item);
+                    if !access.allows(&library.id) {
+                        return None;
+                    }
+                    let reason = item.online.match_note?.reason();
+                    Some(json!({
+                        "Name": item.display_name(), "Library": library.display_name(), "RetryId":
+                            if matches!(item.kind, Kind::Series) { &library.id } else { &item.id },
+                        "IdentifyId": item.can_identify().then_some(&item.id), "Reason": reason,
+                    }))
+                })
+                .take(256),
+        );
+        issues
+    }
+
+    fn record_scan_issue(
+        &self,
+        path: &Path,
+        root: &Path,
+        library: &str,
+        id: Option<&str>,
+        reason: &'static str,
+    ) {
+        let mut issues = self.scan_issues.lock().expect("scan issues");
+        if issues.len() < 512 || issues.contains_key(path) {
+            issues.insert(
+                path.to_owned(),
+                ScanIssue {
+                    library: library.to_owned(),
+                    item: id.map(str::to_owned),
+                    root: root.to_owned(),
+                    reason,
+                },
+            );
+        }
+    }
+
+    fn clear_scan_issue(&self, path: &Path) {
+        self.scan_issues.lock().expect("scan issues").remove(path);
     }
 
     pub async fn set_uploaded_poster(
@@ -929,7 +1013,9 @@ impl CatalogState {
                 format_args!("{error:#}"),
             );
         } else {
-            if let Some(online) = online.filter(|online| online.id.is_some()) {
+            if let Some(online) =
+                online.filter(|online| online.id.is_some() || online.match_note.is_some())
+            {
                 updated.online = online;
             }
             if let Some(name) = name {
@@ -1529,6 +1615,8 @@ impl Item {
     fn same_metadata(&self, other: &Self) -> bool {
         self.parent_id == other.parent_id
             && self.library_locations == other.library_locations
+            && self.version_owner == other.version_owner
+            && self.version_label == other.version_label
             && self.kind.name() == other.kind.name()
             && self.kind.index() == other.kind.index()
             && self.display_name() == other.display_name()
@@ -2507,6 +2595,15 @@ impl Catalog {
             }
             .await;
             if let Err(error) = result {
+                if !cancel.is_cancelled() {
+                    owner.record_scan_issue(
+                        &root.path,
+                        &root.path,
+                        &view.id,
+                        None,
+                        "Library folder unavailable or unreadable",
+                    );
+                }
                 if cancel.is_cancelled() || view.locations().len() == 1 {
                     return Err(error);
                 }
@@ -2525,6 +2622,15 @@ impl Catalog {
                     published.copy_subtree(&published.items[&child.id], &mut scanned);
                 }
             } else {
+                owner.clear_scan_issue(&root.path);
+                owner
+                    .scan_issues
+                    .lock()
+                    .expect("scan issues")
+                    .retain(|path, issue| {
+                        issue.root != root.path
+                            || path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                    });
                 scanned.items.append(&mut branch.items);
                 for (parent, ids) in branch.children {
                     scanned.children.entry(parent).or_default().extend(ids);
@@ -2695,7 +2801,10 @@ impl Catalog {
                     .as_os_str()
                     .as_encoded_bytes(),
             );
-            let Some(video) = previous.open_video(path, &id, cancel, remux).await else {
+            let Some(video) = previous
+                .open_video(path, &id, cancel, remux, owner, library, &root.path)
+                .await
+            else {
                 continue;
             };
             let name = MovieName::read(&root.path, path);
@@ -2869,7 +2978,10 @@ impl Catalog {
                 &series_id,
                 path.strip_prefix(root)?.as_os_str().as_encoded_bytes(),
             );
-            let Some(video) = previous.open_video(path, &id, cancel, remux).await else {
+            let Some(video) = previous
+                .open_video(path, &id, cancel, remux, owner, library, &library_root.path)
+                .await
+            else {
                 continue;
             };
             if series.is_none() {
@@ -2980,6 +3092,9 @@ impl Catalog {
         id: &str,
         cancel: &CancellationToken,
         remux: Option<&Remux>,
+        owner: &CatalogState,
+        library: &str,
+        root: &Path,
     ) -> Option<Arc<Video>> {
         let container = container(path)?;
         let previous = self.items.get(id).and_then(|item| item.video());
@@ -2999,9 +3114,13 @@ impl Catalog {
             Ok::<_, anyhow::Error>(Arc::new(video))
         };
         match probe.await {
-            Ok(video) => Some(video),
+            Ok(video) => {
+                owner.clear_scan_issue(path);
+                Some(video)
+            }
             Err(error) => {
                 if !cancel.is_cancelled() {
+                    owner.record_scan_issue(path, root, library, Some(id), "Media probe failed");
                     let action = if previous.is_some() {
                         "kept previous descriptors"
                     } else {
