@@ -31,7 +31,6 @@ pub enum Quality {
 }
 
 impl Quality {
-    #[cfg(target_os = "android")]
     pub fn from_id(id: u32) -> Option<Self> {
         match id {
             0 => Some(Self::Auto),
@@ -41,7 +40,6 @@ impl Quality {
         }
     }
 
-    #[cfg(target_os = "android")]
     pub fn id(self) -> u32 {
         match self {
             Self::Auto => 0,
@@ -61,7 +59,17 @@ impl Quality {
         }
     }
 
-    pub(super) fn bitrates(source: &MediaSource) -> Vec<Self> {
+    pub fn options() -> impl Iterator<Item = Self> {
+        Self::options_from(0)
+    }
+
+    fn options_from(start: usize) -> impl Iterator<Item = Self> {
+        [Self::Auto, Self::Original]
+            .into_iter()
+            .chain(BITRATES[start..].iter().copied().map(Self::Bitrate))
+    }
+
+    pub(super) fn bitrates(source: &MediaSource, selected: Option<Self>) -> Vec<Self> {
         let video = source
             .media_streams
             .iter()
@@ -82,15 +90,15 @@ impl Quality {
             .iter()
             .rposition(|&cap| u64::from(cap) > reference)
             .unwrap_or(0);
-        [Self::Auto, Self::Original]
-            .into_iter()
-            .chain(
-                BITRATES[if reference == 0 { 0 } else { start }..]
-                    .iter()
-                    .copied()
-                    .map(Self::Bitrate),
-            )
-            .collect()
+        let start = if reference == 0 { 0 } else { start };
+        let start = match selected {
+            Some(Self::Bitrate(rate)) => BITRATES
+                .iter()
+                .position(|&cap| cap == rate)
+                .map_or(start, |index| start.min(index)),
+            _ => start,
+        };
+        Self::options_from(start).collect()
     }
 
     pub(super) fn limit(self, client: &Client) -> Option<u32> {

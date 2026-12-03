@@ -35,9 +35,17 @@ pub enum Playback {
     Active(Active),
     Saving {
         done: Job<()>,
-        retry: Option<(Item, i64, bool, String)>,
+        retry: Option<Retry>,
         ended: Ended,
     },
+}
+
+pub struct Retry {
+    item: Item,
+    start_ms: i64,
+    sync: bool,
+    quality: Quality,
+    reason: String,
 }
 
 pub struct Opening {
@@ -45,6 +53,7 @@ pub struct Opening {
     start_ms: i64,
     fallback: Option<String>,
     sync: bool,
+    quality: Option<Quality>,
     #[cfg(not(target_os = "android"))]
     stream: Job<Stream>,
     #[cfg(target_os = "android")]
@@ -138,12 +147,19 @@ pub struct Ended {
 }
 
 impl Playback {
-    pub fn start(&mut self, ctx: &egui::Context, client: &Client, item: Item, start_ms: i64) {
-        *self = Self::open(ctx, client, item, start_ms, None, false);
+    pub fn start(
+        &mut self,
+        ctx: &egui::Context,
+        client: &Client,
+        item: Item,
+        start_ms: i64,
+        quality: Quality,
+    ) {
+        *self = Self::open(ctx, client, item, start_ms, None, false, quality);
     }
 
     pub fn start_sync(&mut self, ctx: &egui::Context, client: &Client, item: Item, start_ms: i64) {
-        *self = Self::open(ctx, client, item, start_ms, None, true);
+        *self = Self::open(ctx, client, item, start_ms, None, true, Quality::Auto);
     }
 
     pub fn sync_sample(&self) -> Option<(PlaybackPosition, bool)> {
@@ -232,7 +248,9 @@ impl Playback {
         start_ms: i64,
         fallback: Option<String>,
         sync: bool,
+        quality: Quality,
     ) -> Self {
+        let quality = (!sync && !item.kind.audio() && !item.kind.live()).then_some(quality);
         #[cfg(not(target_os = "android"))]
         let stream = {
             let client = client.clone();
@@ -244,8 +262,7 @@ impl Playback {
                     start_ms,
                     StreamRequest {
                         force_transcode,
-                        quality: (!sync && !target.kind.audio() && !target.kind.live())
-                            .then_some(Quality::Auto),
+                        quality,
                         ..Default::default()
                     },
                     #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
@@ -261,6 +278,7 @@ impl Playback {
             start_ms,
             fallback,
             sync,
+            quality,
             #[cfg(not(target_os = "android"))]
             stream,
             #[cfg(target_os = "android")]
@@ -268,6 +286,18 @@ impl Playback {
             #[cfg(target_os = "android")]
             player: None,
         })
+    }
+
+    fn retry(ctx: &egui::Context, client: &Client, restart: Retry) -> Self {
+        Self::open(
+            ctx,
+            client,
+            restart.item,
+            restart.start_ms,
+            Some(restart.reason),
+            restart.sync,
+            restart.quality,
+        )
     }
 
     pub fn busy(&self) -> bool {
@@ -337,7 +367,7 @@ impl Playback {
             Self::Active(active) => (&active.item, active.started && !active.replacing()),
             #[cfg(not(target_os = "android"))]
             Self::Saving {
-                retry: Some((item, ..)),
+                retry: Some(Retry { item, .. }),
                 ..
             } => (item, false),
             _ => return None,
@@ -387,9 +417,8 @@ impl Playback {
                     .map(|(_, message)| message.as_str()),
             }),
             Self::Saving {
-                retry: Some((item, start_ms, sync, _)),
-                ..
-            } => Some(PlayerView::loading(item, *start_ms, *sync)),
+                retry: Some(retry), ..
+            } => Some(PlayerView::loading(&retry.item, retry.start_ms, retry.sync)),
             _ => pending.map(|(item, start_ms)| PlayerView::loading(item, start_ms, false)),
         }
     }
@@ -473,8 +502,7 @@ impl Playback {
                     let start_ms = opening.start_ms;
                     let options = StreamRequest {
                         force_transcode: opening.fallback.is_some(),
-                        quality: (!opening.sync && !item.kind.audio() && !item.kind.live())
-                            .then_some(Quality::Auto),
+                        quality: opening.quality,
                         ..Default::default()
                     };
                     Job::start(ctx, move || {
@@ -513,8 +541,9 @@ impl Playback {
                 }) {
                     Ok((player, stream, can_retry)) => {
                         let item = opening.item.clone();
+                        let quality = opening.quality.unwrap_or_default();
                         #[cfg(target_os = "android")]
-                        player.set_quality(&stream, Quality::Auto, !opening.sync);
+                        player.set_quality(&stream, quality, opening.quality.is_some());
                         let reporter = Reporter::new(
                             ctx,
                             client.clone(),
@@ -531,7 +560,7 @@ impl Playback {
                             item,
                             player,
                             stream,
-                            quality: Quality::Auto,
+                            quality,
                             change: None,
                             stop_position: None,
                             #[cfg(not(target_os = "android"))]
@@ -620,17 +649,20 @@ impl Playback {
                                 .unwrap_or(position.millis)
                                 .max(position.millis);
                         }
-                        let retry = error.as_ref().filter(|_| active.can_retry).map(|error| {
-                            (
-                                active.item.clone(),
-                                position.millis,
-                                active.sync,
-                                error.clone(),
-                            )
-                        });
+                        let retry =
+                            error
+                                .as_ref()
+                                .filter(|_| active.can_retry)
+                                .map(|error| Retry {
+                                    item: active.item.clone(),
+                                    start_ms: position.millis,
+                                    sync: active.sync,
+                                    quality: active.quality,
+                                    reason: error.clone(),
+                                });
                         if !active.started && !completed {
-                            if let Some((item, start_ms, sync, reason)) = retry {
-                                *self = Self::open(ctx, client, item, start_ms, Some(reason), sync);
+                            if let Some(retry) = retry {
+                                *self = Self::retry(ctx, client, retry);
                             } else {
                                 let ended = Ended {
                                     item_id: active.item.id.clone(),
@@ -663,8 +695,8 @@ impl Playback {
             }
             Self::Saving { done, retry, ended } => {
                 if let Some(result) = done.take() {
-                    if let Some((item, start_ms, sync, reason)) = retry.take() {
-                        *self = Self::open(ctx, client, item, start_ms, Some(reason), sync);
+                    if let Some(retry) = retry.take() {
+                        *self = Self::retry(ctx, client, retry);
                     } else {
                         let error = ended.error.take().or_else(|| {
                             result

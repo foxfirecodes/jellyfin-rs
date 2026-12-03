@@ -5,7 +5,7 @@ use crate::platform::StartupCheckpoint;
 use crate::{
     APP_NAME,
     jellyfin::{
-        Client, Item, ItemKind, ItemPage, PlaybackOptions,
+        Client, Item, ItemKind, ItemPage, PlaybackOptions, Quality,
         home::{
             LiveView, NextUpOptions,
             library::{BrowseOptions, LibrarySort, is_video_library},
@@ -36,6 +36,7 @@ mod library_facets;
 #[cfg(not(target_os = "android"))]
 mod navigation;
 mod play_queue;
+mod playback_preferences;
 #[cfg(not(target_os = "android"))]
 mod player;
 mod quick_connect;
@@ -81,6 +82,7 @@ enum SessionAction {
         id: String,
         view: LibraryView,
     },
+    SavePlaybackQuality(Quality),
     #[cfg(not(target_os = "android"))]
     Feedback,
 }
@@ -109,6 +111,8 @@ struct Settings {
     next_up: HashMap<String, NextUpOptions>,
     #[serde(default)]
     library_views: HashMap<String, HashMap<String, LibraryView>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    playback_quality: HashMap<String, u32>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -140,11 +144,49 @@ impl Settings {
                 player: PlayerPreferences::default(),
                 next_up: HashMap::new(),
                 library_views: HashMap::new(),
+                playback_quality: HashMap::new(),
             })
     }
 
     fn save(&self, path: &Path) -> Result<()> {
         crate::storage::write_json(path, self)
+    }
+
+    fn playback_quality(&self, account: &str) -> Quality {
+        self.playback_quality
+            .get(account)
+            .copied()
+            .and_then(Quality::from_id)
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod playback_settings_tests {
+    use super::*;
+
+    #[test]
+    fn local_quality_is_scoped_to_both_server_and_viewer_and_defaults_to_auto() {
+        let account = "https://first.example/#alice";
+        let mut settings = Settings::load(None);
+        assert_eq!(settings.playback_quality(account), Quality::Auto);
+        settings
+            .playback_quality
+            .insert(account.into(), Quality::Bitrate(720_000).id());
+        let restored: Settings =
+            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert_eq!(
+            restored.playback_quality(account),
+            Quality::Bitrate(720_000)
+        );
+        assert_eq!(
+            restored.playback_quality("https://first.example/#bob"),
+            Quality::Auto
+        );
+        assert_eq!(
+            restored.playback_quality("https://second.example/#alice"),
+            Quality::Auto
+        );
     }
 }
 
@@ -163,6 +205,7 @@ struct Session {
     changing: Option<Job<(String, Change)>>,
     preparing: Option<Job<(Selection, Play)>>,
     queue: Queue,
+    playback_editor: Option<playback_preferences::Editor>,
     artwork: Artwork,
     search: String,
     search_draft: search::Draft,
@@ -499,7 +542,15 @@ impl App {
                         .get(&account)
                         .cloned()
                         .unwrap_or_default();
-                    self.session = Some(Session::new(ctx, client, next_up, library_views, startup));
+                    let quality = self.settings.playback_quality(&account);
+                    self.session = Some(Session::new(
+                        ctx,
+                        client,
+                        next_up,
+                        library_views,
+                        startup,
+                        quality,
+                    ));
                     #[cfg(target_os = "android")]
                     self.host.startup(StartupCheckpoint::SessionReady);
                 }
@@ -757,6 +808,11 @@ impl App {
                 if egui::Popup::is_any_open(ctx) {
                     egui::Popup::close_all(ctx);
                     return;
+                } else if let Some(editor) = &mut session.playback_editor {
+                    if editor.back() {
+                        session.playback_editor = None;
+                    }
+                    return;
                 } else if std::mem::take(&mut session.syncplay.menu_open)
                     || session.preparing.take().is_some()
                 {
@@ -917,7 +973,7 @@ impl eframe::App for App {
                 Some(SessionAction::SaveLibraryView { id, view }) => {
                     self.settings
                         .library_views
-                        .entry(account)
+                        .entry(account.clone())
                         .or_default()
                         .insert(id.clone(), view.clone());
                     true
@@ -955,6 +1011,29 @@ impl eframe::App for App {
                     #[cfg(target_os = "android")]
                     if let Err(error) = self.host.prompt_quick_connect_approval() {
                         self.message = Some(error.to_string());
+                    }
+                }
+                Some(SessionAction::SavePlaybackQuality(quality)) => {
+                    let previous = self
+                        .settings
+                        .playback_quality
+                        .insert(account.clone(), quality.id());
+                    let saved = self
+                        .settings_path
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("App settings storage is unavailable"))
+                        .and_then(|path| self.settings.save(path));
+                    match saved {
+                        Ok(()) => session.queue.default_quality = quality,
+                        Err(error) => {
+                            if let Some(previous) = previous {
+                                self.settings.playback_quality.insert(account, previous);
+                            } else {
+                                self.settings.playback_quality.remove(&account);
+                            }
+                            self.message =
+                                Some(format!("Could not save the default video quality: {error}"));
+                        }
                     }
                 }
                 Some(SessionAction::SaveLibraryView { .. }) | None => {}
@@ -1037,7 +1116,7 @@ impl Session {
             .map(|(title, started)| (title, started && self.player_overlay.has_frame))
             .or_else(|| {
                 self.queue
-                    .pending(&self.playback)
+                    .pending(&self.playback, self.client.episode_autoplay())
                     .map(|(item, _)| (item.playback_title(), false))
             })
     }
@@ -1053,6 +1132,7 @@ impl Session {
         next_up: NextUpOptions,
         library_views: HashMap<String, LibraryView>,
         mut startup: home::Startup,
+        quality: Quality,
     ) -> Self {
         let starting_home = !startup.has_home();
         let artwork = Artwork::new(
@@ -1073,7 +1153,8 @@ impl Session {
             page: Page::new(0),
             changing: None,
             preparing: None,
-            queue: Queue::default(),
+            queue: Queue::with_default_quality(quality),
+            playback_editor: None,
             search: String::new(),
             search_draft: search::Draft::default(),
             #[cfg(target_os = "android")]
@@ -1653,7 +1734,9 @@ impl Session {
         #[cfg(not(target_os = "android"))]
         {
             let local_queue = self.local_queue_allowed().then_some(&self.queue);
-            let pending = self.queue.pending(&self.playback);
+            let pending = self
+                .queue
+                .pending(&self.playback, self.client.episode_autoplay());
             if let Some(mut view) = self.playback.view(pending) {
                 view.buffering |= self.syncplay.local_buffering();
                 let intents = std::cell::RefCell::new(Vec::new());
@@ -1838,6 +1921,14 @@ impl Session {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let profile = header_icon(ui, HeaderIcon::Account);
                             egui::Popup::menu(&profile).show(|ui| {
+                                if flow_qa::button(ui, "Playback settings").clicked() {
+                                    self.playback_editor = Some(playback_preferences::Editor::new(
+                                        ctx,
+                                        &self.client,
+                                        self.queue.default_quality,
+                                    ));
+                                    ui.close();
+                                }
                                 if ui
                                     .add_enabled(
                                         self.home.can_edit(),
@@ -2254,6 +2345,19 @@ impl Session {
             self.home_action(ctx, action, message);
         }
         self.home.draw_editor(ctx, &self.client);
+        if let Some(editor) = &mut self.playback_editor {
+            match editor.draw(ctx, &self.client) {
+                playback_preferences::Outcome::Open => {}
+                playback_preferences::Outcome::Cancelled => self.playback_editor = None,
+                playback_preferences::Outcome::Saved(viewer, quality) => {
+                    self.client.set_episode_autoplay(&viewer);
+                    self.playback_editor = None;
+                    if self.queue.default_quality != quality {
+                        session_action = Some(SessionAction::SavePlaybackQuality(quality));
+                    }
+                }
+            }
+        }
         if let Some(item) = self.home.draw_list_editor(ctx, &self.client) {
             self.navigate(ctx, Destination::Details(item));
         }

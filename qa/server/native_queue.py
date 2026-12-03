@@ -290,6 +290,9 @@ def main():
             server = stack.enter_context(rust_server(binary, listen_port(), work / "data",
                                                        media / "Movies", None, work, shows=media / "Shows"))
         server.sign_in()
+        configuration = server.call("/Users/Me")["Configuration"]
+        configuration["EnableNextEpisodeAutoPlay"] = True
+        server.call("/Users/Configuration", configuration)
         episodes = {row["Name"]: row["Id"] for row in server.call(
             "/Items?Recursive=true&IncludeItemTypes=Episode")["Items"]}
         gate = StopGate()

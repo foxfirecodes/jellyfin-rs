@@ -25,7 +25,7 @@ Rust Desktop exposes **Quality** in the player settings. Rust Android exposes it
 | Jellyfin rejects the offer | Keep the current stream and show the error. |
 | The replacement fails to start | Retire the failed offer and reopen the last working stream at the handoff position. A stop during the change cancels it and saves the outgoing position. |
 
-The client serializes progress reports and resumes reporting with the replacement session once its media is ready. It retires superseded encodes through **ActiveEncodings**. Rust Server accepts a progress-only handoff when its authenticated viewer still owns the preceding session, without a new play count. A late report from a retired session cannot replace it. The menu starts at Auto for a new video.
+The client serializes progress reports and resumes reporting with the replacement session once its media is ready. It retires superseded encodes through **ActiveEncodings**. Rust Server accepts a progress-only handoff when its authenticated viewer still owns the preceding session, without a new play count. A late report from a retired session cannot replace it. A new video starts at the saved [default video quality](#native-playback-defaults), which starts at Auto for each account and server.
 
 Run `uv run --offline --script qa/server/native_quality.py --failures` with a Linux `flow-qa` build of the client and a current Rust Server build. Add `--pinned` for Jellyfin 12.4 and `--apk PATH` to use Media3 on the Android emulator. The replay covers a two-audio-track video with a text sidecar, a paused seek, Direct Play to capped HLS and back, play count, and the persisted stop position. The failure replay rejects a PlaybackInfo request and a replacement's HLS manifest independently.
 
@@ -45,6 +45,18 @@ Open **Play queue** in the Rust Desktop or Android player header. The list opens
 
 Previous follows the displayed order and stops at its first row in every mode. **Play next** inserts after the current entry, or after the selected destination during an explicit handoff. **Add to play queue** appends. While shuffled, those additions also go after the current entry or at the end of the saved order, respectively. A new queue starts with Repeat and Shuffle off. **Shuffle All** still randomizes the initial selection. [Pinned Web queue manager](https://github.com/jellyfin/jellyfin-web/blob/0a580ce8df89282dfd120b6d5efb8e106da23bd5/src/components/playback/playqueuemanager.js)
 
+Natural completion follows the viewer's [autoplay setting](#native-playback-defaults) before opening any queued video or repeating it. Manual Next, Previous and row selection follow the displayed queue and repeat mode regardless of autoplay.
+
 An explicit selection uses the same stop-and-open path as Next and Previous. Extra skips during the outgoing stop report are ignored. When the queue is open during the wait, a different row selection can replace the pending destination. Back cancels a pending handoff. The local queue belongs to the player and the signed-in account. While in SyncPlay, use the separate [group queue](syncplay.md#edit-the-group-queue). Leaving a group with playback still running starts a local queue with that occurrence.
 
 Run `uv run --offline --script qa/server/native_queue.py` with a Linux `flow-qa` client and Rust Server. Add `--pinned` for Jellyfin 12.4 and `--apk PATH` for the Android x86_64 emulator. The replay edits a paused queue, checks shuffle restoration and repeat, holds a stop report, verifies the outgoing resume position, and plays through the end of the edited queue. Android also checks the player window through a fullscreen selection.
+
+## Native playback defaults
+
+From the account menu, open **Playback settings**. Preferred audio and subtitle languages come from the server's language list. With **Prefer the file’s default audio track** on, Jellyfin can prefer a file's default track ahead of the configured language. Subtitle modes are Default, Smart, Only forced subtitles, Always show subtitles and Off. Saving reads the latest account configuration and sends it back with the edited fields.
+
+New playback, resume and the next item use Jellyfin's offered track choices. An explicit selection for the current video takes precedence, including during a live quality change. Default video quality uses the same Auto, Original and bitrate choices as the player. It is saved on the device for the current server and account. The in-player Quality menu applies its choice to the current video. The server's profiles and playback permissions still govern each offer.
+
+**Play next episode automatically** applies to any upcoming video on natural completion, including a repeat. Off closes the video at that boundary. Native reads the account's value at sign-in, session restore, and after saving Playback settings. Manual skip and queue selection stay available. Audio continuation and SyncPlay transport follow their own rules, and SyncPlay negotiates its stream independently of the native default quality. Rust's viewer configuration starts with autoplay Off until the account enables it. [Pinned Web playback manager](https://github.com/jellyfin/jellyfin-web/blob/0a580ce8df89282dfd120b6d5efb8e106da23bd5/src/components/playback/playbackmanager.js#L3550)
+
+Run `uv run --offline --script qa/server/native_playback_preferences.py` with a Linux `flow-qa` client. Add `--pinned` for Jellyfin 12.4 and `--apk PATH` for Android x86_64 Media3.

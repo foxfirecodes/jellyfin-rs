@@ -1,5 +1,5 @@
 use crate::{
-    jellyfin::{Client, Item, ItemKind},
+    jellyfin::{Client, Item, ItemKind, Quality},
     playback::Playback,
 };
 use anyhow::{Result, ensure};
@@ -117,9 +117,17 @@ pub struct Queue {
     last_id: EntryId,
     repeat: Repeat,
     sorted_order: Option<Vec<EntryId>>,
+    pub default_quality: Quality,
 }
 
 impl Queue {
+    pub fn with_default_quality(default_quality: Quality) -> Self {
+        Self {
+            default_quality,
+            ..Self::default()
+        }
+    }
+
     pub fn submit(
         &mut self,
         playback: &mut Playback,
@@ -187,7 +195,7 @@ impl Queue {
         completed: bool,
     ) {
         if self.replacement.is_none() && completed {
-            self.replacement = self.next_id();
+            self.replacement = self.autoplay_next_id(client.episode_autoplay());
         }
         if !self.start_replacement(playback, ctx, client) {
             self.clear();
@@ -197,6 +205,7 @@ impl Queue {
     pub fn clear(&mut self) {
         *self = Self {
             last_id: self.last_id,
+            default_quality: self.default_quality,
             ..Self::default()
         };
     }
@@ -346,6 +355,7 @@ impl Queue {
             client,
             entry.item.clone(),
             std::mem::take(&mut entry.start_ms),
+            self.default_quality,
         );
         true
     }
@@ -370,6 +380,15 @@ impl Queue {
                     .or_else(|| (self.repeat == Repeat::All).then(|| &self.entries[0]))
                     .map(|entry| entry.id)
             }
+        }
+    }
+
+    fn autoplay_next_id(&self, enabled: bool) -> Option<EntryId> {
+        let id = self.next_id()?;
+        if enabled || self.entries[self.index(id)?].item.kind.audio() {
+            Some(id)
+        } else {
+            None
         }
     }
 
@@ -448,10 +467,10 @@ impl Queue {
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn pending(&self, playback: &Playback) -> Option<(&Item, i64)> {
+    pub fn pending(&self, playback: &Playback, autoplay: bool) -> Option<(&Item, i64)> {
         let id = self.replacement.or_else(|| {
             if playback.saving_completed_item() {
-                self.next_id()
+                self.autoplay_next_id(autoplay)
             } else {
                 None
             }
@@ -551,6 +570,17 @@ mod tests {
         assert_eq!(ended.next_id(), Some(first));
         ended.current = Some(first);
         assert!(!ended.has_previous());
+    }
+
+    #[test]
+    fn autoplay_off_gates_the_upcoming_video_without_disabling_next() {
+        let mut queue = queue(&["arrival", "departure"], 0);
+        let next = queue.next_id();
+        assert!(queue.has_next());
+        assert_eq!(queue.autoplay_next_id(false), None);
+        assert_eq!(queue.autoplay_next_id(true), next);
+        queue.entries[1].item.kind = ItemKind::Audio;
+        assert_eq!(queue.autoplay_next_id(false), next);
     }
 
     #[test]
