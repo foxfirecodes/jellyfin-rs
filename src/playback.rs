@@ -245,6 +245,17 @@ impl Playback {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn remote_transport(&self, intent: crate::platform::PlaybackIntent) {
+        if let Self::Active(active) = self
+            && active.started
+            && !active.sync
+            && active.change.is_none()
+        {
+            active.player.remote_transport(intent);
+        }
+    }
+
     fn open(
         ctx: &egui::Context,
         client: &Client,

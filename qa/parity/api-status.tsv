@@ -139,13 +139,16 @@ subtitle	P	External text plus supported embedded ASS and text delivery. No arbit
 font_attachment	P	Recognized subtitle font attachments only.
 bitrate_test	I	Returns bounded probe bytes for client bitrate estimation.
 started	P	Tracks self playback for supported media. No remote targets or richer session behavior.
-playback_sessions::sessions	P	Active local playback/dashboard subset. No remote control or capability discovery.
+playback_sessions::sessions	P	Active playback and dashboard rows, and same-account advertised live receiver discovery.
 diagnostics::report	I	Admin report for active playback, recent errors and library indexing.
 progress	P	Updates progress and resume with supported playback event fields.
 stopped	P	Updates watch state and resume, and ends supported playback sessions.
-capabilities	N	Acknowledges authentication without registering capabilities.
+remote::capabilities	P	Advertises supported video playback and media control for the caller's session.
+remote::full_capabilities	P	Stores the caller's video receiver capabilities.
+remote::play	P	Sends one authorized movie or episode to a live same-account receiver with Play Now.
+remote::transport	P	Sends Pause, Unpause, Stop or Seek to an eligible receiver.
 accounts::logout	I	Revokes the session and cleans up live state.
-tasks::socket	P	Keepalive, scan/task, catalog, user-data and SyncPlay messages. Other subscriptions and remote commands are absent.
+tasks::socket	P	Keepalive, scan/task, catalog, user-data, SyncPlay and authenticated Play To commands.
 branding	N	Fixed blank branding with disabled splash screen.
 GET /branding/css	N	Always empty CSS.
 GET /quickconnect/enabled	P	Quick Connect is always enabled. No administrator switch.

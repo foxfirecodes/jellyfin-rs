@@ -966,6 +966,29 @@ impl Player {
         }
     }
 
+    pub fn remote_transport(&self, intent: PlaybackIntent) {
+        let (command, value) = match intent {
+            PlaybackIntent::Pause(true) => (0, 0),
+            PlaybackIntent::Pause(false) => (1, 0),
+            PlaybackIntent::Seek(position) => (2, position),
+            _ => return,
+        };
+        let _ = self.0.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("remoteTransport"),
+                jni_sig!((i64, i64, i32, i64) -> ()),
+                &[
+                    JValue::Long(self.1),
+                    JValue::Long(self.2),
+                    JValue::Int(command),
+                    JValue::Long(value),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn status(&self) -> PlayerStatus {
         match self.snapshot() {
             Ok([1, ..]) => PlayerStatus::Loading,

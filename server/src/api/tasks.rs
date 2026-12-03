@@ -149,12 +149,14 @@ pub(super) async fn socket(
 ) -> Response {
     let token = scope.token;
     let session = scope.session;
+    let device = scope.client;
     ws.on_upgrade(move |mut socket| async move {
         enum Change {
             Task,
             Library(std::sync::Arc<crate::catalog::LibraryBatch>),
             Watch(std::sync::Arc<super::library::WatchChange>),
             SyncPlay(std::sync::Arc<super::syncplay::Event>),
+            Remote(Value),
             KeepAlive,
             Reauthorize,
         }
@@ -163,6 +165,8 @@ pub(super) async fn socket(
         let mut library = state.0.catalog.subscribe_library();
         let mut watch = state.0.watch_changes.subscribe();
         let mut revocations = state.0.sessions_revoked.subscribe();
+        let mut remote =
+            super::remote::Connection::open(&state, &token, &session.token_hash, device);
         let mut syncplay = state
             .0
             .syncplay
@@ -175,6 +179,7 @@ pub(super) async fn socket(
                 _ = revocations.changed() => Change::Reauthorize,
                 incoming = socket.recv() => match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        remote.seen();
                         let Ok(request) = serde_json::from_str::<SocketRequest>(&text) else {
                             continue;
                         };
@@ -215,6 +220,7 @@ pub(super) async fn socket(
                     Err(RecvError::Lagged(_)) => break,
                     Err(RecvError::Closed) => break,
                 },
+                command = remote.recv() => Change::Remote(command),
                 _ = keep_alive.tick() => Change::KeepAlive,
             };
             let Ok(Some(current_session)) = state.0.store.authorize(&token) else {
@@ -266,6 +272,7 @@ pub(super) async fn socket(
                     json!({"MessageType": "ScheduledTasksInfo", "Data": [task]})
                 }
                 Change::Task => break,
+                Change::Remote(command) => command,
                 Change::Reauthorize => continue,
                 Change::KeepAlive => {
                     state

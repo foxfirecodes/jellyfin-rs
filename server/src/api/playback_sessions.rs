@@ -18,15 +18,15 @@ const PLAYER_TTL: Duration = Duration::from_secs(120);
 pub(super) struct PlaybackSessions(Mutex<HashMap<Vec<u8>, Playing>>);
 
 #[derive(Clone)]
-struct Playing {
+pub(super) struct Playing {
     session_id: String,
     device: ClientDevice,
-    item_id: String,
+    pub(super) item_id: String,
     offer: Option<String>,
     method: PlayMethod,
-    position: i64,
-    paused: bool,
-    can_seek: bool,
+    pub(super) position: i64,
+    pub(super) paused: bool,
+    pub(super) can_seek: bool,
     last_report: Instant,
 }
 
@@ -88,12 +88,24 @@ impl PlaybackSessions {
     pub(super) fn remove(&self, token: &[u8]) {
         self.0.lock().expect("playback sessions").remove(token);
     }
+
+    pub(super) fn remote_state(&self, token: &[u8]) -> Option<Playing> {
+        self.0
+            .lock()
+            .expect("playback sessions")
+            .get(token)
+            .filter(|row| row.last_report.elapsed() < PLAYER_TTL)
+            .cloned()
+    }
 }
 
 pub(super) async fn sessions(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
 ) -> ApiResult<Json<Vec<Value>>> {
+    if let Some(user) = scope.query.get("controllablebyuserid") {
+        return Ok(Json(super::remote::discover(&state, &scope, user)?));
+    }
     let device = scope.query.get("deviceid");
     if !scope.session.account.administrator || device.is_some() {
         // Web's Playback Info requests its own offer by DeviceId, even before Start.

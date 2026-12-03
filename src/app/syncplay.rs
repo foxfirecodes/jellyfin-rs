@@ -942,7 +942,19 @@ impl SyncPlay {
         }
     }
 
-    pub fn tick(&mut self, ctx: &egui::Context, client: &Client, playback: &mut Playback) {
+    pub fn tick(
+        &mut self,
+        ctx: &egui::Context,
+        client: &Client,
+        playback: &mut Playback,
+        remote: &mut super::remote::Remote,
+        receive: bool,
+    ) -> Vec<crate::jellyfin::remote::Incoming> {
+        use crate::jellyfin::remote::Incoming;
+        if self.link.is_none() {
+            self.link = Some(Link::start(ctx, client));
+        }
+        let mut incoming = Vec::new();
         while let Some(event) = self
             .link
             .as_ref()
@@ -952,6 +964,7 @@ impl SyncPlay {
                 LinkEvent::Connected => {
                     self.online = true;
                     self.next_clock = Some(Instant::now());
+                    remote.reconnected();
                     if self.reconnect
                         && let Some(id) = self.group.as_ref().map(|group| group.group_id)
                     {
@@ -972,6 +985,12 @@ impl SyncPlay {
                 }
                 LinkEvent::Message(Event::SyncPlayCommand(command)) => {
                     self.receive_command(command)
+                }
+                LinkEvent::Message(Event::RemotePlay(command)) => {
+                    incoming.push(Incoming::Play(command))
+                }
+                LinkEvent::Message(Event::RemotePlaystate(command)) => {
+                    incoming.push(Incoming::Playstate(command))
                 }
                 LinkEvent::Message(Event::Other) => {}
             }
@@ -995,7 +1014,12 @@ impl SyncPlay {
                 Some("Jellyfin did not confirm the SyncPlay group. Try joining again.".into());
             self.menu_open = true;
         }
-        if self.online && self.clock_job.is_none() && self.next_clock.is_some_and(|at| now >= at) {
+        let use_clock = self.menu_open || self.joined();
+        if use_clock
+            && self.online
+            && self.clock_job.is_none()
+            && self.next_clock.is_none_or(|at| now >= at)
+        {
             let client = client.clone();
             self.clock_job = Some(Job::start(ctx, move || client.sync_clock()));
             self.next_clock = None;
@@ -1052,12 +1076,17 @@ impl SyncPlay {
             ctx.request_repaint_after(clock.saturating_duration_since(now));
         }
         if !self.menu_open && !self.joined() && self.request.is_none() && self.requests.is_empty() {
-            self.link = None;
-            self.online = false;
             self.clock = None;
             self.clock_job = None;
             self.next_clock = None;
         }
+        remote.advertise(
+            ctx,
+            client,
+            self.online,
+            receive && !self.joined() && !playback.in_sync(),
+        );
+        incoming
     }
 
     fn group_update(

@@ -16,6 +16,7 @@ pub mod identify;
 mod playback_preferences;
 mod quality;
 pub mod quick_connect;
+pub(crate) mod remote;
 pub mod search;
 pub mod syncplay;
 pub(crate) mod timeline;

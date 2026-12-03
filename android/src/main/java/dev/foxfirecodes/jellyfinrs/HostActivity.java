@@ -594,6 +594,18 @@ public final class HostActivity extends NativeActivity {
         if (syncPlaying) transport.offer(new long[] {2, target});
         else seek(target);
     }
+
+    public void remoteTransport(long key, long revision, int command, long value) {
+        runOnUiThread(() -> {
+            if (key != playbackKey || revision != playbackRevision || syncPlaying
+                    || !prepared || mediaPlayer == null || qualityReplacing) return;
+            if (command == 0 || command == 1) {
+                playLocally(command == 1);
+            } else if (command == 2 && backgroundDuration() > 0) {
+                userSeek((int) Math.max(0, Math.min(value, backgroundDuration())));
+            }
+        });
+    }
     public void closePlayer() {
         runOnUiThread(this::exitPlayer);
     }
