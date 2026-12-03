@@ -470,6 +470,10 @@ Stock Web's HLS player chooses when to switch. A healthy seek in Chromium stayed
 
 Run the stock Web replay with `PYTHONDONTWRITEBYTECODE=1 uv run --offline --script qa/server/adaptive_quality.py --syncplay --evidence .private/server-qa/adaptive-group`. For the single-viewer worker-delay case, replace `--syncplay` with `--impairment encoder`. [Replay script](../qa/server/adaptive_quality.py).
 
+#### Distributed transcoding proposal
+
+The [distributed transcoding proposal](distributed-transcoding.md) describes LAN worker pools for eligible VOD fragment jobs and records the Intel VA-API and remote RTX feasibility results.
+
 #### Future work: shared HLS encodes
 
 In a SyncPlay watch party, several viewers may request the same encoded segment. Today a configured live TCP feed can share its upstream connection while each playback offer owns its encoding worker. The proposal is to share one FFmpeg job and its output across eligible sessions requesting the same rendition and segment.
