@@ -275,7 +275,7 @@ def refresh_check(server, sidecar, item, *, reference, probe=None):
 
 @contextmanager
 def android_wire(origin, trace, *, capture_playback=False, media_dir=None, capture_timing=False,
-                 reject=None):
+                 reject=None, on_download_chunk=None):
     """Relay emulator requests to loopback while keeping tokens out of evidence."""
     class Handler(BaseHTTPRequestHandler):
         def relay(self):
@@ -283,9 +283,11 @@ def android_wire(origin, trace, *, capture_playback=False, media_dir=None, captu
             request = request_shape(self.path)
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             lower = request["path"].lower()
+            download = lower.startswith("/items/") and lower.endswith("/download")
             query = {key.lower(): values[0] for key, values in parse_qs(urlsplit(self.path).query).items()}
             watched = (lower.startswith("/videos/") or lower.startswith("/sessions/playing")
                        or lower.endswith("/playbackinfo") or lower == "/users/authenticatebyname")
+            watched |= download and on_download_chunk is not None
             if lower.startswith("/sessions/playing") and body:
                 report = json.loads(body)
                 request.update(item=report.get("ItemId"), method=report.get("PlayMethod"),
@@ -378,8 +380,12 @@ def android_wire(origin, trace, *, capture_playback=False, media_dir=None, captu
                         elif segment is not None:
                             self.wfile.write(segment)
                         else:
+                            notify = on_download_chunk if download else None
                             while chunk := response.read(65536):
                                 self.wfile.write(chunk)
+                                if notify:
+                                    notify()
+                                    notify = None
                     if capture_timing and watched:
                         self.wfile.flush()
                         request["forwarded_ns"] = time.monotonic_ns()
@@ -412,14 +418,14 @@ def image_text(screenshot):
 
 @contextmanager
 def android_session(android, apk, device, server, evidence, *, capture_playback=False, media_dir=None,
-                    capture_timing=False, reject=None):
+                    capture_timing=False, reject=None, on_download_chunk=None):
     device.path = evidence
     trace = []
     device.reset_portrait()
     device.adb("uninstall", android.PACKAGE, check=False)
     device.adb("install", apk)
     with android_wire(server.origin, trace, capture_playback=capture_playback, media_dir=media_dir,
-                      capture_timing=capture_timing, reject=reject) as port:
+                      capture_timing=capture_timing, reject=reject, on_download_chunk=on_download_chunk) as port:
         device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
         try:
             def home_ready():

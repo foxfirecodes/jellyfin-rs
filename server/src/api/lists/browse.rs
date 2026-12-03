@@ -342,6 +342,7 @@ fn member_page(
                     item,
                     &history,
                     detailed.then_some(&account.playback),
+                    account.download,
                 );
                 if list.kind == ListKind::Playlist {
                     row["PlaylistItemId"] = json!(occurrence);

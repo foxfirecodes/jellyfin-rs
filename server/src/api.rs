@@ -211,6 +211,7 @@ pub fn router(state: State) -> Router {
                 .post(library::edit_metadata)
                 .delete(lists::delete_list),
         )
+        .route("/items/{id}/download", get(download))
         .route(
             "/userfavoriteitems/{id}",
             post(set_favorite).delete(set_favorite),
@@ -1039,6 +1040,26 @@ async fn video(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let item = scope.media_variant(scope.item(&id)?, scope.query.get("mediasourceid"))?;
+    let video = finished_file(&scope, item).await?;
+    let source = video.source.file().ok_or(NOT_FOUND)?;
+    if scope.query.flag("static") != Some(true)
+        || !(file.eq_ignore_ascii_case("stream")
+            || file.split_once('.').is_some_and(|(name, ext)| {
+                name.eq_ignore_ascii_case("stream") && ext.eq_ignore_ascii_case(&video.container)
+            }))
+    {
+        return Err(NOT_FOUND);
+    }
+    Ok(source.serve(method, headers).await)
+}
+
+fn downloadable(item: &Item) -> bool {
+    item.video().is_some_and(|video| {
+        video.source.file().is_some() && !video.discontinuous() && !video.growing()
+    })
+}
+
+async fn finished_file(scope: &Scope, item: &Item) -> ApiResult<Arc<Video>> {
     let video = item.video().ok_or(NOT_FOUND)?;
     if !scope.catalog.verify_root(item).await {
         return Err(ApiError(StatusCode::CONFLICT));
@@ -1052,15 +1073,42 @@ async fn video(
                 .recording_marker()
                 .await
                 .map_err(anyhow::Error::from)?)
-        || scope.query.flag("static") != Some(true)
-        || !(file.eq_ignore_ascii_case("stream")
-            || file.split_once('.').is_some_and(|(name, ext)| {
-                name.eq_ignore_ascii_case("stream") && ext.eq_ignore_ascii_case(&video.container)
-            }))
     {
         return Err(NOT_FOUND);
     }
-    Ok(source.serve(method, headers).await)
+    Ok(video)
+}
+
+async fn download(
+    scope: Scope,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let item = scope.item(&id)?;
+    if !scope.session.account.download {
+        return Err(FORBIDDEN);
+    }
+    let video = finished_file(&scope, item).await?;
+    let source = video.source.file().ok_or(NOT_FOUND)?;
+    let mut response = source.serve(method, headers).await;
+    if response.status().is_success() {
+        let filename = source
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("video");
+        let encoded: String = url::form_urlencoded::byte_serialize(filename.as_bytes()).collect();
+        let disposition = format!(
+            "attachment; filename*=UTF-8''{}",
+            encoded.replace('+', "%20").replace('*', "%2A")
+        );
+        response.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            header::HeaderValue::from_str(&disposition).map_err(|_| BAD_REQUEST)?,
+        );
+    }
+    Ok(response)
 }
 
 async fn subtitle(

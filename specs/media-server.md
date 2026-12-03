@@ -265,6 +265,14 @@ The current policy applies to existing tokens, including requests from a browser
 
 Saving a restriction cancels that account's HLS plans for the denied roots. An older offer stays invalid when access is restored. Other viewers' offers remain usable. A request already authorized and streaming bytes can finish. A fresh stock Web session reads the new library list. A browser may retain cards or bytes it already received. The policy never clears watch history, so a restored library exposes the earlier saved position.
 
+### File downloads
+
+`GET /Items/{id}/Download` and HEAD serve the original indexed file as an attachment, with byte ranges and the same source checks as static streaming. The viewer needs current access to the item's library and the **Allow media downloads** permission. Administrators use the same permission check. New local accounts start with downloads allowed. Accounts migrated from earlier Rust schemas keep their previous disabled setting. Backup restores accept schemas 9 and 10 and migrate those accounts with downloads disabled.
+
+Downloads cover completed file media. The server reads the original source from the library mount without creating files there. `CanDownload` reflects the viewer's permission and item eligibility. Setting the permission through `POST /Users/{id}/Policy` preserves other settings omitted from the request, including collection management.
+
+Run `uv run --offline --script qa/server/native_offline_download.py --evidence PATH` for policy defaults, partial policy writes, denied requests, attachment and range checks, and older archive restores. See [Android downloaded videos](android-playback.md#downloaded-videos) for the native replay.
+
 ### Per-viewer transcoding permissions
 
 In **Dashboard → Users → Profile**, administrators can independently allow audio encoding, video encoding, and conversion without re-encoding. A combined encode requires both encoding permissions. A copy-only HLS remux requires the remux permission. An audio-only encode can copy video with the audio permission. Direct Play remains available for compatible media. Existing accounts retain all three permissions until an administrator changes them.

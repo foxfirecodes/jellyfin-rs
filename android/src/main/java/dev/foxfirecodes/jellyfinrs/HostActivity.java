@@ -443,14 +443,18 @@ public final class HostActivity extends NativeActivity {
     }
 
     public void openPlayer(String title, String cardTitle, String cardSubtitle,
-                           long startMs, boolean audioOnly, long key, boolean sync) {
+                           long startMs, boolean audioOnly, long key, boolean sync, boolean local) {
         int start = (int) Math.min(startMs, Integer.MAX_VALUE);
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             mediaTitle = cardTitle;
             mediaSubtitle = cardSubtitle;
             mediaArt = null;
-            showPlayer(title, start, audioOnly, key, sync);
+            if (local) {
+                previousAvailable = false;
+                nextAvailable = false;
+            }
+            showPlayer(title, start, audioOnly, key, sync, local);
         });
     }
 
@@ -610,7 +614,8 @@ public final class HostActivity extends NativeActivity {
         if (cancel) transport.offer(new long[] {CANCEL_TRANSITION, 0});
     }
 
-    private void showPlayer(String title, int start, boolean audioOnly, long key, boolean sync) {
+    private void showPlayer(String title, int start, boolean audioOnly, long key, boolean sync,
+                            boolean local) {
         if (waitingForReplacement() && this.audioOnly != audioOnly) finishPlayer(STOPPED, 0);
         boolean continuing = waitingForReplacement();
         closePlayerQueueMenu();
@@ -701,7 +706,7 @@ public final class HostActivity extends NativeActivity {
                     control.report("playback", playerDialog.getWindow(), opening.surface(), recent);
                 }
             }
-        }, audioOnly, sync);
+        }, audioOnly, sync, local);
         overlay.addView(controls, new FrameLayout.LayoutParams(-1, -1));
         playerInfo = new PlaybackInfoPanel(this);
         FrameLayout.LayoutParams infoLayout = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP | Gravity.END);

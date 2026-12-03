@@ -31,6 +31,7 @@ final class VideoControls extends FrameLayout {
     private final View bottomBar;
     private final ImageButton syncPlay;
     private final ImageButton queue;
+    private final boolean local;
     private final ImageButton lock;
     private final ImageButton toggle;
     private final ImageButton previous;
@@ -65,8 +66,10 @@ final class VideoControls extends FrameLayout {
         void report();
     }
 
-    VideoControls(Context context, String title, Actions actions, boolean audioOnly, boolean synced) {
+    VideoControls(Context context, String title, Actions actions, boolean audioOnly, boolean synced,
+                  boolean local) {
         super(context);
+        this.local = local;
         setBackgroundColor(0x60000000);
         FrameLayout visibleControls = new FrameLayout(context);
         chrome = visibleControls;
@@ -82,10 +85,11 @@ final class VideoControls extends FrameLayout {
         heading.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
         syncPlay = button("SyncPlay", Icon.GROUP, 24, actions::syncPlay);
+        syncPlay.setVisibility(local ? GONE : VISIBLE);
         if (synced) syncPlay.setColorFilter(ACCENT);
         header.addView(syncPlay, new LinearLayout.LayoutParams(dp(48), dp(56)));
         queue = button("Play queue", Icon.QUEUE, 24, actions::queue);
-        queue.setVisibility(synced ? GONE : VISIBLE);
+        queue.setVisibility(synced || local ? GONE : VISIBLE);
         header.addView(queue, new LinearLayout.LayoutParams(dp(48), dp(56)));
         header.addView(button("Report playback issue", Icon.FLAG, 24, actions::report),
             new LinearLayout.LayoutParams(dp(48), dp(56)));
@@ -95,10 +99,12 @@ final class VideoControls extends FrameLayout {
         toggle.setEnabled(false);
         visibleControls.addView(toggle, new LayoutParams(dp(66), dp(66), Gravity.CENTER));
         previous = button("Previous track", Icon.PREVIOUS, 32, actions::previous);
+        previous.setVisibility(local ? GONE : VISIBLE);
         LayoutParams previousLayout = new LayoutParams(dp(56), dp(56), Gravity.CENTER);
         previous.setTranslationX(-dp(85));
         visibleControls.addView(previous, previousLayout);
         next = button("Next track", Icon.NEXT, 32, actions::next);
+        next.setVisibility(local ? GONE : VISIBLE);
         next.setTranslationX(dp(85));
         visibleControls.addView(next, new LayoutParams(dp(56), dp(56), Gravity.CENTER));
         trackAvailability(false, false);
@@ -257,7 +263,7 @@ final class VideoControls extends FrameLayout {
     void syncStatus(boolean synced, boolean prepared) {
         if (synced) syncPlay.setColorFilter(ACCENT);
         else syncPlay.clearColorFilter();
-        queue.setVisibility(synced ? GONE : VISIBLE);
+        queue.setVisibility(synced || local ? GONE : VISIBLE);
         speed.setEnabled(prepared && !synced);
     }
 

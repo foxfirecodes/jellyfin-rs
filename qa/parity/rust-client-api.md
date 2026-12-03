@@ -60,7 +60,7 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | GET | `/Items/{id}/ExternalIdInfos` | Discover the provider ID fields for Identify. [Identify API](../../src/jellyfin/identify.rs) |
 | POST | `/Items/RemoteSearch/Movie`, `/Items/RemoteSearch/Series`, `/Items/RemoteSearch/Apply/{id}` | Search for and apply a movie or series match. [Identify API](../../src/jellyfin/identify.rs) |
 | DELETE | `/Items/{id}` | Delete authorized item. [Home API](../../src/jellyfin/home.rs) |
-| GET | `/Items/{id}/Download` | Desktop save, Android media export, URL copied from item menu. [Home API](../../src/jellyfin/home.rs), [Android export](../../android/src/main/java/dev/foxfirecodes/jellyfinrs/MediaExports.java) |
+| GET | `/Items/{id}/Download` | Desktop save, Android export and private offline downloads, and the URL copied from the item menu. [Home API](../../src/jellyfin/home.rs), [Android downloads](../../src/jellyfin/downloads.rs) |
 
 ## Streaming, reporting, SyncPlay and TV
 

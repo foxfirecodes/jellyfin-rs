@@ -62,7 +62,7 @@ def require(condition, message):
 
 
 @contextmanager
-def emulator(run, *, native_size=(1080, 2424), tv_image=None):
+def emulator(run, *, native_size=(1080, 2424), tv_image=None, verify_pid=False):
     image = tv_image.resolve() if tv_image else SDK / IMAGE
     if not (image / "system.img").is_file():
         raise RuntimeError(f"Android SDK image not found at {image}")
@@ -101,6 +101,17 @@ def emulator(run, *, native_size=(1080, 2424), tv_image=None):
                 "TMPDIR": scratch, "TMP": scratch, "TEMP": scratch})
         device = Device(run)
         try:
+            if verify_pid:
+                def ports_owned():
+                    for port in (PORT, PORT + 1):
+                        listeners = subprocess.check_output(
+                            ["ss", "-Hltnp", "sport", "=", f":{port}"], text=True)
+                        if f"pid={process.pid}," not in listeners:
+                            return False
+                    return True
+
+                until("Both emulator ports must belong to the disposable guest", ports_owned, 25)
+
             def booted():
                 if process.poll() is not None:
                     raise RuntimeError(f"Emulator exited. See {run / 'emulator.log'}")
