@@ -80,11 +80,16 @@ impl AnimeEpisodes {
                 .all(|episode| episode == candidate)
                 .then_some(candidate);
         }
-        if absolute_filename || season == 1 {
+        if absolute_filename
+            || season == 1
+                && ranges
+                    .iter()
+                    .any(|range| range.target.season != 1 || range.target.number != range.first)
+        {
             return None;
         }
-        // A base-series match can anchor explicitly numbered later seasons and
-        // specials. A cour with an offset or a split across series cannot.
+        // A base-series match can anchor explicitly numbered files beyond the
+        // mapped episodes. A cour with an offset or split series cannot.
         let anchor = ranges.iter().find(|range| {
             range.first == 1 && range.target.season == 1 && range.target.number == 1
         })?;
@@ -159,7 +164,15 @@ mod tests {
                 })
             );
         }
-        assert_eq!(rows.find(1, 1, 13, false), None);
+        assert_eq!(
+            rows.find(1, 1, 13, false),
+            Some(TvdbEpisodePosition {
+                series: 40,
+                season: 1,
+                number: 13,
+            })
+        );
+        assert_eq!(rows.find(1, 1, 13, true), None);
         assert_eq!(rows.find(1, 2, 7, true), None);
         assert_eq!(rows.find(2, 3, 7, false), None);
         assert_eq!(rows.find(3, 2, 7, false), None);

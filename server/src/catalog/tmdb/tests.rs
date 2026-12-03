@@ -142,8 +142,12 @@ async fn provider(
             {"id":453, "title":"Timer New", "overview":"New synopsis", "poster_path":"/timer-new.png"}
         ]}),
         ("/3/search/tv", Some("Lantern")) if query["first_air_date_year"] == "2024" => json!({
-            "results": [{"id": 40, "name": "Lantern", "first_air_date": "2024-01-01",
-                "overview": "Series summary", "poster_path": "/series.png"}]
+            "results": [
+                {"id": 39, "name": "Lantern", "first_air_date": "2023-01-01"},
+                {"id": 40, "name": "Lantern", "first_air_date": "2024-01-01",
+                 "overview": "Series summary", "poster_path": "/series.png"},
+                {"id": 41, "name": "Lantern", "first_air_date": "2024-02-01"}
+            ]
         }),
         ("/3/tv/40/season/1", None) => json!({
             "id": 55, "name": "Book One", "overview": "Season summary", "poster_path": "/season.png",
@@ -418,6 +422,7 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
     assert!(row(&movies_rows, "Twin")["ProviderIds"]["Tmdb"].is_null());
     let shows = read_json(&app, &read_rows("Series,Season,Episode"), &viewer).await;
     assert_eq!(row(&shows, "Lantern")["Overview"], "Series summary");
+    assert_eq!(row(&shows, "Lantern")["ProviderIds"]["Tmdb"], "40");
     assert_eq!(row(&shows, "Book One")["ProviderIds"]["Tmdb"], "55");
     assert!(row(&shows, "Book One")["ImageTags"]["Primary"].is_null());
     let episode = row(&shows, "The Bell");

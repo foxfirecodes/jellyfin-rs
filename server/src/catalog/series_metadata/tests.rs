@@ -73,7 +73,16 @@ fn release_cleanup_and_aliases_keep_remakes_and_cours_distinct() {
     for alias in ["Clock of the Sky", "Sora no Tokei", "空の時計"] {
         assert_eq!(match_title(titles(), alias, Some(2024)).unwrap().id, 2024);
     }
-    assert!(match_title(titles(), "Sora no Tokei", None).is_none());
+    assert_eq!(
+        match_title(titles(), "Sora no Tokei", None).unwrap().id,
+        2018
+    );
+    let mut canonical = titles();
+    canonical[1].name = "Sora no Tokei".into();
+    assert_eq!(
+        match_title(canonical, "Sora no Tokei", None).unwrap().id,
+        2024
+    );
     assert!(match_title(titles(), "Sora no Tokei: Second Cour", Some(2024)).is_none());
     assert!(match_title(titles(), "Sora no Tokei", Some(2023)).is_none());
 }

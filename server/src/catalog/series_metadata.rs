@@ -1112,22 +1112,28 @@ impl Anime {
     }
 }
 
-pub(super) fn match_title(mut titles: Vec<Title>, query: &str, year: Option<u16>) -> Option<Title> {
+pub(super) fn match_title(titles: Vec<Title>, query: &str, year: Option<u16>) -> Option<Title> {
     let key = title_key(query);
     if key.is_empty() {
         return None;
     }
-    titles.retain(|title| {
-        year.is_none_or(|year| title.year == Some(year))
-            && std::iter::once(&title.name)
-                .chain(&title.aliases)
-                .any(|name| title_key(name) == key)
-    });
-    let chosen = titles.pop()?;
     titles
-        .iter()
-        .all(|title| title.id == chosen.id)
-        .then_some(chosen)
+        .into_iter()
+        .filter(|title| year.is_none_or(|year| title.year == Some(year)))
+        .rev()
+        .filter_map(|title| {
+            let rank = if title_key(&title.name) == key {
+                2
+            } else if title.aliases.iter().any(|name| title_key(name) == key) {
+                1
+            } else {
+                return None;
+            };
+            Some((rank, title))
+        })
+        // Among equally strong names, keep the first result from the provider.
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, title)| title)
 }
 
 pub(super) fn title_key(name: &str) -> String {

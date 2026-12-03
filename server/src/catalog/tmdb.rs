@@ -234,6 +234,8 @@ struct Title {
     overview: Option<String>,
     poster_path: Option<String>,
     backdrop_path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    provider_order_tie: bool,
 }
 
 impl Title {
@@ -379,7 +381,9 @@ impl Pass<'_> {
             previous.checked_at = incoming.checked_at;
             return previous;
         }
-        if self.lookup == Lookup::Cached && incoming.id == saved.id {
+        if incoming.id == saved.id
+            && (matches!(self.lookup, Lookup::Cached | Lookup::Missing) || self.lookup.automatic())
+        {
             incoming.match_note = incoming.match_note.or(saved.match_note);
         }
         if (self.lookup.automatic()
@@ -774,6 +778,10 @@ impl Pass<'_> {
             "tmdb-movie-title-v3",
             format!("{legacy_title}\0{year:?}").as_bytes(),
         );
+        let series_key = stable_id(
+            "tmdb-series-title-v3",
+            format!("{legacy_title}\0{year:?}").as_bytes(),
+        );
         let duration = item
             .video()
             .and_then(|video| video.duration_ticks())
@@ -786,7 +794,7 @@ impl Pass<'_> {
         let (key, legacy, comparison) = if kind == "movie" {
             (movie_key.as_str(), &legacy[..], TitleForm::MovieMatch)
         } else {
-            (v2.as_str(), &legacy[2..], TitleForm::SeriesMatch)
+            (series_key.as_str(), &legacy[1..], TitleForm::SeriesMatch)
         };
         if self.network_allowed() && report::debug_enabled() {
             eprintln!(
@@ -821,6 +829,12 @@ impl Pass<'_> {
                     };
                     Ok(match selected {
                         Ok(found) => {
+                            if found.provider_order_tie {
+                                eprintln!(
+                                    "INFO TMDb series selected by provider order item={}",
+                                    item.id
+                                );
+                            }
                             eprintln!(
                                 "INFO TMDb match item={} kind={kind} provider_id={}",
                                 item.id, found.id
@@ -936,6 +950,7 @@ impl Pass<'_> {
             overview: nonempty(found.overview),
             primary,
             backdrops: backdrop.into_iter().collect(),
+            match_note: found.provider_order_tie.then_some(MatchNote::ProviderOrder),
             ..Online::default()
         }
     }
@@ -1304,7 +1319,11 @@ fn best_match(
         .1
         .as_slice()
     {
-        [only] => Ok((*only).clone()),
+        [first, remaining @ ..] if remaining.is_empty() || comparison == TitleForm::SeriesMatch => {
+            let mut title = (*first).clone();
+            title.provider_order_tie = !remaining.is_empty();
+            Ok(title)
+        }
         [] => Err("no-match"),
         _ => Err("ambiguous"),
     }
