@@ -5,6 +5,8 @@
 !server/Cargo.toml
 !server/src/**/*.rs
 !server/src/catalog/subtitle-languages.tsv
+!server/data/anilist-tvdb.tsv
+!server/data/anibridge-MIT.txt
 !crates/jellyfin-protocol/Cargo.toml
 !crates/jellyfin-protocol/src/**/*.rs
 !src/lib.rs

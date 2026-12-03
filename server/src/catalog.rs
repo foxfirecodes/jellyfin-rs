@@ -1,3 +1,4 @@
+mod anime_episodes;
 mod changes;
 mod durable;
 mod movie_name;
@@ -625,39 +626,79 @@ impl CatalogState {
     async fn external_episode(
         &self,
         series: &Item,
+        order: &[Provider],
         item: &Item,
         season: u16,
         lookup: Lookup,
         shared_season: bool,
         cancel: &CancellationToken,
     ) -> Option<Online> {
-        let identity = series.online.external?;
-        if lookup.defer_automatic(item) {
-            return None;
+        let number = item.kind.index()?;
+        let identity = series
+            .online
+            .external
+            .filter(|_| order.contains(&Provider::Tvdb));
+        let joined = identity
+            .filter(|identity| {
+                identity.provider == Provider::AniList && order.contains(&Provider::AniList)
+            })
+            .and_then(|identity| {
+                self.series_metadata.mapped_episode(
+                    identity.id,
+                    season,
+                    number,
+                    item.absolute_episode,
+                )
+            });
+        let direct = identity
+            .filter(|identity| identity.provider == Provider::Tvdb)
+            .map(|identity| anime_episodes::TvdbEpisodePosition {
+                series: identity.id,
+                season,
+                number,
+            });
+        let changed = item.online.joined_episode != joined;
+        let item = if changed {
+            let mut reset = item.clone();
+            reset.online = Online::default();
+            Cow::Owned(reset)
+        } else {
+            Cow::Borrowed(item)
+        };
+        let reset = || changed.then(Online::default);
+        let Some(position) = direct.or(joined) else {
+            return reset();
+        };
+        let Some(remote) = self.series_metadata.remote(Provider::Tvdb) else {
+            return reset();
+        };
+        if lookup.defer_automatic(&item) {
+            return reset();
         }
-        let remote = self.series_metadata.remote(identity.provider)?;
         match remote
             .episode(
-                identity.id,
-                item,
-                season,
-                item.absolute_episode,
+                &item,
+                position,
+                direct.is_some() && item.absolute_episode,
                 lookup,
                 shared_season,
                 cancel,
             )
             .await
         {
-            Ok(fields) => fields,
+            Ok(Some(mut fields)) => {
+                fields.joined_episode = joined;
+                Some(fields)
+            }
+            Ok(None) => reset(),
             Err(error) => {
                 if !cancel.is_cancelled() {
                     eprintln!(
-                        "WARN {} episode lookup failed item={}: {error:#}",
-                        identity.provider.name(),
+                        "WARN TheTVDB episode lookup failed item={}: {error:#}",
                         item.id
                     );
                 }
-                None
+                reset()
             }
         }
     }
@@ -831,7 +872,7 @@ impl CatalogState {
         let mut updates = vec![Arc::new(updated)];
         if replaced_series {
             for child in current.children(&series).chain(current.episodes(previous)) {
-                if child.online_identity().is_some() {
+                if child.online_identity().is_some() || child.online.joined_episode.is_some() {
                     let mut child = child.clone();
                     child.online = Online::default();
                     updates.push(Arc::new(child));
@@ -1335,8 +1376,16 @@ impl CatalogState {
                 let series = catalog.parent(season).context("episode has no series")?;
                 let number = season.kind.index().context("episode season has no index")?;
                 if series.online.external.is_some() {
-                    self.external_episode(series, item, number, lookup, false, &self.shutdown)
-                        .await
+                    self.external_episode(
+                        series,
+                        self.series_order(&catalog, series),
+                        item,
+                        number,
+                        lookup,
+                        false,
+                        &self.shutdown,
+                    )
+                    .await
                 } else if let (Some(pass), Some(series_id)) = (&pass, series.online.id)
                     && !item.absolute_episode
                     && !pass.complete(item)
@@ -1376,7 +1425,11 @@ impl CatalogState {
             );
         } else {
             if let Some(online) = online.filter(|online| {
-                online.id.is_some() || online.external.is_some() || online.match_note.is_some()
+                online.id.is_some()
+                    || online.external.is_some()
+                    || online.match_note.is_some()
+                    || online.joined_episode.is_some()
+                    || updated.online.joined_episode.is_some()
             }) {
                 updated.online = online;
             }
@@ -3613,7 +3666,7 @@ impl Catalog {
                     item.online.checked_at = Some(jiff::Timestamp::now());
                 }
             } else if let Some(fields) = owner
-                .external_episode(series, &item, season, lookup, true, cancel)
+                .external_episode(series, order, &item, season, lookup, true, cancel)
                 .await
             {
                 item.online = fields;

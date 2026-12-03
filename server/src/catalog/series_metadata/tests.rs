@@ -152,6 +152,20 @@ async fn mock(State(fixture): State<Arc<Fixture>>, request: Request<Body>) -> Re
         "/tvdb/series/63/episodes/official/eng" => v4(json!({"series":{"id":63},"episodes":[
             {"id":73,"seriesId":63,"seasonNumber":1,"number":1,"name":"The Second Breakwater","overview":"Identified episode synopsis","image":image("still")}
         ]})),
+        "/tvdb/series/91/episodes/official/eng" => {
+            assert!(with_query.contains("season=2") && with_query.contains("page=0"));
+            v4(json!({"series":{"id":91},"episodes":[
+                {"id":101,"seriesId":91,"seasonNumber":2,"number":23,"name":"Remote title 23","overview":"Remote plot 23"},
+                {"id":102,"seriesId":91,"seasonNumber":2,"number":24,"name":"The Twenty-Fourth Hour","overview":"TVDB synopsis from aired episode twenty-four","image":"/banners/anime.png"},
+                {"id":103,"seriesId":91,"seasonNumber":1,"number":12,"name":"Wrong airing coordinate"}
+            ]}))
+        }
+        "/tvdb/series/92/episodes/official/eng" => {
+            assert!(with_query.contains("season=2"));
+            v4(json!({"series":{"id":92},"episodes":[
+                {"id":104,"seriesId":92,"seasonNumber":2,"number":36,"name":"The New Cour","overview":"Updated TVDB episode synopsis"}
+            ]}))
+        }
         "/anilist/" => {
             assert!(auth.is_none());
             let body: Value = serde_json::from_slice(&to_bytes(body, 4096).await.unwrap()).unwrap();
@@ -231,6 +245,8 @@ async fn configured_series_providers_scan_identify_and_restart() {
     let episode1 = shows.join("Lighthouse Patrol (2021)/Season 01/Lighthouse Patrol S01E01.mp4");
     let episode2 = shows.join("Lighthouse Patrol (2021)/Season 01/Lighthouse Patrol S01E02.mp4");
     let absolute = anime.join("[Tide] Sora no Tokei (2024) [1080p WEB-DL]/[Tide] Sora no Tokei - 012v2 [1080p] [517217ab].mp4");
+    let override_episode = absolute.with_file_name("[Tide] Sora no Tokei - 011 [1080p].mp4");
+    let unmapped_episode = absolute.with_file_name("[Tide] Sora no Tokei - 013 [1080p].mp4");
     let private = unconfigured.join("Local Control/S01E01.mp4");
     assert!(
         std::process::Command::new("ffmpeg")
@@ -260,6 +276,8 @@ async fn configured_series_providers_scan_identify_and_restart() {
         &episode1,
         &episode2,
         &absolute,
+        &override_episode,
+        &unmapped_episode,
         &private,
         &shows.join("Fallback Crew (2024)/S01E01.mp4"),
     ] {
@@ -275,7 +293,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
     .unwrap();
     let local_art = episode2.with_file_name("Lighthouse Patrol S01E02-thumb.png");
     fs::write(&local_art, png([15, 170, 60])).unwrap();
-    fs::write(absolute.with_extension("nfo"), "<episodedetails><title>Chapter Twelve</title><plot>Local anime chapter</plot></episodedetails>").unwrap();
+    fs::write(override_episode.with_extension("nfo"), "<episodedetails><title>Chapter Eleven</title><plot>Local anime chapter</plot></episodedetails>").unwrap();
     let store = Arc::new(Store::open(&data).unwrap());
     store
         .add_user("operator", "test-fixture-password", true)
@@ -304,7 +322,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
         data.join("series-metadata.json"),
         r#"{
         "Shows":{"providers":["tvdb","tmdb"]},
-        "Anime":{"providers":["anilist","tmdb"],"absolute_episodes":true}
+        "Anime":{"providers":["anilist","tvdb","tmdb"],"absolute_episodes":true}
     }"#,
     )
     .unwrap();
@@ -320,6 +338,9 @@ async fn configured_series_providers_scan_identify_and_restart() {
     let configured = || {
         let mut settings = SeriesMetadata {
             libraries: SeriesMetadata::read_options(&data).unwrap(),
+            episode_mappings: Some(anime_episodes::AnimeEpisodes::parse(
+                "202\t1\t12\t91\t2\t13\n203\t1\t12\t92\t2\t25",
+            )),
             ..SeriesMetadata::default()
         };
         let injected = |path, auth| {
@@ -404,11 +425,20 @@ async fn configured_series_providers_scan_identify_and_restart() {
     let anime_episodes = episodes(anime_id.as_str().unwrap().to_owned());
     let tv_before = rows(&app, &tv_episodes, &admin).await;
     let anime_before = rows(&app, &anime_episodes, &admin).await;
-    assert_eq!(anime_before.len(), 1);
-    assert_eq!(anime_before[0]["IndexNumber"], 12);
+    assert_eq!(
+        anime_before
+            .iter()
+            .map(|item| item["IndexNumber"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [11, 12, 13]
+    );
+    let absolute_id = &anime_before[1]["Id"];
     let ep_id = &tv_before[0]["Id"];
     store
         .set_favorite(&operator.id, ep_id.as_str().unwrap(), true)
+        .unwrap();
+    store
+        .set_favorite(&viewer.id, absolute_id.as_str().unwrap(), true)
         .unwrap();
 
     let mut browser = None;
@@ -438,6 +468,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
             .arg(evidence)
             .arg(tv_id.as_str().unwrap())
             .arg(anime_id.as_str().unwrap())
+            .arg(absolute_id.as_str().unwrap())
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .current_dir(root)
             .kill_on_drop(true)
@@ -508,9 +539,25 @@ async fn configured_series_providers_scan_identify_and_restart() {
         detail(&app, &tv_before[1]["Id"], &admin).await["Overview"],
         "Local text wins"
     );
-    let absolute_ep = detail(&app, &anime_before[0]["Id"], &viewer_token).await;
-    assert_eq!(absolute_ep["Name"], "Chapter Twelve");
-    assert_eq!(absolute_ep["ProviderIds"], json!({}));
+    let absolute_ep = detail(&app, absolute_id, &viewer_token).await;
+    assert_eq!(absolute_ep["Name"], "The Twenty-Fourth Hour");
+    assert_eq!(
+        absolute_ep["Overview"],
+        "TVDB synopsis from aired episode twenty-four"
+    );
+    assert_eq!(absolute_ep["ProviderIds"], json!({"Tvdb":"102"}));
+    assert_eq!(absolute_ep["IndexNumber"], 12);
+    assert_eq!(absolute_ep["ParentIndexNumber"], 1);
+    assert!(absolute_ep["ImageTags"]["Primary"].is_string());
+    assert_eq!(absolute_ep["UserData"]["IsFavorite"], true);
+    let local = detail(&app, &anime_before[0]["Id"], &viewer_token).await;
+    assert_eq!(local["Name"], "Chapter Eleven");
+    assert_eq!(local["Overview"], "Local anime chapter");
+    assert_eq!(local["ProviderIds"], json!({"Tvdb":"101"}));
+    assert_eq!(
+        detail(&app, &anime_before[2]["Id"], &viewer_token).await["ProviderIds"],
+        json!({})
+    );
     let found = rows(
         &app,
         "/Items?Recursive=true&IncludeItemTypes=Series",
@@ -525,7 +572,16 @@ async fn configured_series_providers_scan_identify_and_restart() {
                 .iter()
                 .filter(|path| path.contains("/episodes/official/eng"))
                 .count(),
-            1
+            2
+        );
+        assert!(calls.iter().any(
+            |path| path.starts_with("/tvdb/series/91/episodes/official/eng?")
+                && path.contains("season=2")
+        ));
+        assert!(
+            !calls
+                .iter()
+                .any(|path| path.starts_with("/tvdb/search") && path.contains("Sora+no+Tokei"))
         );
         assert_eq!(
             calls
@@ -562,7 +618,12 @@ async fn configured_series_providers_scan_identify_and_restart() {
 
     age_checked_items(
         &state,
-        &["Harbor Watch", "The Breakwater", "Clock of the Sky"],
+        &[
+            "Harbor Watch",
+            "The Breakwater",
+            "Clock of the Sky",
+            "The Twenty-Fourth Hour",
+        ],
     );
     for provider in [Provider::Tvdb, Provider::AniList] {
         state
@@ -586,8 +647,8 @@ async fn configured_series_providers_scan_identify_and_restart() {
     let after_miss = fixture.paths.lock().unwrap().len();
     assert_eq!(
         after_miss - request_count,
-        2,
-        "one AniList and one TMDB search for the new unmatched series"
+        3,
+        "one request for each enabled provider on the new unmatched series"
     );
     run_one_timer(&app, &state, &admin).await;
     assert_eq!(
@@ -645,6 +706,18 @@ async fn configured_series_providers_scan_identify_and_restart() {
         detail(&app, &anime_id, &admin).await["ProviderIds"]["AniList"],
         "203"
     );
+    assert!(detail(&app, absolute_id, &viewer_token).await["ProviderIds"]["Tvdb"].is_null());
+    assert_eq!(
+        request(&app, "POST", &refresh(absolute_id), &admin)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    refreshed(&state).await;
+    let rebound = detail(&app, absolute_id, &viewer_token).await;
+    assert_eq!(rebound["Name"], "The New Cour");
+    assert_eq!(rebound["ProviderIds"]["Tvdb"], "104");
+    assert_eq!(rebound["UserData"]["IsFavorite"], true);
     assert!(detail(&app, ep_id, &admin).await["ProviderIds"]["Tvdb"].is_null());
     assert_eq!(
         request(&app, "POST", &refresh(ep_id), &admin)
@@ -698,6 +771,10 @@ async fn configured_series_providers_scan_identify_and_restart() {
         "203"
     );
     assert_eq!(
+        detail(&fresh, absolute_id, &viewer_token).await["ProviderIds"]["Tvdb"],
+        "104"
+    );
+    assert_eq!(
         detail(&fresh, ep_id, &admin).await["ProviderIds"]["Tvdb"],
         "73"
     );
@@ -723,8 +800,37 @@ async fn configured_series_providers_scan_identify_and_restart() {
         );
     }
     println!(
-        "Series provider timer counts: aged healthy 0, new AniList miss and TMDB fallback 2, immediate retry 0, new TVDB/AniList calls after restart 0"
+        "Series provider timer counts: aged healthy 0, new miss through three providers 3, immediate retry 0, new TVDB/AniList calls after restart 0"
     );
+    restarted.stop_catalog();
+    restarted.drain_catalog().await;
+    let calls = fixture.paths.lock().unwrap().len();
+    fs::write(
+        data.join("series-metadata.json"),
+        r#"{
+        "Shows":{"providers":["tvdb","tmdb"]},
+        "Anime":{"providers":["anilist","tmdb"],"absolute_episodes":true}
+    }"#,
+    )
+    .unwrap();
+    let disabled = start();
+    disabled.start_catalog();
+    disabled.drain_catalog().await;
+    let app = api::router(disabled.clone());
+    let detached = detail(&app, absolute_id, &viewer_token).await;
+    assert_eq!(detached["ProviderIds"], json!({}));
+    assert_eq!(detached["UserData"]["IsFavorite"], true);
+    assert_eq!(
+        detail(&app, &anime_id, &viewer_token).await["ProviderIds"]["AniList"],
+        "203"
+    );
+    assert_eq!(
+        fixture.paths.lock().unwrap().len(),
+        calls,
+        "provider opt-out sent a request"
+    );
+    disabled.stop_catalog();
+    disabled.drain_catalog().await;
     let checks = [&episode1, &episode2, &absolute, &private];
     let seed_bytes = fs::read(&seed).unwrap();
     for file in checks {

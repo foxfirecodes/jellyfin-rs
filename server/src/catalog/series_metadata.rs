@@ -1,5 +1,6 @@
 use super::{
-    Artwork, Item, Kind,
+    Artwork, Item,
+    anime_episodes::{self, TvdbEpisodePosition},
     tmdb::{Lookup, Online, record_retry, retry_remaining},
 };
 use crate::store::stable_id;
@@ -74,6 +75,8 @@ pub struct SeriesMetadata {
     libraries: BTreeMap<String, LibraryOptions>,
     tvdb: Option<Remote>,
     anilist: Option<Remote>,
+    #[cfg(test)]
+    episode_mappings: Option<anime_episodes::AnimeEpisodes>,
 }
 
 impl SeriesMetadata {
@@ -110,6 +113,8 @@ impl SeriesMetadata {
             libraries,
             tvdb,
             anilist,
+            #[cfg(test)]
+            episode_mappings: None,
         })
     }
 
@@ -154,6 +159,19 @@ impl SeriesMetadata {
 
     pub fn available(&self) -> bool {
         self.tvdb.is_some() || self.anilist.is_some()
+    }
+
+    pub(super) fn mapped_episode(
+        &self,
+        anilist: u32,
+        season: u16,
+        number: u16,
+        absolute_filename: bool,
+    ) -> Option<TvdbEpisodePosition> {
+        let mappings = &*anime_episodes::BUNDLED;
+        #[cfg(test)]
+        let mappings = self.episode_mappings.as_ref().unwrap_or(mappings);
+        mappings.find(anilist, season, number, absolute_filename)
     }
 
     pub(super) fn request_count(&self) -> usize {
@@ -635,17 +653,18 @@ impl Remote {
 
     pub(super) async fn episode(
         &self,
-        series: u32,
         item: &Item,
-        season: u16,
+        position: TvdbEpisodePosition,
         absolute: bool,
         lookup: Lookup,
         shared_season: bool,
         cancel: &CancellationToken,
     ) -> Result<Option<Online>> {
-        let Kind::Episode(number, _) = &item.kind else {
-            return Ok(None);
-        };
+        let TvdbEpisodePosition {
+            series,
+            season,
+            number,
+        } = position;
         if self.provider() != Provider::Tvdb
             || lookup == Lookup::Cached
             || lookup == Lookup::Missing && complete(item)
@@ -676,7 +695,7 @@ impl Remote {
                 anyhow::bail!("TheTVDB episode response belongs to a different series");
             }
             let mut matches = data.episodes.into_iter().filter(|episode| {
-                episode.number == *number
+                episode.number == number
                     && episode.season_number == season
                     && episode.series_id.is_none_or(|id| id == series)
             });

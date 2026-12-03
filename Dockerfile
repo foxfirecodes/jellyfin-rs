@@ -26,6 +26,7 @@ COPY --from=jellyfin /jellyfin/jellyfin-web/ /usr/share/jellyfin/web/
 COPY --from=jellyfin /usr/lib/jellyfin-ffmpeg/ /usr/lib/jellyfin-ffmpeg/
 COPY --from=jellyfin /usr/share/doc/jellyfin-ffmpeg8/ /usr/share/doc/jellyfin-ffmpeg8/
 COPY --from=build /source/target/release/jellyfin-server /usr/local/bin/jellyfin-server
+COPY server/data/anibridge-MIT.txt /usr/share/doc/jellyfin-server/anibridge-MIT.txt
 ENV PATH="/usr/lib/jellyfin-ffmpeg:${PATH}" TMPDIR=/transcodes \
     JELLYFIN_RS_DATA_DIR=/data JELLYFIN_RS_WEB_DIR=/usr/share/jellyfin/web JELLYFIN_RS_TRANSCODE_DIR=/transcodes
 RUN ffmpeg -version && ffprobe -version && jellyfin-server --help

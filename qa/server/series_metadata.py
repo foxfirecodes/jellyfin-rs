@@ -63,6 +63,7 @@ def main():
     parser.add_argument("evidence", type=Path)
     parser.add_argument("tv_id")
     parser.add_argument("anime_id")
+    parser.add_argument("anime_episode_id")
     args = parser.parse_args()
     args.evidence.mkdir(parents=True, exist_ok=True)
     with chromium(shutil.which("chromium"), args.work, args.evidence, args.origin,
@@ -82,7 +83,7 @@ def main():
         for library, item, name, plot, chapter, provider, provider_id, selected in [
             ("Shows", args.tv_id, "Harbor Watch", "TVDB series overview", "The Breakwater",
              "tvdb", "63", "Harbor Watch Identified"),
-            ("Anime", args.anime_id, "Clock of the Sky", "series overview", "Chapter Twelve",
+            ("Anime", args.anime_id, "Clock of the Sky", "series overview", "The Twenty-Fourth Hour",
              "anilist", "203", "Clock of the Sky Identified"),
         ]:
             browser.invoke("Page.navigate", url=args.origin + "/web/#/home")
@@ -102,6 +103,14 @@ def main():
             until(f"{chapter} is missing from the season", lambda: browser.js(
                 f"document.body.innerText.includes({json.dumps(chapter)})"))
             browser.snap(args.evidence / f"{provider}-season.png")
+            if provider == "anilist":
+                browser.invoke("Page.navigate", url=f"{args.origin}/web/#/details?id={args.anime_episode_id}")
+                until("Joined episode synopsis is missing",
+                      lambda: browser.js("document.body.innerText.includes('TVDB synopsis from aired episode twenty-four')"))
+                until("Joined TheTVDB still did not load", lambda: browser.js("true") and any(
+                    row["path"].lower() == f"/items/{args.anime_episode_id}/images/primary" and row.get("status") == 200
+                    for row in browser.network))
+                browser.snap(args.evidence / "anilist-joined-episode.png")
             browser.invoke("Page.navigate", url=f"{args.origin}/web/#/details?id={item}")
             refresh_missing(browser, item)
             identify(browser, item, provider, provider_id, selected, args.evidence)

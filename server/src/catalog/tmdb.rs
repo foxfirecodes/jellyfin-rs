@@ -120,6 +120,8 @@ pub(super) struct Online {
     #[serde(default)]
     pub external: Option<super::ProviderId>,
     #[serde(default)]
+    pub joined_episode: Option<super::anime_episodes::TvdbEpisodePosition>,
+    #[serde(default)]
     pub checked_at: Option<jiff::Timestamp>,
     pub name: Option<String>,
     pub year: Option<u16>,

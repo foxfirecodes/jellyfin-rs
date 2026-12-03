@@ -95,11 +95,13 @@ To opt in, place `series-metadata.json` under the server data directory (`/data`
 ```json
 {
   "Shows": { "providers": ["tvdb", "tmdb"] },
-  "Anime": { "providers": ["anilist", "tmdb"], "absolute_episodes": true }
+  "Anime": { "providers": ["anilist", "tvdb", "tmdb"], "absolute_episodes": true }
 }
 ```
 
 Restart the service to read this file. Use **Dashboard → Libraries → Scan All Libraries**, or refresh one series with **Search for missing metadata**. **Identify** on a series accepts the IDs of its enabled providers. The library must explicitly opt in before a title is sent to either new provider. Media can stay mounted read-only. Cached series artwork lives under `/data/series-metadata-v1`.
+
+With both providers enabled, an AniList series keeps its title, overview and artwork from AniList. A library scan fills episode titles, summaries, dates and stills from TheTVDB where the bundled AniBridge index gives a single aired episode. You can also refresh an individual episode. Group files under the folder for their AniList entry and use that entry's episode numbering for a flat folder or Season 1. An explicitly filed later season or special can use its mapped TheTVDB aired numbers. Local NFO metadata and artwork take precedence. Coverage depends on the available one-to-one ranges. [Episode mapping rules](../specs/media-server.md#thetvdb-and-anilist-for-shows)
 
 Recurring library scans are opt-in under **Dashboard → Scheduled Tasks → Scan Media Library**. Timer runs reconcile the files and look up eligible metadata gaps. A healthy saved item makes no provider requests. Use **Replace all metadata** when you want to renew a saved match. [Automatic scan behavior](../specs/media-server.md#automatic-scan-provider-policy)
 
@@ -129,3 +131,5 @@ Run `uv run --script qa/server/library_refresh.py "$image" --evidence .private/s
 This product uses the TMDB API but is not endorsed or certified by TMDB. [TMDB attribution guidance](https://developer.themoviedb.org/docs/faq)
 
 [Metadata provided by TheTVDB](https://thetvdb.com/). TheTVDB-backed item details include this link. [TheTVDB attribution guidance](https://www.thetvdb.com/api-information)
+
+The bundled episode crosswalk is derived from [AniBridge mappings v3](https://github.com/anibridge/anibridge-mappings/releases/tag/v3). [MIT notice](data/anibridge-MIT.txt)
