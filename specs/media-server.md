@@ -58,6 +58,25 @@ Run `uv run --offline --script qa/server/startup_provider_settings.py` with a bu
 
 Container logs report when the listener is ready and when the scan starts or finishes. Each library reports media files checked and prepared, elapsed time, and a progress line every ten seconds while waiting on an asynchronous probe. Default scan diagnostics use library names and item IDs. Known media probe failures also report a redacted reason such as invalid media, denied access, or a probe timeout. `JELLYFIN_RS_LOG=debug` includes diagnostic file paths and tool details. [Compose logging](../server/README.md#startup-and-logs)
 
+### Managed backups and restore
+
+An administrator can open **Dashboard → Backups → Create Backup** in stock Web. Leave **Metadata**, **Subtitles** and **Trickplay** clear. The default workflow creates a backup of the running Rust server, lists it, and shows its creation date, server version and archive path. The stock restore button starts upstream's in-place restart workflow, which Rust leaves unavailable. Use the offline CLI below to recover into a fresh directory. [Pinned backup API](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/BackupController.cs)
+
+Rust serves `GET /Backup`, `POST /Backup/Create`, `GET /Backup/Manifest?path=…` and its own `GET /Backup/Download?path=…` to administrators. The path can be the listed server path or its filename. Download streams an attachment. Stock Web has no download button. `Create` accepts the default database selection and returns HTTP 400 for optional sections or `Database=false`. Only one creation can run at a time. Archives are kept in `backups/` under the data directory. Retention is manual and there is no delete action, scheduled backup, or background job API.
+
+The Rust `.tar.gz` format contains a versioned manifest, an online SQLite snapshot, and the uploaded posters referenced by that snapshot. Capturing SQLite and the referenced posters shares the catalogue's poster publication lock. Compression runs after capture, and listing sees the archive only after publication. SQLite carries the server and account IDs, password hashes, device and token records, saved watch positions and favorites, library permissions, folders and settings, scan schedules, and catalogue checkpoints. Restore clears bearer tokens and unfinished playback sessions from the recovered database. Treat the archive as private service state.
+
+Stop any existing service before switching its data path. Run the restore separately with an existing parent and a destination that does not exist. It checks the archive format, gzip integrity, permitted entries, supported SQLite schema and integrity, and uploaded poster references before publishing the complete directory. On startup Rust resolves uploaded posters inside the current data directory, including when a container serves the recovered directory at a different mount path. The atomic restore command is available on Linux and macOS. Use the same Rust backup format and schema version for restore. Upstream Jellyfin archives use a separate format.
+
+```sh
+jellyfin-server restore --archive /srv/exports/jellyfin-rust-backup-ID.tar.gz --data /srv/jellyfin/recovered
+jellyfin-server serve --data /srv/jellyfin/recovered --movies /srv/media/Movies --web /path/to/jellyfin-web
+```
+
+Restore media and media sidecars separately at the original canonical paths using the original filesystem roots. The catalogue keeps each root's saved filesystem identity. A different directory or mount at the same path still triggers the unavailable-root guard. Rebinding moved roots is outside this restore workflow. Reapply the service's CLI roots, listening address, server name, Web and transcode locations, hardware and live-feed flags, environment, and provider credential files separately. Provider artwork and response caches, backoff files, prior backup archives, and transcode scratch are outside the archive. Published provider metadata and selected provider IDs are in SQLite. The rebuilt server requires clients to sign in again.
+
+With a built server and FFmpeg, run `uv run --offline --script qa/server/backups.py`. Add `--web` with the pinned Web image and Chromium available to exercise the stock Backups page. The replay restores into a fresh directory and verifies account and catalogue identity, library settings and permissions, favorites, resume position, poster bytes, expired tokens, and rejects invalid archives and destinations.
+
 ### Named libraries
 
 An administrator can use **Dashboard → Libraries → Add Media Library** and choose **Movies** or **Shows**, enter a display name and select one separate local folder. For example, a library named Anime with content type Shows indexes series and episodes using the same rules as Shows. Each named library has its own stable ID and can be assigned independently on a user's Access tab. Dashboard-created libraries are stored in the server database and loaded at startup alongside any `--movies` and `--shows` roots.

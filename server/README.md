@@ -1,6 +1,6 @@
 # Run Jellyfin Rust in Docker
 
-The Linux amd64 image listens on port 8096. It includes stock Jellyfin Web 12.4 and Jellyfin FFmpeg and FFprobe 8.1.3 from the pinned reference image. It runs as UID/GID 1000 by default and uses software transcoding. The image sets `JELLYFIN_RS_DATA_DIR=/data` for both commands, and `JELLYFIN_RS_WEB_DIR=/usr/share/jellyfin/web` and `JELLYFIN_RS_TRANSCODE_DIR=/transcodes` for `serve`. Set the environment variables to override the image defaults. CLI flags take precedence over the environment.
+The Linux amd64 image listens on port 8096. It includes stock Jellyfin Web 12.4 and Jellyfin FFmpeg and FFprobe 8.1.3 from the pinned reference image. It runs as UID/GID 1000 by default and uses software transcoding. The image sets `JELLYFIN_RS_DATA_DIR=/data` for `serve` and `add-user`, and `JELLYFIN_RS_WEB_DIR=/usr/share/jellyfin/web` and `JELLYFIN_RS_TRANSCODE_DIR=/transcodes` for `serve`. Set the environment variables to override the image defaults. CLI flags take precedence over the environment.
 
 ## Build and tag
 
@@ -31,7 +31,7 @@ JELLYFIN_DATA=/srv/jellyfin-rs/config
 JELLYFIN_TRANSCODES=/srv/jellyfin-rs/cache
 ```
 
-Create the data and cache directories before starting Compose and give the selected UID/GID read and write access. Give it read and traverse access to the media tree. The container mounts the media read-only. Back up `/data` for the SQLite database, accounts, library configuration and watch state. `/transcodes` is disk-backed job scratch and can be cleared while the server is stopped. Bare-metal `serve` can use `--transcode-dir` to separate this scratch as well.
+Create the data and cache directories before starting Compose and give the selected UID/GID read and write access. Give it read and traverse access to the media tree. The container mounts the media read-only. Use the managed backup workflow to capture the running service's accounts, library configuration and watch state from `/data`. `/transcodes` is disk-backed job scratch and can be cleared while the server is stopped. Bare-metal `serve` can use `--transcode-dir` to separate this scratch as well.
 
 Create the first admin and start the service from the deployment directory.
 
@@ -57,6 +57,29 @@ docker compose logs --timestamps --tail=100 --follow jellyfin-rs
 ```
 
 Use your Compose service name in the command. The supplied example uses `jellyfin`. The logs include listener readiness, library scan counts and durations, and the shutdown signal and completion. To include filenames and media tool errors for a troubleshooting run, add `JELLYFIN_RS_LOG: debug` to the service's `environment` and recreate it. Treat debug logs as private.
+
+## Backup and recovery
+
+Use **Dashboard → Backups → Create Backup** with the default options to capture the running service. The archive appears under `backups/` in the data bind. Copy it to private storage outside that bind. An administrator can also download it over the API using the backup filename displayed in Web.
+
+```sh
+umask 077
+curl --fail --get 'https://jellyfin-rs.example.test/Backup/Download' \
+  --header "X-Emby-Token: $jellyfin_admin_token" \
+  --data-urlencode 'path=jellyfin-rust-backup-ID.tar.gz' \
+  --output jellyfin-rust-backup-ID.tar.gz
+```
+
+For container recovery, bind the archive read-only and bind the **parent** of the new data directory. Use the original service UID/GID, and ensure that account can write to the parent. Use a pinned Rust server image that supports the archive's schema. The directory named `recovered` must not exist.
+
+```sh
+docker run --rm --user 1000:1000 \
+  --mount type=bind,source=/srv/backups/jellyfin-rust-backup-ID.tar.gz,target=/backup.tar.gz,readonly \
+  --mount type=bind,source=/srv/jellyfin-rs,target=/restore \
+  "$image" restore --archive /backup.tar.gz --data /restore/recovered
+```
+
+For cutover, stop the old instance, set `JELLYFIN_DATA` to `/srv/jellyfin-rs/recovered`, and start Compose with the original media mounts and service configuration. Remount the original media roots at their original container paths to satisfy the saved root identity. Back up the Compose configuration, secrets and media separately. Accounts keep their passwords and must sign in again. [Archive contents and recovery behavior](../specs/media-server.md#managed-backups-and-restore)
 
 ## Linux hardware transcoding
 

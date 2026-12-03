@@ -1,4 +1,5 @@
 mod api;
+mod backup;
 mod catalog;
 mod files;
 mod process;
@@ -34,6 +35,14 @@ enum Action {
         #[arg(long)]
         admin: bool,
         username: String,
+    },
+    /// Restore a Rust backup into a new data directory.
+    Restore {
+        #[arg(long)]
+        archive: PathBuf,
+        /// Output directory. Its parent must exist and the directory must be new.
+        #[arg(long)]
+        data: PathBuf,
     },
     /// Index movie and show libraries and serve them.
     Serve {
@@ -80,6 +89,10 @@ fn main() -> Result<()> {
                 .unwrap_or_default();
             store::Store::open(&data)?.add_user(&username, &password, admin)?;
             println!("Created account {username}");
+        }
+        Action::Restore { archive, data } => {
+            backup::restore(&archive, &data)?;
+            println!("Restored data directory {}", data.display());
         }
         Action::Serve {
             data,

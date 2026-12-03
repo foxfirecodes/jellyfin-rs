@@ -2,7 +2,7 @@
 
 [Parity tracker](README.md) · [Server systems](server.md)
 
-431 upstream method/path entries (420 controller declarations plus 11 host entries) against 128 explicit Rust method/path bindings. Upstream entries by status are 58 implemented, 72 partially implemented, 301 not implemented, 0 not applicable. The same Rust binding can serve multiple upstream entries.
+431 upstream method/path entries (420 controller declarations plus 11 host entries) against 132 explicit Rust method/path bindings. Upstream entries by status are 60 implemented, 73 partially implemented, 298 not implemented, 0 not applicable. The same Rust binding can serve multiple upstream entries.
 
 Paths are relative to the server base URL. Case and path parameter names are normalized for comparison. Upstream rows include explicit HEAD and deprecated aliases. Framework-generated HEAD for Rust GET, CORS preflight, redirects and static asset families are represented by their owning route, so counts stay comparable between edits. Stock `/socket` is the conventional upgrade path; upstream middleware handles WebSocket upgrades independently of MVC routing. Static content contributed by plugins and routes of separately installed plugins depend on the deployment. The bundled TMDb plugin controller is included.
 
@@ -26,7 +26,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Artists` | [GetArtists](../../original/jellyfin/Jellyfin.Api/Controllers/ArtistsController.cs#L88) | Not implemented | [empty_page](../../server/src/api.rs#L286) | Always empty compatibility response. |
+| GET | `/Artists` | [GetArtists](../../original/jellyfin/Jellyfin.Api/Controllers/ArtistsController.cs#L88) | Not implemented | [empty_page](../../server/src/api.rs#L289) | Always empty compatibility response. |
 | GET | `/Artists/AlbumArtists` | [GetAlbumArtists](../../original/jellyfin/Jellyfin.Api/Controllers/ArtistsController.cs#L242) | Not implemented | — | No matching handler. |
 | GET | `/Artists/{name}` | [GetArtistByName](../../original/jellyfin/Jellyfin.Api/Controllers/ArtistsController.cs#L366) | Not implemented | — | No matching handler. |
 
@@ -43,24 +43,24 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| POST | `/Backup/Create` | [CreateBackup](../../original/jellyfin/Jellyfin.Api/Controllers/BackupController.cs#L42) | Not implemented | — | No matching handler. |
+| POST | `/Backup/Create` | [CreateBackup](../../original/jellyfin/Jellyfin.Api/Controllers/BackupController.cs#L42) | Partially implemented | [backup::create](../../server/src/api.rs#L347) | Creates a Rust-format online database and uploaded-poster backup. Optional upstream archive sections are unsupported. |
 | POST | `/Backup/Restore` | [StartRestoreBackup](../../original/jellyfin/Jellyfin.Api/Controllers/BackupController.cs#L57) | Not implemented | — | No matching handler. |
-| GET | `/Backup` | [ListBackups](../../original/jellyfin/Jellyfin.Api/Controllers/BackupController.cs#L79) | Not implemented | — | No matching handler. |
-| GET | `/Backup/Manifest` | [GetBackup](../../original/jellyfin/Jellyfin.Api/Controllers/BackupController.cs#L96) | Not implemented | — | No matching handler. |
+| GET | `/Backup` | [ListBackups](../../original/jellyfin/Jellyfin.Api/Controllers/BackupController.cs#L79) | Implemented | [backup::list](../../server/src/api.rs#L346) | Lists administrator-visible Rust backup manifests. |
+| GET | `/Backup/Manifest` | [GetBackup](../../original/jellyfin/Jellyfin.Api/Controllers/BackupController.cs#L96) | Implemented | [backup::manifest](../../server/src/api.rs#L348) | Inspects a managed Rust backup by filename or the listed path. |
 
 ## Branding
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Branding/Configuration` | [GetBrandingOptions](../../original/jellyfin/Jellyfin.Api/Controllers/BrandingController.cs#L30) | Not implemented | [branding](../../server/src/api.rs#L330) | Fixed blank branding with disabled splash screen. |
-| GET | `/Branding/Css` | [GetBrandingCss](../../original/jellyfin/Jellyfin.Api/Controllers/BrandingController.cs#L55) | Not implemented | [inline](../../server/src/api.rs#L331) | Always empty CSS. |
+| GET | `/Branding/Configuration` | [GetBrandingOptions](../../original/jellyfin/Jellyfin.Api/Controllers/BrandingController.cs#L30) | Not implemented | [branding](../../server/src/api.rs#L333) | Fixed blank branding with disabled splash screen. |
+| GET | `/Branding/Css` | [GetBrandingCss](../../original/jellyfin/Jellyfin.Api/Controllers/BrandingController.cs#L55) | Not implemented | [inline](../../server/src/api.rs#L334) | Always empty CSS. |
 | GET | `/Branding/Css.css` | [GetBrandingCss](../../original/jellyfin/Jellyfin.Api/Controllers/BrandingController.cs#L56) | Not implemented | — | No matching handler. |
 
 ## Channels
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Channels` | [GetChannels](../../original/jellyfin/Jellyfin.Api/Controllers/ChannelsController.cs#L56) | Not implemented | [empty_admin_page](../../server/src/api.rs#L243) | Empty compatibility response. No channel system. |
+| GET | `/Channels` | [GetChannels](../../original/jellyfin/Jellyfin.Api/Controllers/ChannelsController.cs#L56) | Not implemented | [empty_admin_page](../../server/src/api.rs#L246) | Empty compatibility response. No channel system. |
 | GET | `/Channels/Features` | [GetAllChannelFeatures](../../original/jellyfin/Jellyfin.Api/Controllers/ChannelsController.cs#L83) | Not implemented | — | No matching handler. |
 | GET | `/Channels/{channelId}/Features` | [GetChannelFeatures](../../original/jellyfin/Jellyfin.Api/Controllers/ChannelsController.cs#L96) | Not implemented | — | No matching handler. |
 | GET | `/Channels/{channelId}/Items` | [GetChannelItems](../../original/jellyfin/Jellyfin.Api/Controllers/ChannelsController.cs#L119) | Not implemented | — | No matching handler. |
@@ -86,7 +86,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | --- | --- | --- | --- | --- | --- |
 | GET | `/System/Configuration` | [GetConfiguration](../../original/jellyfin/Jellyfin.Api/Controllers/ConfigurationController.cs#L49) | Not implemented | — | No matching handler. |
 | POST | `/System/Configuration` | [UpdateConfiguration](../../original/jellyfin/Jellyfin.Api/Controllers/ConfigurationController.cs#L62) | Not implemented | — | No matching handler. |
-| GET | `/System/Configuration/{key}` | [GetNamedConfiguration](../../original/jellyfin/Jellyfin.Api/Controllers/ConfigurationController.cs#L77) | Partially implemented | [inline](../../server/src/api.rs#L140) | Fixed fallback-font flag only. Only fixed encoding and network keys; see both bindings below. |
+| GET | `/System/Configuration/{key}` | [GetNamedConfiguration](../../original/jellyfin/Jellyfin.Api/Controllers/ConfigurationController.cs#L77) | Partially implemented | [inline](../../server/src/api.rs#L143) | Fixed fallback-font flag only. Only fixed encoding and network keys; see both bindings below. |
 | POST | `/System/Configuration/{key}` | [UpdateNamedConfiguration](../../original/jellyfin/Jellyfin.Api/Controllers/ConfigurationController.cs#L92) | Not implemented | — | No matching handler. |
 | GET | `/System/Configuration/MetadataOptions/Default` | [GetDefaultMetadataOptions](../../original/jellyfin/Jellyfin.Api/Controllers/ConfigurationController.cs#L114) | Not implemented | — | No matching handler. |
 | POST | `/System/Configuration/Branding` | [UpdateBrandingConfiguration](../../original/jellyfin/Jellyfin.Api/Controllers/ConfigurationController.cs#L128) | Not implemented | — | No matching handler. |
@@ -102,55 +102,55 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Devices` | [GetDevices](../../original/jellyfin/Jellyfin.Api/Controllers/DevicesController.cs#L51) | Partially implemented | [accounts::devices](../../server/src/api.rs#L244) | Signed-in devices and user attachment. No device profiles/options/info APIs. |
+| GET | `/Devices` | [GetDevices](../../original/jellyfin/Jellyfin.Api/Controllers/DevicesController.cs#L51) | Partially implemented | [accounts::devices](../../server/src/api.rs#L247) | Signed-in devices and user attachment. No device profiles/options/info APIs. |
 | GET | `/Devices/Info` | [GetDeviceInfo](../../original/jellyfin/Jellyfin.Api/Controllers/DevicesController.cs#L66) | Not implemented | — | No matching handler. |
 | GET | `/Devices/Options` | [GetDeviceOptions](../../original/jellyfin/Jellyfin.Api/Controllers/DevicesController.cs#L87) | Not implemented | — | No matching handler. |
 | POST | `/Devices/Options` | [UpdateDeviceOptions](../../original/jellyfin/Jellyfin.Api/Controllers/DevicesController.cs#L108) | Not implemented | — | No matching handler. |
-| DELETE | `/Devices` | [DeleteDevice](../../original/jellyfin/Jellyfin.Api/Controllers/DevicesController.cs#L125) | Implemented | [accounts::revoke_devices](../../server/src/api.rs#L244) | Revokes the selected signed-in devices and their tokens. |
+| DELETE | `/Devices` | [DeleteDevice](../../original/jellyfin/Jellyfin.Api/Controllers/DevicesController.cs#L125) | Implemented | [accounts::revoke_devices](../../server/src/api.rs#L247) | Revokes the selected signed-in devices and their tokens. |
 
 ## DisplayPreferences
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/DisplayPreferences/{displayPreferencesId}` | [GetDisplayPreferences](../../original/jellyfin/Jellyfin.Api/Controllers/DisplayPreferencesController.cs#L48) | Implemented | [preference](../../server/src/api.rs#L295) | Reads per-user/per-client display preferences with defaults. |
-| POST | `/DisplayPreferences/{displayPreferencesId}` | [UpdateDisplayPreferences](../../original/jellyfin/Jellyfin.Api/Controllers/DisplayPreferencesController.cs#L112) | Implemented | [save_preference](../../server/src/api.rs#L295) | Persists per-user/per-client display preferences. |
+| GET | `/DisplayPreferences/{displayPreferencesId}` | [GetDisplayPreferences](../../original/jellyfin/Jellyfin.Api/Controllers/DisplayPreferencesController.cs#L48) | Implemented | [preference](../../server/src/api.rs#L298) | Reads per-user/per-client display preferences with defaults. |
+| POST | `/DisplayPreferences/{displayPreferencesId}` | [UpdateDisplayPreferences](../../original/jellyfin/Jellyfin.Api/Controllers/DisplayPreferencesController.cs#L112) | Implemented | [save_preference](../../server/src/api.rs#L298) | Persists per-user/per-client display preferences. |
 
 ## DynamicHls
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/Videos/{itemId}/live.m3u8` | [GetLiveHlsStream](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L164) | Not implemented | — | No matching handler. |
-| GET | `/Videos/{itemId}/master.m3u8` | [GetMasterHlsVideoPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L404) | Partially implemented | [hls::master](../../server/src/api.rs#L303) | Supported video plans and adaptive rungs. Upstream profile/packaging matrix is broader. |
-| HEAD | `/Videos/{itemId}/master.m3u8` | [GetMasterHlsVideoPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L405) | Partially implemented | [hls::master](../../server/src/api.rs#L303) | Supported video plans and adaptive rungs. Upstream profile/packaging matrix is broader. Axum GET → HEAD. |
+| GET | `/Videos/{itemId}/master.m3u8` | [GetMasterHlsVideoPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L404) | Partially implemented | [hls::master](../../server/src/api.rs#L306) | Supported video plans and adaptive rungs. Upstream profile/packaging matrix is broader. |
+| HEAD | `/Videos/{itemId}/master.m3u8` | [GetMasterHlsVideoPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L405) | Partially implemented | [hls::master](../../server/src/api.rs#L306) | Supported video plans and adaptive rungs. Upstream profile/packaging matrix is broader. Axum GET → HEAD. |
 | GET | `/Audio/{itemId}/master.m3u8` | [GetMasterHlsAudioPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L577) | Not implemented | — | No matching handler. |
 | HEAD | `/Audio/{itemId}/master.m3u8` | [GetMasterHlsAudioPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L578) | Not implemented | — | No matching handler. |
-| GET | `/Videos/{itemId}/main.m3u8` | [GetVariantHlsVideoPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L745) | Partially implemented | [hls::main](../../server/src/api.rs#L304) | Serves generated video HLS playlist. Upstream container, codec and live options are broader. |
+| GET | `/Videos/{itemId}/main.m3u8` | [GetVariantHlsVideoPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L745) | Partially implemented | [hls::main](../../server/src/api.rs#L307) | Serves generated video HLS playlist. Upstream container, codec and live options are broader. |
 | GET | `/Audio/{itemId}/main.m3u8` | [GetVariantHlsAudioPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L914) | Not implemented | — | No matching handler. |
-| GET | `/Videos/{itemId}/hls1/{playlistId}/{segmentId}.{container}` | [GetHlsVideoSegment](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L1086) | Partially implemented | [hls::media](../../server/src/api.rs#L305) | Generated video segments and initialization assets. Only its own generated main playlist paths. |
+| GET | `/Videos/{itemId}/hls1/{playlistId}/{segmentId}.{container}` | [GetHlsVideoSegment](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L1086) | Partially implemented | [hls::media](../../server/src/api.rs#L308) | Generated video segments and initialization assets. Only its own generated main playlist paths. |
 | GET | `/Audio/{itemId}/hls1/{playlistId}/{segmentId}.{container}` | [GetHlsAudioSegment](../../original/jellyfin/Jellyfin.Api/Controllers/DynamicHlsController.cs#L1268) | Not implemented | — | No matching handler. |
 
 ## Environment
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Environment/DirectoryContents` | [GetDirectoryContents](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L48) | Partially implemented | [library_admin::directories](../../server/src/api.rs#L233) | Local filesystem directory/browser filters. No server-managed network browsing. |
-| POST | `/Environment/ValidatePath` | [ValidatePath](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L76) | Partially implemented | [library_admin::validate_path](../../server/src/api.rs#L238) | Local library paths. Upstream path-validation modes are broader. |
-| GET | `/Environment/Drives` | [GetDrives](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L135) | Partially implemented | [library_admin::drives](../../server/src/api.rs#L228) | Browseable filesystem roots; narrower platform and drive enumeration. |
-| GET | `/Environment/ParentPath` | [GetParentPath](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L147) | Implemented | [library_admin::parent_path](../../server/src/api.rs#L237) | Returns the parent of a local path. |
-| GET | `/Environment/DefaultDirectoryBrowser` | [GetDefaultDirectoryBrowser](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L176) | Implemented | [library_admin::default_directory_browser](../../server/src/api.rs#L229) | Returns default browse path. |
+| GET | `/Environment/DirectoryContents` | [GetDirectoryContents](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L48) | Partially implemented | [library_admin::directories](../../server/src/api.rs#L236) | Local filesystem directory/browser filters. No server-managed network browsing. |
+| POST | `/Environment/ValidatePath` | [ValidatePath](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L76) | Partially implemented | [library_admin::validate_path](../../server/src/api.rs#L241) | Local library paths. Upstream path-validation modes are broader. |
+| GET | `/Environment/Drives` | [GetDrives](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L135) | Partially implemented | [library_admin::drives](../../server/src/api.rs#L231) | Browseable filesystem roots; narrower platform and drive enumeration. |
+| GET | `/Environment/ParentPath` | [GetParentPath](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L147) | Implemented | [library_admin::parent_path](../../server/src/api.rs#L240) | Returns the parent of a local path. |
+| GET | `/Environment/DefaultDirectoryBrowser` | [GetDefaultDirectoryBrowser](../../original/jellyfin/Jellyfin.Api/Controllers/EnvironmentController.cs#L176) | Implemented | [library_admin::default_directory_browser](../../server/src/api.rs#L232) | Returns default browse path. |
 
 ## Filter
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Items/Filters` | [GetQueryFiltersLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/FilterController.cs#L53) | Partially implemented | [filters](../../server/src/api.rs#L189) | Genres and years. Tags and official ratings are empty. |
-| GET | `/Items/Filters2` | [GetQueryFilters](../../original/jellyfin/Jellyfin.Api/Controllers/FilterController.cs#L112) | Partially implemented | [language_filters](../../server/src/api.rs#L190) | Audio/subtitle language and genre facets. Tags are empty. |
+| GET | `/Items/Filters` | [GetQueryFiltersLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/FilterController.cs#L53) | Partially implemented | [filters](../../server/src/api.rs#L192) | Genres and years. Tags and official ratings are empty. |
+| GET | `/Items/Filters2` | [GetQueryFilters](../../original/jellyfin/Jellyfin.Api/Controllers/FilterController.cs#L112) | Partially implemented | [language_filters](../../server/src/api.rs#L193) | Audio/subtitle language and genre facets. Tags are empty. |
 
 ## Genres
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Genres` | [GetGenres](../../original/jellyfin/Jellyfin.Api/Controllers/GenresController.cs#L74) | Partially implemented | [library::genres](../../server/src/api.rs#L288) | Video genre browse. Music genres and upstream name-based detail APIs are absent. |
+| GET | `/Genres` | [GetGenres](../../original/jellyfin/Jellyfin.Api/Controllers/GenresController.cs#L74) | Partially implemented | [library::genres](../../server/src/api.rs#L291) | Video genre browse. Music genres and upstream name-based detail APIs are absent. |
 | GET | `/Genres/{genreName}` | [GetGenre](../../original/jellyfin/Jellyfin.Api/Controllers/GenresController.cs#L162) | Not implemented | — | No matching handler. |
 
 ## HlsSegment
@@ -160,19 +160,19 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | GET | `/Audio/{itemId}/hls/{segmentId}/stream.mp3` | [GetHlsAudioSegmentLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/HlsSegmentController.cs#L55) | Not implemented | — | No matching handler. |
 | GET | `/Audio/{itemId}/hls/{segmentId}/stream.aac` | [GetHlsAudioSegmentLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/HlsSegmentController.cs#L56) | Not implemented | — | No matching handler. |
 | GET | `/Videos/{itemId}/hls/{playlistId}/stream.m3u8` | [GetHlsPlaylistLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/HlsSegmentController.cs#L79) | Not implemented | — | No matching handler. |
-| DELETE | `/Videos/ActiveEncodings` | [StopEncodingProcess](../../original/jellyfin/Jellyfin.Api/Controllers/HlsSegmentController.cs#L103) | Implemented | [hls::stop_encoding](../../server/src/api.rs#L306) | Stops the authorized playback-managed encoding job. |
+| DELETE | `/Videos/ActiveEncodings` | [StopEncodingProcess](../../original/jellyfin/Jellyfin.Api/Controllers/HlsSegmentController.cs#L103) | Implemented | [hls::stop_encoding](../../server/src/api.rs#L309) | Stops the authorized playback-managed encoding job. |
 | GET | `/Videos/{itemId}/hls/{playlistId}/{segmentId}.{segmentContainer}` | [GetHlsVideoSegmentLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/HlsSegmentController.cs#L126) | Not implemented | — | No matching handler. |
 
 ## Host routes
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/` | [Root redirect](../../original/jellyfin/Jellyfin.Api/Middleware/BaseUrlRedirectionMiddleware.cs#L45) | Implemented | [web_redirect](../../server/src/api.rs#L345) | Redirects to the bundled Web entry point. |
-| GET | `/web` | [Web default-file redirect](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_redirect](../../server/src/api.rs#L346) | Redirects to the bundled Web entry point. |
-| GET | `/web/` | [Web index](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_index](../../server/src/api.rs#L347) | Serves the optional Web build with a diagnostics entry point. |
-| GET | `/web/{*path}` | [Static Web assets](../../original/jellyfin/Jellyfin.Server/Startup.cs#L214) | Implemented | [web_asset](../../server/src/api.rs#L351) | Serves assets from the configured Web directory. |
+| GET | `/` | [Root redirect](../../original/jellyfin/Jellyfin.Api/Middleware/BaseUrlRedirectionMiddleware.cs#L45) | Implemented | [web_redirect](../../server/src/api.rs#L352) | Redirects to the bundled Web entry point. |
+| GET | `/web` | [Web default-file redirect](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_redirect](../../server/src/api.rs#L353) | Redirects to the bundled Web entry point. |
+| GET | `/web/` | [Web index](../../original/jellyfin/Jellyfin.Server/Startup.cs#L209) | Implemented | [web_index](../../server/src/api.rs#L354) | Serves the optional Web build with a diagnostics entry point. |
+| GET | `/web/{*path}` | [Static Web assets](../../original/jellyfin/Jellyfin.Server/Startup.cs#L214) | Implemented | [web_asset](../../server/src/api.rs#L358) | Serves assets from the configured Web directory. |
 | GET | `/robots.txt` | [Web robots redirect](../../original/jellyfin/Jellyfin.Api/Middleware/RobotsRedirectionMiddleware.cs#L36) | Not implemented | — | No matching handler. |
-| GET | `/socket` | [WebSocket upgrade](../../original/jellyfin/Jellyfin.Api/Middleware/WebSocketHandlerMiddleware.cs#L31) | Partially implemented | [tasks::socket](../../server/src/api.rs#L329) | Keepalive, scan/task, catalog, user-data and SyncPlay messages. Other subscriptions and remote commands are absent. |
+| GET | `/socket` | [WebSocket upgrade](../../original/jellyfin/Jellyfin.Api/Middleware/WebSocketHandlerMiddleware.cs#L31) | Partially implemented | [tasks::socket](../../server/src/api.rs#L332) | Keepalive, scan/task, catalog, user-data and SyncPlay messages. Other subscriptions and remote commands are absent. |
 | GET | `/health` | [Health check](../../original/jellyfin/Jellyfin.Server/Startup.cs#L256) | Not implemented | — | No matching handler. |
 | GET | `/metrics` | [Prometheus metrics (opt-in)](../../original/jellyfin/Jellyfin.Server/Startup.cs#L253) | Not implemented | — | No matching handler. |
 | GET | `/api-docs/openapi.json` | [OpenAPI JSON](../../original/jellyfin/Jellyfin.Server/Extensions/ApiApplicationBuilderExtensions.cs#L39) | Not implemented | — | No matching handler. |
@@ -189,16 +189,16 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | DELETE | `/UserImage` | [DeleteUserImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L205) | Not implemented | — | No matching handler. |
 | DELETE | `/Users/{userId}/Images/{imageType}` | [DeleteUserImageLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L251) | Not implemented | — | No matching handler. |
 | DELETE | `/Users/{userId}/Images/{imageType}/{index}` | [DeleteUserImageByIndexLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L274) | Not implemented | — | No matching handler. |
-| DELETE | `/Items/{itemId}/Images/{imageType}` | [DeleteItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L297) | Partially implemented | [artwork::delete_uploaded](../../server/src/api.rs#L263) | Removes uploaded Primary override. Other images are read-only. |
-| DELETE | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [DeleteItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L325) | Partially implemented | [artwork::delete_uploaded_indexed](../../server/src/api.rs#L269) | Removes uploaded Primary override at index zero only. |
-| POST | `/Items/{itemId}/Images/{imageType}` | [SetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L352) | Partially implemented | [artwork::upload](../../server/src/api.rs#L263) | Primary poster PNG/JPEG/WebP only. |
-| POST | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [SetItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L395) | Partially implemented | [artwork::upload_indexed](../../server/src/api.rs#L269) | Primary poster at index zero only. |
+| DELETE | `/Items/{itemId}/Images/{imageType}` | [DeleteItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L297) | Partially implemented | [artwork::delete_uploaded](../../server/src/api.rs#L266) | Removes uploaded Primary override. Other images are read-only. |
+| DELETE | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [DeleteItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L325) | Partially implemented | [artwork::delete_uploaded_indexed](../../server/src/api.rs#L272) | Removes uploaded Primary override at index zero only. |
+| POST | `/Items/{itemId}/Images/{imageType}` | [SetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L352) | Partially implemented | [artwork::upload](../../server/src/api.rs#L266) | Primary poster PNG/JPEG/WebP only. |
+| POST | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [SetItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L395) | Partially implemented | [artwork::upload_indexed](../../server/src/api.rs#L272) | Primary poster at index zero only. |
 | POST | `/Items/{itemId}/Images/{imageType}/{imageIndex}/Index` | [UpdateItemImageIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L440) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/Images` | [GetItemImageInfos](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L467) | Partially implemented | [artwork::image_infos](../../server/src/api.rs#L258) | Primary, backdrop and thumb records. Other image types are absent. |
-| GET | `/Items/{itemId}/Images/{imageType}` | [GetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L552) | Partially implemented | [image](../../server/src/api.rs#L263) | Supported catalog artwork with a subset of scaling and image types. |
-| HEAD | `/Items/{itemId}/Images/{imageType}` | [GetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L553) | Partially implemented | [image](../../server/src/api.rs#L263) | Supported catalog artwork with a subset of scaling and image types. Axum GET → HEAD. |
-| GET | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [GetItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L630) | Partially implemented | [indexed_image](../../server/src/api.rs#L269) | Supported indexed catalog artwork, primarily backdrops. |
-| HEAD | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [GetItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L631) | Partially implemented | [indexed_image](../../server/src/api.rs#L269) | Supported indexed catalog artwork, primarily backdrops. Axum GET → HEAD. |
+| GET | `/Items/{itemId}/Images` | [GetItemImageInfos](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L467) | Partially implemented | [artwork::image_infos](../../server/src/api.rs#L261) | Primary, backdrop and thumb records. Other image types are absent. |
+| GET | `/Items/{itemId}/Images/{imageType}` | [GetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L552) | Partially implemented | [image](../../server/src/api.rs#L266) | Supported catalog artwork with a subset of scaling and image types. |
+| HEAD | `/Items/{itemId}/Images/{imageType}` | [GetItemImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L553) | Partially implemented | [image](../../server/src/api.rs#L266) | Supported catalog artwork with a subset of scaling and image types. Axum GET → HEAD. |
+| GET | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [GetItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L630) | Partially implemented | [indexed_image](../../server/src/api.rs#L272) | Supported indexed catalog artwork, primarily backdrops. |
+| HEAD | `/Items/{itemId}/Images/{imageType}/{imageIndex}` | [GetItemImageByIndex](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L631) | Partially implemented | [indexed_image](../../server/src/api.rs#L272) | Supported indexed catalog artwork, primarily backdrops. Axum GET → HEAD. |
 | GET | `/Items/{itemId}/Images/{imageType}/{imageIndex}/{tag}/{format}/{maxWidth}/{maxHeight}/{percentPlayed}/{unplayedCount}` | [GetItemImage2](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L708) | Not implemented | — | No matching handler. |
 | HEAD | `/Items/{itemId}/Images/{imageType}/{imageIndex}/{tag}/{format}/{maxWidth}/{maxHeight}/{percentPlayed}/{unplayedCount}` | [GetItemImage2](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L709) | Not implemented | — | No matching handler. |
 | GET | `/Artists/{name}/Images/{imageType}/{imageIndex}` | [GetArtistImage](../../original/jellyfin/Jellyfin.Api/Controllers/ImageController.cs#L786) | Not implemented | — | No matching handler. |
@@ -246,23 +246,23 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Items/{itemId}/ExternalIdInfos` | [GetExternalIdInfos](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L64) | Partially implemented | [identify::external_ids](../../server/src/api.rs#L206) | Movie and series IDs for enabled providers. Other item types lack upstream provider definitions. |
-| POST | `/Items/RemoteSearch/Movie` | [GetMovieRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L88) | Partially implemented | [identify::search](../../server/src/api.rs#L207) | Searches enabled movie/series providers with supported name and ID inputs. Allowlisted item kind. |
+| GET | `/Items/{itemId}/ExternalIdInfos` | [GetExternalIdInfos](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L64) | Partially implemented | [identify::external_ids](../../server/src/api.rs#L209) | Movie and series IDs for enabled providers. Other item types lack upstream provider definitions. |
+| POST | `/Items/RemoteSearch/Movie` | [GetMovieRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L88) | Partially implemented | [identify::search](../../server/src/api.rs#L210) | Searches enabled movie/series providers with supported name and ID inputs. Allowlisted item kind. |
 | POST | `/Items/RemoteSearch/Trailer` | [GetTrailerRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L105) | Not implemented | — | No matching handler. |
 | POST | `/Items/RemoteSearch/MusicVideo` | [GetMusicVideoRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L122) | Not implemented | — | No matching handler. |
-| POST | `/Items/RemoteSearch/Series` | [GetSeriesRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L139) | Partially implemented | [identify::search](../../server/src/api.rs#L207) | Searches enabled movie/series providers with supported name and ID inputs. Allowlisted item kind. |
+| POST | `/Items/RemoteSearch/Series` | [GetSeriesRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L139) | Partially implemented | [identify::search](../../server/src/api.rs#L210) | Searches enabled movie/series providers with supported name and ID inputs. Allowlisted item kind. |
 | POST | `/Items/RemoteSearch/BoxSet` | [GetBoxSetRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L156) | Not implemented | — | No matching handler. |
 | POST | `/Items/RemoteSearch/MusicArtist` | [GetMusicArtistRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L173) | Not implemented | — | No matching handler. |
 | POST | `/Items/RemoteSearch/MusicAlbum` | [GetMusicAlbumRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L190) | Not implemented | — | No matching handler. |
 | POST | `/Items/RemoteSearch/Person` | [GetPersonRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L207) | Not implemented | — | No matching handler. |
 | POST | `/Items/RemoteSearch/Book` | [GetBookRemoteSearchResults](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L225) | Not implemented | — | No matching handler. |
-| POST | `/Items/RemoteSearch/Apply/{itemId}` | [ApplySearchCriteria](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L245) | Partially implemented | [identify::apply](../../server/src/api.rs#L208) | Applies supported movie/series provider matches. Other media/provider workflows are absent. |
+| POST | `/Items/RemoteSearch/Apply/{itemId}` | [ApplySearchCriteria](../../original/jellyfin/Jellyfin.Api/Controllers/ItemLookupController.cs#L245) | Partially implemented | [identify::apply](../../server/src/api.rs#L211) | Applies supported movie/series provider matches. Other media/provider workflows are absent. |
 
 ## ItemRefresh
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| POST | `/Items/{itemId}/Refresh` | [RefreshItem](../../original/jellyfin/Jellyfin.Api/Controllers/ItemRefreshController.cs#L58) | Partially implemented | [refresh_item](../../server/src/api.rs#L205) | Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete. |
+| POST | `/Items/{itemId}/Refresh` | [RefreshItem](../../original/jellyfin/Jellyfin.Api/Controllers/ItemRefreshController.cs#L58) | Partially implemented | [refresh_item](../../server/src/api.rs#L208) | Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete. |
 
 ## ItemUpdate
 
@@ -276,9 +276,9 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Items` | [GetItems](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L171) | Partially implemented | [items](../../server/src/api.rs#L187) | Supported media types with paging, search, filters and sort subset. Full upstream query contract is larger. |
-| GET | `/Users/{userId}/Items` | [GetItemsByUserIdLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L721) | Partially implemented | [library::user_items](../../server/src/api.rs#L183) | Viewer-scoped browse of supported catalog types and query options. |
-| GET | `/UserItems/Resume` | [GetResumeItems](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L921) | Partially implemented | [resume](../../server/src/api.rs#L281) | Real resume data for supported video types with narrower filters. |
+| GET | `/Items` | [GetItems](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L171) | Partially implemented | [items](../../server/src/api.rs#L190) | Supported media types with paging, search, filters and sort subset. Full upstream query contract is larger. |
+| GET | `/Users/{userId}/Items` | [GetItemsByUserIdLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L721) | Partially implemented | [library::user_items](../../server/src/api.rs#L186) | Viewer-scoped browse of supported catalog types and query options. |
+| GET | `/UserItems/Resume` | [GetResumeItems](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L921) | Partially implemented | [resume](../../server/src/api.rs#L284) | Real resume data for supported video types with narrower filters. |
 | GET | `/Users/{userId}/Items/Resume` | [GetResumeItemsLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L1027) | Not implemented | — | No matching handler. |
 | GET | `/UserItems/{itemId}/UserData` | [GetItemUserData](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L1072) | Not implemented | — | No matching handler. |
 | GET | `/Users/{userId}/Items/{itemId}/UserData` | [GetItemUserDataLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/ItemsController.cs#L1109) | Not implemented | — | No matching handler. |
@@ -292,41 +292,41 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | GET | `/Items/{itemId}/File` | [GetFile](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L109) | Not implemented | — | No matching handler. |
 | GET | `/Items/{itemId}/ThemeSongs` | [GetThemeSongs](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L147) | Not implemented | — | No matching handler. |
 | GET | `/Items/{itemId}/ThemeVideos` | [GetThemeVideos](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L221) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/ThemeMedia` | [GetThemeMedia](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L294) | Not implemented | [theme_media](../../server/src/api.rs#L280) | Always empty theme song, video and soundtrack results. |
-| POST | `/Library/Refresh` | [RefreshLibrary](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L337) | Implemented | [tasks::start_library_scan](../../server/src/api.rs#L209) | Admin requests an asynchronous full-library scan. |
+| GET | `/Items/{itemId}/ThemeMedia` | [GetThemeMedia](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L294) | Not implemented | [theme_media](../../server/src/api.rs#L283) | Always empty theme song, video and soundtrack results. |
+| POST | `/Library/Refresh` | [RefreshLibrary](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L337) | Implemented | [tasks::start_library_scan](../../server/src/api.rs#L212) | Admin requests an asynchronous full-library scan. |
 | DELETE | `/Items/{itemId}` | [DeleteItem](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L362) | Not implemented | — | No matching handler. |
 | DELETE | `/Items` | [DeleteItems](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L406) | Not implemented | — | No matching handler. |
 | GET | `/Items/Counts` | [GetItemCounts](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L453) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/Ancestors` | [GetAncestors](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L487) | Implemented | [ancestors](../../server/src/api.rs#L275) | Returns authorized catalog ancestry. |
+| GET | `/Items/{itemId}/Ancestors` | [GetAncestors](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L487) | Implemented | [ancestors](../../server/src/api.rs#L278) | Returns authorized catalog ancestry. |
 | GET | `/Library/PhysicalPaths` | [GetPhysicalPaths](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L532) | Not implemented | — | No matching handler. |
-| GET | `/Library/MediaFolders` | [GetMediaFolders](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L547) | Partially implemented | [media_folders](../../server/src/api.rs#L242) | Catalog media folders and permissions for supported types. |
+| GET | `/Library/MediaFolders` | [GetMediaFolders](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L547) | Partially implemented | [media_folders](../../server/src/api.rs#L245) | Catalog media folders and permissions for supported types. |
 | POST | `/Library/Series/Added` | [PostUpdatedSeries](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L576) | Not implemented | — | No matching handler. |
 | POST | `/Library/Series/Updated` | [PostUpdatedSeries](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L577) | Not implemented | — | No matching handler. |
 | POST | `/Library/Movies/Added` | [PostUpdatedMovies](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L606) | Not implemented | — | No matching handler. |
 | POST | `/Library/Movies/Updated` | [PostUpdatedMovies](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L607) | Not implemented | — | No matching handler. |
 | POST | `/Library/Media/Updated` | [PostUpdatedMedia](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L648) | Not implemented | — | No matching handler. |
 | GET | `/Items/{itemId}/Download` | [GetDownload](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L669) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/Collections` | [GetItemCollections](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L735) | Not implemented | [empty_item_page](../../server/src/api.rs#L276) | Empty compatibility response after item authorization. |
+| GET | `/Items/{itemId}/Collections` | [GetItemCollections](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L735) | Not implemented | [empty_item_page](../../server/src/api.rs#L279) | Empty compatibility response after item authorization. |
 | GET | `/Artists/{itemId}/Similar` | [GetSimilarItems](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L800) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/Similar` | [GetSimilarItems](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L801) | Not implemented | [empty_item_page](../../server/src/api.rs#L277) | Empty compatibility response after item authorization. |
+| GET | `/Items/{itemId}/Similar` | [GetSimilarItems](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L801) | Not implemented | [empty_item_page](../../server/src/api.rs#L280) | Empty compatibility response after item authorization. |
 | GET | `/Albums/{itemId}/Similar` | [GetSimilarItems](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L802) | Not implemented | — | No matching handler. |
 | GET | `/Shows/{itemId}/Similar` | [GetSimilarItems](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L803) | Not implemented | — | No matching handler. |
 | GET | `/Movies/{itemId}/Similar` | [GetSimilarItems](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L804) | Not implemented | — | No matching handler. |
 | GET | `/Trailers/{itemId}/Similar` | [GetSimilarItems](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L805) | Not implemented | — | No matching handler. |
-| GET | `/Libraries/AvailableOptions` | [GetLibraryOptionsInfo](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L864) | Partially implemented | [library_admin::available_options](../../server/src/api.rs#L224) | Advertises supported types and providers only. |
+| GET | `/Libraries/AvailableOptions` | [GetLibraryOptionsInfo](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryController.cs#L864) | Partially implemented | [library_admin::available_options](../../server/src/api.rs#L227) | Advertises supported types and providers only. |
 
 ## LibraryStructure
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Library/VirtualFolders` | [GetVirtualFolders](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L72) | Partially implemented | [virtual_folders](../../server/src/api.rs#L210) | Named Movies/Shows folders with supported metadata options and persisted real-time monitoring. |
-| POST | `/Library/VirtualFolders` | [AddVirtualFolder](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L89) | Partially implemented | [library_admin::add](../../server/src/api.rs#L210) | Creates Movies/Shows with local roots and supported options including real-time monitoring. |
-| DELETE | `/Library/VirtualFolders` | [RemoveVirtualFolder](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L120) | Implemented | [library_admin::remove](../../server/src/api.rs#L210) | Removes a configured named library. |
+| GET | `/Library/VirtualFolders` | [GetVirtualFolders](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L72) | Partially implemented | [virtual_folders](../../server/src/api.rs#L213) | Named Movies/Shows folders with supported metadata options and persisted real-time monitoring. |
+| POST | `/Library/VirtualFolders` | [AddVirtualFolder](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L89) | Partially implemented | [library_admin::add](../../server/src/api.rs#L213) | Creates Movies/Shows with local roots and supported options including real-time monitoring. |
+| DELETE | `/Library/VirtualFolders` | [RemoveVirtualFolder](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L120) | Implemented | [library_admin::remove](../../server/src/api.rs#L213) | Removes a configured named library. |
 | POST | `/Library/VirtualFolders/Name` | [RenameVirtualFolder](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L144) | Not implemented | — | No matching handler. |
-| POST | `/Library/VirtualFolders/Paths` | [AddMediaPath](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L364) | Implemented | [library_admin::add_path](../../server/src/api.rs#L216) | Adds a validated local media location to a library. |
+| POST | `/Library/VirtualFolders/Paths` | [AddMediaPath](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L364) | Implemented | [library_admin::add_path](../../server/src/api.rs#L219) | Adds a validated local media location to a library. |
 | POST | `/Library/VirtualFolders/Paths/Update` | [UpdateMediaPath](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L407) | Not implemented | — | No matching handler. |
-| DELETE | `/Library/VirtualFolders/Paths` | [RemoveMediaPath](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L429) | Implemented | [library_admin::remove_path](../../server/src/api.rs#L216) | Removes a local media location from a library. |
-| POST | `/Library/VirtualFolders/LibraryOptions` | [UpdateLibraryOptions](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L474) | Partially implemented | [library_admin::library_options](../../server/src/api.rs#L220) | Persists supported metadata settings, folder locations and real-time monitoring. Other upstream scan, image, subtitle and media options are missing. |
+| DELETE | `/Library/VirtualFolders/Paths` | [RemoveMediaPath](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L429) | Implemented | [library_admin::remove_path](../../server/src/api.rs#L219) | Removes a local media location from a library. |
+| POST | `/Library/VirtualFolders/LibraryOptions` | [UpdateLibraryOptions](../../original/jellyfin/Jellyfin.Api/Controllers/LibraryStructureController.cs#L474) | Partially implemented | [library_admin::library_options](../../server/src/api.rs#L223) | Persists supported metadata settings, folder locations and real-time monitoring. Other upstream scan, image, subtitle and media options are missing. |
 
 ## LiveTv
 
@@ -377,8 +377,8 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Localization/Cultures` | [GetCultures](../../original/jellyfin/Jellyfin.Api/Controllers/LocalizationController.cs#L35) | Implemented | [inline](../../server/src/api.rs#L175) | Language culture list used by metadata and subtitle selectors. |
-| GET | `/Localization/Countries` | [GetCountries](../../original/jellyfin/Jellyfin.Api/Controllers/LocalizationController.cs#L54) | Not implemented | [inline](../../server/src/api.rs#L179) | Always empty. |
+| GET | `/Localization/Cultures` | [GetCultures](../../original/jellyfin/Jellyfin.Api/Controllers/LocalizationController.cs#L35) | Implemented | [inline](../../server/src/api.rs#L178) | Language culture list used by metadata and subtitle selectors. |
+| GET | `/Localization/Countries` | [GetCountries](../../original/jellyfin/Jellyfin.Api/Controllers/LocalizationController.cs#L54) | Not implemented | [inline](../../server/src/api.rs#L182) | Always empty. |
 | GET | `/Localization/ParentalRatings` | [GetParentalRatings](../../original/jellyfin/Jellyfin.Api/Controllers/LocalizationController.cs#L66) | Not implemented | — | No matching handler. |
 | GET | `/Localization/Options` | [GetLocalizationOptions](../../original/jellyfin/Jellyfin.Api/Controllers/LocalizationController.cs#L78) | Not implemented | — | No matching handler. |
 
@@ -397,11 +397,11 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Items/{itemId}/PlaybackInfo` | [GetPlaybackInfo](../../original/jellyfin/Jellyfin.Api/Controllers/MediaInfoController.cs#L72) | Partially implemented | [playback_info_get](../../server/src/api.rs#L299) | Video source negotiation for supported media, profiles and policy. |
-| POST | `/Items/{itemId}/PlaybackInfo` | [GetPostedPlaybackInfo](../../original/jellyfin/Jellyfin.Api/Controllers/MediaInfoController.cs#L116) | Partially implemented | [playback_info_post](../../server/src/api.rs#L299) | Video negotiation for supported profiles, stream choices and policies. |
+| GET | `/Items/{itemId}/PlaybackInfo` | [GetPlaybackInfo](../../original/jellyfin/Jellyfin.Api/Controllers/MediaInfoController.cs#L72) | Partially implemented | [playback_info_get](../../server/src/api.rs#L302) | Video source negotiation for supported media, profiles and policy. |
+| POST | `/Items/{itemId}/PlaybackInfo` | [GetPostedPlaybackInfo](../../original/jellyfin/Jellyfin.Api/Controllers/MediaInfoController.cs#L116) | Partially implemented | [playback_info_post](../../server/src/api.rs#L302) | Video negotiation for supported profiles, stream choices and policies. |
 | POST | `/LiveStreams/Open` | [OpenLiveStream](../../original/jellyfin/Jellyfin.Api/Controllers/MediaInfoController.cs#L270) | Not implemented | — | No matching handler. |
 | POST | `/LiveStreams/Close` | [CloseLiveStream](../../original/jellyfin/Jellyfin.Api/Controllers/MediaInfoController.cs#L315) | Not implemented | — | No matching handler. |
-| GET | `/Playback/BitrateTest` | [GetBitrateTestBytes](../../original/jellyfin/Jellyfin.Api/Controllers/MediaInfoController.cs#L329) | Implemented | [bitrate_test](../../server/src/api.rs#L320) | Returns bounded probe bytes for client bitrate estimation. |
+| GET | `/Playback/BitrateTest` | [GetBitrateTestBytes](../../original/jellyfin/Jellyfin.Api/Controllers/MediaInfoController.cs#L329) | Implemented | [bitrate_test](../../server/src/api.rs#L323) | Returns bounded probe bytes for client bitrate estimation. |
 
 ## MediaSegments
 
@@ -437,7 +437,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Persons` | [GetPersons](../../original/jellyfin/Jellyfin.Api/Controllers/PersonsController.cs#L72) | Partially implemented | [library::persons](../../server/src/api.rs#L287) | People derived from supported catalog credits. No full person/provider catalog. |
+| GET | `/Persons` | [GetPersons](../../original/jellyfin/Jellyfin.Api/Controllers/PersonsController.cs#L72) | Partially implemented | [library::persons](../../server/src/api.rs#L290) | People derived from supported catalog credits. No full person/provider catalog. |
 | GET | `/Persons/{name}` | [GetPerson](../../original/jellyfin/Jellyfin.Api/Controllers/PersonsController.cs#L151) | Not implemented | — | No matching handler. |
 
 ## Playlists
@@ -460,14 +460,14 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| POST | `/UserPlayedItems/{itemId}` | [MarkPlayedItem](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L72) | Implemented | [set_played](../../server/src/api.rs#L196) | Persists the per-user watched state and broadcasts changes. |
-| POST | `/Users/{userId}/PlayedItems/{itemId}` | [MarkPlayedItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L120) | Implemented | [set_played_legacy](../../server/src/api.rs#L201) | Per-user legacy alias. |
-| DELETE | `/UserPlayedItems/{itemId}` | [MarkUnplayedItem](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L139) | Implemented | [set_played](../../server/src/api.rs#L196) | Persists the per-user watched state and broadcasts changes. |
-| DELETE | `/Users/{userId}/PlayedItems/{itemId}` | [MarkUnplayedItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L185) | Implemented | [set_played_legacy](../../server/src/api.rs#L201) | Per-user legacy alias. |
-| POST | `/Sessions/Playing` | [ReportPlaybackStart](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L201) | Partially implemented | [started](../../server/src/api.rs#L321) | Tracks self playback for supported media. No remote targets or richer session behavior. |
-| POST | `/Sessions/Playing/Progress` | [ReportPlaybackProgress](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L217) | Partially implemented | [progress](../../server/src/api.rs#L324) | Updates progress and resume with supported playback event fields. |
+| POST | `/UserPlayedItems/{itemId}` | [MarkPlayedItem](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L72) | Implemented | [set_played](../../server/src/api.rs#L199) | Persists the per-user watched state and broadcasts changes. |
+| POST | `/Users/{userId}/PlayedItems/{itemId}` | [MarkPlayedItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L120) | Implemented | [set_played_legacy](../../server/src/api.rs#L204) | Per-user legacy alias. |
+| DELETE | `/UserPlayedItems/{itemId}` | [MarkUnplayedItem](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L139) | Implemented | [set_played](../../server/src/api.rs#L199) | Persists the per-user watched state and broadcasts changes. |
+| DELETE | `/Users/{userId}/PlayedItems/{itemId}` | [MarkUnplayedItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L185) | Implemented | [set_played_legacy](../../server/src/api.rs#L204) | Per-user legacy alias. |
+| POST | `/Sessions/Playing` | [ReportPlaybackStart](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L201) | Partially implemented | [started](../../server/src/api.rs#L324) | Tracks self playback for supported media. No remote targets or richer session behavior. |
+| POST | `/Sessions/Playing/Progress` | [ReportPlaybackProgress](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L217) | Partially implemented | [progress](../../server/src/api.rs#L327) | Updates progress and resume with supported playback event fields. |
 | POST | `/Sessions/Playing/Ping` | [PingPlaybackSession](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L233) | Not implemented | — | No matching handler. |
-| POST | `/Sessions/Playing/Stopped` | [ReportPlaybackStopped](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L247) | Partially implemented | [stopped](../../server/src/api.rs#L325) | Updates watch state and resume, and ends supported playback sessions. |
+| POST | `/Sessions/Playing/Stopped` | [ReportPlaybackStopped](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L247) | Partially implemented | [stopped](../../server/src/api.rs#L328) | Updates watch state and resume, and ends supported playback sessions. |
 | POST | `/PlayingItems/{itemId}` | [OnPlaybackStart](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L275) | Not implemented | — | No matching handler. |
 | POST | `/Users/{userId}/PlayingItems/{itemId}` | [OnPlaybackStartLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L321) | Not implemented | — | No matching handler. |
 | POST | `/PlayingItems/{itemId}/Progress` | [OnPlaybackProgress](../../original/jellyfin/Jellyfin.Api/Controllers/PlaystateController.cs#L355) | Not implemented | — | No matching handler. |
@@ -493,28 +493,28 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/QuickConnect/Enabled` | [GetQuickConnectEnabled](../../original/jellyfin/Jellyfin.Api/Controllers/QuickConnectController.cs#L41) | Partially implemented | [inline](../../server/src/api.rs#L335) | Quick Connect is always enabled. No administrator switch. |
-| POST | `/QuickConnect/Initiate` | [InitiateQuickConnect](../../original/jellyfin/Jellyfin.Api/Controllers/QuickConnectController.cs#L54) | Implemented | [quick_connect::initiate](../../server/src/api.rs#L336) | Creates a short-lived Quick Connect request. |
-| GET | `/QuickConnect/Connect` | [GetQuickConnectState](../../original/jellyfin/Jellyfin.Api/Controllers/QuickConnectController.cs#L77) | Implemented | [quick_connect::status](../../server/src/api.rs#L337) | Checks pending/approved state by secret. |
-| POST | `/QuickConnect/Authorize` | [AuthorizeQuickConnect](../../original/jellyfin/Jellyfin.Api/Controllers/QuickConnectController.cs#L104) | Implemented | [quick_connect::authorize](../../server/src/api.rs#L338) | Authenticated user approves a matching code. |
+| GET | `/QuickConnect/Enabled` | [GetQuickConnectEnabled](../../original/jellyfin/Jellyfin.Api/Controllers/QuickConnectController.cs#L41) | Partially implemented | [inline](../../server/src/api.rs#L338) | Quick Connect is always enabled. No administrator switch. |
+| POST | `/QuickConnect/Initiate` | [InitiateQuickConnect](../../original/jellyfin/Jellyfin.Api/Controllers/QuickConnectController.cs#L54) | Implemented | [quick_connect::initiate](../../server/src/api.rs#L339) | Creates a short-lived Quick Connect request. |
+| GET | `/QuickConnect/Connect` | [GetQuickConnectState](../../original/jellyfin/Jellyfin.Api/Controllers/QuickConnectController.cs#L77) | Implemented | [quick_connect::status](../../server/src/api.rs#L340) | Checks pending/approved state by secret. |
+| POST | `/QuickConnect/Authorize` | [AuthorizeQuickConnect](../../original/jellyfin/Jellyfin.Api/Controllers/QuickConnectController.cs#L104) | Implemented | [quick_connect::authorize](../../server/src/api.rs#L341) | Authenticated user approves a matching code. |
 
 ## RemoteImage
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
 | GET | `/Items/{itemId}/RemoteImages` | [GetRemoteImages](../../original/jellyfin/Jellyfin.Api/Controllers/RemoteImageController.cs#L62) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/RemoteImages/Providers` | [GetRemoteImageProviders](../../original/jellyfin/Jellyfin.Api/Controllers/RemoteImageController.cs#L127) | Not implemented | [artwork::remote_providers](../../server/src/api.rs#L259) | Always empty. No manual remote image provider browser. |
+| GET | `/Items/{itemId}/RemoteImages/Providers` | [GetRemoteImageProviders](../../original/jellyfin/Jellyfin.Api/Controllers/RemoteImageController.cs#L127) | Not implemented | [artwork::remote_providers](../../server/src/api.rs#L262) | Always empty. No manual remote image provider browser. |
 | POST | `/Items/{itemId}/RemoteImages/Download` | [DownloadRemoteImage](../../original/jellyfin/Jellyfin.Api/Controllers/RemoteImageController.cs#L151) | Not implemented | — | No matching handler. |
 
 ## ScheduledTasks
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/ScheduledTasks` | [GetTasks](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L38) | Partially implemented | [tasks::scheduled_tasks](../../server/src/api.rs#L248) | Library scan only. Other upstream tasks are absent. |
-| GET | `/ScheduledTasks/{taskId}` | [GetTask](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L72) | Partially implemented | [tasks::scheduled_task](../../server/src/api.rs#L249) | Only the library scan task is addressable. |
-| POST | `/ScheduledTasks/Running/{taskId}` | [StartTask](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L95) | Partially implemented | [tasks::start_scan_task](../../server/src/api.rs#L254) | Starts the library scan task only. |
-| DELETE | `/ScheduledTasks/Running/{taskId}` | [StopTask](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L119) | Partially implemented | [tasks::stop_scan_task](../../server/src/api.rs#L254) | Stops the library scan task only. |
-| POST | `/ScheduledTasks/{taskId}/Triggers` | [UpdateTask](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L144) | Partially implemented | [tasks::set_scan_triggers](../../server/src/api.rs#L250) | Timer triggers for the library scan. Broader task/trigger support is absent. |
+| GET | `/ScheduledTasks` | [GetTasks](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L38) | Partially implemented | [tasks::scheduled_tasks](../../server/src/api.rs#L251) | Library scan only. Other upstream tasks are absent. |
+| GET | `/ScheduledTasks/{taskId}` | [GetTask](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L72) | Partially implemented | [tasks::scheduled_task](../../server/src/api.rs#L252) | Only the library scan task is addressable. |
+| POST | `/ScheduledTasks/Running/{taskId}` | [StartTask](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L95) | Partially implemented | [tasks::start_scan_task](../../server/src/api.rs#L257) | Starts the library scan task only. |
+| DELETE | `/ScheduledTasks/Running/{taskId}` | [StopTask](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L119) | Partially implemented | [tasks::stop_scan_task](../../server/src/api.rs#L257) | Stops the library scan task only. |
+| POST | `/ScheduledTasks/{taskId}/Triggers` | [UpdateTask](../../original/jellyfin/Jellyfin.Api/Controllers/ScheduledTasksController.cs#L144) | Partially implemented | [tasks::set_scan_triggers](../../server/src/api.rs#L253) | Timer triggers for the library scan. Broader task/trigger support is absent. |
 
 ## Search
 
@@ -526,7 +526,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Sessions` | [GetSessions](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L52) | Partially implemented | [playback_sessions::sessions](../../server/src/api.rs#L322) | Active local playback/dashboard subset. No remote control or capability discovery. |
+| GET | `/Sessions` | [GetSessions](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L52) | Partially implemented | [playback_sessions::sessions](../../server/src/api.rs#L325) | Active local playback/dashboard subset. No remote control or capability discovery. |
 | POST | `/Sessions/{sessionId}/Viewing` | [DisplayContent](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L80) | Not implemented | — | No matching handler. |
 | POST | `/Sessions/{sessionId}/Playing` | [Play](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L119) | Not implemented | — | No matching handler. |
 | POST | `/Sessions/{sessionId}/Playing/{command}` | [SendPlaystateCommand](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L162) | Not implemented | — | No matching handler. |
@@ -536,12 +536,12 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | POST | `/Sessions/{sessionId}/Message` | [SendMessageCommand](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L277) | Not implemented | — | No matching handler. |
 | POST | `/Sessions/{sessionId}/User/{userId}` | [AddUserToSession](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L306) | Not implemented | — | No matching handler. |
 | DELETE | `/Sessions/{sessionId}/User/{userId}` | [RemoveUserFromSession](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L327) | Not implemented | — | No matching handler. |
-| POST | `/Sessions/Capabilities` | [PostCapabilities](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L351) | Not implemented | [capabilities](../../server/src/api.rs#L326) | Acknowledges authentication without registering capabilities. |
-| POST | `/Sessions/Capabilities/Full` | [PostFullCapabilities](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L384) | Not implemented | [capabilities](../../server/src/api.rs#L327) | Acknowledges authentication without registering capabilities. |
+| POST | `/Sessions/Capabilities` | [PostCapabilities](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L351) | Not implemented | [capabilities](../../server/src/api.rs#L329) | Acknowledges authentication without registering capabilities. |
+| POST | `/Sessions/Capabilities/Full` | [PostFullCapabilities](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L384) | Not implemented | [capabilities](../../server/src/api.rs#L330) | Acknowledges authentication without registering capabilities. |
 | POST | `/Sessions/Viewing` | [ReportViewing](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L409) | Not implemented | — | No matching handler. |
-| POST | `/Sessions/Logout` | [ReportSessionEnded](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L427) | Implemented | [accounts::logout](../../server/src/api.rs#L328) | Revokes the session and cleans up live state. |
-| GET | `/Auth/Providers` | [GetAuthProviders](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L441) | Partially implemented | [accounts::auth_providers](../../server/src/api.rs#L166) | Single built-in provider. No authentication provider extensions. |
-| GET | `/Auth/PasswordResetProviders` | [GetPasswordResetProviders](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L455) | Not implemented | [accounts::password_reset_providers](../../server/src/api.rs#L167) | Returns a provider descriptor, while password recovery endpoints are absent. |
+| POST | `/Sessions/Logout` | [ReportSessionEnded](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L427) | Implemented | [accounts::logout](../../server/src/api.rs#L331) | Revokes the session and cleans up live state. |
+| GET | `/Auth/Providers` | [GetAuthProviders](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L441) | Partially implemented | [accounts::auth_providers](../../server/src/api.rs#L169) | Single built-in provider. No authentication provider extensions. |
+| GET | `/Auth/PasswordResetProviders` | [GetPasswordResetProviders](../../original/jellyfin/Jellyfin.Api/Controllers/SessionController.cs#L455) | Not implemented | [accounts::password_reset_providers](../../server/src/api.rs#L170) | Returns a provider descriptor, while password recovery endpoints are absent. |
 
 ## Startup
 
@@ -559,7 +559,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Studios` | [GetStudios](../../original/jellyfin/Jellyfin.Api/Controllers/StudiosController.cs#L70) | Not implemented | [empty_page](../../server/src/api.rs#L285) | Always empty compatibility response. |
+| GET | `/Studios` | [GetStudios](../../original/jellyfin/Jellyfin.Api/Controllers/StudiosController.cs#L70) | Not implemented | [empty_page](../../server/src/api.rs#L288) | Always empty compatibility response. |
 | GET | `/Studios/{name}` | [GetStudio](../../original/jellyfin/Jellyfin.Api/Controllers/StudiosController.cs#L145) | Not implemented | — | No matching handler. |
 
 ## Subtitle
@@ -570,8 +570,8 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | GET | `/Items/{itemId}/RemoteSearch/Subtitles/{language}` | [SearchRemoteSubtitles](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L118) | Not implemented | — | No matching handler. |
 | POST | `/Items/{itemId}/RemoteSearch/Subtitles/{subtitleId}` | [DownloadRemoteSubtitles](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L144) | Not implemented | — | No matching handler. |
 | GET | `/Providers/Subtitles/Subtitles/{subtitleId}` | [GetRemoteSubtitles](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L179) | Not implemented | — | No matching handler. |
-| GET | `/Videos/{routeItemId}/{routeMediaSourceId}/Subtitles/{routeIndex}/Stream.{routeFormat}` | [GetSubtitle](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L208) | Partially implemented | [subtitle](../../server/src/api.rs#L308) | External text plus supported embedded ASS and text delivery. No arbitrary time slicing or subtitle HLS. |
-| GET | `/Videos/{routeItemId}/{routeMediaSourceId}/Subtitles/{routeIndex}/{routeStartPositionTicks}/Stream.{routeFormat}` | [GetSubtitleWithTicks](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L294) | Partially implemented | [subtitle](../../server/src/api.rs#L312) | External text plus supported embedded ASS and text delivery. No arbitrary time slicing or subtitle HLS. Path start position must be 0. |
+| GET | `/Videos/{routeItemId}/{routeMediaSourceId}/Subtitles/{routeIndex}/Stream.{routeFormat}` | [GetSubtitle](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L208) | Partially implemented | [subtitle](../../server/src/api.rs#L311) | External text plus supported embedded ASS and text delivery. No arbitrary time slicing or subtitle HLS. |
+| GET | `/Videos/{routeItemId}/{routeMediaSourceId}/Subtitles/{routeIndex}/{routeStartPositionTicks}/Stream.{routeFormat}` | [GetSubtitleWithTicks](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L294) | Partially implemented | [subtitle](../../server/src/api.rs#L315) | External text plus supported embedded ASS and text delivery. No arbitrary time slicing or subtitle HLS. Path start position must be 0. |
 | GET | `/Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/subtitles.m3u8` | [GetSubtitlePlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L337) | Not implemented | — | No matching handler. |
 | POST | `/Videos/{itemId}/Subtitles` | [UploadSubtitle](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L419) | Not implemented | — | No matching handler. |
 | GET | `/FallbackFont/Fonts` | [GetFallbackFontList](../../original/jellyfin/Jellyfin.Api/Controllers/SubtitleController.cs#L536) | Not implemented | — | No matching handler. |
@@ -588,49 +588,49 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| POST | `/SyncPlay/New` | [SyncPlayCreateGroup](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L54) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/Join` | [SyncPlayJoinGroup](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L71) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/Leave` | [SyncPlayLeaveGroup](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L88) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| GET | `/SyncPlay/List` | [SyncPlayGetGroups](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L104) | Implemented | [syncplay::list](../../server/src/api.rs#L290) | Lists permitted groups. |
-| GET | `/SyncPlay/{id:guid}` | [SyncPlayGetGroup](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L120) | Implemented | [syncplay::get_group](../../server/src/api.rs#L291) | Returns visible group by ID. |
-| POST | `/SyncPlay/SetNewQueue` | [SyncPlaySetNewQueue](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L137) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/SetPlaylistItem` | [SyncPlaySetPlaylistItem](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L158) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/RemoveFromPlaylist` | [SyncPlayRemoveFromPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L176) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/MovePlaylistItem` | [SyncPlayMovePlaylistItem](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L194) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/Queue` | [SyncPlayQueue](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L212) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/Unpause` | [SyncPlayUnpause](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L229) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/Pause` | [SyncPlayPause](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L245) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/Stop` | [SyncPlayStop](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L261) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/Seek` | [SyncPlaySeek](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L278) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/Buffering` | [SyncPlayBuffering](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L296) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/Ready` | [SyncPlayReady](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L318) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/SetIgnoreWait` | [SyncPlaySetIgnoreWait](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L340) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/NextItem` | [SyncPlayNextItem](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L358) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
-| POST | `/SyncPlay/PreviousItem` | [SyncPlayPreviousItem](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L376) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/New` | [SyncPlayCreateGroup](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L54) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Join` | [SyncPlayJoinGroup](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L71) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Leave` | [SyncPlayLeaveGroup](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L88) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| GET | `/SyncPlay/List` | [SyncPlayGetGroups](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L104) | Implemented | [syncplay::list](../../server/src/api.rs#L293) | Lists permitted groups. |
+| GET | `/SyncPlay/{id:guid}` | [SyncPlayGetGroup](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L120) | Implemented | [syncplay::get_group](../../server/src/api.rs#L294) | Returns visible group by ID. |
+| POST | `/SyncPlay/SetNewQueue` | [SyncPlaySetNewQueue](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L137) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/SetPlaylistItem` | [SyncPlaySetPlaylistItem](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L158) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/RemoveFromPlaylist` | [SyncPlayRemoveFromPlaylist](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L176) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/MovePlaylistItem` | [SyncPlayMovePlaylistItem](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L194) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Queue` | [SyncPlayQueue](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L212) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Unpause` | [SyncPlayUnpause](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L229) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Pause` | [SyncPlayPause](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L245) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Stop` | [SyncPlayStop](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L261) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Seek` | [SyncPlaySeek](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L278) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Buffering` | [SyncPlayBuffering](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L296) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Ready` | [SyncPlayReady](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L318) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/SetIgnoreWait` | [SyncPlaySetIgnoreWait](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L340) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/NextItem` | [SyncPlayNextItem](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L358) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/PreviousItem` | [SyncPlayPreviousItem](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L376) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
 | POST | `/SyncPlay/SetRepeatMode` | [SyncPlaySetRepeatMode](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L394) | Not implemented | — | No matching handler. |
 | POST | `/SyncPlay/SetShuffleMode` | [SyncPlaySetShuffleMode](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L412) | Not implemented | — | No matching handler. |
-| POST | `/SyncPlay/Ping` | [SyncPlayPing](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L430) | Implemented | [syncplay::action](../../server/src/api.rs#L291) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
+| POST | `/SyncPlay/Ping` | [SyncPlayPing](../../original/jellyfin/Jellyfin.Api/Controllers/SyncPlayController.cs#L430) | Implemented | [syncplay::action](../../server/src/api.rs#L294) | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. Allowlisted action. |
 
 ## System
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/System/Info` | [GetSystemInfo](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L67) | Partially implemented | [system_info](../../server/src/api.rs#L138) | Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing. |
+| GET | `/System/Info` | [GetSystemInfo](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L67) | Partially implemented | [system_info](../../server/src/api.rs#L141) | Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing. |
 | GET | `/System/Info/Storage` | [GetSystemStorage](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L80) | Not implemented | — | No matching handler. |
-| GET | `/System/Info/Public` | [GetPublicSystemInfo](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L92) | Implemented | [public_info](../../server/src/api.rs#L137) | Returns server identity, compatibility version and completed startup state. |
+| GET | `/System/Info/Public` | [GetPublicSystemInfo](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L92) | Implemented | [public_info](../../server/src/api.rs#L140) | Returns server identity, compatibility version and completed startup state. |
 | GET | `/System/Ping` | [PingSystem](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L102) | Not implemented | — | No matching handler. |
 | POST | `/System/Ping` | [PingSystem](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L103) | Not implemented | — | No matching handler. |
 | POST | `/System/Restart` | [RestartApplication](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L114) | Not implemented | — | No matching handler. |
 | POST | `/System/Shutdown` | [ShutdownApplication](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L130) | Not implemented | — | No matching handler. |
 | GET | `/System/Logs` | [GetServerLogs](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L146) | Not implemented | — | No matching handler. |
-| GET | `/System/Endpoint` | [GetEndpointInfo](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L185) | Partially implemented | [endpoint](../../server/src/api.rs#L139) | Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping. |
+| GET | `/System/Endpoint` | [GetEndpointInfo](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L185) | Partially implemented | [endpoint](../../server/src/api.rs#L142) | Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping. |
 | GET | `/System/Logs/Log` | [GetLogFile](../../original/jellyfin/Jellyfin.Api/Controllers/SystemController.cs#L206) | Not implemented | — | No matching handler. |
 
 ## TimeSync
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/GetUtcTime` | [GetUtcTime](../../original/jellyfin/Jellyfin.Api/Controllers/TimeSyncController.cs#L20) | Implemented | [syncplay::utc_time](../../server/src/api.rs#L289) | Returns UTC clock used by SyncPlay. |
+| GET | `/GetUtcTime` | [GetUtcTime](../../original/jellyfin/Jellyfin.Api/Controllers/TimeSyncController.cs#L20) | Implemented | [syncplay::utc_time](../../server/src/api.rs#L292) | Returns UTC clock used by SyncPlay. |
 
 ## Tmdb
 
@@ -655,10 +655,10 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Shows/NextUp` | [GetNextUp](../../original/jellyfin/Jellyfin.Api/Controllers/TvShowsController.cs#L75) | Partially implemented | [next_up](../../server/src/api.rs#L282) | Real per-series next episodes with supported options and catalog scope. |
+| GET | `/Shows/NextUp` | [GetNextUp](../../original/jellyfin/Jellyfin.Api/Controllers/TvShowsController.cs#L75) | Partially implemented | [next_up](../../server/src/api.rs#L285) | Real per-series next episodes with supported options and catalog scope. |
 | GET | `/Shows/Upcoming` | [GetUpcomingEpisodes](../../original/jellyfin/Jellyfin.Api/Controllers/TvShowsController.cs#L138) | Not implemented | — | No matching handler. |
-| GET | `/Shows/{seriesId}/Episodes` | [GetEpisodes](../../original/jellyfin/Jellyfin.Api/Controllers/TvShowsController.cs#L202) | Partially implemented | [episodes](../../server/src/api.rs#L284) | Catalog episodes with paging and season selection; narrower options and fields. |
-| GET | `/Shows/{seriesId}/Seasons` | [GetSeasons](../../original/jellyfin/Jellyfin.Api/Controllers/TvShowsController.cs#L332) | Partially implemented | [seasons](../../server/src/api.rs#L283) | Catalog seasons with narrower options and fields. |
+| GET | `/Shows/{seriesId}/Episodes` | [GetEpisodes](../../original/jellyfin/Jellyfin.Api/Controllers/TvShowsController.cs#L202) | Partially implemented | [episodes](../../server/src/api.rs#L287) | Catalog episodes with paging and season selection; narrower options and fields. |
+| GET | `/Shows/{seriesId}/Seasons` | [GetSeasons](../../original/jellyfin/Jellyfin.Api/Controllers/TvShowsController.cs#L332) | Partially implemented | [seasons](../../server/src/api.rs#L286) | Catalog seasons with narrower options and fields. |
 
 ## UniversalAudio
 
@@ -671,55 +671,55 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Users` | [GetUsers](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L91) | Partially implemented | [accounts::users](../../server/src/api.rs#L148) | Administrator user list with limited filters and policy fields. |
-| GET | `/Users/Public` | [GetPublicUsers](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L107) | Not implemented | [accounts::public_users](../../server/src/api.rs#L144) | Always empty. There is no public user picker data. |
-| GET | `/Users/{userId}` | [GetUserById](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L127) | Partially implemented | [accounts::user](../../server/src/api.rs#L149) | Self or administrator lookup with a reduced user DTO. |
-| DELETE | `/Users/{userId}` | [DeleteUser](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L151) | Implemented | [accounts::remove](../../server/src/api.rs#L149) | Administrator removes the account and revokes access. |
+| GET | `/Users` | [GetUsers](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L91) | Partially implemented | [accounts::users](../../server/src/api.rs#L151) | Administrator user list with limited filters and policy fields. |
+| GET | `/Users/Public` | [GetPublicUsers](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L107) | Not implemented | [accounts::public_users](../../server/src/api.rs#L147) | Always empty. There is no public user picker data. |
+| GET | `/Users/{userId}` | [GetUserById](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L127) | Partially implemented | [accounts::user](../../server/src/api.rs#L152) | Self or administrator lookup with a reduced user DTO. |
+| DELETE | `/Users/{userId}` | [DeleteUser](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L151) | Implemented | [accounts::remove](../../server/src/api.rs#L152) | Administrator removes the account and revokes access. |
 | POST | `/Users/{userId}/Authenticate` | [AuthenticateUser](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L178) | Not implemented | — | No matching handler. |
-| POST | `/Users/AuthenticateByName` | [AuthenticateUserByName](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L209) | Implemented | [accounts::sign_in](../../server/src/api.rs#L145) | Password login creates a per-device bearer session. |
-| POST | `/Users/AuthenticateWithQuickConnect` | [AuthenticateWithQuickConnect](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L245) | Implemented | [quick_connect::authenticate](../../server/src/api.rs#L339) | Redeems the approved request for a local session. |
-| POST | `/Users/Password` | [UpdateUserPassword](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L270) | Implemented | [accounts::password](../../server/src/api.rs#L155) | Self and administrator password changes with session revocation. |
-| POST | `/Users/{userId}/Password` | [UpdateUserPasswordLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L330) | Implemented | [accounts::password](../../server/src/api.rs#L156) | Self and administrator password changes with session revocation. |
-| POST | `/Users` | [UpdateUser](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L351) | Partially implemented | [accounts::update](../../server/src/api.rs#L148) | Supported local account fields only. |
-| POST | `/Users/{userId}` | [UpdateUserLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L391) | Partially implemented | [accounts::update](../../server/src/api.rs#L149) | Supported local account fields only. |
-| POST | `/Users/{userId}/Policy` | [UpdateUserPolicy](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L412) | Partially implemented | [accounts::save_policy](../../server/src/api.rs#L165) | Admin, disabled, library ACL, SyncPlay and transcoding policy. Other policies are absent. |
-| POST | `/Users/Configuration` | [UpdateUserConfiguration](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L467) | Partially implemented | [accounts::save_playback_preferences](../../server/src/api.rs#L157) | Supported playback preferences only. Remaining upstream user configuration fields are ignored. |
-| POST | `/Users/{userId}/Configuration` | [UpdateUserConfigurationLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L500) | Partially implemented | [accounts::save_playback_preferences](../../server/src/api.rs#L161) | Supported playback preferences only. Remaining upstream user configuration fields are ignored. |
-| POST | `/Users/New` | [CreateUserByName](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L517) | Implemented | [accounts::create](../../server/src/api.rs#L147) | Administrator creates a local account. |
+| POST | `/Users/AuthenticateByName` | [AuthenticateUserByName](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L209) | Implemented | [accounts::sign_in](../../server/src/api.rs#L148) | Password login creates a per-device bearer session. |
+| POST | `/Users/AuthenticateWithQuickConnect` | [AuthenticateWithQuickConnect](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L245) | Implemented | [quick_connect::authenticate](../../server/src/api.rs#L342) | Redeems the approved request for a local session. |
+| POST | `/Users/Password` | [UpdateUserPassword](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L270) | Implemented | [accounts::password](../../server/src/api.rs#L158) | Self and administrator password changes with session revocation. |
+| POST | `/Users/{userId}/Password` | [UpdateUserPasswordLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L330) | Implemented | [accounts::password](../../server/src/api.rs#L159) | Self and administrator password changes with session revocation. |
+| POST | `/Users` | [UpdateUser](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L351) | Partially implemented | [accounts::update](../../server/src/api.rs#L151) | Supported local account fields only. |
+| POST | `/Users/{userId}` | [UpdateUserLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L391) | Partially implemented | [accounts::update](../../server/src/api.rs#L152) | Supported local account fields only. |
+| POST | `/Users/{userId}/Policy` | [UpdateUserPolicy](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L412) | Partially implemented | [accounts::save_policy](../../server/src/api.rs#L168) | Admin, disabled, library ACL, SyncPlay and transcoding policy. Other policies are absent. |
+| POST | `/Users/Configuration` | [UpdateUserConfiguration](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L467) | Partially implemented | [accounts::save_playback_preferences](../../server/src/api.rs#L160) | Supported playback preferences only. Remaining upstream user configuration fields are ignored. |
+| POST | `/Users/{userId}/Configuration` | [UpdateUserConfigurationLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L500) | Partially implemented | [accounts::save_playback_preferences](../../server/src/api.rs#L164) | Supported playback preferences only. Remaining upstream user configuration fields are ignored. |
+| POST | `/Users/New` | [CreateUserByName](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L517) | Implemented | [accounts::create](../../server/src/api.rs#L150) | Administrator creates a local account. |
 | POST | `/Users/ForgotPassword` | [ForgotPassword](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L541) | Not implemented | — | No matching handler. |
 | POST | `/Users/ForgotPassword/Pin` | [ForgotPasswordPin](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L566) | Not implemented | — | No matching handler. |
-| GET | `/Users/Me` | [GetCurrentUser](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L581) | Implemented | [accounts::me](../../server/src/api.rs#L146) | Returns current authenticated user and settings. |
+| GET | `/Users/Me` | [GetCurrentUser](../../original/jellyfin/Jellyfin.Api/Controllers/UserController.cs#L581) | Implemented | [accounts::me](../../server/src/api.rs#L149) | Returns current authenticated user and settings. |
 
 ## UserLibrary
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Items/{itemId}` | [GetItem](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L82) | Partially implemented | [item](../../server/src/api.rs#L191) | Supported media types and DTO fields only. |
-| GET | `/Users/{userId}/Items/{itemId}` | [GetItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L117) | Partially implemented | [user_item](../../server/src/api.rs#L184) | Viewer-scoped detail for supported catalog types. |
+| GET | `/Items/{itemId}` | [GetItem](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L82) | Partially implemented | [item](../../server/src/api.rs#L194) | Supported media types and DTO fields only. |
+| GET | `/Users/{userId}/Items/{itemId}` | [GetItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L117) | Partially implemented | [user_item](../../server/src/api.rs#L187) | Viewer-scoped detail for supported catalog types. |
 | GET | `/Items/Root` | [GetRootFolder](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L132) | Not implemented | — | No matching handler. |
 | GET | `/Users/{userId}/Items/Root` | [GetRootFolderLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L154) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/Intros` | [GetIntros](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L169) | Not implemented | [empty_item_page](../../server/src/api.rs#L279) | Empty compatibility response after item authorization. |
-| GET | `/Users/{userId}/Items/{itemId}/Intros` | [GetIntrosLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L204) | Not implemented | [user_intros](../../server/src/api.rs#L185) | Always empty after scope check. |
-| POST | `/UserFavoriteItems/{itemId}` | [MarkFavoriteItem](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L220) | Implemented | [set_favorite](../../server/src/api.rs#L192) | Persists per-user favorite and broadcasts changes. |
-| POST | `/Users/{userId}/FavoriteItems/{itemId}` | [MarkFavoriteItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L252) | Implemented | [set_favorite_legacy](../../server/src/api.rs#L197) | Per-user legacy alias. |
-| DELETE | `/UserFavoriteItems/{itemId}` | [UnmarkFavoriteItem](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L268) | Implemented | [set_favorite](../../server/src/api.rs#L192) | Persists per-user favorite and broadcasts changes. |
-| DELETE | `/Users/{userId}/FavoriteItems/{itemId}` | [UnmarkFavoriteItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L300) | Implemented | [set_favorite_legacy](../../server/src/api.rs#L197) | Per-user legacy alias. |
+| GET | `/Items/{itemId}/Intros` | [GetIntros](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L169) | Not implemented | [empty_item_page](../../server/src/api.rs#L282) | Empty compatibility response after item authorization. |
+| GET | `/Users/{userId}/Items/{itemId}/Intros` | [GetIntrosLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L204) | Not implemented | [user_intros](../../server/src/api.rs#L188) | Always empty after scope check. |
+| POST | `/UserFavoriteItems/{itemId}` | [MarkFavoriteItem](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L220) | Implemented | [set_favorite](../../server/src/api.rs#L195) | Persists per-user favorite and broadcasts changes. |
+| POST | `/Users/{userId}/FavoriteItems/{itemId}` | [MarkFavoriteItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L252) | Implemented | [set_favorite_legacy](../../server/src/api.rs#L200) | Per-user legacy alias. |
+| DELETE | `/UserFavoriteItems/{itemId}` | [UnmarkFavoriteItem](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L268) | Implemented | [set_favorite](../../server/src/api.rs#L195) | Persists per-user favorite and broadcasts changes. |
+| DELETE | `/Users/{userId}/FavoriteItems/{itemId}` | [UnmarkFavoriteItemLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L300) | Implemented | [set_favorite_legacy](../../server/src/api.rs#L200) | Per-user legacy alias. |
 | DELETE | `/UserItems/{itemId}/Rating` | [DeleteUserItemRating](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L316) | Not implemented | — | No matching handler. |
 | DELETE | `/Users/{userId}/Items/{itemId}/Rating` | [DeleteUserItemRatingLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L348) | Not implemented | — | No matching handler. |
 | POST | `/UserItems/{itemId}/Rating` | [UpdateUserItemRating](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L365) | Not implemented | — | No matching handler. |
 | POST | `/Users/{userId}/Items/{itemId}/Rating` | [UpdateUserItemRatingLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L399) | Not implemented | — | No matching handler. |
 | GET | `/Items/{itemId}/LocalTrailers` | [GetLocalTrailers](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L416) | Not implemented | — | No matching handler. |
 | GET | `/Users/{userId}/Items/{itemId}/LocalTrailers` | [GetLocalTrailersLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L450) | Not implemented | — | No matching handler. |
-| GET | `/Items/{itemId}/SpecialFeatures` | [GetSpecialFeatures](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L466) | Not implemented | [no_features](../../server/src/api.rs#L278) | Always empty after item authorization. |
+| GET | `/Items/{itemId}/SpecialFeatures` | [GetSpecialFeatures](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L466) | Not implemented | [no_features](../../server/src/api.rs#L281) | Always empty after item authorization. |
 | GET | `/Users/{userId}/Items/{itemId}/SpecialFeatures` | [GetSpecialFeaturesLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L502) | Not implemented | — | No matching handler. |
-| GET | `/Items/Latest` | [GetLatestMedia](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L527) | Partially implemented | [latest](../../server/src/api.rs#L188) | Latest entries for supported catalog types. Upstream grouping and options have broader coverage. |
+| GET | `/Items/Latest` | [GetLatestMedia](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L527) | Partially implemented | [latest](../../server/src/api.rs#L191) | Latest entries for supported catalog types. Upstream grouping and options have broader coverage. |
 | GET | `/Users/{userId}/Items/Latest` | [GetLatestMediaLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserLibraryController.cs#L619) | Not implemented | — | No matching handler. |
 
 ## UserViews
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/UserViews` | [GetUserViews](../../original/jellyfin/Jellyfin.Api/Controllers/UserViewsController.cs#L65) | Partially implemented | [views](../../server/src/api.rs#L186) | Named authorized libraries. Upstream virtual views, grouping options and types are incomplete. |
+| GET | `/UserViews` | [GetUserViews](../../original/jellyfin/Jellyfin.Api/Controllers/UserViewsController.cs#L65) | Partially implemented | [views](../../server/src/api.rs#L189) | Named authorized libraries. Upstream virtual views, grouping options and types are incomplete. |
 | GET | `/Users/{userId}/Views` | [GetUserViewsLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserViewsController.cs#L107) | Not implemented | — | No matching handler. |
 | GET | `/UserViews/GroupingOptions` | [GetGroupingOptions](../../original/jellyfin/Jellyfin.Api/Controllers/UserViewsController.cs#L128) | Not implemented | — | No matching handler. |
 | GET | `/Users/{userId}/GroupingOptions` | [GetGroupingOptionsLegacy](../../original/jellyfin/Jellyfin.Api/Controllers/UserViewsController.cs#L163) | Not implemented | — | No matching handler. |
@@ -728,7 +728,7 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Upstream path | Upstream action | Rust status | Rust handler | Coverage or gap |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/Videos/{videoId}/{mediaSourceId}/Attachments/{index}` | [GetAttachment](../../original/jellyfin/Jellyfin.Api/Controllers/VideoAttachmentsController.cs#L50) | Partially implemented | [font_attachment](../../server/src/api.rs#L316) | Recognized subtitle font attachments only. |
+| GET | `/Videos/{videoId}/{mediaSourceId}/Attachments/{index}` | [GetAttachment](../../original/jellyfin/Jellyfin.Api/Controllers/VideoAttachmentsController.cs#L50) | Partially implemented | [font_attachment](../../server/src/api.rs#L319) | Recognized subtitle font attachments only. |
 
 ## Videos
 
@@ -737,10 +737,10 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 | GET | `/Videos/{itemId}/AdditionalParts` | [GetAdditionalPart](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L94) | Not implemented | — | No matching handler. |
 | DELETE | `/Videos/{itemId}/AlternateSources` | [DeleteAlternateSources](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L139) | Not implemented | — | No matching handler. |
 | POST | `/Videos/MergeVersions` | [MergeVersions](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L183) | Not implemented | — | No matching handler. |
-| GET | `/Videos/{itemId}/stream` | [GetVideoStream](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L314) | Partially implemented | [video](../../server/src/api.rs#L307) | Static direct play and byte ranges. Dynamic encoding uses HLS. Static source with a matching extension. |
-| HEAD | `/Videos/{itemId}/stream` | [GetVideoStream](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L315) | Partially implemented | [video](../../server/src/api.rs#L307) | Static direct play and byte ranges. Dynamic encoding uses HLS. Static source with a matching extension. |
-| GET | `/Videos/{itemId}/stream.{container}` | [GetVideoStreamByContainer](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L552) | Partially implemented | [video](../../server/src/api.rs#L307) | Static direct play and byte ranges. Dynamic encoding uses HLS. Static source with a matching extension. |
-| HEAD | `/Videos/{itemId}/stream.{container}` | [GetVideoStreamByContainer](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L553) | Partially implemented | [video](../../server/src/api.rs#L307) | Static direct play and byte ranges. Dynamic encoding uses HLS. Static source with a matching extension. |
+| GET | `/Videos/{itemId}/stream` | [GetVideoStream](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L314) | Partially implemented | [video](../../server/src/api.rs#L310) | Static direct play and byte ranges. Dynamic encoding uses HLS. Static source with a matching extension. |
+| HEAD | `/Videos/{itemId}/stream` | [GetVideoStream](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L315) | Partially implemented | [video](../../server/src/api.rs#L310) | Static direct play and byte ranges. Dynamic encoding uses HLS. Static source with a matching extension. |
+| GET | `/Videos/{itemId}/stream.{container}` | [GetVideoStreamByContainer](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L552) | Partially implemented | [video](../../server/src/api.rs#L310) | Static direct play and byte ranges. Dynamic encoding uses HLS. Static source with a matching extension. |
+| HEAD | `/Videos/{itemId}/stream.{container}` | [GetVideoStreamByContainer](../../original/jellyfin/Jellyfin.Api/Controllers/VideosController.cs#L553) | Partially implemented | [video](../../server/src/api.rs#L310) | Static direct play and byte ranges. Dynamic encoding uses HLS. Static source with a matching extension. |
 
 ## Years
 
@@ -753,131 +753,135 @@ A partial row has working behavior and a specific contract limitation. Empty pla
 
 | Method | Rust path | Rust handler | Status | Matched upstream above | Behavior |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/system/info/public` | [public_info](../../server/src/api.rs#L137) | Implemented | Yes | Returns server identity, compatibility version and completed startup state. |
-| GET | `/system/info` | [system_info](../../server/src/api.rs#L138) | Partially implemented | Yes | Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing. |
-| GET | `/system/endpoint` | [endpoint](../../server/src/api.rs#L139) | Partially implemented | Yes | Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping. |
-| GET | `/system/configuration/encoding` | [inline](../../server/src/api.rs#L140) | Partially implemented | Yes | Fixed fallback-font flag only. |
-| GET | `/users/public` | [accounts::public_users](../../server/src/api.rs#L144) | Not implemented | Yes | Always empty. There is no public user picker data. |
-| POST | `/users/authenticatebyname` | [accounts::sign_in](../../server/src/api.rs#L145) | Implemented | Yes | Password login creates a per-device bearer session. |
-| GET | `/users/me` | [accounts::me](../../server/src/api.rs#L146) | Implemented | Yes | Returns current authenticated user and settings. |
-| POST | `/users/new` | [accounts::create](../../server/src/api.rs#L147) | Implemented | Yes | Administrator creates a local account. |
-| GET | `/users` | [accounts::users](../../server/src/api.rs#L148) | Partially implemented | Yes | Administrator user list with limited filters and policy fields. |
-| POST | `/users` | [accounts::update](../../server/src/api.rs#L148) | Partially implemented | Yes | Supported local account fields only. |
-| GET | `/users/{user}` | [accounts::user](../../server/src/api.rs#L149) | Partially implemented | Yes | Self or administrator lookup with a reduced user DTO. |
-| POST | `/users/{user}` | [accounts::update](../../server/src/api.rs#L149) | Partially implemented | Yes | Supported local account fields only. |
-| DELETE | `/users/{user}` | [accounts::remove](../../server/src/api.rs#L149) | Implemented | Yes | Administrator removes the account and revokes access. |
-| POST | `/users/password` | [accounts::password](../../server/src/api.rs#L155) | Implemented | Yes | Self and administrator password changes with session revocation. |
-| POST | `/users/{user}/password` | [accounts::password](../../server/src/api.rs#L156) | Implemented | Yes | Self and administrator password changes with session revocation. |
-| POST | `/users/configuration` | [accounts::save_playback_preferences](../../server/src/api.rs#L157) | Partially implemented | Yes | Supported playback preferences only. Remaining upstream user configuration fields are ignored. |
-| POST | `/users/{user}/configuration` | [accounts::save_playback_preferences](../../server/src/api.rs#L161) | Partially implemented | Yes | Supported playback preferences only. Remaining upstream user configuration fields are ignored. |
-| POST | `/users/{user}/policy` | [accounts::save_policy](../../server/src/api.rs#L165) | Partially implemented | Yes | Admin, disabled, library ACL, SyncPlay and transcoding policy. Other policies are absent. |
-| GET | `/auth/providers` | [accounts::auth_providers](../../server/src/api.rs#L166) | Partially implemented | Yes | Single built-in provider. No authentication provider extensions. |
-| GET | `/auth/passwordresetproviders` | [accounts::password_reset_providers](../../server/src/api.rs#L167) | Not implemented | Yes | Returns a provider descriptor, while password recovery endpoints are absent. |
-| GET | `/system/configuration/network` | [accounts::network_config](../../server/src/api.rs#L171) | Partially implemented | — | Fixed remote-access field only. No read/write upstream network settings. |
-| GET | `/localization/cultures` | [inline](../../server/src/api.rs#L175) | Implemented | Yes | Language culture list used by metadata and subtitle selectors. |
-| GET | `/localization/countries` | [inline](../../server/src/api.rs#L179) | Not implemented | Yes | Always empty. |
-| GET | `/users/{user}/items` | [library::user_items](../../server/src/api.rs#L183) | Partially implemented | Yes | Viewer-scoped browse of supported catalog types and query options. |
-| GET | `/users/{user}/items/{id}` | [user_item](../../server/src/api.rs#L184) | Partially implemented | Yes | Viewer-scoped detail for supported catalog types. |
-| GET | `/users/{user}/items/{id}/intros` | [user_intros](../../server/src/api.rs#L185) | Not implemented | Yes | Always empty after scope check. |
-| GET | `/userviews` | [views](../../server/src/api.rs#L186) | Partially implemented | Yes | Named authorized libraries. Upstream virtual views, grouping options and types are incomplete. |
-| GET | `/items` | [items](../../server/src/api.rs#L187) | Partially implemented | Yes | Supported media types with paging, search, filters and sort subset. Full upstream query contract is larger. |
-| GET | `/items/latest` | [latest](../../server/src/api.rs#L188) | Partially implemented | Yes | Latest entries for supported catalog types. Upstream grouping and options have broader coverage. |
-| GET | `/items/filters` | [filters](../../server/src/api.rs#L189) | Partially implemented | Yes | Genres and years. Tags and official ratings are empty. |
-| GET | `/items/filters2` | [language_filters](../../server/src/api.rs#L190) | Partially implemented | Yes | Audio/subtitle language and genre facets. Tags are empty. |
-| GET | `/items/{id}` | [item](../../server/src/api.rs#L191) | Partially implemented | Yes | Supported media types and DTO fields only. |
-| POST | `/userfavoriteitems/{id}` | [set_favorite](../../server/src/api.rs#L192) | Implemented | Yes | Persists per-user favorite and broadcasts changes. |
-| DELETE | `/userfavoriteitems/{id}` | [set_favorite](../../server/src/api.rs#L192) | Implemented | Yes | Persists per-user favorite and broadcasts changes. |
-| POST | `/userplayeditems/{id}` | [set_played](../../server/src/api.rs#L196) | Implemented | Yes | Persists the per-user watched state and broadcasts changes. |
-| DELETE | `/userplayeditems/{id}` | [set_played](../../server/src/api.rs#L196) | Implemented | Yes | Persists the per-user watched state and broadcasts changes. |
-| POST | `/users/{user}/favoriteitems/{id}` | [set_favorite_legacy](../../server/src/api.rs#L197) | Implemented | Yes | Per-user legacy alias. |
-| DELETE | `/users/{user}/favoriteitems/{id}` | [set_favorite_legacy](../../server/src/api.rs#L197) | Implemented | Yes | Per-user legacy alias. |
-| POST | `/users/{user}/playeditems/{id}` | [set_played_legacy](../../server/src/api.rs#L201) | Implemented | Yes | Per-user legacy alias. |
-| DELETE | `/users/{user}/playeditems/{id}` | [set_played_legacy](../../server/src/api.rs#L201) | Implemented | Yes | Per-user legacy alias. |
-| POST | `/items/{id}/refresh` | [refresh_item](../../server/src/api.rs#L205) | Partially implemented | Yes | Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete. |
-| GET | `/items/{id}/externalidinfos` | [identify::external_ids](../../server/src/api.rs#L206) | Partially implemented | Yes | Movie and series IDs for enabled providers. Other item types lack upstream provider definitions. |
-| POST | `/items/remotesearch/{kind}` | [identify::search](../../server/src/api.rs#L207) | Partially implemented | Yes | Searches enabled movie/series providers with supported name and ID inputs. |
-| POST | `/items/remotesearch/apply/{id}` | [identify::apply](../../server/src/api.rs#L208) | Partially implemented | Yes | Applies supported movie/series provider matches. Other media/provider workflows are absent. |
-| POST | `/library/refresh` | [tasks::start_library_scan](../../server/src/api.rs#L209) | Implemented | Yes | Admin requests an asynchronous full-library scan. |
-| GET | `/library/virtualfolders` | [virtual_folders](../../server/src/api.rs#L210) | Partially implemented | Yes | Named Movies/Shows folders with supported metadata options and persisted real-time monitoring. |
-| POST | `/library/virtualfolders` | [library_admin::add](../../server/src/api.rs#L210) | Partially implemented | Yes | Creates Movies/Shows with local roots and supported options including real-time monitoring. |
-| DELETE | `/library/virtualfolders` | [library_admin::remove](../../server/src/api.rs#L210) | Implemented | Yes | Removes a configured named library. |
-| POST | `/library/virtualfolders/paths` | [library_admin::add_path](../../server/src/api.rs#L216) | Implemented | Yes | Adds a validated local media location to a library. |
-| DELETE | `/library/virtualfolders/paths` | [library_admin::remove_path](../../server/src/api.rs#L216) | Implemented | Yes | Removes a local media location from a library. |
-| POST | `/library/virtualfolders/libraryoptions` | [library_admin::library_options](../../server/src/api.rs#L220) | Partially implemented | Yes | Persists supported metadata settings, folder locations and real-time monitoring. Other upstream scan, image, subtitle and media options are missing. |
-| GET | `/libraries/availableoptions` | [library_admin::available_options](../../server/src/api.rs#L224) | Partially implemented | Yes | Advertises supported types and providers only. |
-| GET | `/environment/drives` | [library_admin::drives](../../server/src/api.rs#L228) | Partially implemented | Yes | Browseable filesystem roots; narrower platform and drive enumeration. |
-| GET | `/environment/defaultdirectorybrowser` | [library_admin::default_directory_browser](../../server/src/api.rs#L229) | Implemented | Yes | Returns default browse path. |
-| GET | `/environment/directorycontents` | [library_admin::directories](../../server/src/api.rs#L233) | Partially implemented | Yes | Local filesystem directory/browser filters. No server-managed network browsing. |
-| GET | `/environment/parentpath` | [library_admin::parent_path](../../server/src/api.rs#L237) | Implemented | Yes | Returns the parent of a local path. |
-| POST | `/environment/validatepath` | [library_admin::validate_path](../../server/src/api.rs#L238) | Partially implemented | Yes | Local library paths. Upstream path-validation modes are broader. |
-| GET | `/library/mediafolders` | [media_folders](../../server/src/api.rs#L242) | Partially implemented | Yes | Catalog media folders and permissions for supported types. |
-| GET | `/channels` | [empty_admin_page](../../server/src/api.rs#L243) | Not implemented | Yes | Empty compatibility response. No channel system. |
-| GET | `/devices` | [accounts::devices](../../server/src/api.rs#L244) | Partially implemented | Yes | Signed-in devices and user attachment. No device profiles/options/info APIs. |
-| DELETE | `/devices` | [accounts::revoke_devices](../../server/src/api.rs#L244) | Implemented | Yes | Revokes the selected signed-in devices and their tokens. |
-| GET | `/scheduledtasks` | [tasks::scheduled_tasks](../../server/src/api.rs#L248) | Partially implemented | Yes | Library scan only. Other upstream tasks are absent. |
-| GET | `/scheduledtasks/{id}` | [tasks::scheduled_task](../../server/src/api.rs#L249) | Partially implemented | Yes | Only the library scan task is addressable. |
-| POST | `/scheduledtasks/{id}/triggers` | [tasks::set_scan_triggers](../../server/src/api.rs#L250) | Partially implemented | Yes | Timer triggers for the library scan. Broader task/trigger support is absent. |
-| POST | `/scheduledtasks/running/{id}` | [tasks::start_scan_task](../../server/src/api.rs#L254) | Partially implemented | Yes | Starts the library scan task only. |
-| DELETE | `/scheduledtasks/running/{id}` | [tasks::stop_scan_task](../../server/src/api.rs#L254) | Partially implemented | Yes | Stops the library scan task only. |
-| GET | `/items/{id}/images` | [artwork::image_infos](../../server/src/api.rs#L258) | Partially implemented | Yes | Primary, backdrop and thumb records. Other image types are absent. |
-| GET | `/items/{id}/remoteimages/providers` | [artwork::remote_providers](../../server/src/api.rs#L259) | Not implemented | Yes | Always empty. No manual remote image provider browser. |
-| GET | `/items/{id}/images/{kind}` | [image](../../server/src/api.rs#L263) | Partially implemented | Yes | Supported catalog artwork with a subset of scaling and image types. |
-| POST | `/items/{id}/images/{kind}` | [artwork::upload](../../server/src/api.rs#L263) | Partially implemented | Yes | Primary poster PNG/JPEG/WebP only. |
-| DELETE | `/items/{id}/images/{kind}` | [artwork::delete_uploaded](../../server/src/api.rs#L263) | Partially implemented | Yes | Removes uploaded Primary override. Other images are read-only. |
-| GET | `/items/{id}/images/{kind}/{index}` | [indexed_image](../../server/src/api.rs#L269) | Partially implemented | Yes | Supported indexed catalog artwork, primarily backdrops. |
-| POST | `/items/{id}/images/{kind}/{index}` | [artwork::upload_indexed](../../server/src/api.rs#L269) | Partially implemented | Yes | Primary poster at index zero only. |
-| DELETE | `/items/{id}/images/{kind}/{index}` | [artwork::delete_uploaded_indexed](../../server/src/api.rs#L269) | Partially implemented | Yes | Removes uploaded Primary override at index zero only. |
-| GET | `/items/{id}/ancestors` | [ancestors](../../server/src/api.rs#L275) | Implemented | Yes | Returns authorized catalog ancestry. |
-| GET | `/items/{id}/collections` | [empty_item_page](../../server/src/api.rs#L276) | Not implemented | Yes | Empty compatibility response after item authorization. |
-| GET | `/items/{id}/similar` | [empty_item_page](../../server/src/api.rs#L277) | Not implemented | Yes | Empty compatibility response after item authorization. |
-| GET | `/items/{id}/specialfeatures` | [no_features](../../server/src/api.rs#L278) | Not implemented | Yes | Always empty after item authorization. |
-| GET | `/items/{id}/intros` | [empty_item_page](../../server/src/api.rs#L279) | Not implemented | Yes | Empty compatibility response after item authorization. |
-| GET | `/items/{id}/thememedia` | [theme_media](../../server/src/api.rs#L280) | Not implemented | Yes | Always empty theme song, video and soundtrack results. |
-| GET | `/useritems/resume` | [resume](../../server/src/api.rs#L281) | Partially implemented | Yes | Real resume data for supported video types with narrower filters. |
-| GET | `/shows/nextup` | [next_up](../../server/src/api.rs#L282) | Partially implemented | Yes | Real per-series next episodes with supported options and catalog scope. |
-| GET | `/shows/{id}/seasons` | [seasons](../../server/src/api.rs#L283) | Partially implemented | Yes | Catalog seasons with narrower options and fields. |
-| GET | `/shows/{id}/episodes` | [episodes](../../server/src/api.rs#L284) | Partially implemented | Yes | Catalog episodes with paging and season selection; narrower options and fields. |
-| GET | `/studios` | [empty_page](../../server/src/api.rs#L285) | Not implemented | Yes | Always empty compatibility response. |
-| GET | `/artists` | [empty_page](../../server/src/api.rs#L286) | Not implemented | Yes | Always empty compatibility response. |
-| GET | `/persons` | [library::persons](../../server/src/api.rs#L287) | Partially implemented | Yes | People derived from supported catalog credits. No full person/provider catalog. |
-| GET | `/genres` | [library::genres](../../server/src/api.rs#L288) | Partially implemented | Yes | Video genre browse. Music genres and upstream name-based detail APIs are absent. |
-| GET | `/getutctime` | [syncplay::utc_time](../../server/src/api.rs#L289) | Implemented | Yes | Returns UTC clock used by SyncPlay. |
-| GET | `/syncplay/list` | [syncplay::list](../../server/src/api.rs#L290) | Implemented | Yes | Lists permitted groups. |
-| GET | `/syncplay/{action}` | [syncplay::get_group](../../server/src/api.rs#L291) | Implemented | Yes | Returns visible group by ID. |
-| POST | `/syncplay/{action}` | [syncplay::action](../../server/src/api.rs#L291) | Implemented | Yes | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. |
-| GET | `/displaypreferences/{id}` | [preference](../../server/src/api.rs#L295) | Implemented | Yes | Reads per-user/per-client display preferences with defaults. |
-| POST | `/displaypreferences/{id}` | [save_preference](../../server/src/api.rs#L295) | Implemented | Yes | Persists per-user/per-client display preferences. |
-| GET | `/items/{id}/playbackinfo` | [playback_info_get](../../server/src/api.rs#L299) | Partially implemented | Yes | Video source negotiation for supported media, profiles and policy. |
-| POST | `/items/{id}/playbackinfo` | [playback_info_post](../../server/src/api.rs#L299) | Partially implemented | Yes | Video negotiation for supported profiles, stream choices and policies. |
-| GET | `/videos/{id}/master.m3u8` | [hls::master](../../server/src/api.rs#L303) | Partially implemented | Yes | Supported video plans and adaptive rungs. Upstream profile/packaging matrix is broader. |
-| GET | `/videos/{id}/main.m3u8` | [hls::main](../../server/src/api.rs#L304) | Partially implemented | Yes | Serves generated video HLS playlist. Upstream container, codec and live options are broader. |
-| GET | `/videos/{id}/hls1/main/{file}` | [hls::media](../../server/src/api.rs#L305) | Partially implemented | Yes | Generated video segments and initialization assets. |
-| DELETE | `/videos/activeencodings` | [hls::stop_encoding](../../server/src/api.rs#L306) | Implemented | Yes | Stops the authorized playback-managed encoding job. |
-| GET | `/videos/{id}/{file}` | [video](../../server/src/api.rs#L307) | Partially implemented | Yes | Static direct play and byte ranges. Dynamic encoding uses HLS. |
-| GET | `/videos/{id}/{source}/subtitles/{index}/{file}` | [subtitle](../../server/src/api.rs#L308) | Partially implemented | Yes | External text plus supported embedded ASS and text delivery. No arbitrary time slicing or subtitle HLS. |
-| GET | `/videos/{id}/{source}/subtitles/{index}/0/{file}` | [subtitle](../../server/src/api.rs#L312) | Partially implemented | Yes | External text plus supported embedded ASS and text delivery. No arbitrary time slicing or subtitle HLS. |
-| GET | `/videos/{id}/{source}/attachments/{index}` | [font_attachment](../../server/src/api.rs#L316) | Partially implemented | Yes | Recognized subtitle font attachments only. |
-| GET | `/playback/bitratetest` | [bitrate_test](../../server/src/api.rs#L320) | Implemented | Yes | Returns bounded probe bytes for client bitrate estimation. |
-| POST | `/sessions/playing` | [started](../../server/src/api.rs#L321) | Partially implemented | Yes | Tracks self playback for supported media. No remote targets or richer session behavior. |
-| GET | `/sessions` | [playback_sessions::sessions](../../server/src/api.rs#L322) | Partially implemented | Yes | Active local playback/dashboard subset. No remote control or capability discovery. |
-| GET | `/serverdiagnostics` | [diagnostics::report](../../server/src/api.rs#L323) | Implemented | — | Admin report for active playback, recent errors and library indexing. |
-| POST | `/sessions/playing/progress` | [progress](../../server/src/api.rs#L324) | Partially implemented | Yes | Updates progress and resume with supported playback event fields. |
-| POST | `/sessions/playing/stopped` | [stopped](../../server/src/api.rs#L325) | Partially implemented | Yes | Updates watch state and resume, and ends supported playback sessions. |
-| POST | `/sessions/capabilities` | [capabilities](../../server/src/api.rs#L326) | Not implemented | Yes | Acknowledges authentication without registering capabilities. |
-| POST | `/sessions/capabilities/full` | [capabilities](../../server/src/api.rs#L327) | Not implemented | Yes | Acknowledges authentication without registering capabilities. |
-| POST | `/sessions/logout` | [accounts::logout](../../server/src/api.rs#L328) | Implemented | Yes | Revokes the session and cleans up live state. |
-| GET | `/socket` | [tasks::socket](../../server/src/api.rs#L329) | Partially implemented | Yes | Keepalive, scan/task, catalog, user-data and SyncPlay messages. Other subscriptions and remote commands are absent. |
-| GET | `/branding/configuration` | [branding](../../server/src/api.rs#L330) | Not implemented | Yes | Fixed blank branding with disabled splash screen. |
-| GET | `/branding/css` | [inline](../../server/src/api.rs#L331) | Not implemented | Yes | Always empty CSS. |
-| GET | `/quickconnect/enabled` | [inline](../../server/src/api.rs#L335) | Partially implemented | Yes | Quick Connect is always enabled. No administrator switch. |
-| POST | `/quickconnect/initiate` | [quick_connect::initiate](../../server/src/api.rs#L336) | Implemented | Yes | Creates a short-lived Quick Connect request. |
-| GET | `/quickconnect/connect` | [quick_connect::status](../../server/src/api.rs#L337) | Implemented | Yes | Checks pending/approved state by secret. |
-| POST | `/quickconnect/authorize` | [quick_connect::authorize](../../server/src/api.rs#L338) | Implemented | Yes | Authenticated user approves a matching code. |
-| POST | `/users/authenticatewithquickconnect` | [quick_connect::authenticate](../../server/src/api.rs#L339) | Implemented | Yes | Redeems the approved request for a local session. |
-| GET | `/` | [web_redirect](../../server/src/api.rs#L345) | Implemented | Yes | Redirects to the bundled Web entry point. |
-| GET | `/web` | [web_redirect](../../server/src/api.rs#L346) | Implemented | Yes | Redirects to the bundled Web entry point. |
-| GET | `/web/` | [web_index](../../server/src/api.rs#L347) | Implemented | Yes | Serves the optional Web build with a diagnostics entry point. |
-| GET | `/web/server-diagnostics.html` | [diagnostics::page](../../server/src/api.rs#L348) | Implemented | — | Rust administrator playback and indexing diagnostics UI. |
-| GET | `/web/server-diagnostics.js` | [diagnostics::script](../../server/src/api.rs#L349) | Implemented | — | Rust diagnostics UI script. |
-| GET | `/web/server-diagnostics.css` | [diagnostics::styles](../../server/src/api.rs#L350) | Implemented | — | Rust diagnostics UI stylesheet. |
-| GET | `/web/{*path}` | [web_asset](../../server/src/api.rs#L351) | Implemented | Yes | Serves assets from the configured Web directory. |
+| GET | `/system/info/public` | [public_info](../../server/src/api.rs#L140) | Implemented | Yes | Returns server identity, compatibility version and completed startup state. |
+| GET | `/system/info` | [system_info](../../server/src/api.rs#L141) | Partially implemented | Yes | Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing. |
+| GET | `/system/endpoint` | [endpoint](../../server/src/api.rs#L142) | Partially implemented | Yes | Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping. |
+| GET | `/system/configuration/encoding` | [inline](../../server/src/api.rs#L143) | Partially implemented | Yes | Fixed fallback-font flag only. |
+| GET | `/users/public` | [accounts::public_users](../../server/src/api.rs#L147) | Not implemented | Yes | Always empty. There is no public user picker data. |
+| POST | `/users/authenticatebyname` | [accounts::sign_in](../../server/src/api.rs#L148) | Implemented | Yes | Password login creates a per-device bearer session. |
+| GET | `/users/me` | [accounts::me](../../server/src/api.rs#L149) | Implemented | Yes | Returns current authenticated user and settings. |
+| POST | `/users/new` | [accounts::create](../../server/src/api.rs#L150) | Implemented | Yes | Administrator creates a local account. |
+| GET | `/users` | [accounts::users](../../server/src/api.rs#L151) | Partially implemented | Yes | Administrator user list with limited filters and policy fields. |
+| POST | `/users` | [accounts::update](../../server/src/api.rs#L151) | Partially implemented | Yes | Supported local account fields only. |
+| GET | `/users/{user}` | [accounts::user](../../server/src/api.rs#L152) | Partially implemented | Yes | Self or administrator lookup with a reduced user DTO. |
+| POST | `/users/{user}` | [accounts::update](../../server/src/api.rs#L152) | Partially implemented | Yes | Supported local account fields only. |
+| DELETE | `/users/{user}` | [accounts::remove](../../server/src/api.rs#L152) | Implemented | Yes | Administrator removes the account and revokes access. |
+| POST | `/users/password` | [accounts::password](../../server/src/api.rs#L158) | Implemented | Yes | Self and administrator password changes with session revocation. |
+| POST | `/users/{user}/password` | [accounts::password](../../server/src/api.rs#L159) | Implemented | Yes | Self and administrator password changes with session revocation. |
+| POST | `/users/configuration` | [accounts::save_playback_preferences](../../server/src/api.rs#L160) | Partially implemented | Yes | Supported playback preferences only. Remaining upstream user configuration fields are ignored. |
+| POST | `/users/{user}/configuration` | [accounts::save_playback_preferences](../../server/src/api.rs#L164) | Partially implemented | Yes | Supported playback preferences only. Remaining upstream user configuration fields are ignored. |
+| POST | `/users/{user}/policy` | [accounts::save_policy](../../server/src/api.rs#L168) | Partially implemented | Yes | Admin, disabled, library ACL, SyncPlay and transcoding policy. Other policies are absent. |
+| GET | `/auth/providers` | [accounts::auth_providers](../../server/src/api.rs#L169) | Partially implemented | Yes | Single built-in provider. No authentication provider extensions. |
+| GET | `/auth/passwordresetproviders` | [accounts::password_reset_providers](../../server/src/api.rs#L170) | Not implemented | Yes | Returns a provider descriptor, while password recovery endpoints are absent. |
+| GET | `/system/configuration/network` | [accounts::network_config](../../server/src/api.rs#L174) | Partially implemented | — | Fixed remote-access field only. No read/write upstream network settings. |
+| GET | `/localization/cultures` | [inline](../../server/src/api.rs#L178) | Implemented | Yes | Language culture list used by metadata and subtitle selectors. |
+| GET | `/localization/countries` | [inline](../../server/src/api.rs#L182) | Not implemented | Yes | Always empty. |
+| GET | `/users/{user}/items` | [library::user_items](../../server/src/api.rs#L186) | Partially implemented | Yes | Viewer-scoped browse of supported catalog types and query options. |
+| GET | `/users/{user}/items/{id}` | [user_item](../../server/src/api.rs#L187) | Partially implemented | Yes | Viewer-scoped detail for supported catalog types. |
+| GET | `/users/{user}/items/{id}/intros` | [user_intros](../../server/src/api.rs#L188) | Not implemented | Yes | Always empty after scope check. |
+| GET | `/userviews` | [views](../../server/src/api.rs#L189) | Partially implemented | Yes | Named authorized libraries. Upstream virtual views, grouping options and types are incomplete. |
+| GET | `/items` | [items](../../server/src/api.rs#L190) | Partially implemented | Yes | Supported media types with paging, search, filters and sort subset. Full upstream query contract is larger. |
+| GET | `/items/latest` | [latest](../../server/src/api.rs#L191) | Partially implemented | Yes | Latest entries for supported catalog types. Upstream grouping and options have broader coverage. |
+| GET | `/items/filters` | [filters](../../server/src/api.rs#L192) | Partially implemented | Yes | Genres and years. Tags and official ratings are empty. |
+| GET | `/items/filters2` | [language_filters](../../server/src/api.rs#L193) | Partially implemented | Yes | Audio/subtitle language and genre facets. Tags are empty. |
+| GET | `/items/{id}` | [item](../../server/src/api.rs#L194) | Partially implemented | Yes | Supported media types and DTO fields only. |
+| POST | `/userfavoriteitems/{id}` | [set_favorite](../../server/src/api.rs#L195) | Implemented | Yes | Persists per-user favorite and broadcasts changes. |
+| DELETE | `/userfavoriteitems/{id}` | [set_favorite](../../server/src/api.rs#L195) | Implemented | Yes | Persists per-user favorite and broadcasts changes. |
+| POST | `/userplayeditems/{id}` | [set_played](../../server/src/api.rs#L199) | Implemented | Yes | Persists the per-user watched state and broadcasts changes. |
+| DELETE | `/userplayeditems/{id}` | [set_played](../../server/src/api.rs#L199) | Implemented | Yes | Persists the per-user watched state and broadcasts changes. |
+| POST | `/users/{user}/favoriteitems/{id}` | [set_favorite_legacy](../../server/src/api.rs#L200) | Implemented | Yes | Per-user legacy alias. |
+| DELETE | `/users/{user}/favoriteitems/{id}` | [set_favorite_legacy](../../server/src/api.rs#L200) | Implemented | Yes | Per-user legacy alias. |
+| POST | `/users/{user}/playeditems/{id}` | [set_played_legacy](../../server/src/api.rs#L204) | Implemented | Yes | Per-user legacy alias. |
+| DELETE | `/users/{user}/playeditems/{id}` | [set_played_legacy](../../server/src/api.rs#L204) | Implemented | Yes | Per-user legacy alias. |
+| POST | `/items/{id}/refresh` | [refresh_item](../../server/src/api.rs#L208) | Partially implemented | Yes | Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete. |
+| GET | `/items/{id}/externalidinfos` | [identify::external_ids](../../server/src/api.rs#L209) | Partially implemented | Yes | Movie and series IDs for enabled providers. Other item types lack upstream provider definitions. |
+| POST | `/items/remotesearch/{kind}` | [identify::search](../../server/src/api.rs#L210) | Partially implemented | Yes | Searches enabled movie/series providers with supported name and ID inputs. |
+| POST | `/items/remotesearch/apply/{id}` | [identify::apply](../../server/src/api.rs#L211) | Partially implemented | Yes | Applies supported movie/series provider matches. Other media/provider workflows are absent. |
+| POST | `/library/refresh` | [tasks::start_library_scan](../../server/src/api.rs#L212) | Implemented | Yes | Admin requests an asynchronous full-library scan. |
+| GET | `/library/virtualfolders` | [virtual_folders](../../server/src/api.rs#L213) | Partially implemented | Yes | Named Movies/Shows folders with supported metadata options and persisted real-time monitoring. |
+| POST | `/library/virtualfolders` | [library_admin::add](../../server/src/api.rs#L213) | Partially implemented | Yes | Creates Movies/Shows with local roots and supported options including real-time monitoring. |
+| DELETE | `/library/virtualfolders` | [library_admin::remove](../../server/src/api.rs#L213) | Implemented | Yes | Removes a configured named library. |
+| POST | `/library/virtualfolders/paths` | [library_admin::add_path](../../server/src/api.rs#L219) | Implemented | Yes | Adds a validated local media location to a library. |
+| DELETE | `/library/virtualfolders/paths` | [library_admin::remove_path](../../server/src/api.rs#L219) | Implemented | Yes | Removes a local media location from a library. |
+| POST | `/library/virtualfolders/libraryoptions` | [library_admin::library_options](../../server/src/api.rs#L223) | Partially implemented | Yes | Persists supported metadata settings, folder locations and real-time monitoring. Other upstream scan, image, subtitle and media options are missing. |
+| GET | `/libraries/availableoptions` | [library_admin::available_options](../../server/src/api.rs#L227) | Partially implemented | Yes | Advertises supported types and providers only. |
+| GET | `/environment/drives` | [library_admin::drives](../../server/src/api.rs#L231) | Partially implemented | Yes | Browseable filesystem roots; narrower platform and drive enumeration. |
+| GET | `/environment/defaultdirectorybrowser` | [library_admin::default_directory_browser](../../server/src/api.rs#L232) | Implemented | Yes | Returns default browse path. |
+| GET | `/environment/directorycontents` | [library_admin::directories](../../server/src/api.rs#L236) | Partially implemented | Yes | Local filesystem directory/browser filters. No server-managed network browsing. |
+| GET | `/environment/parentpath` | [library_admin::parent_path](../../server/src/api.rs#L240) | Implemented | Yes | Returns the parent of a local path. |
+| POST | `/environment/validatepath` | [library_admin::validate_path](../../server/src/api.rs#L241) | Partially implemented | Yes | Local library paths. Upstream path-validation modes are broader. |
+| GET | `/library/mediafolders` | [media_folders](../../server/src/api.rs#L245) | Partially implemented | Yes | Catalog media folders and permissions for supported types. |
+| GET | `/channels` | [empty_admin_page](../../server/src/api.rs#L246) | Not implemented | Yes | Empty compatibility response. No channel system. |
+| GET | `/devices` | [accounts::devices](../../server/src/api.rs#L247) | Partially implemented | Yes | Signed-in devices and user attachment. No device profiles/options/info APIs. |
+| DELETE | `/devices` | [accounts::revoke_devices](../../server/src/api.rs#L247) | Implemented | Yes | Revokes the selected signed-in devices and their tokens. |
+| GET | `/scheduledtasks` | [tasks::scheduled_tasks](../../server/src/api.rs#L251) | Partially implemented | Yes | Library scan only. Other upstream tasks are absent. |
+| GET | `/scheduledtasks/{id}` | [tasks::scheduled_task](../../server/src/api.rs#L252) | Partially implemented | Yes | Only the library scan task is addressable. |
+| POST | `/scheduledtasks/{id}/triggers` | [tasks::set_scan_triggers](../../server/src/api.rs#L253) | Partially implemented | Yes | Timer triggers for the library scan. Broader task/trigger support is absent. |
+| POST | `/scheduledtasks/running/{id}` | [tasks::start_scan_task](../../server/src/api.rs#L257) | Partially implemented | Yes | Starts the library scan task only. |
+| DELETE | `/scheduledtasks/running/{id}` | [tasks::stop_scan_task](../../server/src/api.rs#L257) | Partially implemented | Yes | Stops the library scan task only. |
+| GET | `/items/{id}/images` | [artwork::image_infos](../../server/src/api.rs#L261) | Partially implemented | Yes | Primary, backdrop and thumb records. Other image types are absent. |
+| GET | `/items/{id}/remoteimages/providers` | [artwork::remote_providers](../../server/src/api.rs#L262) | Not implemented | Yes | Always empty. No manual remote image provider browser. |
+| GET | `/items/{id}/images/{kind}` | [image](../../server/src/api.rs#L266) | Partially implemented | Yes | Supported catalog artwork with a subset of scaling and image types. |
+| POST | `/items/{id}/images/{kind}` | [artwork::upload](../../server/src/api.rs#L266) | Partially implemented | Yes | Primary poster PNG/JPEG/WebP only. |
+| DELETE | `/items/{id}/images/{kind}` | [artwork::delete_uploaded](../../server/src/api.rs#L266) | Partially implemented | Yes | Removes uploaded Primary override. Other images are read-only. |
+| GET | `/items/{id}/images/{kind}/{index}` | [indexed_image](../../server/src/api.rs#L272) | Partially implemented | Yes | Supported indexed catalog artwork, primarily backdrops. |
+| POST | `/items/{id}/images/{kind}/{index}` | [artwork::upload_indexed](../../server/src/api.rs#L272) | Partially implemented | Yes | Primary poster at index zero only. |
+| DELETE | `/items/{id}/images/{kind}/{index}` | [artwork::delete_uploaded_indexed](../../server/src/api.rs#L272) | Partially implemented | Yes | Removes uploaded Primary override at index zero only. |
+| GET | `/items/{id}/ancestors` | [ancestors](../../server/src/api.rs#L278) | Implemented | Yes | Returns authorized catalog ancestry. |
+| GET | `/items/{id}/collections` | [empty_item_page](../../server/src/api.rs#L279) | Not implemented | Yes | Empty compatibility response after item authorization. |
+| GET | `/items/{id}/similar` | [empty_item_page](../../server/src/api.rs#L280) | Not implemented | Yes | Empty compatibility response after item authorization. |
+| GET | `/items/{id}/specialfeatures` | [no_features](../../server/src/api.rs#L281) | Not implemented | Yes | Always empty after item authorization. |
+| GET | `/items/{id}/intros` | [empty_item_page](../../server/src/api.rs#L282) | Not implemented | Yes | Empty compatibility response after item authorization. |
+| GET | `/items/{id}/thememedia` | [theme_media](../../server/src/api.rs#L283) | Not implemented | Yes | Always empty theme song, video and soundtrack results. |
+| GET | `/useritems/resume` | [resume](../../server/src/api.rs#L284) | Partially implemented | Yes | Real resume data for supported video types with narrower filters. |
+| GET | `/shows/nextup` | [next_up](../../server/src/api.rs#L285) | Partially implemented | Yes | Real per-series next episodes with supported options and catalog scope. |
+| GET | `/shows/{id}/seasons` | [seasons](../../server/src/api.rs#L286) | Partially implemented | Yes | Catalog seasons with narrower options and fields. |
+| GET | `/shows/{id}/episodes` | [episodes](../../server/src/api.rs#L287) | Partially implemented | Yes | Catalog episodes with paging and season selection; narrower options and fields. |
+| GET | `/studios` | [empty_page](../../server/src/api.rs#L288) | Not implemented | Yes | Always empty compatibility response. |
+| GET | `/artists` | [empty_page](../../server/src/api.rs#L289) | Not implemented | Yes | Always empty compatibility response. |
+| GET | `/persons` | [library::persons](../../server/src/api.rs#L290) | Partially implemented | Yes | People derived from supported catalog credits. No full person/provider catalog. |
+| GET | `/genres` | [library::genres](../../server/src/api.rs#L291) | Partially implemented | Yes | Video genre browse. Music genres and upstream name-based detail APIs are absent. |
+| GET | `/getutctime` | [syncplay::utc_time](../../server/src/api.rs#L292) | Implemented | Yes | Returns UTC clock used by SyncPlay. |
+| GET | `/syncplay/list` | [syncplay::list](../../server/src/api.rs#L293) | Implemented | Yes | Lists permitted groups. |
+| GET | `/syncplay/{action}` | [syncplay::get_group](../../server/src/api.rs#L294) | Implemented | Yes | Returns visible group by ID. |
+| POST | `/syncplay/{action}` | [syncplay::action](../../server/src/api.rs#L294) | Implemented | Yes | Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes. |
+| GET | `/displaypreferences/{id}` | [preference](../../server/src/api.rs#L298) | Implemented | Yes | Reads per-user/per-client display preferences with defaults. |
+| POST | `/displaypreferences/{id}` | [save_preference](../../server/src/api.rs#L298) | Implemented | Yes | Persists per-user/per-client display preferences. |
+| GET | `/items/{id}/playbackinfo` | [playback_info_get](../../server/src/api.rs#L302) | Partially implemented | Yes | Video source negotiation for supported media, profiles and policy. |
+| POST | `/items/{id}/playbackinfo` | [playback_info_post](../../server/src/api.rs#L302) | Partially implemented | Yes | Video negotiation for supported profiles, stream choices and policies. |
+| GET | `/videos/{id}/master.m3u8` | [hls::master](../../server/src/api.rs#L306) | Partially implemented | Yes | Supported video plans and adaptive rungs. Upstream profile/packaging matrix is broader. |
+| GET | `/videos/{id}/main.m3u8` | [hls::main](../../server/src/api.rs#L307) | Partially implemented | Yes | Serves generated video HLS playlist. Upstream container, codec and live options are broader. |
+| GET | `/videos/{id}/hls1/main/{file}` | [hls::media](../../server/src/api.rs#L308) | Partially implemented | Yes | Generated video segments and initialization assets. |
+| DELETE | `/videos/activeencodings` | [hls::stop_encoding](../../server/src/api.rs#L309) | Implemented | Yes | Stops the authorized playback-managed encoding job. |
+| GET | `/videos/{id}/{file}` | [video](../../server/src/api.rs#L310) | Partially implemented | Yes | Static direct play and byte ranges. Dynamic encoding uses HLS. |
+| GET | `/videos/{id}/{source}/subtitles/{index}/{file}` | [subtitle](../../server/src/api.rs#L311) | Partially implemented | Yes | External text plus supported embedded ASS and text delivery. No arbitrary time slicing or subtitle HLS. |
+| GET | `/videos/{id}/{source}/subtitles/{index}/0/{file}` | [subtitle](../../server/src/api.rs#L315) | Partially implemented | Yes | External text plus supported embedded ASS and text delivery. No arbitrary time slicing or subtitle HLS. |
+| GET | `/videos/{id}/{source}/attachments/{index}` | [font_attachment](../../server/src/api.rs#L319) | Partially implemented | Yes | Recognized subtitle font attachments only. |
+| GET | `/playback/bitratetest` | [bitrate_test](../../server/src/api.rs#L323) | Implemented | Yes | Returns bounded probe bytes for client bitrate estimation. |
+| POST | `/sessions/playing` | [started](../../server/src/api.rs#L324) | Partially implemented | Yes | Tracks self playback for supported media. No remote targets or richer session behavior. |
+| GET | `/sessions` | [playback_sessions::sessions](../../server/src/api.rs#L325) | Partially implemented | Yes | Active local playback/dashboard subset. No remote control or capability discovery. |
+| GET | `/serverdiagnostics` | [diagnostics::report](../../server/src/api.rs#L326) | Implemented | — | Admin report for active playback, recent errors and library indexing. |
+| POST | `/sessions/playing/progress` | [progress](../../server/src/api.rs#L327) | Partially implemented | Yes | Updates progress and resume with supported playback event fields. |
+| POST | `/sessions/playing/stopped` | [stopped](../../server/src/api.rs#L328) | Partially implemented | Yes | Updates watch state and resume, and ends supported playback sessions. |
+| POST | `/sessions/capabilities` | [capabilities](../../server/src/api.rs#L329) | Not implemented | Yes | Acknowledges authentication without registering capabilities. |
+| POST | `/sessions/capabilities/full` | [capabilities](../../server/src/api.rs#L330) | Not implemented | Yes | Acknowledges authentication without registering capabilities. |
+| POST | `/sessions/logout` | [accounts::logout](../../server/src/api.rs#L331) | Implemented | Yes | Revokes the session and cleans up live state. |
+| GET | `/socket` | [tasks::socket](../../server/src/api.rs#L332) | Partially implemented | Yes | Keepalive, scan/task, catalog, user-data and SyncPlay messages. Other subscriptions and remote commands are absent. |
+| GET | `/branding/configuration` | [branding](../../server/src/api.rs#L333) | Not implemented | Yes | Fixed blank branding with disabled splash screen. |
+| GET | `/branding/css` | [inline](../../server/src/api.rs#L334) | Not implemented | Yes | Always empty CSS. |
+| GET | `/quickconnect/enabled` | [inline](../../server/src/api.rs#L338) | Partially implemented | Yes | Quick Connect is always enabled. No administrator switch. |
+| POST | `/quickconnect/initiate` | [quick_connect::initiate](../../server/src/api.rs#L339) | Implemented | Yes | Creates a short-lived Quick Connect request. |
+| GET | `/quickconnect/connect` | [quick_connect::status](../../server/src/api.rs#L340) | Implemented | Yes | Checks pending/approved state by secret. |
+| POST | `/quickconnect/authorize` | [quick_connect::authorize](../../server/src/api.rs#L341) | Implemented | Yes | Authenticated user approves a matching code. |
+| POST | `/users/authenticatewithquickconnect` | [quick_connect::authenticate](../../server/src/api.rs#L342) | Implemented | Yes | Redeems the approved request for a local session. |
+| GET | `/backup` | [backup::list](../../server/src/api.rs#L346) | Implemented | Yes | Lists administrator-visible Rust backup manifests. |
+| POST | `/backup/create` | [backup::create](../../server/src/api.rs#L347) | Partially implemented | Yes | Creates a Rust-format online database and uploaded-poster backup. Optional upstream archive sections are unsupported. |
+| GET | `/backup/manifest` | [backup::manifest](../../server/src/api.rs#L348) | Implemented | Yes | Inspects a managed Rust backup by filename or the listed path. |
+| GET | `/backup/download` | [backup::download](../../server/src/api.rs#L349) | Implemented | — | Rust extension. Streams a managed backup attachment for administrators. |
+| GET | `/` | [web_redirect](../../server/src/api.rs#L352) | Implemented | Yes | Redirects to the bundled Web entry point. |
+| GET | `/web` | [web_redirect](../../server/src/api.rs#L353) | Implemented | Yes | Redirects to the bundled Web entry point. |
+| GET | `/web/` | [web_index](../../server/src/api.rs#L354) | Implemented | Yes | Serves the optional Web build with a diagnostics entry point. |
+| GET | `/web/server-diagnostics.html` | [diagnostics::page](../../server/src/api.rs#L355) | Implemented | — | Rust administrator playback and indexing diagnostics UI. |
+| GET | `/web/server-diagnostics.js` | [diagnostics::script](../../server/src/api.rs#L356) | Implemented | — | Rust diagnostics UI script. |
+| GET | `/web/server-diagnostics.css` | [diagnostics::styles](../../server/src/api.rs#L357) | Implemented | — | Rust diagnostics UI stylesheet. |
+| GET | `/web/{*path}` | [web_asset](../../server/src/api.rs#L358) | Implemented | Yes | Serves assets from the configured Web directory. |

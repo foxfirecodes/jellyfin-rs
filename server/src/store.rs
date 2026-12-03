@@ -25,6 +25,8 @@ pub struct Store {
     pub artwork: PathBuf,
 }
 
+pub(crate) const SCHEMA_VERSION: u32 = 9;
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct ClientDevice {
     pub id: String,
@@ -338,6 +340,15 @@ impl Store {
         self.db
             .lock()
             .map_err(|_| anyhow!("server database lock was poisoned"))
+    }
+
+    pub(crate) fn snapshot_database(&self, path: &Path) -> Result<()> {
+        self.db()?.backup(rusqlite::MAIN_DB, path, None)?;
+        Ok(())
+    }
+
+    pub(crate) fn data_directory(&self) -> &Path {
+        self.artwork.parent().expect("data directory")
     }
 
     pub fn libraries(&self) -> Result<Vec<LibrarySpec>> {

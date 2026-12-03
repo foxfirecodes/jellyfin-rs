@@ -8,7 +8,7 @@
 /configurationpage	NNN	Plugin-contributed view; requires plugin runtime and Web config page API.
 /dashboard	NNP	Stock dashboard can show actionable sessions and server basics with gaps in system info and administration.
 /dashboard/activity	NNN	Activity log backend is missing.
-/dashboard/backups	NNN	Managed backup and restore backend is missing.
+/dashboard/backups	NNP	Stock Web creates, lists and inspects default backups on Rust Server. Optional archive sections and server restart restore are unsupported. Rust recovery uses an offline CLI.
 /dashboard/branding	NNN	Compatibility defaults only. Save and splash assets are missing.
 /dashboard/devices	NNP	Signed-in devices and revocation work. Device options and richer info are missing.
 /dashboard/keys	NNN	API-key CRUD is absent.

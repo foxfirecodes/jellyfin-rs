@@ -371,6 +371,14 @@ impl CatalogState {
         self.current.read().expect("published catalogue").clone()
     }
 
+    pub(crate) fn stage_backup(&self, database: &Path, artwork: &Path) -> Result<()> {
+        // Poster uploads hold the write lock from staging the image through
+        // committing its catalogue row and unlinking the previous image.
+        let _catalogue = self.current.read().expect("published catalogue");
+        self.store.snapshot_database(database)?;
+        crate::backup::stage_artwork(database, &self.store.artwork, artwork)
+    }
+
     pub fn attention(&self, access: &crate::store::LibraryAccess) -> Vec<Value> {
         let catalog = self.snapshot();
         let scan = self.scan_issues.lock().expect("scan issues");
@@ -5238,6 +5246,35 @@ fn dedicated_movie_directory(root: &Path, movie: &Path) -> Result<bool> {
 impl Artwork {
     pub fn storage_root<'a>(&'a self, library: &'a Path) -> &'a Path {
         self.cache_root.as_deref().unwrap_or(library)
+    }
+
+    pub(crate) fn is_uploaded_filename(name: &str) -> bool {
+        name.strip_prefix("poster-")
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(id, ext)| {
+                id.len() == 6
+                    && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    && matches!(ext, "jpg" | "png" | "webp")
+            })
+    }
+
+    pub(crate) fn uploaded_filename(&self) -> Option<&str> {
+        let root = self.cache_root.as_deref()?;
+        let name = self.path.file_name()?.to_str()?;
+        (root.is_absolute()
+            && root.ends_with("artwork")
+            && self.path.parent() == Some(root)
+            && Self::is_uploaded_filename(name))
+        .then_some(name)
+    }
+
+    fn rebase_uploaded(&mut self, root: &Path) -> bool {
+        let Some(name) = self.uploaded_filename() else {
+            return false;
+        };
+        self.path = root.join(name);
+        self.cache_root = Some(root.to_owned());
+        true
     }
 
     fn read_cached(id: &str, path: &Path, root: &Path) -> Result<Option<Self>> {

@@ -1,5 +1,6 @@
 mod accounts;
 mod artwork;
+mod backup;
 mod diagnostics;
 mod hls;
 mod identify;
@@ -64,6 +65,7 @@ struct Server {
     name: String,
     password_checks: Arc<Semaphore>,
     artwork_workers: Arc<Semaphore>,
+    backup_worker: Arc<Semaphore>,
     remux: Option<Arc<Remux>>,
     playback_access: Mutex<()>,
     syncplay: syncplay::SyncPlay,
@@ -97,6 +99,7 @@ impl State {
             name,
             password_checks: Arc::new(Semaphore::new(4)),
             artwork_workers: Arc::new(Semaphore::new(2)),
+            backup_worker: Arc::new(Semaphore::new(1)),
             remux,
             playback_access: Mutex::new(()),
             syncplay: syncplay::SyncPlay::default(),
@@ -340,6 +343,10 @@ pub fn router(state: State) -> Router {
             "/users/authenticatewithquickconnect",
             post(quick_connect::authenticate),
         )
+        .route("/backup", get(backup::list))
+        .route("/backup/create", post(backup::create))
+        .route("/backup/manifest", get(backup::manifest))
+        .route("/backup/download", get(backup::download))
         .with_state(state.clone());
     Router::new()
         .route("/", get(web_redirect))

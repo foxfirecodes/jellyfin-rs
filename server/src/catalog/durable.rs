@@ -69,10 +69,9 @@ impl Catalog {
                     uploaded_art.parent().expect("data directory"),
                 );
                 validate_artwork(&mut item, &path, tmdb, &series_cache);
-                item.uploaded_primary.take_if(|art| {
-                    art.cache_root.as_deref() != Some(uploaded_art)
-                        || !inside(&art.path, uploaded_art)
-                });
+                // A data volume can be mounted at a different path during restore.
+                item.uploaded_primary
+                    .take_if(|art| !art.rebase_uploaded(uploaded_art));
                 if let Some(video) = item.video()
                     && let Some(file) = video.source.file()
                 {

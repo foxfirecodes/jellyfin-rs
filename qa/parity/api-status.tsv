@@ -1,5 +1,9 @@
 # Rust handler or METHOD /path<TAB>I/P/N/A<TAB>source assessment
 public_info	I	Returns server identity, compatibility version and completed startup state.
+backup::list	I	Lists administrator-visible Rust backup manifests.
+backup::create	P	Creates a Rust-format online database and uploaded-poster backup. Optional upstream archive sections are unsupported.
+backup::manifest	I	Inspects a managed Rust backup by filename or the listed path.
+backup::download	I	Rust extension. Streams a managed backup attachment for administrators.
 system_info	P	Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing.
 endpoint	P	Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping.
 GET /system/configuration/encoding	P	Fixed fallback-font flag only.

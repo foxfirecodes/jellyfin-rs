@@ -15,7 +15,7 @@
 | `#/configurationpage` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/routes.tsx#L15) | N | N | N | Plugin-contributed view; requires plugin runtime and Web config page API. |
 | `#/dashboard` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L5) | N | N | P | Stock dashboard can show actionable sessions and server basics with gaps in system info and administration. |
 | `#/dashboard/activity` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L6) | N | N | N | Activity log backend is missing. |
-| `#/dashboard/backups` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L7) | N | N | N | Managed backup and restore backend is missing. |
+| `#/dashboard/backups` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L7) | N | N | P | Stock Web creates, lists and inspects default backups on Rust Server. Optional archive sections and server restart restore are unsupported. Rust recovery uses an offline CLI. |
 | `#/dashboard/branding` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L8) | N | N | N | Compatibility defaults only. Save and splash assets are missing. |
 | `#/dashboard/devices` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L9) | N | N | P | Signed-in devices and revocation work. Device options and richer info are missing. |
 | `#/dashboard/keys` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L11) | N | N | N | API-key CRUD is absent. |
