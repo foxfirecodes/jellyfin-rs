@@ -105,6 +105,7 @@ fn main() -> Result<()> {
                 .build()?;
             let data = data.canonicalize()?;
             let tmdb = catalog::Tmdb::configured(&data)?;
+            let series_metadata = catalog::SeriesMetadata::configured(&data)?;
             let transcode_dir = match transcode_dir {
                 Some(dir) => dir.canonicalize().context("open --transcode-dir")?,
                 None => data.clone(),
@@ -132,9 +133,10 @@ fn main() -> Result<()> {
             }
             let libraries = catalog.libraries().count();
             eprintln!(
-                "INFO Configuration loaded libraries={libraries} web={} tmdb={}; checking playback tools",
+                "INFO Configuration loaded libraries={libraries} web={} tmdb={} series_providers={}; checking playback tools",
                 web.is_some(),
-                tmdb.is_some()
+                tmdb.is_some(),
+                series_metadata.available()
             );
             let remux = runtime
                 .block_on(remux::Remux::open(
@@ -152,7 +154,15 @@ fn main() -> Result<()> {
             if remux.is_none() {
                 eprintln!("WARN FFmpeg unavailable; playback transcoding is disabled");
             }
-            let state = api::State::new(store, catalog, web, name, remux.clone(), tmdb);
+            let state = api::State::new(
+                store,
+                catalog,
+                web,
+                name,
+                remux.clone(),
+                tmdb,
+                series_metadata,
+            );
             let app = api::router(state.clone());
             runtime.block_on(async {
                 let listener = TcpListener::bind(listen)

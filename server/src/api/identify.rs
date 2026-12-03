@@ -2,7 +2,7 @@ use super::{
     ApiError, ApiResult, BAD_REQUEST, ExtractState, Json, NOT_FOUND, Path, Scope, State,
     StatusCode, key,
 };
-use crate::catalog::{IdentifyError, Kind, Library};
+use crate::catalog::{IdentifyError, Kind, Library, Provider, ProviderId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -30,18 +30,30 @@ pub(super) struct SearchChoice {
     provider_ids: BTreeMap<String, String>,
 }
 
-fn tmdb_id(ids: &BTreeMap<String, String>) -> ApiResult<Option<u32>> {
-    ids.iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("tmdb"))
-        .filter(|(_, id)| !id.trim().is_empty())
-        .map(|(_, id)| {
-            id.trim()
-                .parse()
-                .ok()
-                .filter(|id| *id > 0)
-                .ok_or(BAD_REQUEST)
-        })
-        .transpose()
+fn provider_id(ids: &BTreeMap<String, String>) -> ApiResult<Option<ProviderId>> {
+    let mut identity = None;
+    for (name, value) in ids {
+        let Some(provider) = [Provider::Tmdb, Provider::Tvdb, Provider::AniList]
+            .into_iter()
+            .find(|provider| name.eq_ignore_ascii_case(provider.key()))
+        else {
+            continue;
+        };
+        if value.trim().is_empty() {
+            continue;
+        }
+        if identity.is_some() {
+            return Err(BAD_REQUEST);
+        }
+        let id = value
+            .trim()
+            .parse()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or(BAD_REQUEST)?;
+        identity = Some(ProviderId { provider, id });
+    }
+    Ok(identity)
 }
 
 fn error(error: IdentifyError) -> ApiError {
@@ -52,7 +64,11 @@ fn error(error: IdentifyError) -> ApiError {
     }
 }
 
-pub(super) async fn external_ids(scope: Scope, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub(super) async fn external_ids(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     scope.require_admin()?;
     let item = scope.item(&id)?;
     if !item.can_identify() {
@@ -63,9 +79,21 @@ pub(super) async fn external_ids(scope: Scope, Path(id): Path<String>) -> ApiRes
     } else {
         "movie"
     };
-    Ok(Json(json!([{
-        "Name": "TheMovieDb", "Key": "Tmdb", "UrlFormatString": format!("https://www.themoviedb.org/{directory}/{{0}}")
-    }])))
+    let providers: Vec<_> = state
+        .0
+        .catalog
+        .identification_providers(item)
+        .into_iter()
+        .map(|provider| {
+            let url = match provider {
+                Provider::Tmdb => format!("https://www.themoviedb.org/{directory}/{{0}}"),
+                Provider::Tvdb => "https://thetvdb.com/?tab=series&id={0}".into(),
+                Provider::AniList => "https://anilist.co/anime/{0}".into(),
+            };
+            json!({"Name": provider.name(), "Key": provider.key(), "UrlFormatString": url})
+        })
+        .collect();
+    Ok(Json(json!(providers)))
 }
 
 pub(super) async fn search(
@@ -80,24 +108,28 @@ pub(super) async fn search(
         "series" => Library::Shows,
         _ => return Err(NOT_FOUND),
     };
-    if let Some(id) = body
+    let item = if let Some(id) = body
         .item_id
         .filter(|id| key(id).is_some_and(|key| !key.chars().all(|c| c == '0')))
     {
         let item = scope.item(&id)?;
-        if !item.can_identify() {
+        if !item.can_identify() || matches!(item.kind, Kind::Series) != (library == Library::Shows)
+        {
             return Err(NOT_FOUND);
         }
-    }
+        Some(item)
+    } else {
+        None
+    };
     let name = body.search_info.name.trim();
-    let id = tmdb_id(&body.search_info.provider_ids)?;
+    let id = provider_id(&body.search_info.provider_ids)?;
     if name.len() > 512 || (name.is_empty() && id.is_none()) {
         return Err(BAD_REQUEST);
     }
     state
         .0
         .catalog
-        .search_identification(library, name, body.search_info.year, id)
+        .search_identification(library, item, name, body.search_info.year, id)
         .await
         .map(Json)
         .map_err(error)
@@ -111,7 +143,7 @@ pub(super) async fn apply(
 ) -> ApiResult<StatusCode> {
     scope.require_admin()?;
     let item = scope.item(&id)?;
-    let provider_id = tmdb_id(&choice.provider_ids)?.ok_or(BAD_REQUEST)?;
+    let provider_id = provider_id(&choice.provider_ids)?.ok_or(BAD_REQUEST)?;
     let replace = scope.query.flag("replaceallimages").unwrap_or(true);
     state
         .0

@@ -65,7 +65,10 @@ impl Catalog {
                     .expect("restore a registered item")
                     .path
                     .clone();
-                validate_artwork(&mut item, &path, tmdb);
+                let series_cache = super::SeriesMetadata::cache_root(
+                    uploaded_art.parent().expect("data directory"),
+                );
+                validate_artwork(&mut item, &path, tmdb, &series_cache);
                 item.uploaded_primary.take_if(|art| {
                     art.cache_root.as_deref() != Some(uploaded_art)
                         || !inside(&art.path, uploaded_art)
@@ -125,15 +128,24 @@ impl Catalog {
     }
 }
 
-pub(super) fn validate_artwork(item: &mut Item, library: &Path, tmdb: Option<&Tmdb>) {
+pub(super) fn validate_artwork(
+    item: &mut Item,
+    library: &Path,
+    tmdb: Option<&Tmdb>,
+    series_cache: &Path,
+) {
     let local = |art: &Artwork| art.cache_root.is_none() && inside(&art.path, library);
     item.primary.take_if(|art| !local(art));
     item.thumb.take_if(|art| !local(art));
     item.backdrops.retain(local);
-    if let Some(provider) = tmdb {
-        let cache = provider.cache_root();
-        let cached =
-            |art: &Artwork| art.cache_root.as_deref() == Some(cache) && inside(&art.path, cache);
+    if item.online.external.is_some() || tmdb.is_some() {
+        let cached = |art: &Artwork| {
+            art.cache_root.as_deref().is_some_and(|cache| {
+                (cache == series_cache
+                    || tmdb.is_some_and(|provider| cache == provider.cache_root()))
+                    && inside(&art.path, cache)
+            })
+        };
         item.online.primary.take_if(|art| !cached(art));
         item.online.backdrops.retain(cached);
     } else {

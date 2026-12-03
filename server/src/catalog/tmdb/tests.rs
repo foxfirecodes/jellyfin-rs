@@ -31,7 +31,7 @@ struct Fixture {
 const RELEASE: &str =
     "KPop Demon Hunters (2025) (1080p BluRay x265 10bit EAC3 Atmos 7.1 Celdra) [QxR]";
 
-fn png(color: [u8; 3]) -> Vec<u8> {
+pub(in crate::catalog) fn png(color: [u8; 3]) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 12, image::Rgb(color)))
         .write_to(&mut bytes, image::ImageFormat::Png)
@@ -137,7 +137,12 @@ async fn provider(
     axum::Json(body).into_response()
 }
 
-async fn request(app: &Router, method: &str, uri: &str, token: &str) -> Response {
+pub(in crate::catalog) async fn request(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+) -> Response {
     app.clone()
         .oneshot(
             Request::builder()
@@ -151,13 +156,18 @@ async fn request(app: &Router, method: &str, uri: &str, token: &str) -> Response
         .unwrap()
 }
 
-async fn read_json(app: &Router, uri: &str, token: &str) -> Value {
+pub(in crate::catalog) async fn read_json(app: &Router, uri: &str, token: &str) -> Value {
     let response = request(app, "GET", uri, token).await;
     assert_eq!(response.status(), StatusCode::OK, "{uri}");
     serde_json::from_slice(&to_bytes(response.into_body(), 256 * 1024).await.unwrap()).unwrap()
 }
 
-async fn post_json(app: &Router, uri: &str, token: &str, data: Value) -> Response {
+pub(in crate::catalog) async fn post_json(
+    app: &Router,
+    uri: &str,
+    token: &str,
+    data: Value,
+) -> Response {
     app.clone()
         .oneshot(
             Request::post(uri)
@@ -170,7 +180,7 @@ async fn post_json(app: &Router, uri: &str, token: &str, data: Value) -> Respons
         .unwrap()
 }
 
-async fn detail(app: &Router, id: &Value, token: &str) -> Value {
+pub(in crate::catalog) async fn detail(app: &Router, id: &Value, token: &str) -> Value {
     read_json(app, &format!("/Items/{}", id.as_str().unwrap()), token).await
 }
 
@@ -279,6 +289,7 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
             "TMDb fixture".into(),
             None,
             Some(provider),
+            Default::default(),
         );
         state.start_catalog();
         state.drain_catalog().await;
@@ -881,6 +892,7 @@ async fn movie_release_evidence_survives_lookup_and_restart() {
             "Movie matching fixture".into(),
             None,
             Some(provider),
+            Default::default(),
         )
     };
     let state = start(provider);
@@ -1128,6 +1140,7 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
         "Metadata fixture".into(),
         None,
         None,
+        Default::default(),
     );
     seed.start_catalog();
     seed.drain_catalog().await;
@@ -1183,6 +1196,7 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
         "Metadata fixture".into(),
         None,
         Some(provider),
+        Default::default(),
     );
     let app = api::router(state.clone());
     let held = state
@@ -1466,6 +1480,7 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
         "Restarted".into(),
         None,
         Some(provider),
+        Default::default(),
     );
     let restarted_app = api::router(restarted.clone());
     check(detail(&restarted_app, &other_id, &admin).await);

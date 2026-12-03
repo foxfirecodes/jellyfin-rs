@@ -81,12 +81,14 @@ impl State {
         name: String,
         remux: Option<Arc<Remux>>,
         tmdb: Option<crate::catalog::Tmdb>,
+        series_metadata: crate::catalog::SeriesMetadata,
     ) -> Self {
         let catalog = Arc::new(CatalogState::new(
             catalog,
             store.clone(),
             remux.clone(),
             tmdb,
+            series_metadata,
         ));
         Self(Arc::new(Server {
             store,

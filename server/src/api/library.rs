@@ -298,6 +298,14 @@ fn dto(
     if let Some(id) = item.tmdb_id() {
         data["ProviderIds"]["Tmdb"] = json!(id.to_string());
     }
+    if let Some(identity) = item.additional_provider_id() {
+        data["ProviderIds"][identity.provider.key()] = json!(identity.id.to_string());
+        if identity.provider == crate::catalog::Provider::Tvdb {
+            data["ExternalUrls"] = json!([
+                {"Name": "Metadata provided by TheTVDB", "Url": "https://thetvdb.com/"}
+            ]);
+        }
+    }
     if let Some(art) = item.primary() {
         data["ImageTags"]["Primary"] = json!(art.tag);
         data["PrimaryImageAspectRatio"] = json!(art.aspect_ratio);
@@ -582,7 +590,7 @@ pub(super) async fn refresh_item(
                 .any(|allowed| mode.eq_ignore_ascii_case(allowed))
         })
     };
-    if !(item.is_video() || matches!(item.kind, Kind::Library(..)))
+    if !(item.is_video() || matches!(item.kind, Kind::Library(..) | Kind::Series))
         || !non_destructive("metadatarefreshmode")
         || !non_destructive("imagerefreshmode")
         || scope.query.flag("regeneratetrickplay") == Some(true)

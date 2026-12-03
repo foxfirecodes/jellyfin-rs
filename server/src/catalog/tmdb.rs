@@ -17,7 +17,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const METADATA_BYTES: usize = 2 * 1024 * 1024;
 const IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -56,6 +56,10 @@ pub(super) struct Pass<'a> {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Online {
     pub id: Option<u32>,
+    #[serde(default)]
+    pub external: Option<super::ProviderId>,
+    #[serde(default)]
+    pub checked_at: Option<jiff::Timestamp>,
     pub name: Option<String>,
     pub year: Option<u16>,
     pub overview: Option<String>,
@@ -198,7 +202,7 @@ struct Episode {
     still_path: Option<String>,
 }
 
-fn art_available(art: &Artwork) -> bool {
+pub(super) fn art_available(art: &Artwork) -> bool {
     art.path
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file())
@@ -226,7 +230,7 @@ impl Tmdb {
         .map(Some)
     }
 
-    fn new(data: &Path, token: &str, api: Url, images: Url) -> Result<Self> {
+    pub(super) fn new(data: &Path, token: &str, api: Url, images: Url) -> Result<Self> {
         ensure!(!token.is_empty(), "TMDb token is empty");
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
             .context("invalid characters in TMDb token")?;
@@ -825,7 +829,7 @@ impl Pass<'_> {
             overview: nonempty(found.overview),
             primary,
             backdrops: backdrop.into_iter().collect(),
-            match_note: None,
+            ..Online::default()
         }
     }
 

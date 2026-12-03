@@ -88,6 +88,21 @@ secrets:
 
 After recreating the `jellyfin-rs` service, use **Dashboard → Libraries → Scan All Libraries** when the startup scan is idle. For one movie, use its **⋯ → Refresh metadata → Search for missing metadata** action, then reopen the details page after the item refresh completes. Movies, Shows and Anime can use online titles, overviews and artwork wherever local fields are missing. The server looks up names and years and stores results under `/data/tmdb-v1`. Keep the token file out of Git. Fresh lookups require outbound HTTPS to the TMDB API and image CDN. `docker compose logs --tail=100 jellyfin-rs` shows the lookup outcome. `JELLYFIN_RS_LOG=debug` adds the exact search title and year to those private logs. [Matching, refresh and caching behavior](../specs/media-server.md#online-metadata)
 
+### Series metadata providers
+
+To opt in, place `series-metadata.json` under the server data directory (`/data` in Docker). Keys are your Shows-type library names, matched case-insensitively. The provider list is tried in order. Keep `tmdb` in that list to use configured TMDB as a fallback. Libraries without an entry still use configured TMDB.
+
+```json
+{
+  "Shows": { "providers": ["tvdb", "tmdb"] },
+  "Anime": { "providers": ["anilist", "tmdb"], "absolute_episodes": true }
+}
+```
+
+Restart the service to read this file. Use **Dashboard → Libraries → Scan All Libraries**, or refresh one series with **Search for missing metadata**. **Identify** on a series accepts the IDs of its enabled providers. The library must explicitly opt in before a title is sent to either new provider. Media can stay mounted read-only. Cached series artwork lives under `/data/series-metadata-v1`.
+
+AniList uses public GraphQL with no credentials. TheTVDB uses the Jellyfin Rust v4 project key included in the server. End users enable it in their library without applying for a key. If the project's access model requires a subscriber PIN, mount the subscriber's private PIN as a readable secret and set `JELLYFIN_RS_TVDB_PIN_FILE` to its container path. A project-licensed key uses no PIN. Maintainers can override the project key privately with `JELLYFIN_RS_TVDB_KEY_FILE` for development and project builds. [TheTVDB project authentication](https://support.thetvdb.com/kb/faq.php?id=81) · [AniList API terms](https://docs.anilist.co/guide/terms-of-use)
+
 ## Smoke test a local image
 
 With FFmpeg, Chromium, Docker Compose and `traefik:v3.7.12` available locally, run from the repository root.
@@ -110,3 +125,5 @@ Run `uv run --script qa/server/library_refresh.py "$image" --evidence .private/s
 [![The Movie Database](https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg)](https://www.themoviedb.org)
 
 This product uses the TMDB API but is not endorsed or certified by TMDB. [TMDB attribution guidance](https://developer.themoviedb.org/docs/faq)
+
+[Metadata provided by TheTVDB](https://thetvdb.com/). TheTVDB-backed item details include this link. [TheTVDB attribution guidance](https://www.thetvdb.com/api-information)

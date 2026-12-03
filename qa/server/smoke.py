@@ -392,7 +392,7 @@ class Browser:
 
 
 @contextmanager
-def chromium(executable, scratch, evidence, origin, *, browser_type=Browser):
+def chromium(executable, scratch, evidence, origin, *, browser_type=Browser, final_snapshot=True):
     import websocket
 
     # Chromium places shared-memory fallback files and download spills in TMPDIR.
@@ -430,7 +430,8 @@ def chromium(executable, scratch, evidence, origin, *, browser_type=Browser):
                 yield browser
             finally:
                 try:
-                    browser.snap(evidence / "web-last.png")
+                    if final_snapshot:
+                        browser.snap(evidence / "web-last.png")
                     if browser.playback_info_error:
                         error = browser.invoke("Network.getResponseBody", requestId=browser.playback_info_error)
                         (evidence / "web-playback-info-error.txt").write_text(error["body"])
