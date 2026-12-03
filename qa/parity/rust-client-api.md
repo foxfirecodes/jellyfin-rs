@@ -49,6 +49,8 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | POST | `/Items/{id}/RemoteSearch/Subtitles/{subtitleId}`, `/Videos/{id}/Subtitles` | Download provider subtitle or upload a local file. [Asset APIs](../../src/jellyfin/assets.rs) |
 | DELETE | `/Videos/{id}/Subtitles/{index}` | Remove selected external subtitle. [Home API](../../src/jellyfin/home.rs) |
 | POST | `/Items/{id}`, `/Items/{id}/Refresh` | Edit title/overview, queue metadata refresh. [Home API](../../src/jellyfin/home.rs) |
+| GET | `/Items/{id}/ExternalIdInfos` | Discover the provider ID fields for Identify. [Identify API](../../src/jellyfin/identify.rs) |
+| POST | `/Items/RemoteSearch/Movie`, `/Items/RemoteSearch/Series`, `/Items/RemoteSearch/Apply/{id}` | Search for and apply a movie or series match. [Identify API](../../src/jellyfin/identify.rs) |
 | DELETE | `/Items/{id}` | Delete authorized item. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/Items/{id}/Download` | Desktop save, Android media export, URL copied from item menu. [Home API](../../src/jellyfin/home.rs), [Android export](../../android/src/main/java/dev/foxfirecodes/jellyfinrs/MediaExports.java) |
 

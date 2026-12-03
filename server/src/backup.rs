@@ -260,18 +260,22 @@ fn read_manifest<R: Read>(entries: &mut tar::Entries<'_, R>) -> Result<Manifest>
 
 fn uploaded_filenames(connection: &Connection) -> Result<BTreeSet<String>> {
     // As with normal catalogue recovery, unreadable historical records are not loaded.
-    let mut query = connection.prepare("SELECT CASE
-         WHEN json_valid(CAST(payload AS TEXT)) THEN json_extract(CAST(payload AS TEXT), '$.uploaded_primary')
-         END FROM catalogue_v1")?;
+    let mut query = connection.prepare(
+        "SELECT json_extract(CAST(payload AS TEXT), '$.uploaded_primary'),
+                json_extract(CAST(payload AS TEXT), '$.uploaded_backdrop')
+         FROM catalogue_v1 WHERE json_valid(CAST(payload AS TEXT))",
+    )?;
     let mut rows = query.query([])?;
     let mut filenames = BTreeSet::new();
     while let Some(row) = rows.next()? {
-        if let Some(payload) = row.get::<_, Option<String>>(0)? {
-            let poster: Artwork = serde_json::from_str(&payload)?;
-            let filename = poster
-                .uploaded_filename()
-                .context("invalid uploaded poster reference")?;
-            filenames.insert(filename.to_owned());
+        for column in 0..2 {
+            if let Some(payload) = row.get::<_, Option<String>>(column)? {
+                let artwork: Artwork = serde_json::from_str(&payload)?;
+                let filename = artwork
+                    .uploaded_filename()
+                    .context("invalid uploaded artwork reference")?;
+                filenames.insert(filename.to_owned());
+            }
         }
     }
     Ok(filenames)

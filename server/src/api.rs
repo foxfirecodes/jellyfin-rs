@@ -191,7 +191,7 @@ pub fn router(state: State) -> Router {
         .route("/items/latest", get(latest))
         .route("/items/filters", get(filters))
         .route("/items/filters2", get(language_filters))
-        .route("/items/{id}", get(item))
+        .route("/items/{id}", get(item).post(library::edit_metadata))
         .route(
             "/userfavoriteitems/{id}",
             post(set_favorite).delete(set_favorite),
@@ -347,6 +347,7 @@ pub fn router(state: State) -> Router {
         .route("/backup/create", post(backup::create))
         .route("/backup/manifest", get(backup::manifest))
         .route("/backup/download", get(backup::download))
+        .route("/items/{id}/metadataeditor", get(library::metadata_editor))
         .with_state(state.clone());
     Router::new()
         .route("/", get(web_redirect))

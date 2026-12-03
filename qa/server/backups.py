@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["websocket-client==1.9.0"]
 # ///
-"""Capture a running Rust server and recover its database and uploaded poster."""
+"""Capture a running Rust server and recover its database and uploaded artwork."""
 
 import argparse
 import base64
@@ -115,10 +115,14 @@ def exercise(args, work):
     poster = work / "poster.png"
     fixture.render("-f", "lavfi", "-i", "color=yellow:s=80x120", "-frames:v", "1",
                    "-threads", "1", str(poster))
+    backdrop = work / "backdrop.png"
+    fixture.render("-f", "lavfi", "-i", "color=green:s=120x80", "-frames:v", "1",
+                   "-threads", "1", str(backdrop))
     web = stage_web(work) if args.web else None
     create_accounts(args.binary, source, admin=True)
     env = {key: value for key, value in os.environ.items() if not key.startswith("JELLYFIN_RS_")}
     export = work / "export.tar.gz"
+    full_export = work / "with-backdrop.tar.gz"
 
     def start(data):
         return rust_server(args.binary, listen_port(), data, movies, web, work, env=env)
@@ -150,6 +154,7 @@ def exercise(args, work):
         folders = admin.call("/Library/VirtualFolders")
         movie = signal_item(viewer)["Id"]
         artwork = f"/Items/{movie}/Images/Primary"
+        backdrop_route = f"/Items/{movie}/Images/Backdrop/0"
         admin.call(artwork, base64.b64encode(poster.read_bytes()), content_type="image/png")
         assert viewer.call(artwork) == poster.read_bytes()
         report_stop(viewer, movie, POSITION)
@@ -179,7 +184,17 @@ def exercise(args, work):
             assert list(managed_path.parent.iterdir()) == [managed_path]
         finally:
             held.rename(original)
+
+        # Retain the earlier Primary-only format and capture a second archive with both slots.
+        admin.call(backdrop_route, base64.b64encode(backdrop.read_bytes()), content_type="image/png")
+        assert viewer.call(backdrop_route) == backdrop.read_bytes()
+        export_backup(admin, full_export, admin.call(f"{BACKUP}/Create", OPTIONS))
+        with tarfile.open(full_export) as archive:
+            pictures = [entry for entry in archive.getmembers() if entry.name.startswith("artwork/")]
+            assert sorted(archive.extractfile(entry).read() for entry in pictures) == sorted(
+                [poster.read_bytes(), backdrop.read_bytes()])
         admin.call(artwork, method="DELETE")
+        admin.call(backdrop_route, method="DELETE")
         viewer.call(f"/UserFavoriteItems/{movie}", method="DELETE")
         assert not detail(viewer, movie)["UserData"]["IsFavorite"]
         restore(args.binary, export, recovered)
@@ -203,10 +218,18 @@ def exercise(args, work):
         saved = detail(viewer, movie)["UserData"]
         assert saved["PlaybackPositionTicks"] == POSITION and saved["IsFavorite"]
         assert viewer.call(artwork) == poster.read_bytes()
+        expect_status(404, viewer.call, backdrop_route)
         second = admin.call(f"{BACKUP}/Create", OPTIONS)
         with tarfile.open(second["Path"]) as archive:
             saved_poster, = [file for file in archive.getmembers() if file.name.startswith("artwork/")]
             assert archive.extractfile(saved_poster).read() == poster.read_bytes()
+
+    combined = work / "restored-with-backdrop"
+    restore(args.binary, full_export, combined)
+    with start(combined) as admin:
+        admin.sign_in()
+        assert admin.call(artwork) == poster.read_bytes()
+        assert admin.call(backdrop_route) == backdrop.read_bytes()
 
 
 def main():

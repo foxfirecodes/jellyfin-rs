@@ -454,9 +454,10 @@ impl CatalogState {
         self.scan_issues.lock().expect("scan issues").remove(path);
     }
 
-    pub async fn set_uploaded_poster(
+    pub async fn set_uploaded_art(
         &self,
         id: &str,
+        kind: UploadedImageKind,
         upload: Option<(Vec<u8>, &str)>,
     ) -> Result<bool> {
         let _slot = self
@@ -465,13 +466,11 @@ impl CatalogState {
             .await
             .context("artwork service stopped")?;
         let mut current = self.current.write().expect("published catalogue");
-        let Some(previous) = current
-            .items
-            .get(id)
-            .filter(|item| matches!(item.kind, Kind::Movie(_) | Kind::Series))
-        else {
+        ensure!(!self.shutdown.is_cancelled(), "artwork editing stopped");
+        let Some(previous) = current.items.get(id).filter(|item| item.can_identify()) else {
             return Ok(false);
         };
+        current.library_root(previous).verify()?;
         let root = &self.store.artwork;
         if root.exists() {
             ensure!(
@@ -486,7 +485,7 @@ impl CatalogState {
                 "artwork directory points outside the data directory"
             );
             let mut temporary = tempfile::Builder::new()
-                .prefix("poster-")
+                .prefix(kind.filename_prefix())
                 .suffix(ext)
                 .tempfile_in(root)?;
             temporary.write_all(&bytes)?;
@@ -497,15 +496,14 @@ impl CatalogState {
             None
         };
         let old = previous
-            .uploaded_primary
-            .as_ref()
+            .uploaded_art(kind)
             .filter(|art| art.path.parent() == Some(root))
             .map(|art| art.path.clone());
         if staged.is_none() && old.is_none() {
             return Ok(false);
         }
         let mut next = previous.as_ref().clone();
-        next.uploaded_primary = staged.as_ref().map(|(_, art)| art.clone());
+        *next.uploaded_art_slot(kind) = staged.as_ref().map(|(_, art)| art.clone());
         let library = current.library_of(previous);
         let payload = serde_json::to_vec(&next)?;
         if let Some((temporary, _)) = staged {
@@ -532,7 +530,7 @@ impl CatalogState {
             && error.kind() != std::io::ErrorKind::NotFound
         {
             report::warn(
-                format_args!("Could not remove replaced poster item={id}"),
+                format_args!("Could not remove replaced artwork item={id}"),
                 format_args!("{error:#}"),
             );
         }
@@ -869,14 +867,11 @@ impl CatalogState {
             } else {
                 "movie"
             };
-            let fields = provider
+            provider
                 .pass(lookup, &self.shutdown)
-                .by_id(item, kind, identity.id)
-                .await;
-            if fields.id != Some(identity.id) {
-                return Err(IdentifyError::UnknownId);
-            }
-            fields
+                .identify(item, kind, identity.id)
+                .await?
+                .ok_or(IdentifyError::UnknownId)?
         } else {
             if !matches!(item.kind, Kind::Series) {
                 return Err(IdentifyError::Missing);
@@ -905,10 +900,14 @@ impl CatalogState {
         let previous = current.items.get(&updated.id).context("item was removed")?;
         let library = current.library_of(previous).id.clone();
         current.library_root(previous).verify()?;
-        // A concurrent poster edit is independent of a provider lookup.
+        // A concurrent manual edit is independent of a provider lookup.
+        updated.manual_text.clone_from(&previous.manual_text);
         updated
             .uploaded_primary
             .clone_from(&previous.uploaded_primary);
+        updated
+            .uploaded_backdrop
+            .clone_from(&previous.uploaded_backdrop);
         let changed = !previous.same_metadata(&updated);
         let replaced_series = matches!(updated.kind, Kind::Series)
             && previous.online_identity() != updated.online_identity();
@@ -939,6 +938,46 @@ impl CatalogState {
             );
         }
         Ok(changed)
+    }
+
+    pub async fn edit_item_text(
+        &self,
+        id: &str,
+        title: Option<String>,
+        overview: Option<String>,
+    ) -> Result<bool> {
+        let _slot = self
+            .refreshes
+            .acquire()
+            .await
+            .context("metadata editing stopped")?;
+        let mut current = self.current.write().expect("published catalogue");
+        ensure!(!self.shutdown.is_cancelled(), "metadata editing stopped");
+        let Some(previous) = current.items.get(id).filter(|item| item.can_identify()) else {
+            return Ok(false);
+        };
+        current.library_root(previous).verify()?;
+        let mut updated = (**previous).clone();
+        if let Some(title) = title.filter(|title| title != previous.display_name()) {
+            updated.manual_text.title = Some(title);
+        }
+        if let Some(overview) =
+            overview.filter(|text| text.is_empty() || Some(text.as_str()) != previous.overview())
+        {
+            updated.manual_text.overview = Some(overview);
+        }
+        if updated.manual_text != previous.manual_text {
+            let library = current.library_of(previous);
+            self.store
+                .checkpoint_catalogue(&library.id, &[(id, serde_json::to_vec(&updated)?)])?;
+            let updated = Arc::new(updated);
+            Arc::make_mut(&mut current)
+                .items
+                .insert(id.to_owned(), updated.clone());
+            self.changes
+                .record(&current, [Published::Updated(&updated)]);
+        }
+        Ok(true)
     }
 
     fn publish_verified(
@@ -1580,8 +1619,9 @@ impl CatalogState {
                 Ok(primary) => {
                     // An updated tag for the same local image path is visible
                     // on fresh item reads. Registration changes notify viewers.
-                    notify |= primary.as_ref().map(|artwork| &artwork.path)
-                        != previous.primary.as_ref().map(|artwork| &artwork.path);
+                    notify |= updated.uploaded_primary.is_none()
+                        && primary.as_ref().map(|artwork| &artwork.path)
+                            != previous.primary.as_ref().map(|artwork| &artwork.path);
                     updated.primary = primary;
                 }
                 Err(error) => report::warn(
@@ -1593,9 +1633,10 @@ impl CatalogState {
                 Ok(backdrops) => {
                     // New backdrop paths notify. Retagging and pruning existing
                     // paths change the list returned by fresh item reads.
-                    notify |= backdrops
-                        .iter()
-                        .any(|image| !previous.backdrops.iter().any(|old| old.path == image.path));
+                    notify |= updated.uploaded_backdrop.is_none()
+                        && backdrops.iter().any(|image| {
+                            !previous.backdrops.iter().any(|old| old.path == image.path)
+                        });
                     updated.backdrops = backdrops;
                 }
                 Err(error) => report::warn(
@@ -1605,7 +1646,9 @@ impl CatalogState {
             }
         }
         let changed = !updated.same_metadata(previous);
-        if changed {
+        // Keep indexed artwork current while an upload covers it.
+        if changed || updated.primary != previous.primary || updated.backdrops != previous.backdrops
+        {
             let library = current.library_of(previous);
             durable::checkpoint(&self.store, &library.id, [library, &updated]);
             let updated = Arc::new(updated);
@@ -2102,6 +2145,8 @@ pub struct Item {
     year: Option<u16>,
     overview: Option<String>,
     #[serde(default)]
+    manual_text: ManualText,
+    #[serde(default)]
     browse: BrowseMetadata,
     pub added: jiff::Timestamp,
     primary: Option<Artwork>,
@@ -2120,6 +2165,8 @@ pub struct Item {
     pub episode_end: Option<u16>,
     #[serde(default)]
     uploaded_primary: Option<Artwork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uploaded_backdrop: Option<Artwork>,
     #[serde(default)]
     library_locations: Option<Vec<LibraryRoot>>,
     #[serde(skip)]
@@ -2130,6 +2177,12 @@ pub struct Item {
     version_owner: Option<String>,
     #[serde(default)]
     version_label: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ManualText {
+    title: Option<String>,
+    overview: Option<String>,
 }
 
 impl Item {
@@ -2159,7 +2212,9 @@ impl Item {
     }
 
     pub fn display_name(&self) -> &str {
-        if self.local_title {
+        if let Some(title) = &self.manual_text.title {
+            title
+        } else if self.local_title {
             &self.name
         } else {
             self.online.name.as_deref().unwrap_or(&self.name)
@@ -2204,6 +2259,9 @@ impl Item {
     }
 
     pub fn overview(&self) -> Option<&str> {
+        if let Some(overview) = &self.manual_text.overview {
+            return Some(overview);
+        }
         let local = self.overview.as_deref();
         local
             .filter(|text| !text.trim().is_empty())
@@ -2241,10 +2299,26 @@ impl Item {
     }
 
     pub fn backdrops(&self) -> &[Artwork] {
-        if self.backdrops.is_empty() {
+        if let Some(uploaded) = &self.uploaded_backdrop {
+            std::slice::from_ref(uploaded)
+        } else if self.backdrops.is_empty() {
             &self.online.backdrops
         } else {
             &self.backdrops
+        }
+    }
+
+    pub fn uploaded_art(&self, kind: UploadedImageKind) -> Option<&Artwork> {
+        match kind {
+            UploadedImageKind::Primary => self.uploaded_primary.as_ref(),
+            UploadedImageKind::Backdrop => self.uploaded_backdrop.as_ref(),
+        }
+    }
+
+    fn uploaded_art_slot(&mut self, kind: UploadedImageKind) -> &mut Option<Artwork> {
+        match kind {
+            UploadedImageKind::Primary => &mut self.uploaded_primary,
+            UploadedImageKind::Backdrop => &mut self.uploaded_backdrop,
         }
     }
 
@@ -2426,6 +2500,7 @@ impl Item {
             name: title_from_nfo.unwrap_or_else(|| title.to_owned()),
             year: nfo.year.or(year),
             overview: nfo.plot,
+            manual_text: ManualText::default(),
             browse,
             primary: None,
             backdrops: Vec::new(),
@@ -2438,6 +2513,7 @@ impl Item {
             absolute_episode: false,
             episode_end: None,
             uploaded_primary: None,
+            uploaded_backdrop: None,
             library_locations: None,
             enable_realtime_monitor: false,
             media_root: None,
@@ -3603,7 +3679,9 @@ impl Catalog {
                 browse.include(&movie.browse);
                 movie.browse = browse;
                 movie.identified_tmdb = old.identified_tmdb;
+                movie.manual_text.clone_from(&old.manual_text);
                 movie.uploaded_primary = old.uploaded_primary.clone();
+                movie.uploaded_backdrop = old.uploaded_backdrop.clone();
             }
             movie.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
             movie.primary = match Artwork::movie_primary(&id, path) {
@@ -3857,8 +3935,10 @@ impl Catalog {
                 item.thumb = Artwork::find(&series_id, root, &["thumb", "landscape"]);
                 if let Some(old) = old_series {
                     item.identified_tmdb = old.identified_tmdb;
+                    item.manual_text.clone_from(&old.manual_text);
                     item.identified_series = old.identified_series;
                     item.uploaded_primary.clone_from(&old.uploaded_primary);
+                    item.uploaded_backdrop.clone_from(&old.uploaded_backdrop);
                     item.online.clone_from(&old.online);
                 }
                 item.online = owner
@@ -5267,6 +5347,21 @@ fn dedicated_movie_directory(root: &Path, movie: &Path) -> Result<bool> {
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+pub enum UploadedImageKind {
+    Primary,
+    Backdrop,
+}
+
+impl UploadedImageKind {
+    fn filename_prefix(self) -> &'static str {
+        match self {
+            Self::Primary => "poster-",
+            Self::Backdrop => "backdrop-",
+        }
+    }
+}
+
 impl Artwork {
     pub fn storage_root<'a>(&'a self, library: &'a Path) -> &'a Path {
         self.cache_root.as_deref().unwrap_or(library)
@@ -5274,6 +5369,7 @@ impl Artwork {
 
     pub(crate) fn is_uploaded_filename(name: &str) -> bool {
         name.strip_prefix("poster-")
+            .or_else(|| name.strip_prefix("backdrop-"))
             .and_then(|name| name.rsplit_once('.'))
             .is_some_and(|(id, ext)| {
                 id.len() == 6

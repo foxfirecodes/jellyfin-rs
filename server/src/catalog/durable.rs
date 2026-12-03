@@ -72,6 +72,8 @@ impl Catalog {
                 // A data volume can be mounted at a different path during restore.
                 item.uploaded_primary
                     .take_if(|art| !art.rebase_uploaded(uploaded_art));
+                item.uploaded_backdrop
+                    .take_if(|art| !art.rebase_uploaded(uploaded_art));
                 if let Some(video) = item.video()
                     && let Some(file) = video.source.file()
                 {

@@ -498,13 +498,128 @@ pub(super) async fn item(
         return Err(NOT_FOUND);
     };
     let history = state.0.store.watch(&scope.session.account.id)?;
-    Ok(Json(dto(
+    let mut data = dto(
         &scope.catalog,
         &state.0.store.server_id,
         item,
         &history,
         Some(&scope.session.account.playback),
-    )))
+    );
+    data["JellyfinRustMetadataFields"] = if item.can_identify() {
+        json!(["Name", "Overview"])
+    } else {
+        json!([])
+    };
+    data["JellyfinRustImageUploadTypes"] = if item.can_identify() {
+        json!(["Primary", "Backdrop"])
+    } else {
+        json!([])
+    };
+    Ok(Json(data))
+}
+
+pub(super) async fn metadata_editor(
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    scope.require_admin()?;
+    let item = scope.item(&id)?;
+    if !item.can_identify() {
+        return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+    }
+    Ok(Json(json!({
+        "ParentalRatingOptions": [], "ExternalIdInfos": [], "Countries": [],
+        "Cultures": crate::catalog::cultures(), "ContentTypeOptions": [],
+    })))
+}
+
+pub(super) async fn edit_metadata(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+    Json(mut fields): Json<serde_json::Map<String, Value>>,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    let item = scope.item(&id)?;
+    if !item.can_identify() {
+        return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+    }
+    let title = fields
+        .remove("Name")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && name.len() <= 512)
+                .map(str::to_owned)
+                .ok_or(BAD_REQUEST)
+        })
+        .transpose()?;
+    let overview = fields
+        .remove("Overview")
+        .map(|value| match value {
+            Value::Null => Ok(String::new()),
+            Value::String(text) if text.len() <= 64 * 1024 => Ok(text),
+            _ => Err(BAD_REQUEST),
+        })
+        .transpose()?;
+    if !fields.is_empty() {
+        // Stock Web posts its whole form, including empty controls and numbers as strings.
+        let history = state.0.store.watch(&scope.session.account.id)?;
+        let current = dto(
+            &scope.catalog,
+            &state.0.store.server_id,
+            item,
+            &history,
+            Some(&scope.session.account.playback),
+        );
+        for (field, value) in fields {
+            if !unchanged_editor_field(&value, &current[&field]) {
+                return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+            }
+        }
+    }
+    if !state
+        .0
+        .catalog
+        .edit_item_text(&item.id, title, overview)
+        .await?
+    {
+        return Err(NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn unchanged_editor_field(incoming: &Value, current: &Value) -> bool {
+    if incoming == current {
+        return true;
+    }
+    match (incoming, current) {
+        (Value::String(text), Value::Number(number)) => text.parse::<f64>().ok() == number.as_f64(),
+        (Value::String(left), Value::String(right)) => left
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .zip(right.parse::<jiff::Timestamp>().ok())
+            .is_some_and(|(left, right)| left.as_millisecond() == right.as_millisecond()),
+        (Value::Object(left), Value::Object(right)) => {
+            left.iter().chain(right).all(|(field, _)| {
+                unchanged_editor_field(
+                    left.get(field).unwrap_or(&Value::Null),
+                    right.get(field).unwrap_or(&Value::Null),
+                )
+            })
+        }
+        (Value::Null, value) | (value, Value::Null) => match value {
+            Value::String(text) => text.is_empty(),
+            Value::Bool(value) => !value,
+            Value::Array(items) => items.is_empty(),
+            Value::Object(values) => values
+                .values()
+                .all(|value| unchanged_editor_field(value, &Value::Null)),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn named_dto(name: &str, id: &str, kind: &str, server: &str) -> Value {

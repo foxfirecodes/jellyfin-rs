@@ -60,7 +60,7 @@ Upstream [legacy controllers](../../original/jellyfin-web/src/apps/legacy/contro
 | C41 | Create collection and add items | I | I | I | I | I | Shared collection picker and create/add against upstream with authorization. |
 | C42 | Edit/delete collection or remove members | I | I | I | N | N | Add collection edits, member removal and deletion. |
 | C43 | Confirmed item deletion and metadata refresh | I | I | I | I | I | Video delete gated on capability; refresh with mode/image/trickplay flags. Bundled Rust backend supports the refresh subset only. |
-| C44 | Manual metadata fields and Identify | I | I | I | P | P | Native metadata form changes title/overview. Add full editor, metadata manager and Identify provider search/apply. |
+| C44 | Manual metadata fields and Identify | I | I | I | P | P | Native admin Identify searches for movies and shows, previews candidate details and artwork, applies a match and refreshes the initiating item. Title and overview editing works with the stock API and Rust's supported fields. Full editor, other item types and metadata manager remain open. See [metadata repair](../../specs/media-server.md#repair-a-movie-or-show). |
 | C45 | Item image editor, local files, reorder and remote picker | I | I | I | I | I | Preview, upload/remove, provider search/download and backdrop reorder against supporting upstream. Local picker is platform-specific. |
 | C46 | Subtitle editor, local files and provider search | I | I | I | I | I | Search/download, local upload with language/flags and remove external tracks against supporting upstream. |
 | C47 | Single-file download and copy stream URL | I | I | I | I | I | Desktop file picker and Android storage export. Requires upstream download route and applicable item permissions. |

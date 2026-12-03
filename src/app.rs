@@ -974,7 +974,7 @@ impl eframe::App for App {
                     let title = if screen == "favorites" {
                         "Favorites".into()
                     } else {
-                        session.destination().title()
+                        session.page_title()
                     };
                     (screen, title, ready)
                 }
@@ -1065,6 +1065,15 @@ impl Session {
 
     fn destination(&self) -> &Destination {
         &self.destination
+    }
+
+    fn page_title(&self) -> String {
+        let item = match self.destination() {
+            Destination::Details(_) => self.page.contents.items.first(),
+            Destination::Series { .. } | Destination::Season { .. } => self.page.summary.as_ref(),
+            _ => None,
+        };
+        item.map_or_else(|| self.destination().title(), |item| item.name.clone())
     }
 
     fn is_home(&self) -> bool {
@@ -1987,11 +1996,7 @@ impl Session {
                         && (!matches!(self.destination(), Destination::Details(_))
                             || self.page.contents.items.is_empty()))
                 {
-                    ui.heading(
-                        RichText::new(self.destination().title())
-                            .size(27.0)
-                            .strong(),
-                    );
+                    ui.heading(RichText::new(self.page_title()).size(27.0).strong());
                 }
                 if let Destination::Search(term) = self.destination() {
                     ui.label(term);
