@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from release import ROOT
+import release_hook
 from ship import FLOW_NAMES
 
 
@@ -61,15 +62,7 @@ def run():
 
 
 def configure(enable):
-    path = ROOT / git("rev-parse", "--git-path", "hooks/post-commit")
-    owned = path.is_symlink() and path.resolve() == HOOK
-    if not owned and (path.exists() or path.is_symlink()):
-        raise ValueError(f"{path} already exists. Add the auto-ship command to that hook to preserve it.")
-    if enable and not owned:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.symlink_to(HOOK)
-    elif not enable and owned:
-        path.unlink()
+    release_hook.configure(ROOT, HOOK, release_hook.ANDROID, enable)
     print(f"Automatic Android publishing {'enabled' if enable else 'disabled'} for {ROOT}")
 
 

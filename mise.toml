@@ -10,18 +10,16 @@ description = "Build the desktop release binary"
 run = "cargo build --locked --release --bin jellyfin-rs"
 
 [tasks."docker:build"]
-description = "Build the linux/amd64 Jellyfin server image"
-run = """
-rev=$(git rev-parse HEAD) || exit
-image=ghcr.io/foxfirecodes/jellyfin-rs
-docker build --platform linux/amd64 --build-arg "REVISION=$rev" \\
-  --tag "$image:latest" --tag "$image:sha-$rev" .
-"""
+description = "Build the committed linux/amd64 Jellyfin server image"
+run = "python3 -B control/server_image.py build"
 
 [tasks."docker:push"]
-description = "Build and publish the Jellyfin server image to GHCR"
-depends = ["docker:build"]
-run = "docker push ghcr.io/foxfirecodes/jellyfin-rs:latest"
+description = "Publish and verify the committed main server image on GHCR"
+run = "python3 -B control/server_image.py push"
+
+[tasks."docker:auto-publish"]
+description = "Enable or disable local post-commit GHCR publishing"
+run = "python3 -B control/server_image.py"
 
 [tasks."transcode:matrix"]
 description = "Run the disposable HTTP transcoding matrix or a selected benchmark"

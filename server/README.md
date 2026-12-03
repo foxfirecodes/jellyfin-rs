@@ -4,14 +4,16 @@ The Linux amd64 image listens on port 8096. It includes stock Jellyfin Web 12.4 
 
 ## Build and tag
 
-From the root of the checkout, build both the standard deployment tag and a revision tag. Use a clean checkout for a release so the revision identifies the published source.
+From the root of the checkout, build the committed source for both the standard deployment tag and a revision tag.
 
 ```sh
 mise run docker:build
 image=ghcr.io/foxfirecodes/jellyfin-rs:latest
 ```
 
-To publish a tested image, sign in to GHCR with package write access and run `mise run docker:push`. The task builds the current checkout before pushing `:latest`. To publish the same build under its revision tag, also run `docker push "ghcr.io/foxfirecodes/jellyfin-rs:sha-$(git rev-parse HEAD)"`. For a new package, set its visibility to **Public** in Package settings and confirm access with an anonymous pull. Compose can follow `:latest` with a normal pull or pin the manifest digest for an exact deployment. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+To publish from `main`, sign in to GHCR with package write access and run `mise run docker:push`. The task publishes `:sha-<full commit>`, promotes its manifest to `:latest`, and verifies both anonymously. Retrying reuses an already-published revision tag. Compose can follow `:latest` with a normal pull or pin the manifest digest for an exact deployment. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+
+On the local release checkout, `mise run docker:auto-publish -- enable` installs or reuses the post-commit hook. Commits on `main` that change the Docker build inputs or server build script publish automatically. Documentation and client changes outside the Docker context skip the build. The build uses the committed tree. This checkout and its worktrees serialize releases, and an older revision leaves a newer `:latest` in place. Run `mise run docker:push` to retry from `main`, or use `mise run docker:auto-publish -- disable` to turn off server publishing independently of Android.
 
 ## Compose with Traefik
 

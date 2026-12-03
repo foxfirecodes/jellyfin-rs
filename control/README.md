@@ -92,7 +92,7 @@ The commit waits for the release checks. A successful build goes to the private 
 
 The hook runs the standard Rust and tracker checks. It selects Android replays from the full diff against the last signed release. Native Android player and shared playback changes run the lifecycle suite. Queue changes run the episode handoff replay. If the previous revision is unavailable, the hook runs the full lifecycle suite. Add an `Android-QA: pip-dismiss-resume` trailer in the same paragraph as `Android-Release` to request an additional replay. Pass `--help` to `mise run visual:android --` for replay names. Use `all` to run the whole suite.
 
-A failed build or check leaves the previous update available and adds the failing step to the selected open tickets. Retry the current commit with `mise run android:auto-ship`. If the updater already serves that revision, the retry reuses its build. To remove the local hook, run `mise run android:auto-ship -- disable`.
+A failed build or check leaves the previous update available and adds the failing step to the selected open tickets. Retry the current commit with `mise run android:auto-ship`. If the updater already serves that revision, the retry reuses its build. To turn off Android autoship, run `mise run android:auto-ship -- disable`. The shared hook stays installed when [server image publishing](../server/README.md#build-and-tag) is enabled.
 
 #### Manual publishing and recovery
 

@@ -1,2 +1,13 @@
 #!/bin/sh
-exec python3 control/auto_ship.py
+server_revision=
+if [ -f control/server_image.py ] && [ "$(git symbolic-ref -q HEAD)" = refs/heads/main ]; then
+    server_revision=$(git rev-parse HEAD) || exit 1
+fi
+status=0
+if [ "$(git config --local --bool --get jellyfin.androidAutoShip)" != false ]; then
+    python3 -B control/auto_ship.py || status=1
+fi
+if [ -n "$server_revision" ]; then
+    python3 -B control/server_image.py auto "$server_revision" || status=1
+fi
+exit "$status"
