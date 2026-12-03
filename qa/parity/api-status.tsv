@@ -1,0 +1,116 @@
+# Rust handler or METHOD /path<TAB>I/P/N/A<TAB>source assessment
+public_info	I	Returns server identity, compatibility version and completed startup state.
+system_info	P	Basic identity only. Upstream installation, restart, update, storage and device state is missing.
+endpoint	P	Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping.
+GET /system/configuration/encoding	P	Fixed fallback-font flag only.
+accounts::public_users	N	Always empty. There is no public user picker data.
+accounts::sign_in	I	Password login creates a per-device bearer session.
+accounts::me	I	Returns current authenticated user and settings.
+accounts::create	I	Administrator creates a local account.
+accounts::users	P	Administrator user list with limited filters and policy fields.
+accounts::update	P	Supported local account fields only.
+accounts::user	P	Self or administrator lookup with a reduced user DTO.
+accounts::remove	I	Administrator removes the account and revokes access.
+accounts::password	I	Self and administrator password changes with session revocation.
+accounts::save_playback_preferences	P	Supported playback preferences only. Remaining upstream user configuration fields are ignored.
+accounts::save_policy	P	Admin, disabled, library ACL, SyncPlay and transcoding policy. Other policies are absent.
+accounts::auth_providers	P	Single built-in provider. No authentication provider extensions.
+accounts::password_reset_providers	N	Returns a provider descriptor, while password recovery endpoints are absent.
+accounts::network_config	P	Fixed remote-access field only. No read/write upstream network settings.
+GET /localization/cultures	I	Language culture list used by metadata and subtitle selectors.
+GET /localization/countries	N	Always empty.
+library::user_items	P	Viewer-scoped browse of supported catalog types and query options.
+user_item	P	Viewer-scoped detail for supported catalog types.
+user_intros	N	Always empty after scope check.
+views	P	Named authorized libraries. Upstream virtual views, grouping options and types are incomplete.
+items	P	Supported media types with paging, search, filters and sort subset. Full upstream query contract is larger.
+latest	P	Latest entries for supported catalog types. Upstream grouping and options have broader coverage.
+filters	P	Genres and years. Tags and official ratings are empty.
+language_filters	P	Audio/subtitle language and genre facets. Tags are empty.
+item	P	Supported media types and DTO fields only.
+set_favorite	I	Persists per-user favorite and broadcasts changes.
+set_played	I	Persists the per-user watched state and broadcasts changes.
+set_favorite_legacy	I	Per-user legacy alias.
+set_played_legacy	I	Per-user legacy alias.
+refresh_item	P	Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete.
+identify::external_ids	P	Movie and series IDs for enabled providers. Other item types lack upstream provider definitions.
+identify::search	P	Searches enabled movie/series providers with supported name and ID inputs.
+identify::apply	P	Applies supported movie/series provider matches. Other media/provider workflows are absent.
+tasks::start_library_scan	I	Admin requests an asynchronous full-library scan.
+virtual_folders	P	Named folders and supported library options; catalog limited to Movies/Shows.
+library_admin::add	P	Creates Movies/Shows with local roots and supported options.
+library_admin::remove	I	Removes a configured named library.
+library_admin::add_path	I	Adds a validated local media location to a library.
+library_admin::remove_path	I	Removes a local media location from a library.
+library_admin::library_options	P	Persists the supported metadata settings. General upstream scan, image, subtitle and media options are missing.
+library_admin::available_options	P	Advertises supported types and providers only.
+library_admin::drives	P	Browseable filesystem roots; narrower platform and drive enumeration.
+library_admin::default_directory_browser	I	Returns default browse path.
+library_admin::directories	P	Local filesystem directory/browser filters. No server-managed network browsing.
+library_admin::parent_path	I	Returns the parent of a local path.
+library_admin::validate_path	P	Local library paths. Upstream path-validation modes are broader.
+media_folders	P	Catalog media folders and permissions for supported types.
+empty_admin_page	N	Empty compatibility response. No channel system.
+accounts::devices	P	Signed-in devices and user attachment. No device profiles/options/info APIs.
+accounts::revoke_devices	I	Revokes the selected signed-in devices and their tokens.
+tasks::scheduled_tasks	P	Library scan only. Other upstream tasks are absent.
+tasks::scheduled_task	P	Only the library scan task is addressable.
+tasks::set_scan_triggers	P	Timer triggers for the library scan. Broader task/trigger support is absent.
+tasks::start_scan_task	P	Starts the library scan task only.
+tasks::stop_scan_task	P	Stops the library scan task only.
+artwork::image_infos	P	Primary, backdrop and thumb records. Other image types are absent.
+artwork::remote_providers	N	Always empty. No manual remote image provider browser.
+image	P	Supported catalog artwork with a subset of scaling and image types.
+indexed_image	P	Supported indexed catalog artwork, primarily backdrops.
+artwork::upload	P	Primary poster PNG/JPEG/WebP only.
+artwork::upload_indexed	P	Primary poster at index zero only.
+artwork::delete_uploaded	P	Removes uploaded Primary override. Other images are read-only.
+artwork::delete_uploaded_indexed	P	Removes uploaded Primary override at index zero only.
+ancestors	I	Returns authorized catalog ancestry.
+empty_item_page	N	Empty compatibility response after item authorization.
+no_features	N	Always empty after item authorization.
+theme_media	N	Always empty theme song, video and soundtrack results.
+resume	P	Real resume data for supported video types with narrower filters.
+next_up	P	Real per-series next episodes with supported options and catalog scope.
+seasons	P	Catalog seasons with narrower options and fields.
+episodes	P	Catalog episodes with paging and season selection; narrower options and fields.
+empty_page	N	Always empty compatibility response.
+library::persons	P	People derived from supported catalog credits. No full person/provider catalog.
+library::genres	P	Video genre browse. Music genres and upstream name-based detail APIs are absent.
+syncplay::utc_time	I	Returns UTC clock used by SyncPlay.
+syncplay::list	I	Lists permitted groups.
+syncplay::get_group	I	Returns visible group by ID.
+syncplay::action	I	Group lifecycle, queue, transport and readiness actions listed above. Repeat and shuffle are separate missing upstream routes.
+preference	I	Reads per-user/per-client display preferences with defaults.
+save_preference	I	Persists per-user/per-client display preferences.
+playback_info_get	P	Video source negotiation for supported media, profiles and policy.
+playback_info_post	P	Video negotiation for supported profiles, stream choices and policies.
+hls::master	P	Supported video plans and adaptive rungs. Upstream profile/packaging matrix is broader.
+hls::main	P	Serves generated video HLS playlist. Upstream container, codec and live options are broader.
+hls::media	P	Generated video segments and initialization assets.
+hls::stop_encoding	I	Stops the authorized playback-managed encoding job.
+video	P	Static direct play and byte ranges. Dynamic encoding uses HLS.
+subtitle	P	External text plus supported embedded ASS and text delivery. No arbitrary time slicing or subtitle HLS.
+font_attachment	P	Recognized subtitle font attachments only.
+bitrate_test	I	Returns bounded probe bytes for client bitrate estimation.
+started	P	Tracks self playback for supported media. No remote targets or richer session behavior.
+playback_sessions::sessions	P	Active local playback/dashboard subset. No remote control or capability discovery.
+diagnostics::report	I	Admin report for active playback, recent errors and library indexing.
+progress	P	Updates progress and resume with supported playback event fields.
+stopped	P	Updates watch state and resume, and ends supported playback sessions.
+capabilities	N	Acknowledges authentication without registering capabilities.
+accounts::logout	I	Revokes the session and cleans up live state.
+tasks::socket	P	Keepalive, scan/task, catalog, user-data and SyncPlay messages. Other subscriptions and remote commands are absent.
+branding	N	Fixed blank branding with disabled splash screen.
+GET /branding/css	N	Always empty CSS.
+GET /quickconnect/enabled	P	Quick Connect is always enabled. No administrator switch.
+quick_connect::initiate	I	Creates a short-lived Quick Connect request.
+quick_connect::status	I	Checks pending/approved state by secret.
+quick_connect::authorize	I	Authenticated user approves a matching code.
+quick_connect::authenticate	I	Redeems the approved request for a local session.
+web_redirect	I	Redirects to the bundled Web entry point.
+web_index	I	Serves the optional Web build with a diagnostics entry point.
+web_asset	I	Serves assets from the configured Web directory.
+diagnostics::page	I	Rust administrator playback and indexing diagnostics UI.
+diagnostics::script	I	Rust diagnostics UI script.
+diagnostics::styles	I	Rust diagnostics UI stylesheet.

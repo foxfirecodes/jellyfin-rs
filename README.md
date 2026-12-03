@@ -66,6 +66,10 @@ Full parity remains open for the native book reader, the Live TV guide grid, det
 
 Open **SyncPlay** in the header to create or join a group on the same Jellyfin server. Start a movie or episode normally once everyone has joined. The group shares playback, pause, seek, and the play queue. Use **Leave group** in the SyncPlay menu when you’re done. The server administrator can manage group permissions per account.
 
+## Parity tracker
+
+See the [Jellyfin parity tracker](qa/parity/README.md) for server API coverage, client features, and official plugins.
+
 ## Visual QA
 
 Use the [visual QA workflow](qa/visual/README.md) to capture official and Rust Home and Favorites on the same fixture. `mise run visual:report` builds the side-by-side report and `mise run visual:check` enforces pixel parity outside reviewed exemptions.

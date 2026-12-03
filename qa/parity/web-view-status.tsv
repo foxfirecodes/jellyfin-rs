@@ -1,0 +1,74 @@
+# Web hash path<TAB>Desktop Android hosted-Web status letters<TAB>source assessment
+/	AAI	Web redirects to Home. Native applications open Home after login.
+/!/*	AAI	Legacy hashbang URL migration.
+/*	AAI	Web fallback handler for unknown hash routes.
+/addserver	PPI	Native combined server/login form. Saved server navigation and address validation UX differ.
+/books	PPN	Native browsing, authors/favorites and audio playback subset. Readers are absent. Rust backend has no books library.
+/boxsets	PPN	Native collections are reached through library tabs and folders. Rust backend has no collection catalog.
+/configurationpage	NNN	Plugin-contributed view; requires plugin runtime and Web config page API.
+/dashboard	NNP	Stock dashboard can show actionable sessions and server basics with gaps in system info and administration.
+/dashboard/activity	NNN	Activity log backend is missing.
+/dashboard/backups	NNN	Managed backup and restore backend is missing.
+/dashboard/branding	NNN	Compatibility defaults only. Save and splash assets are missing.
+/dashboard/devices	NNP	Signed-in devices and revocation work. Device options and richer info are missing.
+/dashboard/keys	NNN	API-key CRUD is absent.
+/dashboard/libraries	NNP	Library add, remove, settings, paths and refresh for Movies/Shows. Rename and other media types are missing.
+/dashboard/libraries/display	NNN	Global display configuration APIs are missing.
+/dashboard/libraries/metadata	NNN	Global metadata configuration is missing. Per-library provider setup lives on the Libraries page.
+/dashboard/libraries/nfo	NNN	NFO configuration write/readback is missing.
+/dashboard/livetv	NNN	TV tuner and listing-provider administration is missing.
+/dashboard/livetv/guide	NNN	TV guide source configuration is missing.
+/dashboard/livetv/recordings	NNN	DVR configuration is missing.
+/dashboard/livetv/tuner	NNN	Tuner configuration is missing.
+/dashboard/logs	NNN	Log list endpoint is missing.
+/dashboard/logs/:file	NNN	Log file endpoint is missing.
+/dashboard/networking	NNN	Fixed partial network response. Editable networking settings are missing.
+/dashboard/playback/resume	NNN	Server-wide resume thresholds cannot be managed through Web.
+/dashboard/playback/streaming	NNN	Server-wide streaming configuration is missing.
+/dashboard/playback/transcoding	NNN	Built-in transcode policies, but no full dashboard encoding settings read/write.
+/dashboard/playback/trickplay	NNN	Trickplay generation and settings are missing.
+/dashboard/plugins	NNN	Plugin catalog and installed plugins backend are missing.
+/dashboard/plugins/:pluginId	NNN	Plugin details/lifecycle backend is missing.
+/dashboard/plugins/catalog	AAN	Web redirects to the unavailable plugin catalog.
+/dashboard/plugins/repositories	NNN	Plugin repository backend is missing.
+/dashboard/settings	NNN	General settings read/write APIs are missing.
+/dashboard/tasks	NNP	Library Scan task only.
+/dashboard/tasks/:id	NNP	Library Scan result, cancel and timer settings only.
+/dashboard/users	NNP	Local account list/delete works; some user policy and filter fields differ.
+/dashboard/users/:userId/:tab	NNP	Supported local admin, password, library and SyncPlay/transcode policy. Images, detailed parental, schedule and other tabs are incomplete.
+/dashboard/users/add	NNI	Create a local user and assign libraries.
+/details	PPP	Native video/episode details and media-specific branches. Rich metadata, relationships and server catalog scope differ.
+/forgotpassword	NNN	Password recovery client and server flow are missing.
+/forgotpasswordpin	NNN	Password reset PIN client and server flow are missing.
+/home	PPP	Native Home rails and Favorites. Some upstream sections and several data types depend on missing Rust server features.
+/homevideos	PPN	Native folders, videos, photos and photo album lists. Full photo playback library absent; Rust server has no type.
+/list	PPP	Native routed folders, list/grid and subsets of filters and actions. Hosted backend has only supported catalog types/facets.
+/livetv	PPN	Native program/list/record actions against upstream. No timeline grid or Rust TV backend.
+/login	PPP	Password and Quick Connect are available. Public user sign-in tiles and recovery are missing.
+/lyrics	NNN	No lyrics view on native clients or lyrics backend for hosted Web.
+/metadata	NNN	Full metadata tree/editor requires missing item-update/person endpoints. Limited native item edit is covered under Details.
+/mixed	PPN	Native mixed-media browsing subset. Rust backend has no mixed type.
+/movies	PPP	Native Movies and additional tabs. With Rust backend, main movie browse and genre data work, and collection/studio/playlist tabs lack data.
+/music	PPN	Native audio catalog and queue subset. Rust server has no music library or audio API.
+/musicvideos	PPN	Native Music Videos tabs share video playback. Rust server has no library type.
+/mypreferencescontrols	NNN	No native remote-control settings screen or Rust remote-session system.
+/mypreferencesdisplay	NNP	Native appearance has no corresponding preferences page. Stock Web can apply browser-local themes and store display prefs; broader user/config fields are missing.
+/mypreferenceshome	PPP	Native equivalent supports Home options. Hosted Web persistence is limited by Rust user configuration and grouping APIs.
+/mypreferencesmenu	PPP	Native More menus expose a subset of preferences/actions. Hosted preferences menu can open, with multiple dependent pages incomplete.
+/mypreferencesplayback	PPP	Native playback controls expose some local options. Hosted Web common user playback preferences work, with remaining server/device fields absent.
+/mypreferencessubtitles	PPN	Native track selection and basic playback defaults; no full style settings page. Upstream encoding configuration and full subtitle preferences are absent on Rust.
+/playlists	PPN	Native playlist browsing and creation/add against upstream. No editable Rust playlist backend.
+/queue	PPP	Native sequential queue and actions. Full standalone queue editor absent. Hosted queue works for playable items with limited catalog and remote targets.
+/quickconnect	IIP	Native initiation and approval. Rust backend has no enable/disable switch.
+/search	PPP	Native paged term search, hosted Rust uses catalog item queries; hints and broader filters/search domains are missing.
+/selectserver	PPP	Native reconnect or change from a single saved session. Web connection manager exists, but Rust lacks discovery/compatibility probes such as Ping.
+/tv	PPP	Native Shows, series/season/episode and tabs. Rust backend has Seasons/Episodes/Next Up; upcoming and some tab types are absent.
+/userprofile	NNP	No native profile/password/image page. Hosted Web can change supported password fields; profile artwork and other settings are missing.
+/video	PPP	Native player/transport on both. Hosted video playback works for supported video streams; device, playback segments and trickplay remain gaps.
+/wizard	AAN	Upstream server setup. Rust bootstrap uses the CLI.
+/wizard/finish	AAN	No Rust Web wizard finish endpoint.
+/wizard/library	AAN	Rust setup does not offer the upstream first-run library page. Libraries work in the dashboard after bootstrap.
+/wizard/remoteaccess	AAN	No wizard remote-access write endpoint.
+/wizard/settings	AAN	No wizard settings write endpoint.
+/wizard/start	AAN	Startup wizard disabled by fixed completion state.
+/wizard/user	AAN	First local administrator is created through CLI.
