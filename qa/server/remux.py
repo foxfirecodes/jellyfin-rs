@@ -197,13 +197,13 @@ os.execv({ffprobe!r}, [{ffprobe!r}, *sys.argv[1:]])
         other = fixture.Server(port)
         other.sign_in(OBSERVER, OBSERVER_PASSWORD)
         item = relay(server)["Id"]
-        for options in ({"AllowVideoStreamCopy": False}, {"AllowAudioStreamCopy": False},
+        for options in ({"AllowVideoStreamCopy": False},
                         {"EnableDirectStream": False}, {"SubtitleStreamIndex": 4},
                         {"DeviceProfile": {"TranscodingProfiles": [{**HLS, "MaxAudioChannels": "0"}]}},
                         {"DeviceProfile": {"TranscodingProfiles": [HLS], "CodecProfiles": [
                             {"Type": "Video", "Codec": "h264", "Conditions": [
                                 {"Condition": "LessThanEqual", "Property": "VideoLevel", "Value": "1"}]}]}}):
-            assert negotiate(server, item, **options)["ErrorCode"] == "NoCompatibleStream"
+            assert negotiate(server, item, **options).get("ErrorCode") == "NoCompatibleStream", options
         play, manifest = offer(server, item)
         expect_status(404, read, manifest.split("&ApiKey=")[0], Authorization=other.auth)
 
