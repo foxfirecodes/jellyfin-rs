@@ -52,6 +52,8 @@ set_played	I	Persists the per-user watched state and broadcasts changes.
 set_favorite_legacy	I	Per-user legacy alias.
 set_played_legacy	I	Per-user legacy alias.
 refresh_item	P	Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete.
+trickplay::tile	P	Generates or serves an authorized 320-wide JPEG tile for the current local video version.
+trickplay::manifest	P	Authorized image-only HLS manifest for the supported local video layout.
 identify::external_ids	P	Movie and series IDs for enabled providers. Other item types lack upstream provider definitions.
 identify::search	P	Searches enabled movie/series providers with supported name and ID inputs.
 identify::apply	P	Validates and persists supported movie/series provider selections across reconciliation. Other media/provider workflows are absent.

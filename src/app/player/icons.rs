@@ -6,6 +6,7 @@ pub enum Icon {
     Group,
     Info,
     Queue,
+    Chapters,
     MoveUp,
     MoveDown,
     Remove,
@@ -69,6 +70,12 @@ impl Icon {
                 for y in [-6.0, 0.0, 6.0] {
                     painter.circle_filled(point((-7.5, y)), 1.1, color);
                     line(&[(-3.5, y), (8.0, y)]);
+                }
+            }
+            Self::Chapters => {
+                line(&[(-9.0, 0.0), (9.0, 0.0)]);
+                for x in [-7.0, 0.0, 7.0] {
+                    line(&[(x, -4.0), (x, 4.0)]);
                 }
             }
             Self::MoveUp | Self::MoveDown => {

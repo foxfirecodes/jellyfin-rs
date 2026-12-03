@@ -7,10 +7,16 @@
 | Scrub with a keyboard or TV remote | Show the target timestamp above the seek position. |
 | Hide the controls or leave the video | Hide the time label. |
 | Select **Next chapter** or **Previous chapter** in stock Web | Seek to the adjacent embedded chapter in the currently playing item. |
+| Open **Chapters** during native video playback | See the chapter names and start times for the active media version. Select a row to jump while preserving play or pause intent. During SyncPlay the jump uses the group seek. |
+| Scrub a video with trickplay data | Show the thumbnail for the target interval above the timestamp. Hovering leaves the playhead in place. |
 
 Check the start, midpoint, and end of a seekable clip. Confirm that pointer movement alone leaves the playhead alone and that the final seek lands on the time shown during the drag. On Android, check that the label follows the thumb through a touch move. On TV, focus the timeline and scrub with the D-pad. Volume and non-seekable timelines have no seek preview.
 
-The Rust catalogue reads embedded chapter starts and titles during the normal FFprobe pass. An older cached file gets a chapter-only probe on reconciliation. Chapter navigation uses the stored source timeline, with starts outside the runtime excluded. The server does not generate chapter thumbnails. Run `uv run --offline --script qa/server/chapters.py --evidence .private/server-qa/chapters` and repeat with `--pinned` to verify actual frame presentation after two stock Web chapter advances.
+The Rust catalogue reads embedded chapter starts and titles during the normal FFprobe pass. An older cached file gets a chapter-only probe on reconciliation. Native players load chapter and trickplay metadata for the negotiated media source after opening the stream. The seek bar marks chapter starts, and missing metadata leaves ordinary playback and the timestamp preview available. Solo chapter jumps and scrub commits use the same transport as ordinary seeks.
+
+Rust Server provides [on-demand trickplay tiles](media-server.md#trickplay-scrub-thumbnails). The native players also read stock Jellyfin tiles when the server has extracted them. Each preview uses the tile cell at the target time, including the last available cell near the end. The preview follows the pointer or thumb and stays within the player edges. Pending or failed artwork leaves the time label usable. Standalone chapter images are outside this slice.
+
+Run `uv run --offline --script qa/server/trickplay.py --desktop target/debug/jellyfin-rs` for stock Web's first scrub against Rust and Linux Desktop paused chapter jumps with two distinct preview colors. Repeat with `--pinned` for the Linux Desktop replay using stock-generated tiles. Run `uv run --offline --script qa/server/chapters.py --evidence .private/server-qa/chapters` for stock Web's next-chapter controls.
 
 ## Native video quality
 

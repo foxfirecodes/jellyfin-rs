@@ -318,6 +318,14 @@ Put versions of the same movie in the same folder using names such as `Signal (2
 
 Favorites and resume belong to the listed movie. The catalogue transaction consolidates old per-file rows using the latest dated resume, any saved favorite or played flag, and the highest play count. This supports matching timelines for alternate encodes of the same edit. Use `uv run --offline --script qa/server/movie_versions.py --evidence .private/server-qa/movie-versions` for adding a version and playing it in stock Web. The optional `--legacy-binary` check seeds independent old IDs and watch state before upgrading. Use `--pinned` for reference picker playback.
 
+### Trickplay scrub thumbnails
+
+Item details advertise stock `Trickplay` layouts keyed by media source and width for indexed local movies and episodes with a known duration of up to 12 hours. The 320 × 180 letterboxed frames are sampled every 10 seconds and stored in 3-column by 2-row JPEG tiles. Clients can read `/Videos/{itemId}/Trickplay/320/{index}.jpg` or the image-only HLS manifest at `/Videos/{itemId}/Trickplay/320/tiles.m3u8`. Both check the current viewer, library, selected version and source identity. Manifest links retain the viewer credential and a source-version tag. Rust native clients also request tiles with that tag. A replaced source is unavailable until indexing verifies it.
+
+FFmpeg generates a tile on its first request. Startup, metadata reads, library scans and stream opening do not generate images. Concurrent requests for the same tile share a result. One tile can generate at a time, with room for two other distinct requests waiting. A changed source cancels obsolete rendering and invalidates its cached images. The server keeps up to 24 completed tiles in memory and clears the cache on restart. Media mounts remain read-only. Timed or bulk pre-generation, durable or media-side tiles, dashboard controls and standalone chapter artwork remain outside this slice.
+
+See the [playback controls](playback-controls.md) for native behavior and the [trickplay replay](../qa/server/trickplay.py) for stock Web pixels, alternate source selection, library permissions, single-flight generation, and source replacement.
+
 ### Uploaded artwork
 
 Administrators can open **Edit images** on a movie or series and select a PNG, JPEG, or WebP file for its Primary poster or a single Backdrop override at index zero. Rust validates the bytes and dimensions and stores the original in the data directory. The Backdrop override temporarily covers the indexed backdrop list. Replacing or deleting either upload cleans up the earlier file. Deletion reveals the indexed local or provider artwork, including its backdrop order. Media files remain read-only. Uploads are capped at a 12 MiB base64 request and 16 megapixels.

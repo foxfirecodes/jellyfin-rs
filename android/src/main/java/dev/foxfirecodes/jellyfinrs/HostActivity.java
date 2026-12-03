@@ -507,6 +507,13 @@ public final class HostActivity extends NativeActivity {
 
     public long[] takeQualityChange() { return qualityChange.getAndSet(null); }
 
+    public void setPlayerTimeline(long key, long revision, String data) {
+        runOnUiThread(() -> {
+            if (key == playbackKey && revision == playbackRevision && video != null)
+                controls.setTimeline(data);
+        });
+    }
+
     public void setPlayerQuality(long key, String options, int selection) {
         runOnUiThread(() -> {
             if (key != playbackKey || video == null) return;
@@ -682,6 +689,7 @@ public final class HostActivity extends NativeActivity {
                 if (prepared && mediaPlayer.getDuration() > 0) userSeek(target);
                 keepControlsVisible();
             }
+            @Override public void chapters(AlertDialog.Builder menu) { playerMenu(menu); }
             @Override public void fullscreen() { toggleFullscreen(); }
             @Override public void speed() { if (!syncPlaying) chooseSpeed(); }
             @Override public void quality() { chooseQuality(); }

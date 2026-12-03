@@ -527,6 +527,9 @@ pub(super) async fn item(
         &history,
         Some(&scope.session.account.playback),
     );
+    if state.0.remux.is_some() {
+        data["Trickplay"] = super::trickplay::layout(&scope, item);
+    }
     data["JellyfinRustMetadataFields"] = if item.can_identify() {
         json!(["Name", "Overview"])
     } else {

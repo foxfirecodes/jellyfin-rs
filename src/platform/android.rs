@@ -846,6 +846,29 @@ impl Player {
         self.1
     }
 
+    pub(crate) fn set_timeline(&self, timeline: &crate::jellyfin::timeline::Timeline) {
+        let Ok(data) = serde_json::to_string(&serde_json::json!({
+            "chapters": timeline.chapters,
+            "tiles": timeline.tiles,
+        })) else {
+            return;
+        };
+        let _ = self.0.with(|env, activity| {
+            let data = env.new_string(&data)?;
+            env.call_method(
+                activity,
+                jni_str!("setPlayerTimeline"),
+                jni_sig!((i64, i64, JString) -> ()),
+                &[
+                    JValue::Long(self.1),
+                    JValue::Long(self.2),
+                    JValue::Object(&data),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn set_quality(&self, stream: &Stream, quality: Quality, enabled: bool) {
         let options = stream
             .quality_options

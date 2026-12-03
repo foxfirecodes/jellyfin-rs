@@ -172,9 +172,11 @@ def check_report_order(server, item):
 
 
 class Desktop:
-    def __init__(self, player, audio):
+    def __init__(self, player, audio, *, from_library=False):
         self.player, self.audio = player, audio
         wait_for(player.snapshot, lambda s: s["screen"] == "home" and s["ready"], "Desktop Home")
+        if from_library:
+            self.click("Movies", group="header")
         self.click(SIGNAL)
         self.click("Play")
 

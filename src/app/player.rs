@@ -11,8 +11,10 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
+mod chapters;
 mod icons;
 mod queue;
+mod seek_preview;
 use icons::Icon;
 
 const BLUE: Color32 = Color32::from_rgb(0, 164, 220);
@@ -38,6 +40,7 @@ pub struct Overlay {
     menu_open: bool,
     info_open: bool,
     queue_open: bool,
+    seek_images: seek_preview::Images,
     pub has_frame: bool,
 }
 
@@ -277,8 +280,9 @@ impl Overlay {
         let position = view.position.millis;
         let paused = view.position.paused;
         let duration = view
-            .item
-            .duration_ms()
+            .timeline
+            .and_then(|timeline| timeline.duration_ms)
+            .or_else(|| view.item.duration_ms())
             .or(controls.duration_ms)
             .filter(|&ms| ms > 0);
         let jump = |offset| {
@@ -314,6 +318,11 @@ impl Overlay {
         if !visible {
             return None;
         }
+        let chapters = view
+            .timeline
+            .map_or(&[][..], |timeline| timeline.chapters.as_slice());
+        let chapter_button = !chapters.is_empty() && controls.seekable;
+        let chapter_x = rect.right() - if local_queue { 176.0 } else { 130.0 };
 
         gradient(
             ui,
@@ -334,7 +343,11 @@ impl Overlay {
             .with_clip_rect(Rect::from_min_max(
                 rect.min,
                 pos2(
-                    rect.right() - if local_queue { 153.0 } else { 107.0 },
+                    if chapter_button {
+                        chapter_x - 23.0
+                    } else {
+                        rect.right() - if local_queue { 153.0 } else { 107.0 }
+                    },
                     rect.top() + 48.0,
                 ),
             ))
@@ -394,6 +407,22 @@ impl Overlay {
             self.pending_click = None;
             self.queue_open = true;
         }
+        let chapter_menu = chapter_button
+            && chapters::menu(
+                &icon(
+                    ui,
+                    pos2(chapter_x, rect.top() + 24.0),
+                    46.0,
+                    Icon::Chapters,
+                    "Chapters",
+                    "header",
+                    view.started && !view.quality_pending,
+                    false,
+                ),
+                chapters,
+                position,
+                |millis| command(Command::Seek(millis)),
+            );
 
         gradient(
             ui,
@@ -440,7 +469,11 @@ impl Overlay {
                     REWIND_MS as f32 / duration as f32,
                     FORWARD_MS as f32 / duration as f32,
                 ],
-                Some(duration),
+                Some(seek_preview::Preview {
+                    duration,
+                    timeline: view.timeline,
+                    images: &mut self.seek_images,
+                }),
             ) {
                 command(Command::Seek(seek_position(duration, value)));
             }
@@ -530,7 +563,7 @@ impl Overlay {
         let settings_x = rect.right() - if view.audio_only { 36.9 } else { 86.9 };
         let settings = transport(ui, settings_x, Icon::Settings, "Settings", view.started);
         let settings = egui::Popup::menu(&settings);
-        let mut menu_open = settings.is_open();
+        let mut menu_open = settings.is_open() || chapter_menu;
         let mut quality_change = None;
         if view.started {
             settings.show(|ui| {
@@ -721,7 +754,7 @@ fn slider(
     value: f32,
     enabled: bool,
     steps: [f32; 2],
-    preview_duration: Option<i64>,
+    preview: Option<seek_preview::Preview<'_>>,
 ) -> Option<f32> {
     if left >= right {
         return None;
@@ -751,6 +784,17 @@ fn slider(
     );
     ui.painter()
         .line_segment([pos2(left, y), pos2(knob, y)], Stroke::new(2.0_f32, BLUE));
+    if let Some(preview) = &preview
+        && let Some(timeline) = preview.timeline
+    {
+        chapters::markers(
+            ui.painter(),
+            left..=right,
+            y,
+            preview.duration,
+            &timeline.chapters,
+        );
+    }
     ui.painter().circle_filled(pos2(knob, y), 7.5, BLUE);
     if response.has_focus() {
         ui.painter()
@@ -773,8 +817,8 @@ fn slider(
     } else {
         None
     };
-    if let Some(duration) = preview_duration {
-        let preview = change.or_else(|| {
+    if let Some(preview) = preview {
+        let target = change.or_else(|| {
             if response.dragged() {
                 pointer
             } else if response.hovered() {
@@ -783,21 +827,9 @@ fn slider(
                 None
             }
         });
-        if let Some(preview) = preview {
-            let label = timestamp(seek_position(duration, preview));
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(label, FontId::proportional(14.0), Color32::WHITE);
-            let size = galley.size() + vec2(14.0, 8.0);
-            let bounds = ui.clip_rect().shrink(2.0);
-            let x = egui::lerp(left..=right, preview).clamp(
-                bounds.left() + size.x * 0.5,
-                (bounds.right() - size.x * 0.5).max(bounds.left() + size.x * 0.5),
-            );
-            let rect = Rect::from_center_size(pos2(x, y - 15.0 - size.y * 0.5), size);
-            ui.painter().rect_filled(rect, 4, Color32::from_gray(24));
-            ui.painter()
-                .galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
+        if let Some(target) = target {
+            let millis = seek_position(preview.duration, target);
+            preview.paint(ui, pos2(egui::lerp(left..=right, target), y - 15.0), millis);
         }
     }
     change

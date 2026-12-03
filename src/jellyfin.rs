@@ -15,6 +15,7 @@ mod quality;
 pub mod quick_connect;
 pub mod search;
 pub mod syncplay;
+pub(crate) mod timeline;
 
 pub use playback_preferences::{Language, ViewerPlayback};
 pub use quality::Quality;

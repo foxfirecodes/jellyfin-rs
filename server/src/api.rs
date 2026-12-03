@@ -14,6 +14,7 @@ mod setup;
 mod subtitle_management;
 mod syncplay;
 mod tasks;
+mod trickplay;
 
 pub(crate) use self::setup::Setup;
 
@@ -70,6 +71,7 @@ struct Server {
     catalog: Arc<CatalogState>,
     web: Option<PathBuf>,
     setup: Option<Setup>,
+    trickplay: trickplay::Trickplay,
     name: String,
     password_checks: Arc<Semaphore>,
     artwork_workers: Arc<Semaphore>,
@@ -106,6 +108,7 @@ impl State {
             catalog,
             web,
             setup: None,
+            trickplay: trickplay::Trickplay::default(),
             name,
             password_checks: Arc::new(Semaphore::new(4)),
             artwork_workers: Arc::new(Semaphore::new(2)),
@@ -138,6 +141,7 @@ impl State {
     }
 
     pub fn stop_catalog(&self) {
+        self.0.trickplay.stop();
         self.0.catalog.stop();
     }
 
@@ -333,6 +337,14 @@ pub fn router(state: State) -> Router {
         .route("/videos/{id}/master.m3u8", get(hls::master))
         .route("/videos/{id}/main.m3u8", get(hls::main))
         .route("/videos/{id}/hls1/main/{file}", get(hls::media))
+        .route(
+            "/videos/{id}/trickplay/{width}/tiles.m3u8",
+            get(trickplay::manifest),
+        )
+        .route(
+            "/videos/{id}/trickplay/{width}/{file}",
+            get(trickplay::tile),
+        )
         .route("/videos/activeencodings", delete(hls::stop_encoding))
         .route("/videos/{id}/{file}", get(video))
         .route(

@@ -26,7 +26,7 @@
 /dashboard/playback/resume	NNN	Server-wide resume thresholds cannot be managed through Web.
 /dashboard/playback/streaming	NNN	Server-wide streaming configuration is missing.
 /dashboard/playback/transcoding	NNN	Built-in transcode policies, but no full dashboard encoding settings read/write.
-/dashboard/playback/trickplay	NNN	Trickplay generation and settings are missing.
+/dashboard/playback/trickplay	NNN	Rust generates requested tiles with fixed settings. The dashboard settings are unsupported.
 /dashboard/plugins	NNN	Plugin catalog and installed plugins backend are missing.
 /dashboard/plugins/:pluginId	NNN	Plugin details/lifecycle backend is missing.
 /dashboard/plugins/catalog	AAN	Web redirects to the unavailable plugin catalog.
@@ -64,7 +64,7 @@
 /selectserver	PPP	Native reconnect or change from a single saved session. Web connection manager exists, but Rust lacks discovery/compatibility probes such as Ping.
 /tv	PPP	Native Shows, series/season/episode and tabs. Rust backend has Seasons/Episodes/Next Up; upcoming and some tab types are absent.
 /userprofile	NNP	No native profile/password/image page. Hosted Web can change supported password fields; profile artwork and other settings are missing.
-/video	PPP	Native player/transport on both. Hosted video playback works for supported video streams; device, playback segments and trickplay remain gaps.
+/video	PPP	Native player/transport on both. Hosted video playback includes chapter seeks and trickplay previews for supported movies and episodes. Device and playback segment support remain partial.
 /wizard	AAP	Pinned first-run flow after explicit one-time browser bootstrap.
 /wizard/finish	AAI	Retires the one-time setup session, starts indexing, then returns to sign-in.
 /wizard/library	AAP	Adds Movies and Shows inside the setup scope. Further edits use the dashboard after sign-in.

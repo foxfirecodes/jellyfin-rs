@@ -18,6 +18,8 @@ Media3 advertises MPEG-TS first and fragmented MP4 second for HLS video transcod
 
 Changing [video quality](playback-controls.md#native-video-quality) replaces the Media3 stream within the same player window. A paused replacement draws the frame at the requested position and keeps the Play control available.
 
+Open **Chapters** in the video header to jump within the active media version. The timeline marks chapter starts and shows available trickplay thumbnails over the target timestamp while scrubbing. Chapter jumps follow the same solo or SyncPlay seek path as the timeline. [Playback controls](playback-controls.md)
+
 Open [Play queue](playback-controls.md#native-play-queue) from the player header. Back first dismisses the queue dialog. Jumping to another row uses the same player window and orientation as an episode handoff. The queue dialog closes when entering PiP. The system Previous and Next actions follow the active local queue order and repeat mode.
 
 Open [Playback settings](playback-controls.md#native-playback-defaults) from the account menu while browsing. A new player window uses the saved default quality and Jellyfin's offered track indices. The viewer's autoplay setting controls automatic video continuation in the same window.

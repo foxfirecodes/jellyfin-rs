@@ -8,7 +8,7 @@ use crate::platform::mpris;
 use crate::{
     jellyfin::{
         Client, Encoding, Item, NoCompatibleStream, PlayMethod, PlaybackPosition, PlaybackSource,
-        Quality, ReportKind, Stream, StreamRequest,
+        Quality, ReportKind, Stream, StreamRequest, timeline::Timeline,
     },
     job::Job,
     platform::{Player, PlayerStatus},
@@ -84,6 +84,8 @@ pub struct Active {
     media_track: Arc<mpris::Track>,
     player: Player,
     stream: Stream,
+    timeline_request: Option<Job<Timeline>>,
+    timeline: Timeline,
     quality: Quality,
     change: Option<QualityChange>,
     stop_position: Option<PlaybackPosition>,
@@ -110,6 +112,7 @@ pub struct PlayerView<'a> {
     pub quality: Option<(Quality, &'a [Quality])>,
     pub quality_pending: bool,
     pub quality_notice: Option<&'a str>,
+    pub timeline: Option<&'a Timeline>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -129,6 +132,7 @@ impl<'a> PlayerView<'a> {
             quality: None,
             quality_pending: false,
             quality_notice: None,
+            timeline: None,
         }
     }
 }
@@ -415,6 +419,7 @@ impl Playback {
                     .as_ref()
                     .filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
                     .map(|(_, message)| message.as_str()),
+                timeline: Some(&active.timeline),
             }),
             Self::Saving {
                 retry: Some(retry), ..
@@ -541,6 +546,15 @@ impl Playback {
                 }) {
                     Ok((player, stream, can_retry)) => {
                         let item = opening.item.clone();
+                        let timeline_request = (!item.kind.audio()
+                            && !item.kind.live()
+                            && matches!(stream.url.scheme(), "http" | "https")
+                            && !stream.source.media_source_id.is_empty())
+                        .then(|| {
+                            let source = stream.source.media_source_id.clone();
+                            let client = client.clone();
+                            Job::start(ctx, move || client.timeline(&source))
+                        });
                         let quality = opening.quality.unwrap_or_default();
                         #[cfg(target_os = "android")]
                         player.set_quality(&stream, quality, opening.quality.is_some());
@@ -560,6 +574,8 @@ impl Playback {
                             item,
                             player,
                             stream,
+                            timeline_request,
+                            timeline: Timeline::default(),
                             quality,
                             change: None,
                             stop_position: None,
@@ -590,6 +606,14 @@ impl Playback {
                 }
             }
             Self::Active(active) => {
+                if let Some(result) = active.timeline_request.as_ref().and_then(Job::take) {
+                    active.timeline_request = None;
+                    if let Ok(timeline) = result {
+                        #[cfg(target_os = "android")]
+                        active.player.set_timeline(&timeline);
+                        active.timeline = timeline;
+                    }
+                }
                 #[cfg(not(target_os = "android"))]
                 active.player.set_preferences(preferences, active.sync);
                 ctx.request_repaint_after(Duration::from_millis(200));
