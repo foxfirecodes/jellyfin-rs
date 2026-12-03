@@ -101,6 +101,8 @@ To opt in, place `series-metadata.json` under the server data directory (`/data`
 
 Restart the service to read this file. Use **Dashboard → Libraries → Scan All Libraries**, or refresh one series with **Search for missing metadata**. **Identify** on a series accepts the IDs of its enabled providers. The library must explicitly opt in before a title is sent to either new provider. Media can stay mounted read-only. Cached series artwork lives under `/data/series-metadata-v1`.
 
+Recurring library scans are opt-in under **Dashboard → Scheduled Tasks → Scan Media Library**. Timer runs reconcile the files and look up eligible metadata gaps. A healthy saved item makes no provider requests. Use **Replace all metadata** when you want to renew a saved match. [Automatic scan behavior](../specs/media-server.md#automatic-scan-provider-policy)
+
 AniList uses public GraphQL with no credentials. TheTVDB uses the Jellyfin Rust v4 project key included in the server. End users enable it in their library without applying for a key. If the project's access model requires a subscriber PIN, mount the subscriber's private PIN as a readable secret and set `JELLYFIN_RS_TVDB_PIN_FILE` to its container path. A project-licensed key uses no PIN. Maintainers can override the project key privately with `JELLYFIN_RS_TVDB_KEY_FILE` for development and project builds. [TheTVDB project authentication](https://support.thetvdb.com/kb/faq.php?id=81) · [AniList API terms](https://docs.anilist.co/guide/terms-of-use)
 
 ## Smoke test a local image

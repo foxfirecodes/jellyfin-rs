@@ -1,6 +1,6 @@
 use super::{
     Artwork, Item, Kind,
-    tmdb::{Lookup, Online},
+    tmdb::{Lookup, Online, record_retry, retry_remaining},
 };
 use crate::store::stable_id;
 use anyhow::{Context, Result, ensure};
@@ -13,6 +13,7 @@ use std::{
     env, fs,
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -155,6 +156,14 @@ impl SeriesMetadata {
         self.tvdb.is_some() || self.anilist.is_some()
     }
 
+    pub(super) fn request_count(&self) -> usize {
+        [&self.tvdb, &self.anilist]
+            .into_iter()
+            .flatten()
+            .map(|remote| remote.requests.load(Ordering::Relaxed))
+            .sum()
+    }
+
     pub fn order(&self, name: &str) -> &[Provider] {
         self.libraries
             .get(&name.to_lowercase())
@@ -207,6 +216,8 @@ pub(super) struct Remote {
     api: Url,
     cache: PathBuf,
     auth: Option<Credentials>,
+    retry_file: PathBuf,
+    requests: AtomicUsize,
     next_request: Mutex<Instant>,
     responses: Mutex<VecDeque<(String, Option<Value>, Instant)>>,
     #[cfg(test)]
@@ -221,6 +232,12 @@ impl Remote {
             cache.canonicalize()? == cache,
             "series image cache must be inside the data directory"
         );
+        let retry_file = cache.join(if auth.is_some() {
+            "tvdb-retry-after"
+        } else {
+            "anilist-retry-after"
+        });
+        let retry = retry_remaining(&retry_file);
         Ok(Self {
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(2))
@@ -230,7 +247,9 @@ impl Remote {
             api,
             cache,
             auth,
-            next_request: Mutex::new(Instant::now()),
+            retry_file,
+            requests: AtomicUsize::new(0),
+            next_request: Mutex::new(Instant::now() + retry),
             responses: Mutex::default(),
             #[cfg(test)]
             images: None,
@@ -258,10 +277,13 @@ impl Remote {
             tokio::time::sleep(delay).await;
             let spacing = if self.auth.is_none() { 2200 } else { 250 };
             *next = Instant::now() + Duration::from_millis(spacing);
+            self.requests.fetch_add(1, Ordering::Relaxed);
             let mut response = match request.send().await {
                 Ok(response) => response,
                 Err(error) => {
-                    *next = Instant::now() + Duration::from_secs(30);
+                    let retry = Duration::from_secs(30);
+                    *next = Instant::now() + retry;
+                    record_retry(&self.retry_file, retry);
                     return Err(error.without_url().into());
                 }
             };
@@ -274,7 +296,9 @@ impl Remote {
                     .and_then(|value| value.parse::<u64>().ok())
                     .unwrap_or(60)
                     .clamp(30, 3600);
-                *next = Instant::now() + Duration::from_secs(retry);
+                let retry = Duration::from_secs(retry);
+                *next = Instant::now() + retry;
+                record_retry(&self.retry_file, retry);
             }
             if status == StatusCode::NOT_FOUND {
                 return Ok(None);
@@ -339,10 +363,13 @@ impl Remote {
             )
             .await;
         if data.as_ref().err().and_then(http_status) == Some(StatusCode::UNAUTHORIZED) {
-            *self.next_request.lock().await = Instant::now() + Duration::from_secs(60);
+            let retry = Duration::from_secs(60);
+            *self.next_request.lock().await = Instant::now() + retry;
+            record_retry(&self.retry_file, retry);
         }
         let data = data?.context("TheTVDB login returned no token")?;
-        let envelope: Envelope<Token> = serde_json::from_slice(&data)?;
+        let envelope: Envelope<Token> = serde_json::from_slice(&data)
+            .map_err(|_| anyhow::anyhow!("invalid TheTVDB login response"))?;
         let token = envelope
             .data
             .context("TheTVDB login returned no token")?
@@ -436,12 +463,22 @@ impl Remote {
             .await?
             .map(|bytes| serde_json::from_slice(&bytes))
             .transpose()?;
-        ensure!(
-            !value.as_ref().is_some_and(|value| value["errors"]
+        if value.as_ref().is_some_and(|value| {
+            value["errors"]
                 .as_array()
-                .is_some_and(|errors| !errors.is_empty())),
-            "AniList returned a GraphQL error"
-        );
+                .is_some_and(|errors| !errors.is_empty())
+                || value["status"]
+                    .as_str()
+                    .is_some_and(|status| status != "success")
+        }) {
+            let retry = Duration::from_secs(60);
+            *self.next_request.lock().await = Instant::now() + retry;
+            record_retry(&self.retry_file, retry);
+            anyhow::bail!(
+                "{} returned an unsuccessful metadata response",
+                self.provider().name()
+            );
+        }
         let result = value.clone().map(serde_json::from_value).transpose()?;
         let mut responses = self.responses.lock().await;
         responses.retain(|(saved, _, time)| saved != &key && time.elapsed() < TTL);
@@ -636,7 +673,7 @@ impl Remote {
                 .as_ref()
                 .is_some_and(|record| record.id != series)
             {
-                break;
+                anyhow::bail!("TheTVDB episode response belongs to a different series");
             }
             let mut matches = data.episodes.into_iter().filter(|episode| {
                 episode.number == *number
@@ -664,7 +701,9 @@ impl Remote {
                 break;
             }
         }
-        Ok(None)
+        let mut previous = item.online.clone();
+        previous.checked_at = Some(jiff::Timestamp::now());
+        Ok(Some(previous))
     }
 
     pub(super) async fn fields(

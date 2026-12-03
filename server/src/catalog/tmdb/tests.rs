@@ -13,7 +13,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     process::Command,
     sync::{Arc, Mutex, atomic::AtomicUsize},
 };
@@ -119,6 +119,24 @@ async fn provider(
             "release_date":"1956-01-01", "overview":"Repaired missing plot", "poster_path":"/man.png"}),
         ("/3/movie/16001", None) => json!({"id":16001, "title":"Lantern at Noon",
             "release_date":"1956-09-03", "overview":"Selected provider plot", "poster_path":"/lantern-noon.png"}),
+        ("/3/search/movie", Some("Timer Harbor")) => json!({"results":[
+            {"id":450, "title":"Timer Harbor",
+             "overview":if revision > 1 {"Explicitly replaced synopsis"} else {"Healthy synopsis"},
+             "poster_path":"/timer-harbor.png"}
+        ]}),
+        ("/3/movie/450", None) => json!({"id":450, "title":"Timer Harbor",
+            "overview":"Explicitly replaced synopsis", "poster_path":"/timer-harbor.png"}),
+        ("/3/search/movie", Some("Timer Missing")) => json!({"results":[
+            {"id":451, "title":"Timer Missing", "poster_path":"/timer-missing.png"}
+        ]}),
+        ("/3/movie/451", None) => json!({"id":451, "title":"Timer Missing",
+            "overview":"Filled synopsis", "poster_path":"/timer-missing.png"}),
+        ("/3/search/movie", Some("Timer Retry")) if revision > 0 => json!({"results":[
+            {"id":452, "title":"Timer Retry", "overview":"Later match", "poster_path":"/timer-retry.png"}
+        ]}),
+        ("/3/search/movie", Some("Timer New")) => json!({"results":[
+            {"id":453, "title":"Timer New", "overview":"New synopsis", "poster_path":"/timer-new.png"}
+        ]}),
         ("/3/search/tv", Some("Lantern")) if query["first_air_date_year"] == "2024" => json!({
             "results": [{"id": 40, "name": "Lantern", "first_air_date": "2024-01-01",
                 "overview": "Series summary", "poster_path": "/series.png"}]
@@ -1557,4 +1575,303 @@ fn movie_result_ranking_uses_pinned_title_comparison_with_conservative_ties() {
         .map(|result| result.id),
         Ok(1)
     );
+}
+
+pub(in crate::catalog) async fn run_one_timer(app: &Router, state: &api::State, admin: &str) {
+    let task = read_json(app, "/ScheduledTasks", admin).await[0]["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let triggers = format!("/ScheduledTasks/{task}/Triggers");
+    let catalog = state.catalog_for_test();
+    let previous = catalog.scan_state().last.map(|result| result.start);
+    let mut scan = catalog.subscribe_scan();
+    assert_eq!(
+        post_json(
+            app,
+            &triggers,
+            admin,
+            json!([
+                {"Type":"IntervalTrigger","IntervalTicks":10000000}
+            ])
+        )
+        .await
+        .status(),
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        scan.wait_for(|current| {
+            !current.running()
+                && current
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| Some(last.start) != previous)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        post_json(app, &triggers, admin, json!([])).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        catalog.scan_state().last.unwrap().outcome.label(),
+        "Completed"
+    );
+}
+
+pub(in crate::catalog) fn age_checked_items(state: &api::State, names: &[&str]) {
+    let catalog = state.catalog_for_test();
+    let mut current = catalog.current.write().unwrap();
+    for item in Arc::make_mut(&mut current).items.values_mut() {
+        if names.contains(&item.display_name()) {
+            Arc::make_mut(item).online.checked_at = Some(jiff::Timestamp::UNIX_EPOCH);
+        }
+    }
+}
+
+fn age_cache(provider: &Tmdb) {
+    for entry in fs::read_dir(&provider.cache).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|ext| ext == "json") {
+            fs::File::options()
+                .write(true)
+                .open(entry.path())
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new().set_modified(
+                        std::time::SystemTime::now() - Duration::from_secs(30 * 86_400),
+                    ),
+                )
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn timer_skips_healthy_expired_metadata_and_limits_retries_across_restart() {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../target")
+        .canonicalize()
+        .unwrap();
+    let work = tempfile::tempdir_in(target).unwrap();
+    let data = work.path().join("data");
+    let movies = work.path().join("Movies");
+    fs::create_dir(&movies).unwrap();
+    let render = |destination: &Path, runtime: &str| {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=160x90:r=12",
+                    "-t",
+                    runtime,
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(destination)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let first = movies.join("Timer Harbor.mp4");
+    let second = work.path().join("new-media.mp4");
+    render(&first, "6");
+    render(&second, "9");
+    let store = Arc::new(Store::open(&data).unwrap());
+    store
+        .add_user("operator", "test-fixture-password", true)
+        .unwrap();
+    let (operator, admin) = store
+        .sign_in("operator", "test-fixture-password", &Default::default())
+        .unwrap()
+        .unwrap();
+    let fixture = Arc::new(Fixture::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = Router::new().fallback(provider).with_state(fixture.clone());
+    let remote = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let tmdb = || {
+        Tmdb::new(
+            &data,
+            "synthetic-test-read-token",
+            format!("{origin}/3/").parse().unwrap(),
+            format!("{origin}/images/").parse().unwrap(),
+        )
+        .unwrap()
+    };
+    let launch = || {
+        let tmdb = tmdb();
+        let catalog =
+            Catalog::configured(Some(&movies), None, vec![], &store, None, Some(&tmdb)).unwrap();
+        let state = api::State::new(
+            store.clone(),
+            catalog,
+            None,
+            "Timer fixture".into(),
+            None,
+            Some(tmdb),
+            Default::default(),
+        );
+        state.start_catalog();
+        (state.clone(), api::router(state))
+    };
+    let (state, app) = launch();
+    state.drain_catalog().await;
+    assert_eq!(
+        read_json(&app, "/ScheduledTasks", &admin).await[0]["Triggers"],
+        json!([])
+    );
+    let task = read_json(&app, "/ScheduledTasks", &admin).await[0]["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let start = format!("/ScheduledTasks/Running/{task}");
+    let click_start = async |app: &Router, state: &api::State| {
+        assert_eq!(
+            request(app, "POST", &start, &admin).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        state.drain_catalog().await;
+    };
+    let calls = || std::mem::take(&mut *fixture.calls.lock().unwrap());
+    assert!(calls().is_empty(), "startup requested online metadata");
+    click_start(&app, &state).await;
+    assert_eq!(calls().len(), 2, "initial search and primary poster");
+    let list = "/Items?Recursive=true&IncludeItemTypes=Movie";
+    let movies_by_name = async |app: &Router| -> BTreeMap<String, Value> {
+        read_json(app, list, &admin).await["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| (item["Name"].as_str().unwrap().to_owned(), item.clone()))
+            .collect()
+    };
+    let original = movies_by_name(&app).await.remove("Timer Harbor").unwrap();
+    let id = &original["Id"];
+    store
+        .set_favorite(&operator.id, id.as_str().unwrap(), true)
+        .unwrap();
+
+    age_cache(&tmdb());
+    age_checked_items(&state, &["Timer Harbor"]);
+    run_one_timer(&app, &state, &admin).await;
+    let healthy = calls();
+    assert!(healthy.is_empty(), "{healthy:?}");
+    // Manual Start uses the previous timer's lookup policy, so this comparison
+    // exercises what the same expired cache would have requested before.
+    click_start(&app, &state).await;
+    let previous_policy = calls();
+    assert_eq!(previous_policy.len(), 1);
+    assert!(previous_policy[0].contains("Timer+Harbor"));
+
+    fs::copy(&second, movies.join("Timer Missing.mp4")).unwrap();
+    click_start(&app, &state).await;
+    assert_eq!(calls().len(), 2, "seeded incomplete match and its poster");
+    age_checked_items(&state, &["Timer Missing"]);
+    fs::copy(&second, &first).unwrap();
+    for title in ["Timer New", "Timer Retry"] {
+        fs::copy(&second, movies.join(format!("{title}.mp4"))).unwrap();
+    }
+    run_one_timer(&app, &state, &admin).await;
+    let mixed = calls();
+    assert_eq!(mixed.len(), 4, "{mixed:?}");
+    assert!(mixed.iter().any(|path| path.starts_with("/3/movie/451")));
+    assert!(!mixed.iter().any(|path| path.contains("Timer+Harbor")));
+    let rows = movies_by_name(&app).await;
+    assert_eq!(rows["Timer Harbor"]["Id"], *id);
+    assert_eq!(rows["Timer Harbor"]["UserData"]["IsFavorite"], true);
+    assert!(rows["Timer Harbor"]["RunTimeTicks"].as_i64() > original["RunTimeTicks"].as_i64());
+    assert_eq!(
+        detail(&app, &rows["Timer Missing"]["Id"], &admin).await["Overview"],
+        "Filled synopsis"
+    );
+    assert_eq!(rows["Timer New"]["ProviderIds"]["Tmdb"], "453");
+    run_one_timer(&app, &state, &admin).await;
+    assert!(
+        calls().is_empty(),
+        "a healthy/missing-only follow-up contacted TMDB"
+    );
+
+    age_cache(&tmdb());
+    age_checked_items(&state, &["Timer Retry"]);
+    fixture.revision.store(1, Ordering::Relaxed);
+    run_one_timer(&app, &state, &admin).await;
+    let recovered = calls();
+    assert_eq!(recovered.len(), 2, "{recovered:?}");
+    assert_eq!(
+        movies_by_name(&app).await["Timer Retry"]["ProviderIds"]["Tmdb"],
+        "452"
+    );
+    let removed = movies_by_name(&app).await["Timer Retry"]["Id"].clone();
+    fs::remove_file(movies.join("Timer Retry.mp4")).unwrap();
+
+    for title in ["Timer Outage", "Timer Still Pending"] {
+        fs::copy(&second, movies.join(format!("{title}.mp4"))).unwrap();
+    }
+    fixture.overloaded.store(true, Ordering::Relaxed);
+    run_one_timer(&app, &state, &admin).await;
+    let outage = calls();
+    assert_eq!(outage.len(), 1, "{outage:?}");
+    assert!(
+        movies_by_name(&app)
+            .await
+            .contains_key("Timer Still Pending")
+    );
+    assert_eq!(
+        request(
+            &app,
+            "GET",
+            &format!("/Items/{}", removed.as_str().unwrap()),
+            &admin
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND,
+        "local removal remains visible during a provider outage"
+    );
+    state.stop_catalog();
+    state.drain_catalog().await;
+    let (restarted, fresh) = launch();
+    restarted.drain_catalog().await;
+    run_one_timer(&fresh, &restarted, &admin).await;
+    let after_restart = calls();
+    assert!(after_restart.is_empty(), "{after_restart:?}");
+    fixture.overloaded.store(false, Ordering::Relaxed);
+    fixture.revision.store(2, Ordering::Relaxed);
+    let replace = format!(
+        "/Items/{}/Refresh?MetadataRefreshMode=FullRefresh&ReplaceAllMetadata=true",
+        id.as_str().unwrap()
+    );
+    assert_eq!(
+        request(&fresh, "POST", &replace, &admin).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    refreshed(&fresh, id, &admin, "Explicitly replaced synopsis").await;
+    let explicit = calls();
+    assert_eq!(explicit.len(), 1, "{explicit:?}");
+    println!(
+        "TMDB counts: previous timer policy {}, healthy timer {}, mixed {}, expired miss {}, 429 {}, after restart {}, explicit Replace {}",
+        previous_policy.len(),
+        healthy.len(),
+        mixed.len(),
+        recovered.len(),
+        outage.len(),
+        after_restart.len(),
+        explicit.len()
+    );
+    restarted.stop_catalog();
+    restarted.drain_catalog().await;
+    remote.abort();
 }

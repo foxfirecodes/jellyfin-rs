@@ -11,7 +11,7 @@ use std::{
     io::{Cursor, Read, Write},
     ops::AsyncFnOnce,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -33,6 +33,7 @@ pub struct Tmdb {
     images: Url,
     authorization: HeaderValue,
     client: Client,
+    requests: AtomicUsize,
     pub(super) refresh: tokio::sync::Mutex<()>,
 }
 
@@ -40,6 +41,7 @@ pub struct Tmdb {
 pub(super) enum Lookup {
     Cached,
     Due,
+    Automatic { stagger: u64 },
     Refresh,
     Missing,
     Replace { metadata: bool, images: bool },
@@ -50,6 +52,65 @@ pub(super) struct Pass<'a> {
     lookup: Lookup,
     cancel: &'a CancellationToken,
     unavailable: AtomicBool,
+}
+
+impl Lookup {
+    pub(super) fn automatic(self) -> bool {
+        matches!(self, Self::Automatic { .. })
+    }
+
+    pub(super) fn defer_automatic(self, item: &Item) -> bool {
+        let Self::Automatic { stagger } = self else {
+            return false;
+        };
+        let matched = item.online_identity().is_some();
+        let healthy = matched
+            && (matches!(item.kind, Kind::Season(_))
+                || (item.local_title || item.online.name.is_some())
+                    && item.overview().is_some_and(|plot| !plot.trim().is_empty())
+                    && (!matches!(item.kind, Kind::Movie(_) | Kind::Series)
+                        || item.primary().is_some_and(art_available)));
+        if healthy {
+            return true;
+        }
+        let ttl = if matched { POSITIVE_TTL } else { NO_MATCH_TTL };
+        item.online.checked_at.is_some_and(|previous| {
+            let age = jiff::Timestamp::now().as_second() - previous.as_second();
+            age >= 0 && age < (ttl.as_secs() + stagger) as i64
+        })
+    }
+}
+
+pub(super) fn retry_remaining(path: &Path) -> Duration {
+    let Ok(file) = fs::File::open(path) else {
+        return Duration::ZERO;
+    };
+    let mut value = String::new();
+    if file.take(32).read_to_string(&mut value).is_err() {
+        return Duration::ZERO;
+    }
+    let Ok(deadline) = value.parse::<i64>() else {
+        return Duration::ZERO;
+    };
+    let left = deadline.saturating_sub(jiff::Timestamp::now().as_second());
+    Duration::from_secs(left.clamp(0, 3600) as u64)
+}
+
+pub(super) fn record_retry(path: &Path, delay: Duration) {
+    let result = (|| -> Result<()> {
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().expect("provider cache directory"))?;
+        write!(
+            file,
+            "{}",
+            jiff::Timestamp::now().as_second() + delay.as_secs() as i64
+        )?;
+        file.persist(path)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("WARN Could not persist metadata provider backoff: {error}");
+    }
 }
 
 /// Provider fields are independent of local fields and media descriptors.
@@ -253,17 +314,24 @@ impl Tmdb {
             images,
             authorization,
             client,
+            requests: AtomicUsize::new(0),
             refresh: tokio::sync::Mutex::new(()),
         })
     }
 
     pub(super) fn pass<'a>(&'a self, lookup: Lookup, cancel: &'a CancellationToken) -> Pass<'a> {
+        let cooling_down =
+            lookup.automatic() && !retry_remaining(&self.cache.join("retry-after")).is_zero();
         Pass {
             provider: self,
             lookup,
             cancel,
-            unavailable: AtomicBool::new(false),
+            unavailable: AtomicBool::new(cooling_down),
         }
+    }
+
+    pub(super) fn request_count(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
     }
 }
 
@@ -271,45 +339,57 @@ impl Pass<'_> {
     pub(super) fn preserve_previous(&self) -> bool {
         self.lookup == Lookup::Cached
             || self.lookup == Lookup::Missing
+            || self.lookup.automatic()
             || matches!(self.lookup, Lookup::Replace { .. })
             || self.unavailable.load(Ordering::Relaxed)
     }
 
     pub(super) fn complete(&self, item: &Item) -> bool {
-        self.lookup == Lookup::Missing
-            && item.online.id.is_some()
-            && (item.local_title || item.online.name.is_some())
-            && item.overview().is_some_and(|text| !text.trim().is_empty())
-            && item.primary().is_some_and(art_available)
-            && (!matches!(item.kind, Kind::Movie(_) | Kind::Series)
-                || item.backdrops().iter().any(art_available))
+        (self.lookup == Lookup::Cached && item.online.id.is_some())
+            || self.lookup.defer_automatic(item)
+            || (self.lookup == Lookup::Missing
+                && item.online.id.is_some()
+                && (item.local_title || item.online.name.is_some())
+                && item.overview().is_some_and(|text| !text.trim().is_empty())
+                && item.primary().is_some_and(art_available)
+                && (!matches!(item.kind, Kind::Movie(_) | Kind::Series)
+                    || item.backdrops().iter().any(art_available)))
     }
 
     fn keep_art(&self) -> bool {
-        matches!(
-            self.lookup,
-            Lookup::Missing | Lookup::Replace { images: false, .. }
-        )
+        self.lookup.automatic()
+            || matches!(
+                self.lookup,
+                Lookup::Missing | Lookup::Replace { images: false, .. }
+            )
     }
 
     fn reconcile(&self, item: &Item, mut incoming: Online) -> Online {
         let saved = &item.online;
+        if self.network_allowed() {
+            incoming.checked_at = Some(jiff::Timestamp::now());
+        } else {
+            incoming.checked_at = saved.checked_at;
+        }
         if incoming.id.is_none() && self.preserve_previous() {
             let mut previous = saved.clone();
             previous.match_note = incoming.match_note.or(previous.match_note);
+            previous.checked_at = incoming.checked_at;
             return previous;
         }
         if self.lookup == Lookup::Cached && incoming.id == saved.id {
             incoming.match_note = incoming.match_note.or(saved.match_note);
         }
-        if matches!(
-            self.lookup,
-            Lookup::Missing
-                | Lookup::Replace {
-                    metadata: false,
-                    ..
-                }
-        ) && saved.id.is_some()
+        if (self.lookup.automatic()
+            || matches!(
+                self.lookup,
+                Lookup::Missing
+                    | Lookup::Replace {
+                        metadata: false,
+                        ..
+                    }
+            ))
+            && saved.id.is_some()
         {
             incoming.id = saved.id;
             incoming.name = saved.name.clone().or(incoming.name);
@@ -344,9 +424,23 @@ impl Pass<'_> {
         limit: usize,
     ) -> Result<Option<Vec<u8>>> {
         let fetch = async {
+            self.provider.requests.fetch_add(1, Ordering::Relaxed);
             let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
+            }
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                let retry = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(60)
+                    .clamp(30, 3600);
+                record_retry(
+                    &self.provider.cache.join("retry-after"),
+                    Duration::from_secs(retry),
+                );
             }
             response
                 .error_for_status_ref()
@@ -383,7 +477,7 @@ impl Pass<'_> {
         }
     }
 
-    fn network_allowed(&self) -> bool {
+    pub(super) fn network_allowed(&self) -> bool {
         self.lookup != Lookup::Cached
             && !self.cancel.is_cancelled()
             && !self.unavailable.load(Ordering::Relaxed)
@@ -391,6 +485,10 @@ impl Pass<'_> {
 
     fn failure(&self, error: anyhow::Error) {
         if !self.unavailable.swap(true, Ordering::Relaxed) {
+            let path = self.provider.cache.join("retry-after");
+            if retry_remaining(&path).is_zero() {
+                record_retry(&path, Duration::from_secs(60));
+            }
             // Request errors have their URL removed in fetch().
             eprintln!("WARN TMDb lookup stopped for this pass: {error:#}");
         }
@@ -467,9 +565,15 @@ impl Pass<'_> {
             } else {
                 NO_MATCH_TTL
             };
-            age.is_some_and(|age| age < ttl)
+            let stagger = match self.lookup {
+                Lookup::Automatic { stagger } => Duration::from_secs(stagger),
+                _ => Duration::ZERO,
+            };
+            age.is_some_and(|age| age < ttl + stagger)
         });
-        if !self.network_allowed() || (self.lookup == Lookup::Due && fresh) {
+        if !self.network_allowed()
+            || ((self.lookup == Lookup::Due || self.lookup.automatic()) && fresh)
+        {
             if report::debug_enabled() {
                 let outcome = match &cached {
                     Some((Some(_), _)) => "hit",
@@ -558,14 +662,15 @@ impl Pass<'_> {
     }
 
     fn saved_lookup(&self, item: &Item) -> Option<u32> {
-        (matches!(
-            self.lookup,
-            Lookup::Missing
-                | Lookup::Replace {
-                    metadata: false,
-                    ..
-                }
-        ))
+        (self.lookup.automatic()
+            || matches!(
+                self.lookup,
+                Lookup::Missing
+                    | Lookup::Replace {
+                        metadata: false,
+                        ..
+                    }
+            ))
         .then_some(item.online.id)
         .flatten()
     }
@@ -1012,7 +1117,7 @@ impl Pass<'_> {
             .iter()
             .find(|episode| episode.episode_number == number)
         else {
-            return Online::default();
+            return self.reconcile(item, Online::default());
         };
         self.reconcile(
             item,

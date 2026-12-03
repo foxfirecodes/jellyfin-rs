@@ -3,7 +3,9 @@ use crate::{
     api,
     catalog::{
         Catalog, Library, LibrarySpec, Tmdb,
-        tmdb::tests::{detail, png, post_json, read_json, request},
+        tmdb::tests::{
+            age_checked_items, detail, png, post_json, read_json, request, run_one_timer,
+        },
     },
     store::{LibraryAccess, Store, UserPolicyUpdate},
 };
@@ -159,10 +161,13 @@ async fn mock(State(fixture): State<Arc<Fixture>>, request: Request<Body>) -> Re
                     json!({"data":{"Media":anime(203, 2024, "Clock of the Sky Identified")}})
                 }
                 Some(_) => json!({"data":{"Media":null}}),
-                None => {
-                    assert_eq!(body["variables"]["name"], "Sora no Tokei");
+                None if body["variables"]["name"] == "Sora no Tokei" => {
                     json!({"data":{"Page":{"media":[anime(201, 2018, "Clock of the Sky"),anime(202, 2024, "Clock of the Sky")]}}})
                 }
+                None if body["variables"]["name"] == "Quiet Orbit" => {
+                    json!({"data":{"Page":{"media":[]}}})
+                }
+                None => panic!("unexpected anime search from an unconfigured library"),
             }
         }
         "/3/search/tv" if with_query.contains("Fallback+Crew") => json!({"results":[
@@ -278,7 +283,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
     store
         .add_user("viewer", "test-fixture-password", false)
         .unwrap();
-    for (name, path) in [("Anime", anime), ("Unconfigured", unconfigured)] {
+    for (name, path) in [("Anime", anime.clone()), ("Unconfigured", unconfigured)] {
         store
             .add_library(&LibrarySpec {
                 name: name.to_owned(),
@@ -555,6 +560,42 @@ async fn configured_series_providers_scan_identify_and_restart() {
         "healthy Missing must not ask provider"
     );
 
+    age_checked_items(
+        &state,
+        &["Harbor Watch", "The Breakwater", "Clock of the Sky"],
+    );
+    for provider in [Provider::Tvdb, Provider::AniList] {
+        state
+            .catalog_for_test()
+            .series_metadata
+            .remote(provider)
+            .unwrap()
+            .responses
+            .lock()
+            .await
+            .clear();
+    }
+    run_one_timer(&app, &state, &admin).await;
+    assert_eq!(
+        fixture.paths.lock().unwrap().len(),
+        request_count,
+        "aged, healthy series made network calls"
+    );
+    clip(&anime.join("Quiet Orbit/S01E01.mp4"), &seed);
+    run_one_timer(&app, &state, &admin).await;
+    let after_miss = fixture.paths.lock().unwrap().len();
+    assert_eq!(
+        after_miss - request_count,
+        2,
+        "one AniList and one TMDB search for the new unmatched series"
+    );
+    run_one_timer(&app, &state, &admin).await;
+    assert_eq!(
+        fixture.paths.lock().unwrap().len(),
+        after_miss,
+        "AniList miss was immediately retried"
+    );
+
     if let Some((serve, mut child)) = browser {
         fs::write(work.join("scan-finished"), "").unwrap();
         assert!(
@@ -647,7 +688,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
     restarted.start_catalog();
     restarted.drain_catalog().await;
     assert_eq!(fixture.paths.lock().unwrap().len(), calls);
-    let fresh = api::router(restarted);
+    let fresh = api::router(restarted.clone());
     assert_eq!(
         detail(&fresh, &tv_id, &admin).await["ProviderIds"]["Tvdb"],
         "63"
@@ -663,6 +704,26 @@ async fn configured_series_providers_scan_identify_and_restart() {
     assert_eq!(
         detail(&fresh, ep_id, &admin).await["UserData"]["IsFavorite"],
         true
+    );
+    clip(&shows.join("Second Harbor/S01E01.mp4"), &seed);
+    run_one_timer(&fresh, &restarted, &admin).await;
+    {
+        let paths = fixture.paths.lock().unwrap();
+        assert!(
+            !paths[calls..]
+                .iter()
+                .any(|path| path.starts_with("/tvdb/") || path == "/anilist/"),
+            "restored TVDB cooldown or AniList miss did not survive restart"
+        );
+        assert!(
+            paths[calls..]
+                .iter()
+                .any(|path| path.contains("Second+Harbor")),
+            "the test did not scan the new series"
+        );
+    }
+    println!(
+        "Series provider timer counts: aged healthy 0, new AniList miss and TMDB fallback 2, immediate retry 0, new TVDB/AniList calls after restart 0"
     );
     let checks = [&episode1, &episode2, &absolute, &private];
     let seed_bytes = fs::read(&seed).unwrap();

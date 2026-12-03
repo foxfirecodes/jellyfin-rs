@@ -198,6 +198,7 @@ enum ScanStop {
 pub enum ScanStart {
     Startup,
     Scheduled,
+    Automatic,
     Refresh,
     LibraryAdded,
 }
@@ -231,7 +232,7 @@ impl ScanState {
             (Some(request), ScanStart::Scheduled) if request.mode == ScanStart::Startup => {
                 !std::mem::replace(&mut request.follow_up, true)
             }
-            (Some(_), ScanStart::Startup | ScanStart::Scheduled) => false,
+            (Some(_), ScanStart::Startup | ScanStart::Scheduled | ScanStart::Automatic) => false,
             (Some(request), ScanStart::Refresh) => {
                 let queued = !std::mem::replace(&mut request.follow_up, true);
                 self.request_stop(ScanStop::User) || queued
@@ -524,7 +525,9 @@ impl CatalogState {
         cancel: &CancellationToken,
     ) -> Online {
         let saved = item.online_identity();
-        if lookup == Lookup::Cached && item.online.external.is_some() {
+        if lookup.defer_automatic(item)
+            || lookup == Lookup::Cached && item.online.external.is_some()
+        {
             return item.online.clone();
         }
         let pinned = item.identified_series.or_else(|| {
@@ -545,6 +548,8 @@ impl CatalogState {
         let mut previous = item.online.clone();
         let (name, year) = series_metadata::series_name(folder_name);
         let year = item.year.or(year);
+        let mut checked = false;
+        let mut provider_failed = false;
         for &provider in order
             .iter()
             .filter(|&&provider| fixed.is_none_or(|id| id.provider == provider))
@@ -562,7 +567,11 @@ impl CatalogState {
                     if incoming.id.is_some() || order == [Provider::Tmdb] && saved.is_none() {
                         return incoming;
                     }
+                    provider_failed |= lookup != Lookup::Cached && !metadata.network_allowed();
                     previous.match_note = incoming.match_note.or(previous.match_note);
+                    if !provider_failed {
+                        previous.checked_at = incoming.checked_at.or(previous.checked_at);
+                    }
                 }
                 continue;
             }
@@ -580,7 +589,7 @@ impl CatalogState {
             {
                 return previous;
             }
-            let use_cache = lookup == Lookup::Due;
+            let use_cache = lookup == Lookup::Due || lookup.automatic();
             let result = if let Some(id) = known {
                 remote.by_id(id.id, use_cache, cancel).await
             } else {
@@ -591,8 +600,9 @@ impl CatalogState {
             };
             match result {
                 Ok(Some(title)) => return remote.fields(item, title, lookup, cancel).await,
-                Ok(None) => {}
+                Ok(None) => checked = true,
                 Err(error) if !cancel.is_cancelled() => {
+                    provider_failed = true;
                     eprintln!(
                         "WARN {} lookup failed item={}: {error:#}",
                         provider.name(),
@@ -605,6 +615,9 @@ impl CatalogState {
                 }
                 Err(_) => return previous,
             }
+        }
+        if lookup != Lookup::Cached && checked && !provider_failed {
+            previous.checked_at = Some(jiff::Timestamp::now());
         }
         previous
     }
@@ -619,6 +632,9 @@ impl CatalogState {
         cancel: &CancellationToken,
     ) -> Option<Online> {
         let identity = series.online.external?;
+        if lookup.defer_automatic(item) {
+            return None;
+        }
         let remote = self.series_metadata.remote(identity.provider)?;
         match remote
             .episode(
@@ -1495,7 +1511,7 @@ impl CatalogState {
                 biased;
                 _ = self.shutdown.cancelled() => break,
                 _ = scan.changed() => continue,
-                _ = elapsed => self.queue_scan(ScanStart::Scheduled),
+                _ = elapsed => self.queue_scan(ScanStart::Automatic),
             }
         }
     }
@@ -1535,12 +1551,33 @@ impl CatalogState {
         self.shutdown.cancelled().await;
     }
 
+    fn provider_requests(&self) -> usize {
+        self.tmdb.as_ref().map_or(0, Tmdb::request_count) + self.series_metadata.request_count()
+    }
+
     async fn run_scans(self: Arc<Self>) {
         loop {
-            let (initial, cancel) = {
+            let (mode, cancel) = {
                 let state = self.scan.borrow();
                 let request = state.request.as_ref().expect("active scan");
-                (request.mode == ScanStart::Startup, request.cancel.clone())
+                (request.mode, request.cancel.clone())
+            };
+            let initial = mode == ScanStart::Startup;
+            let lookup = match mode {
+                ScanStart::Startup => Lookup::Cached,
+                ScanStart::Automatic => {
+                    // Spread retries across several daily runs without moving a configured time.
+                    let seed = self
+                        .store
+                        .server_id
+                        .get(..8)
+                        .and_then(|id| u64::from_str_radix(id, 16).ok())
+                        .unwrap_or_default();
+                    Lookup::Automatic {
+                        stagger: seed % (3 * 86_400),
+                    }
+                }
+                _ => Lookup::Due,
             };
             let requested = jiff::Timestamp::now();
             let elapsed = Instant::now();
@@ -1549,6 +1586,7 @@ impl CatalogState {
                 _ = cancel.cancelled() => None,
                 slots = self.refreshes.acquire_many(METADATA_WORKERS) => slots.ok(),
             };
+            let before = self.provider_requests();
             let (start, built) = if slots.is_some() && !cancel.is_cancelled() {
                 let start = jiff::Timestamp::now();
                 let previous = self.snapshot();
@@ -1556,17 +1594,17 @@ impl CatalogState {
                 let owner = self.clone();
                 let built = tokio::task::spawn_blocking(move || {
                     let count = previous.libraries().count();
-                    let provider = match (owner.tmdb.is_some() || owner.series_metadata.available(), initial) {
+                    let provider = match (owner.tmdb.is_some() || owner.series_metadata.available(), mode) {
                         (false, _) => "disabled",
-                        (true, true) => "cache-only",
-                        (true, false) => "online-when-due",
+                        (true, ScanStart::Startup) => "cache-only",
+                        (true, ScanStart::Automatic) => "automatic-gaps",
+                        _ => "online-when-due",
                     };
                     if initial {
                         eprintln!("INFO Initial library scan started libraries={count} provider={provider}");
                     } else {
                         eprintln!("INFO Validating media library libraries={count} provider={provider}");
                     }
-                    let lookup = if initial { Lookup::Cached } else { Lookup::Due };
                     runtime.block_on(previous.rescan(&owner, &cancel, lookup, None)).map(|next| {
                         let rows = if cancel.is_cancelled() { None } else { Some(next.encode_catalogue()) };
                         (next, rows)
@@ -1628,8 +1666,8 @@ impl CatalogState {
                 };
                 let phase = if initial { "Initial library scan" } else { "Library scan" };
                 eprintln!(
-                    "INFO {phase} finished status={} elapsed_ms={}",
-                    result.outcome.label(), elapsed.elapsed().as_millis()
+                    "INFO {phase} finished status={} elapsed_ms={} provider_requests={}",
+                    result.outcome.label(), elapsed.elapsed().as_millis(), self.provider_requests().saturating_sub(before)
                 );
                 // Healthy restarts preserve the dashboard's last requested task result.
                 if !initial || !matches!(result.outcome, ScanOutcome::Completed) {
@@ -3555,6 +3593,11 @@ impl Catalog {
                         if let Some(published) = self.items.get_mut(&season_item.id) {
                             *published = season_item.clone();
                         }
+                    } else if lookup.automatic() && metadata.network_allowed() {
+                        Arc::make_mut(season_item).online.checked_at = Some(jiff::Timestamp::now());
+                        if let Some(published) = self.items.get_mut(&season_item.id) {
+                            *published = season_item.clone();
+                        }
                     }
                     *record = Some(fetched);
                 }
@@ -3562,6 +3605,12 @@ impl Catalog {
                     && let Some(Some(record)) = record
                 {
                     item.online = metadata.episode(&item, record).await;
+                } else if !item.absolute_episode
+                    && lookup.automatic()
+                    && !metadata.complete(&item)
+                    && metadata.network_allowed()
+                {
+                    item.online.checked_at = Some(jiff::Timestamp::now());
                 }
             } else if let Some(fields) = owner
                 .external_episode(series, &item, season, lookup, true, cancel)
