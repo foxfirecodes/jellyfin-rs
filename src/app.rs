@@ -9,6 +9,7 @@ use crate::{
         home::{
             LiveView, NextUpOptions,
             library::{BrowseOptions, LibrarySort, is_video_library},
+            lists::ListKind,
         },
         search::SearchType,
     },
@@ -33,6 +34,7 @@ mod feedback;
 mod flow_qa;
 mod home;
 mod library_facets;
+mod list_management;
 #[cfg(not(target_os = "android"))]
 mod navigation;
 mod play_queue;
@@ -229,6 +231,7 @@ struct Session {
     navigation: navigation::Navigation,
     recording: Option<(Item, bool)>,
     episode_dialog: Option<episodes::Dialog>,
+    list_management: Option<list_management::Dialog>,
 }
 
 #[derive(Clone)]
@@ -272,6 +275,19 @@ impl Destination {
             {
                 Some(item)
             }
+            _ => None,
+        }
+    }
+
+    fn list_section(&self) -> Option<ListKind> {
+        let section = match self {
+            Self::HomeList(Catalog::Library(_, landing)) => Some(landing.key),
+            Self::Folder(item) => item.collection_type.as_deref(),
+            _ => None,
+        };
+        match section {
+            Some("playlists") => Some(ListKind::Playlist),
+            Some("collections" | "boxsets") => Some(ListKind::Collection),
             _ => None,
         }
     }
@@ -828,6 +844,11 @@ impl App {
                         session.episode_dialog = None;
                     }
                     return;
+                } else if let Some(dialog) = &session.list_management {
+                    if dialog.can_close() {
+                        session.list_management = None;
+                    }
+                    return;
                 } else if !session.home.close_editor()
                     && session.selected.take().is_none()
                     && !session.back(ctx)
@@ -1177,6 +1198,44 @@ impl Session {
             navigation: navigation::Navigation::default(),
             recording: None,
             episode_dialog: None,
+            list_management: None,
+        }
+    }
+
+    fn draw_list_management(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.list_management else {
+            return;
+        };
+        if dialog.page != self.page.id {
+            self.list_management = None;
+            return;
+        }
+        let (close, event) = dialog.draw(ctx, &self.client);
+        if close {
+            self.list_management = None;
+        }
+        match event {
+            Some(list_management::Event::Loaded(item)) => {
+                if matches!(&self.destination, Destination::Folder(open) if open.id == item.id) {
+                    self.destination = Destination::Folder(item);
+                }
+            }
+            Some(list_management::Event::Changed) => {
+                self.home.reload(ctx, &self.client);
+                self.invalidate_watch_history();
+                self.fetch(ctx, 0);
+            }
+            Some(list_management::Event::Deleted(id)) => {
+                self.home.reload(ctx, &self.client);
+                self.history.retain(|(destination, _)| {
+                    !matches!(destination, Destination::Folder(item) | Destination::Details(item) if item.id == id)
+                });
+                self.invalidate_watch_history();
+                if !self.back(ctx) {
+                    self.navigate(ctx, Destination::Home);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1643,7 +1702,9 @@ impl Session {
         match action {
             HomeAction::Library(item) => self.open_library(ctx, item),
             HomeAction::Open(item) => {
-                if matches!(item.kind, ItemKind::Series | ItemKind::Season) {
+                if matches!(item.kind, ItemKind::Series | ItemKind::Season)
+                    || ListKind::from_item(&item).is_some()
+                {
                     self.browse_item(ctx, item);
                 } else {
                     self.navigate(ctx, Destination::Details(item));
@@ -2185,6 +2246,34 @@ impl Session {
                         self.fetch(ctx, 0);
                     }
                 }
+                if let Some(kind) = self.destination().list_section()
+                    && (kind == ListKind::Playlist || self.home.can_manage_collections())
+                    && flow_qa::button(ui, kind.create_label()).clicked()
+                {
+                    self.home.edit_list(ctx, &self.client, kind, Vec::new());
+                }
+                if let Destination::Folder(item) = &self.destination
+                    && let Some(kind) = ListKind::from_item(item)
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        if flow_qa::button(ui, "Play all").clicked() {
+                            action = Some(HomeAction::Play(item.clone(), Play::Beginning));
+                        }
+                        let manageable = item.can_manage_list.unwrap_or(
+                            kind == ListKind::Playlist || self.home.can_manage_collections(),
+                        );
+                        if manageable && flow_qa::button(ui, kind.manage_label()).clicked() {
+                            self.list_management = Some(list_management::Dialog::new(
+                                ctx,
+                                &self.client,
+                                item,
+                                kind,
+                                self.home.can_manage_collections(),
+                                self.page.id,
+                            ));
+                        }
+                    });
+                }
                 let mut layout = LibraryLayout::Grid;
                 if let Some(library) = self.destination().video_library().cloned() {
                     let previous = self.library_view(&library.id);
@@ -2359,8 +2448,9 @@ impl Session {
             }
         }
         if let Some(item) = self.home.draw_list_editor(ctx, &self.client) {
-            self.navigate(ctx, Destination::Details(item));
+            self.open_item(ctx, item);
         }
+        self.draw_list_management(ctx);
         self.resume_dialog(ctx);
         self.draw_syncplay(ctx, _host);
         if let Some(dialog) = &mut self.episode_dialog {

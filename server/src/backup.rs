@@ -1,7 +1,7 @@
 use crate::{
     catalog::{Artwork, CatalogState, MANAGED_SUBTITLE_DIR, MAX_SUBTITLE_BYTES, ManagedSubtitle},
     files::Source,
-    store::SCHEMA_VERSION,
+    store::{LAST_BACKUP_SCHEMA, SCHEMA_VERSION, migrate_lists},
 };
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
@@ -252,7 +252,10 @@ fn read_manifest<R: Read>(entries: &mut tar::Entries<'_, R>) -> Result<Manifest>
     ensure!(
         manifest.format == FORMAT
             && manifest.backup_engine_version == ENGINE_VERSION
-            && manifest.database_schema == SCHEMA_VERSION
+            && matches!(
+                manifest.database_schema,
+                LAST_BACKUP_SCHEMA | SCHEMA_VERSION
+            )
             && manifest.options.supported(),
         "incompatible Jellyfin Rust backup"
     );
@@ -359,7 +362,7 @@ pub(crate) fn restore(input: &Path, data: &Path) -> Result<()> {
     fs::create_dir(&subtitle_directory)?;
     let mut archive = archive(File::open(input)?);
     let mut entries = archive.entries()?.raw(true);
-    read_manifest(&mut entries)?;
+    let manifest = read_manifest(&mut entries)?;
     let mut has_database = false;
     let mut posters = BTreeSet::new();
     let mut subtitles = BTreeSet::new();
@@ -416,7 +419,12 @@ pub(crate) fn restore(input: &Path, data: &Path) -> Result<()> {
             && decoder.into_inner().fill_buf()?.is_empty(),
         "unexpected data at end of backup"
     );
-    restore_database(&staging.path().join(DATABASE), &posters, &subtitles)?;
+    restore_database(
+        &staging.path().join(DATABASE),
+        &posters,
+        &subtitles,
+        manifest.database_schema,
+    )?;
     sync_directory(&artwork)?;
     sync_directory(&subtitle_directory)?;
     sync_directory(staging.path())?;
@@ -443,13 +451,14 @@ fn restore_database(
     database: &Path,
     artwork: &BTreeSet<String>,
     subtitles: &BTreeSet<String>,
+    manifest_schema: u32,
 ) -> Result<()> {
     let mut connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     connection.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON;")?;
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let app: u32 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
     ensure!(
-        version == SCHEMA_VERSION && app == DB_APPLICATION_ID,
+        version == manifest_schema && app == DB_APPLICATION_ID,
         "incompatible backup database schema"
     );
     let check: String = connection.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
@@ -480,6 +489,9 @@ fn restore_database(
         UPDATE watch SET playback = NULL, stopped = 0, playback_owner = NULL
         WHERE playback IS NOT NULL OR stopped <> 0 OR playback_owner IS NOT NULL;",
     )?;
+    if version == LAST_BACKUP_SCHEMA {
+        migrate_lists(&write)?;
+    }
     write.commit()?;
     connection.pragma_update(None, "journal_mode", "DELETE")?;
     drop(connection);

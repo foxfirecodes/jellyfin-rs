@@ -68,6 +68,12 @@ pub struct Item {
     pub artists: Option<Vec<String>>,
     pub is_folder: Option<bool>,
     pub child_count: Option<u32>,
+    pub playlist_item_id: Option<String>,
+    #[serde(
+        rename = "JellyfinRustCanManageList",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub can_manage_list: Option<bool>,
     pub channel_id: Option<String>,
     pub channel_name: Option<String>,
     pub backdrop_image_tags: Option<Vec<String>>,

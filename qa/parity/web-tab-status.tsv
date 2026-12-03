@@ -12,16 +12,16 @@
 /books Genres	PPN	Native category navigation, limited facets and layouts.
 /books Collections	PPN	Native list and collection membership browse.
 /books Favorites	IIN	Native item-type favorites against Stock.
-/boxsets Collections	PPN	Accessible through native collection tabs/folders.
+/boxsets Collections	PPP	Managed video collections and accessible member browse.
 /boxsets Favorites	PPN	Native Favorites includes collections as a category.
 /boxsets Genres	NNN	Dedicated collection-library genre mode is absent.
 /movies Movies	IIP	Native movie browse; backend query/facet subset.
 /movies Suggestions	PPP	Native latest-based subset; advanced suggestions are missing.
 /movies Favorites	III	Native and hosted favorites for movies.
-/movies Collections	PPN	Native collection list and membership browse against upstream.
+/movies Collections	PPP	Managed video collections with visible movie members.
 /movies Genres	PPP	Native genre queries and generic related items. Rust backend has video genres only.
 /movies Studios	PPN	Native studio browse against upstream; Rust lists no studios.
-/movies Playlists	PPN	Native list/playlist browse requires upstream backend.
+/movies Playlists	PPP	Visible playlists with accessible movie members.
 /music Albums	PPN	Native album browse, dedicated layout and filters differ.
 /music Suggestions	PPN	Native latest-based suggestions subset.
 /music AlbumArtists	PPN	Native artist query with limited entity/details UI.
@@ -36,8 +36,8 @@
 /tv Genres	PPP	Native genre list with limited facets and related-item details.
 /tv Studios	PPN	Native Studios query; Rust backend returns no studios.
 /tv Episodes	IIP	Native episodes browse; Rust covers basic episode catalog queries.
-/tv Collections	PPN	Native collection list and membership browse.
-/tv Playlists	PPN	Native list/playlist browse requires upstream backend.
+/tv Collections	PPP	Managed video collections with visible show members.
+/tv Playlists	PPP	Visible playlists with accessible episode members.
 /homevideos Folders	IIN	Native generic folder navigation.
 /homevideos Photos	PPN	Native list can browse photos. Viewer/slideshow missing.
 /homevideos PhotoAlbums	PPN	Native album list and folder navigation. Dedicated viewer missing.
@@ -46,7 +46,7 @@
 /musicvideos Suggestions	PPN	Native latest-based suggestions subset.
 /musicvideos MusicVideos	PPN	Native list/playback; specialized filtering/details differ.
 /musicvideos Playlists	PPN	Native list/playlist browse requires upstream backend.
-/playlists Playlists	PPN	Native playlist items and lists under supported library tabs.
+/playlists Playlists	PPP	Managed video playlists with role-aware edits and visible members.
 /playlists Favorites	PPN	Native Favorites includes playlist category.
 /mixed Folders	IIN	Native generic folder navigation.
 /mixed Suggestions	PPN	Native latest-based suggestions subset.

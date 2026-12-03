@@ -274,7 +274,7 @@ pub(super) async fn set_played_legacy(
     set_played(state, scope, Path(id), method).await
 }
 
-fn dto(
+pub(super) fn dto(
     catalog: &Catalog,
     server_id: &str,
     item: &Item,
@@ -389,7 +389,11 @@ fn dto(
     data
 }
 
-fn page(values: impl IntoIterator<Item = Value>, count: usize, start: usize) -> Json<Value> {
+pub(super) fn page(
+    values: impl IntoIterator<Item = Value>,
+    count: usize,
+    start: usize,
+) -> Json<Value> {
     Json(json!({
         "Items": values.into_iter().collect::<Vec<_>>(),
         "TotalRecordCount": count, "StartIndex": start,
@@ -435,16 +439,27 @@ pub(super) async fn empty_admin_page(scope: Scope) -> ApiResult<Json<Value>> {
 pub(super) async fn views(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
-) -> (HeaderMap, Json<Value>) {
-    (
-        scope.artwork_cookie(),
-        item_page(
-            &scope,
-            &state.0.store.server_id,
-            &HashMap::new(),
-            &scope.views(),
-        ),
-    )
+) -> ApiResult<(HeaderMap, Json<Value>)> {
+    Ok((scope.artwork_cookie(), view_page(&state.0, &scope)?))
+}
+
+fn view_page(server: &super::Server, scope: &Scope) -> ApiResult<Json<Value>> {
+    let mut rows = super::lists::list_views(server, scope)?;
+    let history = HashMap::new();
+    rows.extend(scope.views().into_iter().map(|item| {
+        dto(
+            &scope.catalog,
+            &server.store.server_id,
+            item,
+            &history,
+            None,
+        )
+    }));
+    rows.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
+    let count = rows.len();
+    let start = scope.query.number("startindex").unwrap_or(0);
+    let limit = scope.query.number("limit").unwrap_or(count);
+    Ok(page(rows.into_iter().skip(start).take(limit), count, start))
 }
 
 pub(super) async fn media_folders(
@@ -466,6 +481,9 @@ pub(super) async fn item(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let Ok(item) = scope.item(&id) else {
+        if let Some(list) = super::lists::detail(&state.0, &scope, &id)? {
+            return Ok(Json(list));
+        }
         let id = key(&id).ok_or(NOT_FOUND)?;
         let server_id = &state.0.store.server_id;
         let mut credited = scope
@@ -530,13 +548,20 @@ pub(super) async fn item(
 }
 
 pub(super) async fn metadata_editor(
+    ExtractState(state): ExtractState<State>,
     scope: Scope,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    scope.require_admin()?;
-    let item = scope.item(&id)?;
-    if !item.can_identify() {
-        return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+    if let Ok(item) = scope.item(&id) {
+        scope.require_admin()?;
+        if !item.can_identify() {
+            return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+        }
+    } else {
+        let list = super::lists::detail(&state.0, &scope, &id)?.ok_or(NOT_FOUND)?;
+        if list["Type"] != "BoxSet" || !super::lists::manage_collections(&scope.session.account) {
+            return Err(super::FORBIDDEN);
+        }
     }
     Ok(Json(json!({
         "ParentalRatingOptions": [], "ExternalIdInfos": [], "Countries": [],
@@ -550,6 +575,9 @@ pub(super) async fn edit_metadata(
     Path(id): Path<String>,
     Json(mut fields): Json<serde_json::Map<String, Value>>,
 ) -> ApiResult<StatusCode> {
+    if let Some(status) = super::lists::edit_collection(&state.0, &scope, &id, &mut fields)? {
+        return Ok(status);
+    }
     scope.require_admin()?;
     let item = scope.item(&id)?;
     if !item.can_identify() {
@@ -601,7 +629,7 @@ pub(super) async fn edit_metadata(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn unchanged_editor_field(incoming: &Value, current: &Value) -> bool {
+pub(super) fn unchanged_editor_field(incoming: &Value, current: &Value) -> bool {
     if incoming == current {
         return true;
     }
@@ -790,7 +818,7 @@ pub(super) async fn virtual_folders(
     Ok(Json(folders))
 }
 
-fn related(catalog: &Catalog, parent: &Item, item: &Item, recursive: bool) -> bool {
+pub(super) fn related(catalog: &Catalog, parent: &Item, item: &Item, recursive: bool) -> bool {
     if recursive {
         catalog
             .ancestors(item)
@@ -800,7 +828,7 @@ fn related(catalog: &Catalog, parent: &Item, item: &Item, recursive: bool) -> bo
     }
 }
 
-fn browse_text(value: &str) -> String {
+pub(super) fn browse_text(value: &str) -> String {
     let folded = value.trim().to_lowercase();
     let marks = CanonicalCombiningClassMapBorrowed::new();
     DecomposingNormalizer::new_nfd()
@@ -815,7 +843,7 @@ fn browse_text(value: &str) -> String {
         .collect()
 }
 
-fn browse_name(value: &str) -> String {
+pub(super) fn browse_name(value: &str) -> String {
     let normalized = browse_text(value);
     let name = normalized
         .split_whitespace()
@@ -825,7 +853,7 @@ fn browse_name(value: &str) -> String {
     if name.is_empty() { normalized } else { name }
 }
 
-fn search_text(value: &str) -> String {
+pub(super) fn search_text(value: &str) -> String {
     browse_text(value)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1002,6 +1030,9 @@ pub(super) async fn items(
     let server = &state.0;
     let catalog = &scope.catalog;
     let query = &scope.query;
+    if let Some(children) = super::lists::children(server, &scope)? {
+        return Ok(children);
+    }
     let recursive = query.flag("recursive") == Some(true);
     if !recursive
         && [
@@ -1024,12 +1055,7 @@ pub(super) async fn items(
         .iter()
         .all(|key| query.get(key).is_none())
     {
-        return Ok(item_page(
-            &scope,
-            &server.store.server_id,
-            &HashMap::new(),
-            &scope.views(),
-        ));
+        return view_page(server, &scope);
     }
     let watch = server.store.watch(&scope.session.account.id)?;
     let mut items = matching(&scope, &watch, recursive)?;
@@ -1110,7 +1136,25 @@ pub(super) async fn items(
                     .then_with(|| left.id.cmp(&right.id))
             })
     });
-    Ok(item_page(&scope, &server.store.server_id, &watch, &items))
+    let lists = super::lists::listings(server, &scope, &watch, None)?;
+    if lists.is_empty() {
+        return Ok(item_page(&scope, &server.store.server_id, &watch, &items));
+    }
+    // Explicit list queries typically contain only lists. For a mixed query apply
+    // the normal catalog sort first and then append the sorted list records.
+    let start = query.number("startindex").unwrap_or(0);
+    let count = items.len() + lists.len();
+    let limit = query.number("limit").unwrap_or(count);
+    Ok(page(
+        items
+            .into_iter()
+            .map(|item| dto(catalog, &server.store.server_id, item, &watch, None))
+            .chain(lists)
+            .skip(start)
+            .take(limit),
+        count,
+        start,
+    ))
 }
 
 pub(super) async fn seasons(

@@ -4,7 +4,7 @@
 /*	AAI	Web fallback handler for unknown hash routes.
 /addserver	PPI	Native combined server/login form. Saved server navigation and address validation UX differ.
 /books	PPN	Native browsing, authors/favorites and audio playback subset. Readers are absent. Rust backend has no books library.
-/boxsets	PPN	Native collections are reached through library tabs and folders. Rust backend has no collection catalog.
+/boxsets	PPP	Managed video collections support browse and authorized list edits. Provider collections and broader editor fields remain open.
 /configurationpage	NNN	Plugin-contributed view; requires plugin runtime and Web config page API.
 /dashboard	NNP	Stock dashboard can show actionable sessions and server basics with gaps in system info and administration.
 /dashboard/activity	NNN	Activity log backend is missing.
@@ -48,7 +48,7 @@
 /lyrics	NNN	No lyrics view on native clients or lyrics backend for hosted Web.
 /metadata	NNN	Full metadata tree/editor requires missing item-update/person endpoints. Limited native item edit is covered under Details.
 /mixed	PPN	Native mixed-media browsing subset. Rust backend has no mixed type.
-/movies	PPP	Native Movies and additional tabs. With Rust backend, main movie browse and genre data work, and collection/studio/playlist tabs lack data.
+/movies	PPP	Movie browse, genres, managed collections and playlists work against Rust. Studios and other tab-specific controls remain open.
 /music	PPN	Native audio catalog and queue subset. Rust server has no music library or audio API.
 /musicvideos	PPN	Native Music Videos tabs share video playback. Rust server has no library type.
 /mypreferencescontrols	NNN	No native remote-control settings screen or Rust remote-session system.
@@ -57,7 +57,7 @@
 /mypreferencesmenu	PPP	Native More menus expose a subset of preferences/actions. Hosted preferences menu can open, with multiple dependent pages incomplete.
 /mypreferencesplayback	PPP	Native playback controls expose some local options. Hosted Web common user playback preferences work, with remaining server/device fields absent.
 /mypreferencessubtitles	PPN	Native track selection and basic playback defaults; no full style settings page. Upstream encoding configuration and full subtitle preferences are absent on Rust.
-/playlists	PPN	Native playlist browsing and creation/add against upstream. No editable Rust playlist backend.
+/playlists	PPP	Managed video playlists support browse, member changes and reorder. Pinned Web exposes name and visibility editing. Broader media types remain open.
 /queue	PPP	Native sequential queue and actions. Full standalone queue editor absent. Hosted queue works for playable items with limited catalog and remote targets.
 /quickconnect	IIP	Native initiation and approval. Rust backend has no enable/disable switch.
 /search	PPP	Native paged term search, hosted Rust uses catalog item queries; hints and broader filters/search domains are missing.

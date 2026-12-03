@@ -45,7 +45,7 @@ Upstream [legacy controllers](../../original/jellyfin-web/src/apps/legacy/contro
 | C26 | Books library tabs | I | I | I | P | P | Folders, Books, Authors, Suggestions, Genres, Collections and Favorites. Add readers and richer book-specific actions. |
 | C27 | Home Videos/Photos library and photo player | I | I | I | P | P | Folders, Photos, Photo Albums and Videos query paths. Add photo viewer/slideshow, zoom and navigation. |
 | C28 | Music Videos and mixed libraries | I | I | I | P | P | Native Folders/Suggestions/Videos/Playlists and mixed Media/Collections tabs. Add upstream browsing layouts and filters. |
-| C29 | Collections/Box Sets and Playlist library views | I | I | I | P | P | Native tabs and folder navigation with playlist items endpoint. Dedicated route layouts, ownership/editing and reorder are incomplete. |
+| C29 | Collections/Box Sets and Playlist library views | I | I | I | P | P | Native library tabs, visible list views and member pages. Dedicated layouts, artwork and non-video parity remain open. |
 | C30 | Grid/list, sort direction, alphabetical jump and paging | I | I | I | I | I | Movie/show pages support grid/list, sort, A–Z/Numeric, incremental loading and per-account/library preferences. |
 | C31 | Rich filter facets and views across media types | I | I | I | P | P | Movie/show genre, year, audio and subtitle language combine with existing sort, alphabet and watch filters. Studios, tags, parental ratings and other media views remain open. |
 | C32 | Movies and generic video details | I | I | I | P | P | Artwork, title, synopsis, transport, version/tracks, watched/favorite, action menu. Add broader credits, provider links, ratings, extras and metadata. |
@@ -55,10 +55,10 @@ Upstream [legacy controllers](../../original/jellyfin-web/src/apps/legacy/contro
 | C36 | Video media info and stream/version selection | I | I | I | I | I | Media Info dialog and source/audio/subtitle selectors on video details. Alternate source behavior is server-dependent. |
 | C37 | Favorite toggle and played/unplayed mutation | I | I | I | I | I | Native actions update server and refresh local home/library state. |
 | C38 | Play All, Shuffle All and multi-item actions | I | I | I | I | P | Play/Shuffle All and queue append/insert. Desktop has multi-item selection toolbar; Android lacks equivalent native multi-select workflow. |
-| C39 | Playlist creation and add-to-playlist | I | I | I | I | I | Playlist create/add through shared editor with editable-list checks against upstream. |
-| C40 | Playlist edit, reorder, removal, sharing and collaborators | I | I | I | N | N | Add remove/reorder, name/public state, user sharing and delete management. |
-| C41 | Create collection and add items | I | I | I | I | I | Shared collection picker and create/add against upstream with authorization. |
-| C42 | Edit/delete collection or remove members | I | I | I | N | N | Add collection edits, member removal and deletion. |
+| C39 | Playlist creation and add-to-playlist | I | I | I | I | I | Playlist create/add through the shared native editor against supported Rust and stock servers. |
+| C40 | Playlist edit, reorder, removal, sharing and collaborators | I | I | I | P | P | Name, visibility, sharing, reorder, removal and deletion for supported video lists. Native stock declines ambiguous duplicate editing. Drag reorder and broader content remain open. |
+| C41 | Create collection and add items | I | I | I | I | I | Shared collection picker and create/add with collection-management authorization. |
+| C42 | Edit/delete collection or remove members | I | I | I | P | P | Rename, member removal and record deletion for supported video collections. Other editor fields remain open. |
 | C43 | Confirmed item deletion and metadata refresh | I | I | I | I | I | Video delete gated on capability; refresh with mode/image/trickplay flags. Bundled Rust backend supports the refresh subset only. |
 | C44 | Manual metadata fields and Identify | I | I | I | P | P | Native admin Identify searches for movies and shows, previews candidate details and artwork, applies a match and refreshes the initiating item. Title and overview editing works with the stock API and Rust's supported fields. Full editor, other item types and metadata manager remain open. See [metadata repair](../../specs/media-server.md#repair-a-movie-or-show). |
 | C45 | Item image editor, local files, reorder and remote picker | I | I | I | I | I | Preview, upload/remove, provider search/download and backdrop reorder against supporting upstream. Local picker is platform-specific. |

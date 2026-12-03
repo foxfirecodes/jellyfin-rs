@@ -3,6 +3,9 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
 
+mod manage;
+pub use manage::{Edit, EditableList, Invitations, OrderChanged};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ListKind {
     Playlist,
@@ -10,6 +13,28 @@ pub enum ListKind {
 }
 
 impl ListKind {
+    pub fn from_item(item: &Item) -> Option<Self> {
+        match item.kind {
+            ItemKind::Playlist => Some(Self::Playlist),
+            ItemKind::BoxSet => Some(Self::Collection),
+            _ => None,
+        }
+    }
+
+    pub fn create_label(self) -> &'static str {
+        match self {
+            Self::Playlist => "New playlist",
+            Self::Collection => "New collection",
+        }
+    }
+
+    pub fn manage_label(self) -> &'static str {
+        match self {
+            Self::Playlist => "Manage playlist",
+            Self::Collection => "Manage collection",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Playlist => "Add to playlist",
@@ -116,6 +141,7 @@ impl Client {
                     "Name": name,
                     "IsPublic": option,
                     "Ids": item_ids,
+                    "MediaType": item_ids.is_empty().then_some("Video"),
                     "UserId": self.user_id,
                 }),
             ))?,

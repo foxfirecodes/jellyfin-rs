@@ -38,6 +38,11 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | POST | `/UserItems/{id}/UserData` | Clear resume position. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/Playlists/{id}/Items`, `/Playlists/{id}/Users/{userId}` | List playlist items and test edit permission. [Home API](../../src/jellyfin/home.rs), [list APIs](../../src/jellyfin/home/lists.rs) |
 | POST | `/Playlists`, `/Collections`, `/Playlists/{id}/Items`, `/Collections/{id}/Items` | Create and add items to editable lists. [List APIs](../../src/jellyfin/home/lists.rs) |
+| GET, POST | `/Playlists/{id}` | Playlist visibility, name and stock owner sharing updates. [List management](../../src/jellyfin/home/lists/manage.rs) |
+| GET | `/Playlists/{id}/Users`, `/Users` | Playlist collaborators and stock owner account picker. [List management](../../src/jellyfin/home/lists/manage.rs) |
+| POST, DELETE | `/Playlists/{id}/Users/{userId}` | Set and revoke playlist collaborator permissions. [List management](../../src/jellyfin/home/lists/manage.rs) |
+| POST | `/Playlists/{id}/Share`, `/Playlists/{id}/Items/{entryId}/Move/{index}` | Rust owner invite by name and playlist reorder. [List management](../../src/jellyfin/home/lists/manage.rs) |
+| DELETE | `/Playlists/{id}/Items`, `/Collections/{id}/Items`, `/Items/{id}` | Remove a member or delete a list record. [List management](../../src/jellyfin/home/lists/manage.rs) |
 
 ## Assets and item administration
 

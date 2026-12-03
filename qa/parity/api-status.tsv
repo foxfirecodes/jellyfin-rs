@@ -17,7 +17,7 @@ accounts::user	P	Self or administrator lookup with a reduced user DTO.
 accounts::remove	I	Administrator removes the account and revokes access.
 accounts::password	I	Self and administrator password changes with session revocation.
 accounts::save_playback_preferences	P	Supported playback preferences only. Remaining upstream user configuration fields are ignored.
-accounts::save_policy	P	Admin, disabled, library ACL, SyncPlay and transcoding policy. Other policies are absent.
+accounts::save_policy	P	Admin, disabled, library ACL, collection management, SyncPlay and transcoding policy. Other policies are absent.
 accounts::auth_providers	P	Single built-in provider. No authentication provider extensions.
 accounts::password_reset_providers	N	Returns a provider descriptor, while password recovery endpoints are absent.
 accounts::network_config	P	Fixed remote-access field only. No read/write upstream network settings.
@@ -33,7 +33,7 @@ latest	P	Latest entries for supported catalog types. Upstream grouping and optio
 filters	P	Genres and years. Tags and official ratings are empty.
 language_filters	P	Genre IDs and Name/Value audio/subtitle language options. Show and season options include descendant video tracks. Tags are empty.
 item	P	Supported media types and DTO fields only.
-library::edit_metadata	P	Administrator movie and series title/overview updates. Unsupported field changes are rejected.
+library::edit_metadata	P	Administrator movie and series title/overview updates plus permitted title and metadata lock updates for collections. Unsupported field changes are rejected.
 library::metadata_editor	P	Movie and series editor configuration for the title/overview workflow. Other settings and writable external ID fields are absent.
 set_favorite	I	Persists per-user favorite and broadcasts changes.
 set_played	I	Persists the per-user watched state and broadcasts changes.
@@ -86,6 +86,21 @@ next_up	P	Real per-series next episodes with supported options and catalog scope
 seasons	P	Catalog seasons with narrower options and fields.
 episodes	P	Catalog episodes with paging and season selection; narrower options and fields.
 empty_page	N	Always empty compatibility response.
+lists::create_playlist	P	Creates a public or private video playlist with scoped media and optional collaborator roles.
+lists::get_playlist	P	Returns visible playlist metadata and accessible member IDs.
+lists::update_playlist	P	Updates playlist name, visibility and visible member order. Collaborator changes require ownership.
+lists::playlist_items	P	Returns paged authorized members and stable occurrence IDs.
+lists::playlist_members	P	Appends or removes video occurrences by entry ID with playlist write authorization.
+lists::move_entry	P	Moves a named occurrence in visible order with an optional native precondition.
+lists::playlist_users	I	Owner can list collaborators and their roles.
+lists::playlist_user	I	Reads a permitted user's playlist role.
+lists::set_playlist_user	I	Owner can set viewer/editor permission for an active account.
+lists::remove_playlist_user	I	Owner can revoke a collaborator.
+lists::invite	I	Rust extension. Owner can share with an active account by exact username.
+lists::create_collection	P	Creates a managed video collection with the independent collection permission.
+lists::collection_members	P	Permitted collection membership changes, including deduplicated additions.
+lists::delete_list	P	Deletes a permitted playlist or collection record. Media file deletion remains absent.
+lists::collections_of	P	Lists collections containing an accessible item.
 library::persons	P	People derived from supported catalog credits. No full person/provider catalog.
 library::genres	P	Video genre browse. Music genres and upstream name-based detail APIs are absent.
 syncplay::utc_time	I	Returns UTC clock used by SyncPlay.
