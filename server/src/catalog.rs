@@ -556,6 +556,82 @@ impl CatalogState {
         Ok(())
     }
 
+    pub fn change_library_locations(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
+    ) -> Result<(), LibraryError> {
+        let _slots = self
+            .refreshes
+            .try_acquire_many(METADATA_WORKERS)
+            .map_err(|_| LibraryError::Busy)?;
+        let current = self.current.write().expect("published catalogue");
+        let view = current
+            .items
+            .get(id)
+            .filter(|item| matches!(item.kind, Kind::Library(..)))
+            .ok_or(LibraryError::Missing)?;
+        let mut paths: Vec<_> = view
+            .locations()
+            .iter()
+            .map(|root| root.path.clone())
+            .collect();
+        edit(&mut paths)?;
+        if paths.is_empty() || paths.len() > 32 {
+            return Err(LibraryError::InvalidPath);
+        }
+        let mut locations = Vec::<LibraryRoot>::new();
+        for requested in paths {
+            let existing = view.locations().iter().find(|root| root.path == requested);
+            let root = match existing {
+                Some(root) => root.clone(),
+                None => LibraryRoot::open(requested).map_err(|_| LibraryError::InvalidPath)?,
+            };
+            let other_roots = current
+                .libraries()
+                .filter(|library| library.id != id)
+                .flat_map(|library| library.locations());
+            if locations.iter().chain(other_roots).any(|other| {
+                root.path.starts_with(&other.path) || other.path.starts_with(&root.path)
+            }) {
+                return Err(LibraryError::Duplicate);
+            }
+            locations.push(root);
+        }
+        let mut next = Catalog {
+            live_ts: current.live_ts,
+            ..Catalog::default()
+        };
+        let mut updated = view.as_ref().clone();
+        updated.library_locations = Some(locations.clone());
+        updated.primary = Artwork::find(&view.id, &locations[0].path, &["folder", "poster"]);
+        next.insert(Arc::new(updated));
+        for library in current.libraries().filter(|library| library.id != id) {
+            current.copy_subtree(library, &mut next);
+        }
+        for child in current.children(id) {
+            if locations
+                .iter()
+                .any(|root| root.path == current.root(child))
+            {
+                current.copy_subtree(&current.items[&child.id], &mut next);
+            }
+        }
+        let removed = current
+            .items
+            .keys()
+            .filter(|id| !next.items.contains_key(*id))
+            .cloned()
+            .collect();
+        self.store
+            .save_library_locations(id, &locations, &removed)?;
+        if let Some(remux) = &self.remux {
+            remux.stop_items(&removed);
+        }
+        self.publish_catalogue(next, current);
+        Ok(())
+    }
+
     pub fn remove_library(&self, name: &str) -> Result<(), LibraryError> {
         let _slots = self
             .refreshes
@@ -1344,9 +1420,22 @@ pub struct Item {
     identified_tmdb: Option<u32>,
     #[serde(default)]
     uploaded_primary: Option<Artwork>,
+    #[serde(default)]
+    library_locations: Option<Vec<LibraryRoot>>,
+    #[serde(default)]
+    media_root: Option<LibraryRoot>,
 }
 
 impl Item {
+    pub fn locations(&self) -> &[LibraryRoot] {
+        let Kind::Library(_, original) = &self.kind else {
+            return &[];
+        };
+        self.library_locations
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(original))
+    }
+
     pub fn display_name(&self) -> &str {
         if self.local_title {
             &self.name
@@ -1439,6 +1528,7 @@ impl Item {
 
     fn same_metadata(&self, other: &Self) -> bool {
         self.parent_id == other.parent_id
+            && self.library_locations == other.library_locations
             && self.kind.name() == other.kind.name()
             && self.kind.index() == other.kind.index()
             && self.display_name() == other.display_name()
@@ -1602,6 +1692,8 @@ impl Item {
             online: Online::default(),
             identified_tmdb: None,
             uploaded_primary: None,
+            library_locations: None,
+            media_root: None,
         }
     }
 }
@@ -2214,12 +2306,30 @@ impl Catalog {
                         spec.path.display()
                     )
                 })?;
-            let root = catalog.root(&view).to_owned();
+            let Kind::Library(_, anchor) = &view.kind else {
+                unreachable!()
+            };
+            let anchor = anchor.path.clone();
+            view.library_locations = store.library_locations(&view.id)?;
+            ensure!(
+                !view.locations().is_empty() && view.locations().len() <= 32,
+                "invalid library locations"
+            );
+            for location in view.locations() {
+                ensure!(
+                    catalog
+                        .roots()
+                        .all(|other| !other.starts_with(&location.path)
+                            && !location.path.starts_with(other)),
+                    "configured library locations overlap"
+                );
+            }
+            let root = view.locations()[0].path.clone();
             durable::validate_artwork(&mut view, &root, tmdb);
             let view = Arc::new(view);
             catalog.insert(view.clone());
             if let Some(items) = saved.remove(&view.id)
-                && durable::root(Some(&items), &view.id, &root).is_some_and(
+                && durable::root(Some(&items), &view.id, &anchor).is_some_and(
                     |saved| matches!(&saved.kind, Kind::Library(kind, _) if *kind == spec.kind),
                 )
             {
@@ -2362,25 +2472,63 @@ impl Catalog {
         metadata: Option<&Pass<'_>>,
         progress: &ScanProgress,
     ) -> Result<Self> {
-        let Kind::Library(library, root) = &view.kind else {
+        let Kind::Library(library, anchor) = &view.kind else {
             unreachable!("scan a library view");
         };
-        root.verify()?;
         let mut scanned = Self::default();
-        match library {
-            Library::Movies => {
-                scanned
-                    .scan_movies(
-                        &view.id, root, self, cancel, owner, remux, metadata, progress,
-                    )
-                    .await?
+        for root in view.locations() {
+            let mut branch = Self::default();
+            let namespace = if root.path == anchor.path {
+                view.id.clone()
+            } else {
+                stable_id(&view.id, root.path.as_os_str().as_encoded_bytes())
+            };
+            let result = async {
+                root.verify()?;
+                match library {
+                    Library::Movies => {
+                        branch
+                            .scan_movies(
+                                &view.id, &namespace, root, self, cancel, owner, remux, metadata,
+                                progress,
+                            )
+                            .await?
+                    }
+                    Library::Shows => {
+                        branch
+                            .scan_shows(
+                                &view.id, &namespace, root, self, cancel, owner, remux, metadata,
+                                progress,
+                            )
+                            .await?
+                    }
+                }
+                root.verify()
             }
-            Library::Shows => {
-                scanned
-                    .scan_shows(
-                        &view.id, root, self, cancel, owner, remux, metadata, progress,
-                    )
-                    .await?
+            .await;
+            if let Err(error) = result {
+                if cancel.is_cancelled() || view.locations().len() == 1 {
+                    return Err(error);
+                }
+                report::warn(
+                    format_args!(
+                        "Library scan kept an unavailable location library_id={}",
+                        view.id
+                    ),
+                    format_args!("{error:#}"),
+                );
+                let published = owner.snapshot();
+                for child in published
+                    .children(&view.id)
+                    .filter(|item| published.root(item) == root.path)
+                {
+                    published.copy_subtree(&published.items[&child.id], &mut scanned);
+                }
+            } else {
+                scanned.items.append(&mut branch.items);
+                for (parent, ids) in branch.children {
+                    scanned.children.entry(parent).or_default().extend(ids);
+                }
             }
         }
         for id in self.children.get(&view.id).into_iter().flatten() {
@@ -2393,8 +2541,13 @@ impl Catalog {
             }
         }
         let mut view = (*view).clone();
-        view.primary = Artwork::find(&view.id, &root.path, &["folder", "poster"]);
-        root.verify()?;
+        if let Some(root) = view
+            .locations()
+            .first()
+            .filter(|root| root.verify().is_ok())
+        {
+            view.primary = Artwork::find(&view.id, &root.path, &["folder", "poster"]);
+        }
         scanned.insert(Arc::new(view));
         Ok(scanned)
     }
@@ -2415,10 +2568,9 @@ impl Catalog {
     }
 
     pub fn roots(&self) -> impl Iterator<Item = &Path> {
-        self.libraries().filter_map(|item| match &item.kind {
-            Kind::Library(_, root) => Some(root.path.as_path()),
-            _ => None,
-        })
+        self.libraries()
+            .flat_map(|item| item.locations())
+            .map(|root| root.path.as_path())
     }
 
     pub fn parent<'a>(&'a self, item: &Item) -> Option<&'a Item> {
@@ -2434,10 +2586,30 @@ impl Catalog {
     }
 
     fn library_root<'a>(&'a self, item: &'a Item) -> &'a LibraryRoot {
-        let Kind::Library(_, root) = &self.library_of(item).kind else {
+        let view = self.library_of(item);
+        self.registered_root(view, item)
+            .expect("catalog item belongs to an active registered root")
+    }
+
+    fn registered_root<'a>(&'a self, library: &'a Item, item: &'a Item) -> Option<&'a LibraryRoot> {
+        let Kind::Library(_, anchor) = &library.kind else {
             unreachable!("every catalog item belongs to a library");
         };
-        root
+        if matches!(item.kind, Kind::Library(..))
+            || item
+                .video()
+                .is_some_and(|video| video.source.file().is_none())
+        {
+            return library.locations().first();
+        }
+        let original = std::iter::once(item)
+            .chain(self.ancestors(item))
+            .find_map(|parent| parent.media_root.as_ref())
+            .unwrap_or(anchor);
+        library
+            .locations()
+            .iter()
+            .find(|root| root.path == original.path)
     }
 
     pub async fn verify_root(&self, item: &Item) -> bool {
@@ -2493,6 +2665,7 @@ impl Catalog {
     async fn scan_movies(
         &mut self,
         library: &str,
+        namespace: &str,
         root: &LibraryRoot,
         previous: &Self,
         cancel: &CancellationToken,
@@ -2517,7 +2690,7 @@ impl Catalog {
             }
             progress.checked.set(progress.checked.get() + 1);
             let id = stable_id(
-                library,
+                namespace,
                 path.strip_prefix(&root.path)?
                     .as_os_str()
                     .as_encoded_bytes(),
@@ -2544,6 +2717,7 @@ impl Catalog {
                 &name.file_title,
                 nfo,
             );
+            movie.media_root = Some(root.clone());
             if let Some(old) = previous.items.get(&id) {
                 let mut browse = old.browse.clone();
                 browse.include(&movie.browse);
@@ -2600,6 +2774,7 @@ impl Catalog {
     async fn scan_shows(
         &mut self,
         library: &str,
+        namespace: &str,
         root: &LibraryRoot,
         previous: &Self,
         cancel: &CancellationToken,
@@ -2620,6 +2795,7 @@ impl Catalog {
             if entry.file_type().is_dir() {
                 self.scan_series(
                     library,
+                    namespace,
                     root,
                     entry.path(),
                     previous,
@@ -2638,6 +2814,7 @@ impl Catalog {
     async fn scan_series(
         &mut self,
         library: &str,
+        namespace: &str,
         library_root: &LibraryRoot,
         root: &Path,
         previous: &Self,
@@ -2648,7 +2825,7 @@ impl Catalog {
         progress: &ScanProgress,
     ) -> Result<()> {
         let name = root.file_name().context("series directory name")?;
-        let series_id = stable_id(library, name.as_encoded_bytes());
+        let series_id = stable_id(namespace, name.as_encoded_bytes());
         let mut series = None::<Arc<Item>>;
         let mut seasons = BTreeMap::<u16, (Arc<Item>, Option<Option<tmdb::Season>>)>::new();
         for entry in WalkDir::new(root)
@@ -2704,6 +2881,7 @@ impl Catalog {
                     &name.to_string_lossy(),
                     Nfo::load(&[root.join("tvshow.nfo")]),
                 );
+                item.media_root = Some(library_root.clone());
                 item.primary = Artwork::find(&series_id, root, &["poster", "folder"]);
                 item.backdrops = Artwork::find(&series_id, root, &["backdrop", "fanart"])
                     .into_iter()

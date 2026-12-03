@@ -617,14 +617,16 @@ pub(super) async fn virtual_folders(scope: Scope) -> ApiResult<Json<Vec<Value>>>
         .views()
         .into_iter()
         .filter_map(|view| {
-            let Kind::Library(library, root) = &view.kind else {
+            let Kind::Library(library, _) = &view.kind else {
                 return None;
             };
+            let locations: Vec<_> = view.locations().iter().map(|root| root.path.to_string_lossy()).collect();
+            let path_infos: Vec<_> = locations.iter().map(|path| json!({"Path":path})).collect();
             Some(json!({
-                "Name": view.display_name(), "ItemId": view.id, "Locations": [root.path.to_string_lossy()],
+                "Name": view.display_name(), "ItemId": view.id, "Locations": locations,
                 "PrimaryImageItemId": view.primary().map(|_| &view.id),
                 "CollectionType": library.collection_type(),
-                "LibraryOptions": {"Enabled": true, "EnableRealtimeMonitor": false},
+                "LibraryOptions": {"Enabled": true, "EnableRealtimeMonitor": false, "PathInfos":path_infos},
             }))
         })
         .collect();

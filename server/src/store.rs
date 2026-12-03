@@ -1,4 +1,4 @@
-use crate::catalog::{LibrarySpec, ScanExecution, ScanTrigger};
+use crate::catalog::{LibraryRoot, LibrarySpec, ScanExecution, ScanTrigger};
 use anyhow::{Context, Result, anyhow, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use jellyfin_protocol::PlaybackReport;
@@ -248,6 +248,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS managed_libraries (
                 name TEXT PRIMARY KEY COLLATE NOCASE, spec TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS library_locations (
+                library_id TEXT PRIMARY KEY, locations TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS packet_indexes (
                 key TEXT NOT NULL UNIQUE, payload BLOB NOT NULL
              );
@@ -352,6 +355,10 @@ impl Store {
         let removed = write.execute("DELETE FROM managed_libraries WHERE name = ?", [name])? != 0;
         if removed {
             write.execute("DELETE FROM catalogue_v1 WHERE library_id = ?", [library])?;
+            write.execute(
+                "DELETE FROM library_locations WHERE library_id = ?",
+                [library],
+            )?;
         }
         write.commit()?;
         Ok(removed)
@@ -375,6 +382,42 @@ impl Store {
             libraries.entry(library).or_default().insert(item, payload);
         }
         Ok(libraries)
+    }
+
+    pub fn library_locations(&self, library: &str) -> Result<Option<Vec<LibraryRoot>>> {
+        let settings: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT locations FROM library_locations WHERE library_id = ?",
+                [library],
+                |row| row.get(0),
+            )
+            .optional()?;
+        settings
+            .map(|settings| serde_json::from_str(&settings).map_err(Into::into))
+            .transpose()
+    }
+
+    pub fn save_library_locations(
+        &self,
+        library: &str,
+        locations: &[LibraryRoot],
+        removed: &BTreeSet<String>,
+    ) -> Result<()> {
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write.execute(
+            "INSERT INTO library_locations VALUES (?, ?) ON CONFLICT (library_id) DO UPDATE SET locations = excluded.locations",
+            params![library, serde_json::to_string(locations)?],
+        )?;
+        for id in removed {
+            write.execute(
+                "DELETE FROM catalogue_v1 WHERE library_id = ? AND item_id = ?",
+                params![library, id],
+            )?;
+        }
+        write.commit()?;
+        Ok(())
     }
 
     pub fn checkpoint_catalogue(&self, library: &str, items: &[(&str, Vec<u8>)]) -> Result<()> {

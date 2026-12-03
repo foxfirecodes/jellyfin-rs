@@ -208,6 +208,14 @@ pub fn router(state: State) -> Router {
                 .delete(library_admin::remove),
         )
         .route(
+            "/library/virtualfolders/paths",
+            post(library_admin::add_path).delete(library_admin::remove_path),
+        )
+        .route(
+            "/library/virtualfolders/libraryoptions",
+            post(library_admin::library_options),
+        )
+        .route(
             "/libraries/availableoptions",
             get(library_admin::available_options),
         )

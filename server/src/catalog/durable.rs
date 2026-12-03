@@ -1,4 +1,4 @@
-use super::{Artwork, Catalog, Item, Kind, LibraryRoot, Tmdb, container};
+use super::{Artwork, Catalog, Item, Kind, Tmdb, container};
 use crate::{
     report,
     store::{CatalogueRows, Store},
@@ -57,15 +57,18 @@ impl Catalog {
         tmdb: Option<&Tmdb>,
         uploaded_art: &Path,
     ) -> usize {
-        let Kind::Library(_, location) = &root.kind else {
-            unreachable!("restore a configured library")
-        };
         let mut restored = 0;
         for mut item in items {
-            if !matches!(item.kind, Kind::Library(..)) && self.restore_item(root, location, &item) {
-                validate_artwork(&mut item, &location.path, tmdb);
+            if !matches!(item.kind, Kind::Library(..)) && self.restore_item(root, &item) {
+                let path = self
+                    .registered_root(root, &item)
+                    .expect("restore a registered item")
+                    .path
+                    .clone();
+                validate_artwork(&mut item, &path, tmdb);
                 item.uploaded_primary.take_if(|art| {
-                    art.cache_root.as_deref() != Some(uploaded_art) || !inside(&art.path, uploaded_art)
+                    art.cache_root.as_deref() != Some(uploaded_art)
+                        || !inside(&art.path, uploaded_art)
                 });
                 if let Some(video) = item.video()
                     && let Some(file) = video.source.file()
@@ -80,13 +83,16 @@ impl Catalog {
         restored
     }
 
-    fn restore_item(&self, root: &Item, location: &LibraryRoot, item: &Item) -> bool {
+    fn restore_item(&self, root: &Item, item: &Item) -> bool {
         let Some(parent) = self.parent(item) else {
             return false;
         };
         if self.items.contains_key(&item.id) || self.library_of(parent).id != root.id {
             return false;
         }
+        let Some(location) = self.registered_root(root, item) else {
+            return false;
+        };
         match (&item.kind, &parent.kind) {
             (Kind::Series, Kind::Library(super::Library::Shows, _))
             | (Kind::Season(_), Kind::Series) => true,

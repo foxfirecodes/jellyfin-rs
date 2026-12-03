@@ -930,6 +930,10 @@ impl Remux {
         self.remove(|_, entry| entry.plan.owner.library_id == library);
     }
 
+    pub fn stop_items(&self, items: &std::collections::BTreeSet<String>) {
+        self.remove(|_, entry| items.contains(&entry.plan.item_id));
+    }
+
     pub fn stop_all(&self) {
         let mut registry = self.registry.lock().expect("remux registry");
         registry.closed = true;

@@ -1,5 +1,5 @@
 use super::{ApiError, ApiResult, BAD_REQUEST, FORBIDDEN, NOT_FOUND, Scope, State};
-use crate::catalog::{Library, LibraryError, LibrarySpec, ScanStart};
+use crate::catalog::{Kind, Library, LibraryError, LibrarySpec, ScanStart};
 use axum::{Json, extract::State as ExtractState, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,6 +93,130 @@ pub(super) async fn remove(
     }
     if scope.query.flag("refreshlibrary") == Some(true) {
         state.0.catalog.queue_scan(ScanStart::Refresh);
+    }
+    state
+        .0
+        .syncplay
+        .maintain(&state.0.store, &state.0.catalog.snapshot());
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct MediaPath {
+    name: String,
+    path: Option<PathBuf>,
+    path_info: Option<FolderPath>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct SetLibraryOptions {
+    id: String,
+    library_options: FolderOptions,
+}
+
+fn normalize_root(state: &State, path: &Path) -> ApiResult<PathBuf> {
+    let result = directory(path)?;
+    if state
+        .0
+        .web
+        .as_ref()
+        .is_some_and(|web| result.starts_with(web) || web.starts_with(&result))
+    {
+        return Err(BAD_REQUEST);
+    }
+    Ok(result)
+}
+
+pub(super) async fn add_path(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Json(body): Json<MediaPath>,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    let view = scope
+        .catalog
+        .libraries()
+        .find(|view| view.display_name().eq_ignore_ascii_case(&body.name))
+        .ok_or(NOT_FOUND)?;
+    let new_path = body
+        .path_info
+        .map(|info| info.path)
+        .or(body.path)
+        .ok_or(BAD_REQUEST)?;
+    let new_path = normalize_root(&state, &new_path)?;
+    set_paths(&state, &scope, &view.id, move |paths| {
+        paths.push(new_path);
+        Ok(())
+    })
+}
+
+pub(super) async fn remove_path(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    let name = folder_name(&scope)?;
+    let view = scope
+        .catalog
+        .libraries()
+        .find(|view| view.display_name().eq_ignore_ascii_case(name))
+        .ok_or(NOT_FOUND)?;
+    let remove = PathBuf::from(scope.query.get("path").ok_or(BAD_REQUEST)?);
+    set_paths(&state, &scope, &view.id, move |paths| {
+        let existing = paths
+            .iter()
+            .position(|path| path == &remove)
+            .ok_or(LibraryError::Missing)?;
+        paths.remove(existing);
+        Ok(())
+    })
+}
+
+pub(super) async fn library_options(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Json(body): Json<SetLibraryOptions>,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    let view = scope.item(&body.id)?;
+    if !matches!(view.kind, Kind::Library(..)) {
+        return Err(NOT_FOUND);
+    }
+    let paths = body
+        .library_options
+        .path_infos
+        .into_iter()
+        .map(|info| {
+            if view.locations().iter().any(|root| root.path == info.path) {
+                Ok(info.path)
+            } else {
+                normalize_root(&state, &info.path)
+            }
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    if view.locations().iter().map(|loc| &loc.path).eq(&paths) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    set_paths(&state, &scope, &view.id, move |roots| {
+        *roots = paths;
+        Ok(())
+    })
+}
+
+fn set_paths(
+    state: &State,
+    scope: &Scope,
+    id: &str,
+    edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
+) -> ApiResult<StatusCode> {
+    {
+        let _offers = state.0.playback_access.lock().expect("playback access");
+        state.0.catalog.change_library_locations(id, edit)?;
+    }
+    if scope.query.flag("refreshlibrary").unwrap_or(true) {
+        state.0.catalog.queue_scan(ScanStart::LibraryAdded);
     }
     state
         .0
