@@ -27,6 +27,8 @@ class Network:
         async def listen():
             self.media = asyncio.Event()
             self.media.set()
+            self.subtitles = asyncio.Event()
+            self.subtitles.set()
             server = await asyncio.start_server(self.relay, "127.0.0.1", 0)
             port.set_result(server.sockets[0].getsockname()[1])
             return server
@@ -52,18 +54,22 @@ class Network:
         task = asyncio.current_task()
         self.relays.add(task)
         upstream = None
+        subtitle_request = False
 
         async def pump(source, destination, *, first=b"", media=False, direction):
             # Queue receive timestamps independently so each chunk does not pay another RTT.
             chunks = asyncio.Queue(maxsize=32)
 
             async def receive():
+                nonlocal subtitle_request
                 index = 0
                 data = first or await source.read(65536)
                 while data:
                     delay = self.delays[index % len(self.delays)]
                     received = self.loop.time()
-                    detail = self.describe(kind, direction, data) if self.trace else None
+                    detail = self.describe(kind, direction, data) if self.trace or not self.subtitles.is_set() else None
+                    if direction == "upstream" and detail:
+                        subtitle_request = "/subtitles/" in detail["path"].lower()
                     await chunks.put((received + delay, data, received, detail))
                     index += 1
                     data = await source.read(65536)
@@ -81,9 +87,11 @@ class Network:
                         await self.media.wait()
                         if self.media_bytes_per_second:
                             next_send = self.loop.time() + len(data) / self.media_bytes_per_second
+                    if direction == "downstream" and subtitle_request:
+                        await self.subtitles.wait()
                     destination.write(data)
                     await destination.drain()
-                    if detail is not None:
+                    if self.trace and detail is not None:
                         self.events.append({
                             "event": "forward", "time": time.monotonic(), "direction": direction,
                             "received_at": received,
@@ -174,6 +182,14 @@ class Network:
                 self.media.clear()
             else:
                 self.media.set()
+        self._run(change())
+
+    def stall_subtitles(self, stalled):
+        async def change():
+            if stalled:
+                self.subtitles.clear()
+            else:
+                self.subtitles.set()
         self._run(change())
 
     def close(self):

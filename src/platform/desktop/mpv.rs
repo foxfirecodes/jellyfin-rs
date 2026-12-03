@@ -1,5 +1,5 @@
 use super::{Command, FrameSlot, PlayerStatus, Preferences, State, Track};
-use crate::jellyfin::PlaybackPosition;
+use crate::jellyfin::{PlaybackPosition, TextSubtitles};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use libloading::Library;
@@ -10,12 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod subtitles;
 mod video;
 use video::{RenderApi, Video};
 
 pub(super) struct Options {
     pub audio_only: bool,
     pub subtitles_off: bool,
+    pub subtitles: TextSubtitles,
 }
 
 pub(super) fn play(
@@ -30,7 +32,9 @@ pub(super) fn play(
     let Options {
         audio_only,
         subtitles_off,
+        subtitles,
     } = options;
+    let mut subtitles = subtitles::Sidecars::new(subtitles);
     let trace = std::env::var_os("JELLYFIN_SYNCPLAY_TRACE").is_some();
     if trace {
         eprintln!("Playback initializing libmpv at {} ms", position.millis);
@@ -54,7 +58,7 @@ pub(super) fn play(
     if audio_only {
         mpv.option(c"vid", c"no")?;
     }
-    if subtitles_off {
+    if subtitles_off || subtitles.wants_sidecar() {
         mpv.option(c"sid", c"no")?;
     }
     if position.paused {
@@ -102,6 +106,12 @@ pub(super) fn play(
                         video.resize(size);
                     }
                 }
+                Ok(Command::Subtitle(id)) if loaded => {
+                    if let Err(error) = subtitles.select(id, &mpv) {
+                        eprintln!("Playback subtitle selection: {error:#}");
+                    }
+                    sample = true;
+                }
                 Ok(command) if loaded || matches!(command, Command::Preferences(_)) => {
                     if let Err(error) = mpv.apply(command) {
                         eprintln!("Playback control: {error}");
@@ -124,6 +134,11 @@ pub(super) fn play(
                 loaded = true;
                 sample = true;
                 (controls.audio, controls.subtitles) = mpv.tracks();
+                if subtitles.tracks().len() != 0 {
+                    let mut tracks = controls.subtitles.to_vec();
+                    tracks.extend(subtitles.tracks());
+                    controls.subtitles = tracks.into();
+                }
             }
             MPV_EVENT_PROPERTY_CHANGE if event.userdata == AUDIO_DEVICES => {
                 audio_devices_changed |= observed_audio_devices;
@@ -142,6 +157,9 @@ pub(super) fn play(
                 return Ok(event.reason == MPV_END_FILE_EOF);
             }
             _ => {}
+        }
+        if loaded {
+            subtitles.poll(&mpv, ctx);
         }
         if loaded && (sample || last_sample.elapsed() >= Duration::from_millis(100)) {
             mpv.read_position(position);
@@ -173,7 +191,7 @@ pub(super) fn play(
                     > 0.0,
             };
             controls.audio_id = mpv.property(c"aid", MPV_FORMAT_INT64);
-            controls.subtitle_id = mpv.property(c"sid", MPV_FORMAT_INT64);
+            controls.subtitle_id = subtitles.selected(&mpv);
             if last_details.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(1)) {
                 controls.details = mpv.playback_details(audio_only).into();
                 last_details = Some(Instant::now());

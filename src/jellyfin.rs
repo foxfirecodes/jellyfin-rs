@@ -522,6 +522,8 @@ pub struct Stream {
     pub audio_only: bool,
     #[cfg(not(target_os = "android"))]
     pub subtitles_off: bool,
+    #[cfg(not(target_os = "android"))]
+    pub text_subtitles: TextSubtitles,
     #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
     pub wayland_subtitles: Option<WaylandSubtitles>,
     #[cfg(target_os = "android")]
@@ -533,10 +535,6 @@ pub struct Stream {
 pub type PlaybackDetails = Vec<(&'static str, String)>;
 
 impl MediaSource {
-    #[cfg(any(
-        target_os = "android",
-        all(target_os = "linux", feature = "gstreamer-player")
-    ))]
     fn tracks(&self) -> impl Iterator<Item = &MediaStream> {
         self.media_streams.iter().map(|stream| &stream.track)
     }
@@ -696,6 +694,22 @@ pub struct SidecarSubtitle {
     pub label: String,
     pub url: Url,
     pub extension: &'static str,
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Clone)]
+pub struct TextSubtitles {
+    pub tracks: Vec<TextSubtitle>,
+    pub selected: Option<i64>,
+    pub(crate) http: http::Client,
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Clone)]
+pub struct TextSubtitle {
+    pub id: i64,
+    pub label: String,
+    pub(crate) url: Url,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1061,6 +1075,8 @@ impl Client {
             audio_only,
             #[cfg(not(target_os = "android"))]
             subtitles_off: choices.subtitle == Some(-1),
+            #[cfg(not(target_os = "android"))]
+            text_subtitles: self.text_subtitles(item_id, source, selected_subtitle),
             #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
             wayland_subtitles: (wayland && !audio_only).then(|| {
                 self.wayland_subtitles(
@@ -1083,6 +1099,60 @@ impl Client {
                 )
             }),
         })
+    }
+
+    fn subtitle_url(&self, item_id: &str, source: &str, index: i32, format: &str) -> Url {
+        let mut url = self.url(&[
+            "Videos",
+            item_id,
+            source,
+            "Subtitles",
+            &index.to_string(),
+            &format!("Stream.{format}"),
+        ]);
+        url.query_pairs_mut().append_pair("ApiKey", &self.token);
+        url
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn text_subtitles(
+        &self,
+        item_id: &str,
+        source: &MediaSource,
+        selected: Option<i32>,
+    ) -> TextSubtitles {
+        // Libmpv's own track IDs are positive.
+        let id = |index| -1 - i64::from(index);
+        let tracks: Vec<_> = source
+            .tracks()
+            .filter(|track| {
+                track.kind == "Subtitle" && track.is_external == Some(true) && track.index >= 0
+            })
+            .filter_map(|track| {
+                let format = match track.codec.as_deref()?.to_ascii_lowercase().as_str() {
+                    "srt" | "subrip" => "srt",
+                    "vtt" | "webvtt" => "vtt",
+                    _ => return None,
+                };
+                Some(TextSubtitle {
+                    id: id(track.index),
+                    label: track
+                        .display_title
+                        .clone()
+                        .or_else(|| track.language.clone())
+                        .unwrap_or_else(|| format!("Subtitle {}", i64::from(track.index) + 1)),
+                    url: self.subtitle_url(item_id, &source.id, track.index, format),
+                })
+            })
+            .collect();
+        let selected = selected
+            .map(id)
+            .filter(|id| tracks.iter().any(|track| track.id == *id));
+        TextSubtitles {
+            tracks,
+            selected,
+            http: self.http.clone(),
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
@@ -1114,15 +1184,7 @@ impl Client {
                 } else {
                     extension
                 };
-                let mut url = self.url(&[
-                    "Videos",
-                    item_id,
-                    &source.id,
-                    "Subtitles",
-                    &stream.index.to_string(),
-                    &format!("Stream.{format}"),
-                ]);
-                url.query_pairs_mut().append_pair("ApiKey", &self.token);
+                let url = self.subtitle_url(item_id, &source.id, stream.index, format);
                 Some(SidecarSubtitle {
                     id: sidecar_id(stream.index),
                     embedded_index: embedded_index.filter(|_| embedded),
@@ -1199,15 +1261,7 @@ impl Client {
                 if Some(stream.index) == subtitle_index {
                     selected_sidecar = id.clone();
                 }
-                let mut url = self.url(&[
-                    "Videos",
-                    item_id,
-                    &source.id,
-                    "Subtitles",
-                    &stream.index.to_string(),
-                    &format!("Stream.{extension}"),
-                ]);
-                url.query_pairs_mut().append_pair("ApiKey", &self.token);
+                let url = self.subtitle_url(item_id, &source.id, stream.index, extension);
                 Some(json!({
                     "id": id,
                     "url": url.as_str(),
@@ -1417,11 +1471,16 @@ fn read_json<T: DeserializeOwned>(response: http::Response) -> Result<T> {
 #[cfg(not(target_os = "android"))]
 fn device_profile() -> Value {
     let direct = json!({"Type": "Video", "Container": "mkv,mp4,m4v,avi,mov,webm,mpeg,mpg,mpegts,ts,m2ts,wmv,flv,ogv,asf"});
-    let subtitles = [
+    let mut subtitles = [
         "srt", "subrip", "vtt", "webvtt", "ass", "ssa", "pgs", "pgssub", "dvbsub", "dvdsub",
         "vobsub", "sub",
     ]
-    .map(|format| json!({"Format": format, "Method": "Embed"}));
+    .map(|format| json!({"Format": format, "Method": "Embed"}))
+    .to_vec();
+    subtitles.extend(
+        ["srt", "subrip", "vtt", "webvtt"]
+            .map(|format| json!({"Format": format, "Method": "External"})),
+    );
     json!({
         "Name": "Jellyfin Rust",
         "MaxStreamingBitrate": 120_000_000,

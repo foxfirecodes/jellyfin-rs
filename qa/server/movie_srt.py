@@ -392,9 +392,10 @@ def android_wire(origin, trace, *, capture_playback=False, media_dir=None, captu
 
 
 def image_text(screenshot):
-    result = subprocess.run(["tesseract", screenshot, "stdout", "--psm", "11"],
-                            capture_output=True, text=True, check=True)
-    return " ".join(re.findall(r"[A-Z]+", result.stdout.upper()))
+    image = screenshot if isinstance(screenshot, bytes) else None
+    result = subprocess.run(["tesseract", screenshot if image is None else "stdin", "stdout", "--psm", "11"],
+                            input=image, capture_output=True, check=True)
+    return " ".join(re.findall(r"[A-Z]+", result.stdout.decode().upper()))
 
 
 @contextmanager

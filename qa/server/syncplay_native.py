@@ -6,14 +6,18 @@
 
 import argparse
 from contextlib import ExitStack
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import tempfile
 import time
 
+from PIL import Image
+
 from syncplay import SyncTrace, control, menu, mouse, position
 from movie_srt import LABEL, caption_at, image_text, web_select
+from pgs import write_pgs
 from growing_ts import stage_web
 from smoke import (
     OBSERVER, OBSERVER_PASSWORD, ROOT, SIGNAL, WORK, chromium, cleanup_on_signal,
@@ -27,6 +31,17 @@ from syncplay_network import Network
 GROUP = f"{fixture.USER}'s group"
 SUBTITLE_CUE = "SYNTHETIC WATCH PARTY CAPTION"
 EMBEDDED_CUE = "NATIVE SUBTITLE CHECK"
+LATE_CUE = "WATCH PARTY LATE CAPTION"
+BITMAP_TITLE = "Synthetic bitmap"
+
+
+def native_caption(screenshot):
+    # Tesseract's sparse-text mode can miss white text in the letterbox.
+    with Image.open(screenshot) as image:
+        region = image.crop((0, 3 * image.height // 4, image.width, image.height)).convert("L")
+        with BytesIO() as raster:
+            region.point(lambda shade: 0 if shade > 140 else 255).save(raster, format="PNG")
+            return image_text(raster.getvalue())
 
 
 def native_click(client, label, *, group=None):
@@ -43,9 +58,18 @@ def desktop_ui(client, label):
                     f"Desktop {label}", timeout=18, settle=False)
 
 
-def subtitle_retry(args, work, evidence, server):
-    """Start the episode with a rejected local track while stock Web can play it."""
+def show_transport(client):
+    window = client.window.window
+    client.window.xdo("mousemove", "--window", window, 550, 840, "sleep", .12,
+                      "mousemove", "--window", window, 850, 840)
+
+
+def subtitle_party(args, work, evidence, server):
     server.sign_in()
+    if args.pinned:
+        guest = server.call("/Users/New", {"Name": OBSERVER, "Password": OBSERVER_PASSWORD})
+        guest["Policy"]["SyncPlayAccess"] = "CreateAndJoinGroups"
+        server.call(f"/Users/{guest['Id']}/Policy", guest["Policy"])
     movie = signal_item(server)["Id"]
     rows = {}
 
@@ -54,7 +78,9 @@ def subtitle_retry(args, work, evidence, server):
 
     with ExitStack() as stack:
         browser = stack.enter_context(chromium(args.chromium, work, evidence, server.origin, browser_type=SyncTrace))
-        desktop = Candidate(stack, args.native, evidence, (1280, 900), server.origin,
+        net = (Network(stack, int(server.origin.rsplit(":", 1)[1]), 0, trace=True)
+               if args.subtitle_text and not args.pinned else None)
+        desktop = Candidate(stack, args.native, evidence, (1280, 900), net.origin if net else server.origin,
                             username=OBSERVER, password=OBSERVER_PASSWORD, profile=work / "desktop")
         web_login(browser, server)
         browser.open_movie(movie, SIGNAL)
@@ -76,19 +102,35 @@ def subtitle_retry(args, work, evidence, server):
             return next((c for c in desktop.snapshot()["controls"]
                          if c["name"] == label and c["enabled"] and c["point"]), None)
 
-        def reject_episode():
-            native_click(desktop, "Shows", group="header")
-            native_click(desktop, "Night Shift")
-            native_click(desktop, "Season 1", group="Seasons")
-            native_click(desktop, "Arrival")
+        def start_selected_track():
+            if args.subtitle_retry == "fixed":
+                native_click(desktop, "Movies", group="header")
+                native_click(desktop, SIGNAL)
+            else:
+                native_click(desktop, "Shows", group="header")
+                native_click(desktop, "Night Shift")
+                native_click(desktop, "Season 1", group="Seasons")
+                native_click(desktop, "Arrival")
             native_click(desktop, "Subtitles", group="Playback options")
-            native_click(desktop, LABEL, group="Subtitles")
-            native_click(desktop, "Resume" if available("Resume") else "Play", group="Details actions")
+            if args.subtitle_retry == "fixed":
+                def bitmap():
+                    return next((c["name"] for c in desktop.snapshot()["controls"]
+                                 if c["group"] == "Subtitles" and BITMAP_TITLE in c["name"] and c["point"]), None)
+                native_click(desktop, until("Bitmap track missing", bitmap), group="Subtitles")
+            else:
+                native_click(desktop, LABEL, group="Subtitles")
+            actions = "" if args.subtitle_retry == "fixed" else "Details actions"
+            native_click(desktop, "Resume" if available("Resume") else "Play", group=actions)
+
+        if args.subtitle_text:
+            start_selected_track()
+            subtitle_text(browser, desktop, group, initial, playing_peer, evidence, net)
+            return
 
         try:
             baseline = args.subtitle_retry == "baseline"
             resume = "Resume local playback" if baseline else "Resume without subtitles"
-            reject_episode()
+            start_selected_track()
             until("Desktop did not report a rejected selection", lambda: available(resume))
             rows["peer_after_rejection"] = playing_peer()
             (evidence / "subtitle-rejected.png").write_bytes(desktop.screenshot())
@@ -122,15 +164,15 @@ def subtitle_retry(args, work, evidence, server):
                 assert rows["gap_at_recovery_s"] < 1.5, rows["gap_at_recovery_s"]
                 recovered = evidence / "subtitle-recovered.png"
                 recovered.write_bytes(desktop.screenshot())
-                assert EMBEDDED_CUE not in image_text(recovered), "Retry showed the embedded default track"
-                desktop.window.xdo("mousemove", "--window", desktop.window.window, 850, 800)
+                assert EMBEDDED_CUE not in native_caption(recovered), "Retry showed the embedded default track"
+                show_transport(desktop)
                 native_click(desktop, "Subtitles")
                 native_click(desktop, EMBEDDED_CUE, group="Subtitles")
                 embedded = evidence / "native-embedded-caption.png"
 
                 def has_embedded_cue():
                     embedded.write_bytes(desktop.screenshot())
-                    return EMBEDDED_CUE in image_text(embedded)
+                    return EMBEDDED_CUE in native_caption(embedded)
 
                 until("The supported embedded subtitle did not render", has_embedded_cue)
                 rows["native_embedded_caption"] = True
@@ -156,7 +198,7 @@ def subtitle_retry(args, work, evidence, server):
                 desktop_ui(desktop, "playback")
                 desktop.window.xdo("key", "Escape")
                 desktop_ui(desktop, "home")
-                reject_episode()
+                start_selected_track()
                 until("Second refusal did not open the retry menu", lambda: available(resume))
                 rows["quit_from_rejected_selection"] = True
             desktop.window.close_window()
@@ -166,6 +208,93 @@ def subtitle_retry(args, work, evidence, server):
                 rows["peer_after_quit"] = playing_peer()
         finally:
             (evidence / "subtitle-retry.json").write_text(json.dumps(rows, indent=2) + "\n")
+
+
+def subtitle_text(browser, desktop, group, initial, playing_peer, evidence, net):
+    rows = {}
+
+    def cue(name, wanted, lo, hi, *, excluded=None):
+        file = evidence / f"{name}.png"
+        def visible():
+            sample = (desktop.snapshot() or {}).get("playback")
+            if not sample or sample["paused"] or not lo < sample["position_ms"] < hi:
+                return None
+            file.write_bytes(desktop.screenshot())
+            words = native_caption(file)
+            if (wanted is None or wanted in words) and (excluded is None or excluded not in words):
+                return sample
+        return until(name, visible, timeout=18)
+
+    def select(label):
+        show_transport(desktop)
+        native_click(desktop, "Subtitles")
+        native_click(desktop, label, group="Subtitles")
+
+    def start_fetch():
+        net.stall_subtitles(True)
+        before = len(net.events)
+        select("French - SUBRIP - External")
+        return until("Desktop did not request the held subtitle", lambda: next((
+            e for e in net.events[before:] if e.get("direction") == "upstream"
+            and "/subtitles/" in e.get("path", "").lower()), None))
+
+    try:
+        rows["first"] = cue("external-first", SUBTITLE_CUE, 1000, 13_000)
+        rows["peer"] = playing_peer()
+        mouse(browser)
+        browser.click(".osdPositionSlider", fraction=.36)
+        rows["sought"] = cue("external-seek", LATE_CUE, 29_000, 65_000)
+        rows["web_at_seek"] = position(browser)
+        assert abs(rows["web_at_seek"]["seconds"] - rows["sought"]["position_ms"] / 1000) < 1.5
+        select("Off")
+        rows["off"] = cue("external-off", None, 29_000, 65_000, excluded=LATE_CUE)
+        select(LABEL)
+        rows["reselected"] = cue("external-reselected", LATE_CUE, 29_000, 65_000)
+
+        if net:
+            held = start_fetch()
+            select("Off")
+            net.stall_subtitles(False)
+            delivery = until("Held subtitle response did not arrive", lambda: next((
+                e for e in net.events if e.get("connection") == held["connection"]
+                and e.get("status") == 200 and e["time"] > held["time"]), None))
+            until("No playback sample after subtitle delivery", lambda: time.monotonic() >= delivery["time"] + .35)
+            rows["off_after_pending"] = cue("external-late-off", None, 29_000, 65_000, excluded="FRENCH QA CONTROL")
+            start_fetch()
+            started = time.monotonic()
+            desktop.window.xdo("key", "Escape")
+            until("Back did not leave the player while a subtitle was held",
+                  lambda: desktop.snapshot()["screen"] == "details", timeout=4)
+            rows["held_back_s"] = round(time.monotonic() - started, 3)
+            rows["peer_after_back"] = playing_peer()
+            net.stall_subtitles(False)
+            native_click(desktop, "SyncPlay")
+            native_click(desktop, "Resume local playback")
+            assert desktop_ui(desktop, "playback")
+            start_fetch()
+            started = time.monotonic()
+        assert group()["GroupId"] == initial["GroupId"] and OBSERVER in group()["Participants"]
+        browser.js("true")
+        member_events = [event["Data"]["Type"] for event in browser.sync
+                         if event.get("Data", {}).get("Type") in {"UserJoined", "UserLeft"}
+                         and event["Data"].get("Data") == OBSERVER]
+        assert member_events == ["UserJoined"], member_events
+        rows["membership"] = member_events
+        desktop.window.close_window()
+        until("Desktop did not quit", lambda: desktop.window.process.poll() is not None, timeout=5)
+        rows["quit_exit"] = desktop.window.process.returncode
+        if net:
+            rows["held_quit_s"] = round(time.monotonic() - started, 3)
+            net.stall_subtitles(False)
+            rows["peer_after_quit"] = playing_peer()
+    finally:
+        (evidence / "subtitle-text.json").write_text(json.dumps(rows, indent=2) + "\n")
+        (evidence / "web-sync.json").write_text(json.dumps(browser.sync, indent=2) + "\n")
+        if net:
+            connections = {e["connection"] for e in net.events
+                           if "/subtitles/" in e.get("path", "").lower() and "connection" in e}
+            routes = [e for e in net.events if e.get("connection") in connections]
+            (evidence / "subtitle-requests.json").write_text(json.dumps(routes, indent=2) + "\n")
 
 
 def replay(args, work, evidence, server, *, pinned):
@@ -419,12 +548,16 @@ def main():
     parser.add_argument("--jitter", action="store_true")
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--native-pair", action="store_true")
-    parser.add_argument("--subtitle-retry", choices=("baseline", "fixed"))
+    subtitle = parser.add_mutually_exclusive_group()
+    subtitle.add_argument("--subtitle-retry", choices=("baseline", "fixed"))
+    subtitle.add_argument("--subtitle-text", action="store_true")
     args = parser.parse_args()
     if args.native_pair and (args.pinned or args.rtt_ms or args.impair or args.jitter or args.mixed):
         parser.error("--native-pair is a focused Rust-hosted loopback check")
-    if args.subtitle_retry and (args.pinned or args.native_pair or args.rtt_ms or args.impair or args.jitter or args.mixed):
-        parser.error("--subtitle-retry is a focused Rust-hosted loopback check")
+    if (args.subtitle_retry or args.subtitle_text) and (args.native_pair or args.rtt_ms or args.impair or args.jitter or args.mixed):
+        parser.error("subtitle replays use an isolated loopback pairing")
+    if args.subtitle_retry and args.pinned:
+        parser.error("--subtitle-retry uses the Rust server's unsupported bitmap combination")
     evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
@@ -438,17 +571,33 @@ def main():
         create_sink("syncplay-qa")
         media = work / "media"
         prepare(media)
-        if args.subtitle_retry:
-            arrival = next((media / "Shows").rglob("*S01E01.mp4"))
+        if args.subtitle_retry or args.subtitle_text:
+            video = (next((media / "Movies").rglob("Signal*.mp4")) if args.subtitle_retry == "fixed"
+                     else next((media / "Shows").rglob("*S01E01.mp4")))
             embedded = work / "embedded.srt"
             embedded.write_text(f"1\n00:00:00,500 --> 00:01:20,000\n{EMBEDDED_CUE}\n")
-            long_episode = arrival.with_suffix(".mkv")
-            fixture.render("-stream_loop", "-1", "-i", str(arrival), "-i", str(embedded),
-                           "-map", "0:v:0", "-map", "1:s:0", "-t", "90", "-c", "copy",
+            extended = video.with_suffix(".mkv")
+            sources = ["-stream_loop", "-1", "-i", str(video), "-i", str(embedded)]
+            maps = ["-map", "0:v:0", "-map", "1:s:0"]
+            bitmap = []
+            if args.subtitle_retry == "fixed":
+                pgs = work / "bitmap.sup"
+                write_pgs(pgs, ((1, 10, "gold"),))
+                sources += ["-i", str(pgs)]
+                maps += ["-map", "2:s:0"]
+                bitmap = ["-c:v", "libx265", "-preset", "ultrafast", "-threads:v", "2",
+                          "-x265-params", "pools=2:frame-threads=2:log-level=error",
+                          "-color_range", "tv", "-colorspace", "bt709", "-color_trc", "bt709",
+                          "-color_primaries", "bt709", "-metadata:s:s:1", f"title={BITMAP_TITLE}"]
+            fixture.render(*sources, *maps, "-t", "90", "-c", "copy", *bitmap,
                            "-metadata:s:s:0", f"title={EMBEDDED_CUE}", "-disposition:s:0", "default",
-                           str(long_episode))
-            arrival.unlink()
-            arrival.with_suffix(".eng.srt").write_text(f"1\n00:00:01,000 --> 00:01:20,000\n{SUBTITLE_CUE}\n")
+                           str(extended))
+            video.unlink()
+            video.with_suffix(".eng.srt").write_text(
+                f"1\n00:00:01,000 --> 00:00:13,000\n{SUBTITLE_CUE}\n\n"
+                f"2\n00:00:29,000 --> 00:01:20,000\n{LATE_CUE}\n")
+            if args.subtitle_text:
+                video.with_suffix(".fre.srt").write_text("1\n00:00:01,000 --> 00:01:20,000\nFRENCH QA CONTROL\n")
         if args.impair:
             signal = next((media / "Movies").rglob("Signal*.mp4"))
             replacement = signal.with_suffix(".heavy.mp4")
@@ -466,7 +615,10 @@ def main():
             departure.unlink()
         if args.pinned:
             with upstream(work, media) as (server, _):
-                replay(args, work, evidence, server, pinned=True)
+                if args.subtitle_text:
+                    subtitle_party(args, work, evidence, server)
+                else:
+                    replay(args, work, evidence, server, pinned=True)
         else:
             web = None if args.native_pair else stage_web(work)
             data = work / "db"
@@ -475,8 +627,8 @@ def main():
                              shows=media / "Shows") as server:
                 if args.native_pair:
                     native_pair(args, work, evidence, server)
-                elif args.subtitle_retry:
-                    subtitle_retry(args, work, evidence, server)
+                elif args.subtitle_retry or args.subtitle_text:
+                    subtitle_party(args, work, evidence, server)
                 else:
                     replay(args, work, evidence, server, pinned=False)
 

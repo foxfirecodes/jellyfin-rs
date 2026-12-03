@@ -123,6 +123,7 @@ impl Preferences {
     }
 }
 
+#[derive(Clone)]
 pub struct Track {
     pub id: i64,
     pub label: String,
@@ -174,6 +175,7 @@ impl Player {
         let mpv_options = mpv::Options {
             audio_only,
             subtitles_off: stream.subtitles_off,
+            subtitles: stream.text_subtitles.clone(),
         };
         let _worker = std::thread::Builder::new()
             .name("playback".into())
