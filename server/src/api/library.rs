@@ -228,7 +228,7 @@ pub(super) async fn set_played(
     let item = scope.item(item.watch_id())?;
     let catalog = &scope.catalog;
     let targets: Vec<_> = match item.kind {
-        Kind::Movie(_) | Kind::Episode(..) => vec![&item.id],
+        Kind::Movie(_) | Kind::Episode(..) | Kind::Extra(..) => vec![&item.id],
         Kind::Series => catalog.episodes(item).map(|episode| &episode.id).collect(),
         Kind::Season(_) => catalog
             .children(&item.id)
@@ -308,6 +308,7 @@ pub(super) fn dto(
         data["ProviderIds"][identity.provider.key()] = json!(identity.id.to_string());
     }
     details::provider_links(item, &mut data);
+    super::extras::metadata(catalog, item, &mut data);
     if let Some(art) = item.primary() {
         data["ImageTags"]["Primary"] = json!(art.tag);
         data["PrimaryImageAspectRatio"] = json!(art.aspect_ratio);
@@ -958,8 +959,17 @@ fn matching<'a>(
             None
         }
     });
+    // Known IDs can resolve side media for direct playback and group state.
+    // Ordinary browse and search iterators leave it out.
+    let requested_extras = ids.iter().flatten().filter_map(|id| {
+        scope
+            .item(id)
+            .ok()
+            .filter(|item| matches!(item.kind, Kind::Extra(..)))
+    });
     Ok(scope
         .visible_items()
+        .chain(requested_extras)
         .filter(|item| {
             let watch = history.get(&item.id);
             parent.is_none_or(|parent| related(catalog, parent, item, recursive))
@@ -1371,11 +1381,6 @@ pub(super) async fn empty_item_page(
 ) -> ApiResult<Json<Value>> {
     scope.item(&id)?;
     Ok(empty_page(scope).await)
-}
-
-pub(super) async fn no_features(scope: Scope, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    scope.item(&id)?;
-    Ok(Json(json!([])))
 }
 
 pub(super) async fn user_intros(

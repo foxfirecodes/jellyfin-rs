@@ -61,6 +61,10 @@ pub struct Item {
     pub(crate) people: Option<Vec<details::Credit>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) external_urls: Option<Vec<details::ExternalLink>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) local_trailer_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) special_feature_count: Option<u32>,
     pub media_streams: Option<Vec<MediaStream>>,
     #[serde(rename = "JellyfinRustSubtitleManagement", skip_serializing)]
     pub subtitle_management: Option<assets::SubtitleManagement>,
@@ -134,6 +138,7 @@ pub struct PlaybackOptions {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub enum ItemKind {
     Movie,
+    Trailer,
     Series,
     Season,
     Episode,
@@ -171,6 +176,7 @@ impl ItemKind {
         matches!(
             self,
             Self::Movie
+                | Self::Trailer
                 | Self::Episode
                 | Self::Video
                 | Self::MusicVideo

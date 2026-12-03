@@ -1,6 +1,8 @@
 mod anime_episodes;
 mod changes;
 mod durable;
+mod extras;
+pub use extras::ExtraType;
 mod episode_name;
 mod monitor;
 mod movie_name;
@@ -2126,6 +2128,7 @@ pub enum Kind {
     Series,
     Season(u16),
     Episode(Option<u16>, Arc<Video>),
+    Extra(ExtraType, Arc<Video>),
 }
 
 impl Kind {
@@ -2136,6 +2139,8 @@ impl Kind {
             Self::Series => "Series",
             Self::Season(_) => "Season",
             Self::Episode(..) => "Episode",
+            Self::Extra(ExtraType::Trailer, _) => "Trailer",
+            Self::Extra(..) => "Video",
         }
     }
 
@@ -2392,7 +2397,9 @@ impl Item {
 
     pub fn video(&self) -> Option<Arc<Video>> {
         match &self.kind {
-            Kind::Movie(video) | Kind::Episode(_, video) => Some(video.clone()),
+            Kind::Movie(video) | Kind::Episode(_, video) | Kind::Extra(_, video) => {
+                Some(video.clone())
+            }
             _ => None,
         }
     }
@@ -3625,6 +3632,16 @@ impl Catalog {
     }
 
     pub fn children(&self, id: &str) -> impl Iterator<Item = &Item> {
+        self.direct_children(id)
+            .filter(|item| !matches!(item.kind, Kind::Extra(..)))
+    }
+
+    pub fn extras(&self, item: &Item) -> impl Iterator<Item = &Item> {
+        self.direct_children(item.watch_id())
+            .filter(|item| matches!(item.kind, Kind::Extra(..)))
+    }
+
+    fn direct_children(&self, id: &str) -> impl Iterator<Item = &Item> {
         self.children
             .get(id)
             .into_iter()
@@ -3738,6 +3755,12 @@ impl Catalog {
             .follow_links(false)
             .follow_root_links(false)
             .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !entry.file_type().is_dir()
+                    || !extras::reserved_directory(entry.path())
+            })
         {
             ensure!(!cancel.is_cancelled(), "library scan cancelled");
             let entry = entry?;
@@ -3745,7 +3768,7 @@ impl Catalog {
                 continue;
             }
             let path = entry.path();
-            if container(path).is_none() {
+            if container(path).is_none() || extras::named(path).is_some() {
                 continue;
             }
             progress.checked.set(progress.checked.get() + 1);
@@ -3892,6 +3915,31 @@ impl Catalog {
                 self.insert(Arc::new(item));
             }
         }
+        let folders: Vec<_> = self
+            .children(library)
+            .filter(|item| !item.alternate_version())
+            .filter_map(|item| {
+                let video = item.video()?;
+                let file = video.source.file()?;
+                if !dedicated_movie_directory(&root.path, &file.path).unwrap_or(false) {
+                    return None;
+                }
+                Some((item.id.clone(), file.path.parent()?.to_owned()))
+            })
+            .collect();
+        let extras = extras::Scan {
+            previous,
+            root,
+            library,
+            namespace,
+            cancel,
+            owner,
+            remux,
+            progress,
+        };
+        for (parent, folder) in folders {
+            extras.add(self, &parent, &folder).await?;
+        }
         Ok(())
     }
 
@@ -3968,10 +4016,17 @@ impl Catalog {
             .follow_links(false)
             .follow_root_links(false)
             .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| {
+                !entry.file_type().is_dir() || !extras::reserved_directory(entry.path())
+            })
         {
             ensure!(!cancel.is_cancelled(), "library scan cancelled");
             let entry = entry?;
-            if !entry.file_type().is_file() || container(entry.path()).is_none() {
+            if !entry.file_type().is_file()
+                || container(entry.path()).is_none()
+                || extras::named(entry.path()).is_some()
+            {
                 continue;
             }
             let path = entry.path();
@@ -4158,6 +4213,20 @@ impl Catalog {
                 }
             }
             progress.ready.set(progress.ready.get() + 1);
+        }
+        if let Some(series) = series {
+            extras::Scan {
+                previous,
+                root: library_root,
+                library,
+                namespace,
+                cancel,
+                owner,
+                remux,
+                progress,
+            }
+            .add(self, &series.id, root)
+            .await?;
         }
         Ok(())
     }
@@ -5444,6 +5513,7 @@ fn dedicated_movie_directory(root: &Path, movie: &Path) -> Result<bool> {
         let path = entry.path();
         if path != movie
             && container(&path).is_some()
+            && extras::named(&path).is_none()
             && entry.file_type()?.is_file()
             && (movie_version_label(root, movie).is_none()
                 || movie_version_label(root, &path).is_none())

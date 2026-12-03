@@ -1,21 +1,44 @@
 use super::{Artwork, artwork::BrowseAction, flow_qa, home::Action, play_queue::Play};
 use crate::{
-    jellyfin::{Client, Item, ItemKind},
+    jellyfin::{Client, Item, ItemKind, details::ExtraKind},
     job::Job,
 };
 use eframe::egui;
 
 #[derive(Default)]
 pub(super) struct Panel {
-    similar: Similar,
+    similar: ItemRows,
+    trailers: ItemRows,
+    features: ItemRows,
 }
 
 #[derive(Default)]
-enum Similar {
+enum ItemRows {
     #[default]
     Unrequested,
     Loading(Job<Vec<Item>>),
     Ready(Vec<Item>),
+}
+
+impl ItemRows {
+    fn read(
+        &mut self,
+        ui: &egui::Ui,
+        load: impl FnOnce() -> anyhow::Result<Vec<Item>> + Send + 'static,
+    ) -> &[Item] {
+        if matches!(self, Self::Unrequested) {
+            *self = Self::Loading(Job::start(ui.ctx(), load));
+        }
+        if let Self::Loading(request) = self
+            && let Some(result) = request.take()
+        {
+            *self = Self::Ready(result.unwrap_or_default());
+        }
+        match self {
+            Self::Ready(items) => items,
+            _ => &[],
+        }
+    }
 }
 
 impl Panel {
@@ -32,31 +55,54 @@ impl Panel {
         ) {
             return None;
         }
-        let person = cast(ui, item);
+        let mut action = cast(ui, item);
         links(ui, item);
         if matches!(item.kind, ItemKind::Movie | ItemKind::Series) {
-            if matches!(self.similar, Similar::Unrequested) {
+            for (rows, count, group, kind) in [
+                (
+                    &mut self.trailers,
+                    item.local_trailer_count,
+                    "Trailers",
+                    ExtraKind::Trailer,
+                ),
+                (
+                    &mut self.features,
+                    item.special_feature_count,
+                    "Special features",
+                    ExtraKind::SpecialFeature,
+                ),
+            ] {
+                if count.unwrap_or(0) == 0 {
+                    continue;
+                }
                 let (client, id) = (client.clone(), item.id.clone());
-                self.similar = Similar::Loading(Job::start(ui.ctx(), move || client.similar(&id)));
+                let extras = rows.read(ui, move || client.extras(&id, kind));
+                if !extras.is_empty() {
+                    ui.add_space(12.0);
+                    ui.heading(group);
+                    ui.horizontal_wrapped(|ui| {
+                        for video in extras.iter().filter(|video| video.playable()) {
+                            let name = video.title();
+                            if flow_qa::control(ui.button(name), name, "button", group).clicked() {
+                                action = Some(Action::Play(video.clone(), Play::Beginning));
+                            }
+                        }
+                    });
+                }
             }
-            if let Similar::Loading(request) = &self.similar
-                && let Some(result) = request.take()
-            {
-                self.similar = Similar::Ready(result.unwrap_or_default());
-            }
-            if let Similar::Ready(items) = &self.similar
-                && !items.is_empty()
-            {
+            let (client, id) = (client.clone(), item.id.clone());
+            let items = self.similar.read(ui, move || client.similar(&id));
+            if !items.is_empty() {
                 ui.add_space(12.0);
                 ui.heading("More like this");
                 let similar = artwork.grid(ui, items).map(|action| match action {
                     BrowseAction::Open(item) => Action::Open(item),
                     BrowseAction::Play(item) => Action::Play(item, Play::Resume),
                 });
-                return person.or(similar);
+                return action.or(similar);
             }
         }
-        person
+        action
     }
 }
 

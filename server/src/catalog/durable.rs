@@ -28,6 +28,7 @@ pub(super) fn load(store: &Store) -> Result<SavedLibraries> {
             Kind::Movie(_) | Kind::Series => 1,
             Kind::Season(_) => 2,
             Kind::Episode(..) => 3,
+            Kind::Extra(..) => 4,
         });
         saved.insert(library, items);
     }
@@ -107,9 +108,25 @@ impl Catalog {
             (Kind::Series, Kind::Library(super::Library::Shows, _))
             | (Kind::Season(_), Kind::Series) => true,
             (Kind::Movie(video), Kind::Library(super::Library::Movies, _))
-            | (Kind::Episode(_, video), Kind::Season(_)) => {
+            | (Kind::Episode(_, video), Kind::Season(_))
+            | (Kind::Extra(_, video), Kind::Movie(_) | Kind::Series) => {
                 video.source.file().is_some_and(|file| {
-                    inside(&file.path, &location.path)
+                    let visible_path =
+                        file.path
+                            .strip_prefix(&location.path)
+                            .ok()
+                            .and_then(|relative| match item.kind {
+                                Kind::Movie(_) => Some(!super::extras::reserved_path(relative)),
+                                Kind::Episode(..) => Some(!super::extras::reserved_path(
+                                    relative
+                                        .strip_prefix(relative.components().next()?.as_os_str())
+                                        .ok()?,
+                                )),
+                                Kind::Extra(..) => Some(true),
+                                _ => None,
+                            });
+                    visible_path == Some(true)
+                        && inside(&file.path, &location.path)
                         && container(&file.path) == Some(video.container.as_str())
                 })
             }

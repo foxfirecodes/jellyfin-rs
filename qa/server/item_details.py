@@ -27,9 +27,10 @@ DIRECTOR = "Robin Vale"
 RELATED = "Compass"
 HIDDEN = "Harbor"
 PARTIAL = "Quiet Shore"
+RELATED_SHOW = "Switch Yard"
 
 
-def prepare(media):
+def prepare(media, *, related_show=True):
     prepare_credits(media)
     movie = next((media / "Movies").rglob("movie.nfo"))
     movie.write_text(movie.read_text().replace("</movie>",
@@ -41,6 +42,12 @@ def prepare(media):
     episode.write_text(episode.read_text().replace("</episodedetails>",
         f"<actor><name>{ACTOR}</name><role>Dispatcher</role></actor></episodedetails>"))
     clip = next(movie.parent.glob("*.mp4"))
+    if related_show:
+        folder = media / "Shows" / RELATED_SHOW
+        folder.mkdir(parents=True)
+        shutil.copyfile(clip, folder / f"{RELATED_SHOW} S01E01.mp4")
+        (folder / "tvshow.nfo").write_text(
+            f"<tvshow><title>{RELATED_SHOW}</title><genre>Drama</genre></tvshow>")
     for root, name, metadata in (
         ("Movies", RELATED, f"<genre>Adventure</genre><director>{DIRECTOR}</director>"),
         ("Restricted", HIDDEN, f"<genre>Adventure</genre><director>{DIRECTOR}</director>"
@@ -84,6 +91,7 @@ def http(admin, viewer, *, pinned):
     assert [row["Name"] for row in items(viewer, case)] == [SIGNAL]
     assert {row["Type"] for row in items(admin, case)} >= {"Movie", "Series", "Episode"}
     assert RELATED in {row["Name"] for row in items(viewer, f"/Items/{movie}/Similar?Limit=12")}
+    assert RELATED_SHOW in {row["Name"] for row in items(admin, f"/Shows/{show}/Similar?Limit=12")}
     if not pinned:
         assert {row["Name"] for row in items(admin, f"/Movies/{movie}/Similar")} == {RELATED, HIDDEN}
         assert [row["Name"] for row in items(viewer, f"/Items/{movie}/Similar?Limit=1")] == [RELATED]

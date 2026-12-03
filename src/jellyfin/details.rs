@@ -46,4 +46,21 @@ impl Client {
         ]))?;
         Ok(response.items.unwrap_or_default())
     }
+
+    pub(crate) fn extras(&self, item: &str, kind: ExtraKind) -> Result<Vec<Item>> {
+        let route = match kind {
+            ExtraKind::Trailer => "LocalTrailers",
+            ExtraKind::SpecialFeature => "SpecialFeatures",
+        };
+        read(
+            self.get(&["Items", item, route])
+                .query(&[("userId", &self.user_id)]),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExtraKind {
+    Trailer,
+    SpecialFeature,
 }

@@ -37,7 +37,7 @@
 /dashboard/users	NNP	Local account list/delete works; some user policy and filter fields differ.
 /dashboard/users/:userId/:tab	NNP	Supported local admin, password, library and SyncPlay/transcode policy. Images, detailed parental, schedule and other tabs are incomplete.
 /dashboard/users/add	NNI	Create a local user and assign libraries.
-/details	PPP	Native video/episode details and media-specific branches. Rich metadata, relationships and server catalog scope differ.
+/details	PPP	Native movie/show cast links, filmography, provider links, similar titles and local extras. Hosted Web uses the corresponding scoped Rust routes. Person biographies, remote trailers and wider catalog relationships remain partial.
 /forgotpassword	NNN	Password recovery client and server flow are missing.
 /forgotpasswordpin	NNN	Password reset PIN client and server flow are missing.
 /home	PPP	Native Home rails and Favorites. Some upstream sections and several data types depend on missing Rust server features.

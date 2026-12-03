@@ -318,6 +318,14 @@ Run `uv run --offline --script qa/server/credits_genres.py --evidence .private/s
 
 Run `uv run --offline --script qa/server/item_details.py --desktop target/debug/jellyfin-rs` for provider links, similar movies, and cast navigation in stock Web and Linux Desktop. Repeat with `--pinned` for stock Server. The HTTP cases check incomplete metadata and a restricted viewer.
 
+### Local trailers and special features
+
+Add playable files in recognized extras folders such as `trailers`, `featurettes`, `behind the scenes`, `deleted scenes`, or `extras` directly inside a dedicated movie folder or a series folder. The server also recognizes named extras such as `Signal (2024)-trailer.mp4` next to the movie. It uses the movie group or series as the owner. Ambiguous movie folders and flat library roots leave extras unattached. Nested extras, season- and episode-owned extras, remote trailers, and themes are outside this slice.
+
+Stock Web and native clients use the owner's trailer and special-feature lists and open an extra using ordinary authorized playback. Each extra inherits the owner's library permissions and has a stable ID for its path within that library location, including across scans and restart. Extras stay out of Home, general browse and search, and Next Up. Authorized direct or explicit ID lookups still resolve them for playback. Media paths remain read-only.
+
+Run `uv run --offline --script qa/server/local_extras.py --desktop target/debug/jellyfin-rs` for stock Web and Linux Desktop playing trailers and features, a restricted viewer, and a warm restart followed by removal and reconciliation. Repeat with `--pinned` for stock Server.
+
 ### Movie versions
 
 Put versions of the same movie in the same folder using names such as `Signal (2024)/Signal (2024).mp4` and `Signal (2024)/Signal (2024) - 360p.mp4`. A scan groups matching sibling files into one movie card. Stock Web's version picker still negotiates and streams the selected file, with that file's streams and chapters. The server keeps the prior movie ID when its primary file survives and still accepts authorized lookups of the individual version IDs. Versions in other folders or libraries are separate.
