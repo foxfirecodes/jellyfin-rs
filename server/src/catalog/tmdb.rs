@@ -474,6 +474,9 @@ impl Pass<'_> {
         if self.complete(item) {
             return item.online.clone();
         }
+        if let Some(id) = item.identified_tmdb {
+            return self.by_id(item, "movie", id).await;
+        }
         if let Some(id) = self.saved_lookup(item) {
             return self.by_id(item, "movie", id).await;
         }
@@ -504,6 +507,9 @@ impl Pass<'_> {
         if self.complete(item) {
             return item.online.clone();
         }
+        if let Some(id) = item.identified_tmdb {
+            return self.by_id(item, "tv", id).await;
+        }
         if let Some(id) = self.saved_lookup(item) {
             return self.by_id(item, "tv", id).await;
         }
@@ -525,7 +531,7 @@ impl Pass<'_> {
         .flatten()
     }
 
-    async fn by_id(&self, item: &Item, kind: &str, id: u32) -> Online {
+    pub(super) async fn by_id(&self, item: &Item, kind: &str, id: u32) -> Online {
         let endpoint = format!("{kind}/{id}");
         let key = stable_id("tmdb-details", endpoint.as_bytes());
         let record = self
@@ -543,6 +549,60 @@ impl Pass<'_> {
             Online::default()
         };
         self.reconcile(item, incoming)
+    }
+
+    pub(super) async fn preview(
+        &self,
+        library: super::Library,
+        name: &str,
+        year: Option<u16>,
+        id: Option<u32>,
+    ) -> Result<Vec<serde_json::Value>> {
+        use serde_json::json;
+        let (kind, year_key) = match library {
+            super::Library::Movies => ("movie", "year"),
+            super::Library::Shows => ("tv", "first_air_date_year"),
+        };
+        let matches = if let Some(id) = id {
+            self.json::<Title>(&format!("{kind}/{id}"), &[("language", "en-US")])
+                .await?
+                .filter(|result| result.id == id)
+                .into_iter()
+                .collect()
+        } else {
+            let year_text = year.map(|year| year.to_string());
+            let mut query = vec![
+                ("query", name),
+                ("include_adult", "false"),
+                ("language", "en-US"),
+            ];
+            if let Some(year) = year_text.as_deref() {
+                query.push((year_key, year));
+            }
+            self.json::<Search>(&format!("search/{kind}"), &query)
+                .await?
+                .map_or(Vec::new(), |result| result.results)
+        };
+        Ok(matches
+            .into_iter()
+            .take(20)
+            .filter_map(|record| {
+                let year = record.year();
+                let poster = record
+                    .poster_path
+                    .as_deref()
+                    .and_then(image_path)
+                    .and_then(|(path, _)| self.provider.images.join(&format!("w500/{path}")).ok());
+                Some(json!({
+                    "Name": record.title.or(record.name)?,
+                    "ProductionYear": year,
+                    "ProviderIds": { "Tmdb": record.id.to_string() },
+                    "SearchProviderName": "TheMovieDb",
+                    "Overview": record.overview,
+                    "ImageUrl": poster.map(|url| url.to_string()),
+                }))
+            })
+            .collect())
     }
 
     async fn title(&self, item: &Item, kind: &str, title: &str, year: Option<u16>) -> Online {

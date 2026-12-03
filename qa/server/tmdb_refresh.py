@@ -114,6 +114,32 @@ def main():
         browser.snap(args.evidence / "still-open.png")
         browser.invoke("Page.reload", ignoreCache=True)
         details(1)
+        until("Identify fixture checks did not finish", (args.work / "identify-ready").exists, 15)
+        browser.invoke("Page.navigate", url=f"{args.origin}/web/#/details?id={args.other}")
+        browser.select("[...document.querySelectorAll('[data-action=menu], .btnMoreCommands')].find(e => e.checkVisibility())")
+        browser.click("button, [role=option]", text="Identify")
+        fields = until("Identify form did not show the provider ID field", lambda: browser.js(
+            "[...document.querySelectorAll('input')].filter(e => e.checkVisibility() && "
+            "(e.dataset.providerid || e.dataset.id || e.id || e.name).toLowerCase().includes('tmdb'))"
+            ".map(e => e.outerHTML).join('\\n')"))
+        (args.evidence / "identify-fields.txt").write_text(fields + "\n")
+        browser.select("[...document.querySelectorAll('input')].find(e => e.checkVisibility() && "
+                       "(e.dataset.providerid || e.dataset.id || e.id || e.name).toLowerCase().includes('tmdb'))")
+        browser.invoke("Input.insertText", text="16001")
+        browser.click("button", text="Search")
+        until("Identify did not show the expected preview", lambda: browser.js("document.body.innerText.includes('Lantern at Noon')"))
+        browser.snap(args.evidence / "identify-preview.png")
+        browser.select("[...document.querySelectorAll('.card, [data-index]')].find(e => e.checkVisibility() "
+                       "&& e.textContent.includes('Lantern at Noon'))")
+        browser.snap(args.evidence / "identify-confirm.png")
+        browser.click("button", text="OK")
+        until("Stock Web did not apply the ID", lambda: browser.js("true") and any(
+            row["path"].lower() == f"/items/remotesearch/apply/{args.other}" and row.get("status") == 204
+            for row in browser.network))
+        browser.invoke("Page.reload", ignoreCache=True)
+        until("Stock Web did not show the selected metadata", lambda: browser.js(
+            "document.body.innerText.includes('Selected provider plot')"))
+        browser.snap(args.evidence / "identified.png")
         (args.evidence / "actions.json").write_text(json.dumps({
             "actions": browser.actions, "open_overview_at_publication": open_overview,
         }, indent=2) + "\n")

@@ -117,6 +117,8 @@ async fn provider(
             "poster_path":"/local-must-win.png", "backdrop_path":"/beacon.png"}),
         ("/3/movie/112", None) => json!({"id":112, "title":"The Man Who Knew Too Much",
             "release_date":"1956-01-01", "overview":"Repaired missing plot", "poster_path":"/man.png"}),
+        ("/3/movie/16001", None) => json!({"id":16001, "title":"Lantern at Noon",
+            "release_date":"1956-09-03", "overview":"Selected provider plot", "poster_path":"/lantern-noon.png"}),
         ("/3/search/tv", Some("Lantern")) if query["first_air_date_year"] == "2024" => json!({
             "results": [{"id": 40, "name": "Lantern", "first_air_date": "2024-01-01",
                 "overview": "Series summary", "poster_path": "/series.png"}]
@@ -153,6 +155,19 @@ async fn read_json(app: &Router, uri: &str, token: &str) -> Value {
     let response = request(app, "GET", uri, token).await;
     assert_eq!(response.status(), StatusCode::OK, "{uri}");
     serde_json::from_slice(&to_bytes(response.into_body(), 256 * 1024).await.unwrap()).unwrap()
+}
+
+async fn post_json(app: &Router, uri: &str, token: &str, data: Value) -> Response {
+    app.clone()
+        .oneshot(
+            Request::post(uri)
+                .header("x-emby-token", token)
+                .header("content-type", "application/json")
+                .body(Body::from(data.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
 }
 
 async fn detail(app: &Router, id: &Value, token: &str) -> Value {
@@ -1009,7 +1024,9 @@ async fn movie_release_evidence_survives_lookup_and_restart() {
         request(
             &app,
             "POST",
-            &format!("/Items/{amber_id}/Refresh?MetadataRefreshMode=FullRefresh&ReplaceAllMetadata=true"),
+            &format!(
+                "/Items/{amber_id}/Refresh?MetadataRefreshMode=FullRefresh&ReplaceAllMetadata=true"
+            ),
             &token
         )
         .await
@@ -1139,11 +1156,11 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
     .unwrap();
     let legacy = stable_id("movie", b"kpop demon hunters\0Some(2025)");
     fs::write(provider.cache.join(format!("{legacy}.json")), b"null").unwrap();
-    let catalog = catalog(Some(&provider));
+    let initial_catalog = catalog(Some(&provider));
     let web_dir = env::var_os("JELLYFIN_QA_TMDB_WEB").map(PathBuf::from);
     let state = api::State::new(
         store,
-        catalog,
+        initial_catalog,
         web_dir.clone(),
         "Metadata fixture".into(),
         None,
@@ -1158,14 +1175,17 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
         .unwrap();
     state.start_catalog();
     let scheduled = read_json(&app, "/ScheduledTasks", &admin).await;
-    let scan = scheduled
+    let scan_task = scheduled
         .as_array()
         .unwrap()
         .iter()
         .find(|task| task["Key"] == "RefreshLibrary")
         .unwrap();
-    assert_eq!(scan["State"], "Running");
-    let start = format!("/ScheduledTasks/Running/{}", scan["Id"].as_str().unwrap());
+    assert_eq!(scan_task["State"], "Running");
+    let start = format!(
+        "/ScheduledTasks/Running/{}",
+        scan_task["Id"].as_str().unwrap()
+    );
     let refresh = format!(
         "/Items/{item}/Refresh?MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh&ReplaceAllMetadata=false&ReplaceAllImages=false"
     );
@@ -1280,7 +1300,8 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
     };
     let calls_before_missing = fixture.calls.lock().unwrap().len();
     fs::write(work.path().join("scan-finished"), "").unwrap();
-    if let Some(mut child) = web_task {
+    let mut browser = web_task;
+    if let Some(child) = &mut browser {
         tokio::time::timeout(Duration::from_secs(20), async {
             while !work.path().join("healthy-requested").exists() {
                 assert!(
@@ -1301,13 +1322,6 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
         fs::write(work.path().join("missing-finished"), "").unwrap();
         refreshed(&app, &id, &admin, "KPop provider fixture revision 1").await;
         fs::write(work.path().join("refresh-finished"), "").unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_secs(45), child.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success()
-        );
     } else {
         assert_eq!(
             request(&app, "POST", &refresh, &admin).await.status(),
@@ -1337,15 +1351,110 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
         detail(&app, &json!(other), &admin).await["ProviderIds"]["Tmdb"],
         "112"
     );
-    let calls = fixture.calls.lock().unwrap();
     assert_eq!(
-        calls
+        fixture
+            .calls
+            .lock()
+            .unwrap()
             .iter()
             .filter(|call| call.contains("query=KPop+Demon+Hunters&"))
             .count(),
         2
     );
+    let other_id = json!(other);
+    let before = detail(&app, &other_id, &admin).await;
+    assert_eq!(
+        request(&app, "POST", &format!("/UserFavoriteItems/{other}"), &admin)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let apply_uri = format!("/Items/RemoteSearch/Apply/{other}?ReplaceAllImages=true");
+    let candidate = json!({"ProviderIds":{"Tmdb":"16001"}});
+    if let Some(child) = &mut browser {
+        fs::write(work.path().join("identify-ready"), "").unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(45), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    } else {
+        let search = post_json(
+            &app,
+            "/Items/RemoteSearch/Movie",
+            &admin,
+            json!({"ItemId": other, "SearchInfo": {"ProviderIds": {"Tmdb": "16001"}}}),
+        )
+        .await;
+        assert_eq!(search.status(), StatusCode::OK);
+        let preview: Value =
+            serde_json::from_slice(&to_bytes(search.into_body(), METADATA_BYTES).await.unwrap())
+                .unwrap();
+        assert_eq!(preview[0]["Name"], "Lantern at Noon");
+        assert_eq!(preview[0]["ProviderIds"], candidate["ProviderIds"]);
+        assert!(
+            preview[0]["ImageUrl"]
+                .as_str()
+                .unwrap()
+                .ends_with("/lantern-noon.png")
+        );
+        assert_eq!(
+            post_json(&app, &apply_uri, &admin, candidate)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let check = |current: Value| {
+        assert_eq!(current["Id"], other_id);
+        assert_eq!(current["ProviderIds"]["Tmdb"], "16001");
+        assert_eq!(current["Overview"], "Selected provider plot");
+        assert_eq!(current["UserData"]["IsFavorite"], true);
+        assert_eq!(current["MediaStreams"], before["MediaStreams"]);
+        assert!(current["ImageTags"]["Primary"].is_string());
+    };
+    check(detail(&app, &other_id, &admin).await);
+    assert_eq!(
+        request(&app, "POST", &start, &admin).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    state.drain_catalog().await;
+    check(detail(&app, &other_id, &admin).await);
     state.stop_catalog();
+    state.drain_catalog().await;
+    let provider = Tmdb::new(
+        &data,
+        "synthetic-test-read-token",
+        format!("{origin}/3/").parse().unwrap(),
+        format!("{origin}/images/").parse().unwrap(),
+    )
+    .unwrap();
+    let store = Arc::new(Store::open(&data).unwrap());
+    let reopened_catalog = Catalog::configured(
+        Some(&movies),
+        None,
+        Vec::new(),
+        &store,
+        None,
+        Some(&provider),
+    )
+    .unwrap();
+    let restarted = api::State::new(
+        store,
+        reopened_catalog,
+        None,
+        "Restarted".into(),
+        None,
+        Some(provider),
+    );
+    let restarted_app = api::router(restarted.clone());
+    check(detail(&restarted_app, &other_id, &admin).await);
+    restarted.start_catalog();
+    restarted.drain_catalog().await;
+    check(detail(&restarted_app, &other_id, &admin).await);
+    restarted.stop_catalog();
     provider_task.abort();
 }
 

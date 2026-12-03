@@ -1,6 +1,7 @@
 mod accounts;
 mod artwork;
 mod hls;
+mod identify;
 mod library;
 mod library_admin;
 mod quick_connect;
@@ -196,6 +197,9 @@ pub fn router(state: State) -> Router {
             post(set_played_legacy).delete(set_played_legacy),
         )
         .route("/items/{id}/refresh", post(refresh_item))
+        .route("/items/{id}/externalidinfos", get(identify::external_ids))
+        .route("/items/remotesearch/{kind}", post(identify::search))
+        .route("/items/remotesearch/apply/{id}", post(identify::apply))
         .route("/library/refresh", post(tasks::start_library_scan))
         .route(
             "/library/virtualfolders",

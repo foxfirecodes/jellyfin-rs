@@ -249,6 +249,20 @@ pub enum RefreshError {
     Missing,
 }
 
+#[derive(Debug)]
+pub enum IdentifyError {
+    Disabled,
+    Missing,
+    UnknownId,
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for IdentifyError {
+    fn from(value: anyhow::Error) -> Self {
+        Self::Failed(value)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ItemRefreshMode {
     Scan,
@@ -308,6 +322,80 @@ impl CatalogState {
 
     pub fn snapshot(&self) -> Arc<Catalog> {
         self.current.read().expect("published catalogue").clone()
+    }
+
+    pub async fn search_identification(
+        &self,
+        kind: Library,
+        name: &str,
+        year: Option<u16>,
+        id: Option<u32>,
+    ) -> Result<Vec<Value>, IdentifyError> {
+        let provider = self.tmdb.as_ref().ok_or(IdentifyError::Disabled)?;
+        let _slot = self
+            .refreshes
+            .acquire()
+            .await
+            .context("lookup service stopped")?;
+        Ok(provider
+            .pass(Lookup::Refresh, &self.shutdown)
+            .preview(kind, name, year, id)
+            .await?)
+    }
+
+    pub async fn apply_identification(
+        &self,
+        id: &str,
+        provider_id: u32,
+        replace_images: bool,
+    ) -> Result<(), IdentifyError> {
+        let provider = self.tmdb.as_ref().ok_or(IdentifyError::Disabled)?;
+        let _slot = self
+            .refreshes
+            .acquire()
+            .await
+            .context("lookup service stopped")?;
+        let _provider = provider.refresh.lock().await;
+        let catalog = self.snapshot();
+        let item = catalog
+            .items
+            .get(id)
+            .filter(|item| item.can_identify())
+            .ok_or(IdentifyError::Missing)?;
+        let kind = if matches!(item.kind, Kind::Series) {
+            "tv"
+        } else {
+            "movie"
+        };
+        let pass = provider.pass(
+            Lookup::Replace {
+                metadata: true,
+                images: replace_images,
+            },
+            &self.shutdown,
+        );
+        let incoming = pass.by_id(item, kind, provider_id).await;
+        if incoming.id != Some(provider_id) {
+            return Err(IdentifyError::UnknownId);
+        }
+        let mut current = self.current.write().expect("published catalogue");
+        let previous = current.items.get(id).ok_or(IdentifyError::Missing)?;
+        let mut updated = previous.as_ref().clone();
+        updated.identified_tmdb = Some(provider_id);
+        updated.online = incoming;
+        if self.shutdown.is_cancelled() {
+            return Err(anyhow::anyhow!("item identification cancelled").into());
+        }
+        let library = &current.library_of(previous).id;
+        let bytes = serde_json::to_vec(&updated).context("encode identified item")?;
+        self.store.checkpoint_catalogue(library, &[(id, bytes)])?;
+        let updated = Arc::new(updated);
+        Arc::make_mut(&mut current)
+            .items
+            .insert(id.to_owned(), updated.clone());
+        self.changes
+            .record(&current, [Published::Updated(&updated)]);
+        Ok(())
     }
 
     fn publish_verified(
@@ -1166,6 +1254,8 @@ pub struct Item {
     pub subtitles: Vec<Subtitle>,
     local_title: bool,
     online: Online,
+    #[serde(default)]
+    identified_tmdb: Option<u32>,
 }
 
 impl Item {
@@ -1223,7 +1313,12 @@ impl Item {
     }
 
     pub fn tmdb_id(&self) -> Option<u32> {
-        self.online.id
+        self.identified_tmdb.or(self.online.id)
+    }
+
+    pub fn can_identify(&self) -> bool {
+        matches!(self.kind, Kind::Series)
+            || matches!(&self.kind, Kind::Movie(video) if video.source.file().is_some())
     }
 
     pub fn primary(&self) -> Option<&Artwork> {
@@ -1414,6 +1509,7 @@ impl Item {
             subtitles: Vec::new(),
             local_title,
             online: Online::default(),
+            identified_tmdb: None,
         }
     }
 }
@@ -2360,6 +2456,7 @@ impl Catalog {
                 let mut browse = old.browse.clone();
                 browse.include(&movie.browse);
                 movie.browse = browse;
+                movie.identified_tmdb = old.identified_tmdb;
             }
             movie.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
             movie.primary = match Artwork::movie_primary(&id, path) {
@@ -2519,6 +2616,10 @@ impl Catalog {
                     .into_iter()
                     .collect();
                 item.thumb = Artwork::find(&series_id, root, &["thumb", "landscape"]);
+                item.identified_tmdb = previous
+                    .items
+                    .get(&series_id)
+                    .and_then(|old| old.identified_tmdb);
                 if let Some(metadata) = metadata {
                     item.online = previous
                         .items
