@@ -340,6 +340,7 @@ fn dto(
         data["Container"] = json!(video.container);
         data["RunTimeTicks"] = json!(video.duration_ticks());
         if let Some(prefs) = prefs {
+            data["Chapters"] = json!(video.chapters.as_deref().unwrap_or_default());
             let source = item.media_source(&video, true, prefs);
             data["MediaStreams"] = source["MediaStreams"].clone();
             data["MediaSources"] = json!([source]);

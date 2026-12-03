@@ -579,8 +579,8 @@ impl CatalogState {
         let root = &location.path;
         let last = item.video().context("item has no video")?;
         let source = Source::open(&last.source.file().context("refresh a local file")?.path)?;
-        let video = if cfg!(unix) && last.reusable(&source).await? {
-            last
+        let video = if let Some(video) = last.reuse(&source, &self.shutdown).await? {
+            video
         } else {
             Arc::new(
                 Video::probe(
@@ -1404,7 +1404,7 @@ impl Item {
     }
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Video {
     pub source: VideoSource,
     duration: Option<i64>,
@@ -1414,9 +1414,12 @@ pub struct Video {
     pub bitrate: Option<u64>,
     pub tracks: Vec<Track>,
     pub fonts: Vec<FontAttachment>,
+    // None denotes a record written before chapter extraction was available.
+    #[serde(default)]
+    pub chapters: Option<Vec<Chapter>>,
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoSource {
     File(Source),
     Tcp(SocketAddr),
@@ -1439,14 +1442,14 @@ impl VideoSource {
     }
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum TransportClock {
     Continuous,
     Growing,
     Spliced,
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FontAttachment {
     pub index: i32,
     pub size: u64,
@@ -1454,7 +1457,7 @@ pub struct FontAttachment {
     pub mime: String,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Track {
     pub index: i32,
     pub codec_type: String,
@@ -1484,7 +1487,7 @@ pub struct Track {
     side_data_list: Vec<TrackSideData>,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct TrackSideData {
     side_data_type: String,
     dv_profile: Option<u8>,
@@ -1622,7 +1625,7 @@ impl FrameSize {
     }
 }
 
-#[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Disposition {
     #[serde(default)]
     default: u8,
@@ -1728,6 +1731,61 @@ struct Probe {
     format: Format,
     #[serde(default)]
     programs: Vec<serde::de::IgnoredAny>,
+    #[serde(default, flatten)]
+    chapters: ProbeChapters,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Chapter {
+    name: String,
+    start_position_ticks: i64,
+}
+
+#[derive(Default, Deserialize)]
+struct ProbeChapters {
+    #[serde(default)]
+    chapters: Vec<ProbeChapter>,
+}
+
+#[derive(Deserialize)]
+struct ProbeChapter {
+    start_time: Option<String>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+}
+
+impl ProbeChapters {
+    fn timeline(self, duration: Option<i64>) -> Vec<Chapter> {
+        let mut starts = BTreeMap::new();
+        for chapter in self.chapters {
+            let Some(seconds) = chapter
+                .start_time
+                .as_deref()
+                .and_then(|time| time.parse::<f64>().ok())
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            else {
+                continue;
+            };
+            let ticks = (seconds * (1000 * TICKS_PER_MS) as f64).round() as i64;
+            if duration.is_some_and(|duration| ticks < duration) {
+                starts.entry(ticks).or_insert_with(|| {
+                    chapter.tags.into_iter().find_map(|(key, title)| {
+                        (key.eq_ignore_ascii_case("title") && !title.trim().is_empty())
+                            .then_some(title)
+                    })
+                });
+            }
+        }
+        starts
+            .into_iter()
+            .enumerate()
+            .map(|(index, (start_position_ticks, title))| Chapter {
+                name: title.unwrap_or_else(|| format!("Chapter {}", index + 1)),
+                start_position_ticks,
+            })
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -2444,11 +2502,10 @@ impl Catalog {
         let previous = self.items.get(id).and_then(|item| item.video());
         let probe = async {
             let source = Source::open(path)?;
-            if cfg!(unix)
-                && let Some(video) = &previous
-                && video.reusable(&source).await?
+            if let Some(video) = &previous
+                && let Some(reused) = video.reuse(&source, cancel).await?
             {
-                return Ok(video.clone());
+                return Ok(reused);
             }
             let video = Video::probe(source, container, cancel, remux).await?;
             ensure!(
@@ -2545,9 +2602,37 @@ impl Video {
             .is_some_and(|file| file == current || (self.growing() && file.accepts_append(current)))
     }
 
-    async fn reusable(&self, source: &Source) -> Result<bool> {
-        Ok(self.accepts_snapshot(source)
-            && (self.container != "ts" || source.recording_marker().await? == self.growing()))
+    async fn reuse(
+        self: &Arc<Self>,
+        source: &Source,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Arc<Self>>> {
+        if !cfg!(unix)
+            || !self.accepts_snapshot(source)
+            || (self.container == "ts" && source.recording_marker().await? != self.growing())
+        {
+            return Ok(None);
+        }
+        if self.chapters.is_some() {
+            return Ok(Some(self.clone()));
+        }
+        // Backfill older catalogue records without rediscovering streams or packet indexes.
+        let mut command = Self::ffprobe(&self.container);
+        command.args([
+            "-show_chapters",
+            "-show_entries",
+            "chapter=start_time:chapter_tags=title",
+        ]);
+        let output = Self::run_probe(command, &source.path, cancel, Duration::from_secs(8)).await?;
+        ensure!(output.status.success(), "could not read chapter metadata");
+        ensure!(
+            *source == Source::open(&source.path)?,
+            "media changed while reading chapters"
+        );
+        let probe: ProbeChapters = serde_json::from_slice(&output.stdout)?;
+        let mut video = self.as_ref().clone();
+        video.chapters = Some(probe.timeline(video.duration));
+        Ok(Some(Arc::new(video)))
     }
 
     pub fn growing(&self) -> bool {
@@ -2603,7 +2688,7 @@ impl Video {
     ) -> Result<Self> {
         let mut command = Self::ffprobe(container);
         let growing = cfg!(unix) && container == "ts" && source.recording_marker().await?;
-        command.args(["-show_format", "-show_streams"]);
+        command.args(["-show_format", "-show_streams", "-show_chapters"]);
         if container == "ts" {
             command.arg("-show_programs");
         }
@@ -2718,6 +2803,7 @@ impl Video {
             format,
             streams,
             programs,
+            chapters,
         } = serde_json::from_slice(&output.stdout)
             .with_context(|| format!("read ffprobe metadata for {label}"))?;
         ensure!(
@@ -2758,6 +2844,7 @@ impl Video {
             bitrate: format.bit_rate.and_then(|value| value.parse().ok()),
             tracks,
             fonts,
+            chapters: Some(chapters.timeline(duration)),
         })
     }
 
