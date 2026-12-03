@@ -16,7 +16,7 @@ backup::create	P	Creates a Rust-format online database and uploaded-poster backu
 backup::manifest	I	Inspects a managed Rust backup by filename or the listed path.
 backup::download	I	Rust extension. Streams a managed backup attachment for administrators.
 download	I	Serves completed file media as an attachment with byte ranges after current library and download permission checks.
-system_info	P	Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing.
+system_info	P	Basic identity and library monitoring capability for user sessions or a maintenance API key. Upstream installation, restart, update, storage and device state is missing.
 endpoint	P	Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping.
 GET /system/configuration/encoding	P	Fixed fallback-font flag only.
 accounts::public_users	N	Always empty. There is no public user picker data.
@@ -32,6 +32,9 @@ accounts::save_playback_preferences	P	Supported playback preferences only. Remai
 accounts::save_policy	P	Admin, disabled, library ACL, downloads, collection management, SyncPlay and transcoding policy. Other policies are absent.
 accounts::auth_providers	P	Single built-in provider. No authentication provider extensions.
 accounts::password_reset_providers	N	Returns a provider descriptor, while password recovery endpoints are absent.
+service_keys::list	P	Signed-in administrator lists recoverable service keys on Unix. A service key cannot manage keys.
+service_keys::create	P	Signed-in administrator issues a scoped maintenance key on Unix.
+service_keys::revoke	P	Signed-in administrator revokes the named key on Unix. Revocation is idempotent.
 accounts::network_config	P	Fixed remote-access field only. No read/write upstream network settings.
 setup::cultures	I	Language culture list used by metadata and subtitle selectors.
 setup::countries	P	United States setup default only. Other callers receive the empty compatibility list.
@@ -60,7 +63,7 @@ trickplay::manifest	P	Authorized image-only HLS manifest for the supported local
 identify::external_ids	P	Movie and series IDs for enabled providers. Other item types lack upstream provider definitions.
 identify::search	P	Searches enabled movie/series providers with supported name and ID inputs.
 identify::apply	P	Validates and persists supported movie/series provider selections across reconciliation. Other media/provider workflows are absent.
-tasks::start_library_scan	I	Admin requests an asynchronous full-library scan.
+tasks::start_library_scan	I	An administrator or a maintenance API key requests an asynchronous full-library scan.
 virtual_folders	P	Named Movies/Shows folders with supported metadata options and persisted real-time monitoring.
 library_admin::add	P	Creates Movies/Shows with supported options and real-time monitoring. Setup is limited to operator-approved local roots.
 library_admin::remove	I	Removes a configured named library.
@@ -77,8 +80,8 @@ media_folders	P	Catalog media folders and permissions for supported types.
 empty_admin_page	N	Empty compatibility response. No channel system.
 accounts::devices	P	Signed-in devices and user attachment. No device profiles/options/info APIs.
 accounts::revoke_devices	I	Revokes the selected signed-in devices and their tokens.
-tasks::scheduled_tasks	P	Library scan only. Other upstream tasks are absent.
-tasks::scheduled_task	P	Only the library scan task is addressable.
+tasks::scheduled_tasks	P	Administrators and maintenance API keys can read the library scan task. Other upstream tasks are absent.
+tasks::scheduled_task	P	Administrators and maintenance API keys can read the library scan task by ID.
 tasks::set_scan_triggers	P	Timer triggers for the library scan. Broader task/trigger support is absent.
 tasks::start_scan_task	P	Starts the library scan task only.
 tasks::stop_scan_task	P	Stops the library scan task only.

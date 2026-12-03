@@ -11,7 +11,7 @@
 /dashboard/backups	NNP	Stock Web creates, lists and inspects default backups on Rust Server. Optional archive sections and server restart restore are unsupported. Rust recovery uses an offline CLI.
 /dashboard/branding	NNN	Compatibility defaults only. Save and splash assets are missing.
 /dashboard/devices	NNP	Signed-in devices and revocation work. Device options and richer info are missing.
-/dashboard/keys	NNN	API-key CRUD is absent.
+/dashboard/keys	NNI	Stock Web lists, creates and revokes maintenance API keys with a signed-in administrator on Unix.
 /dashboard/libraries	NNP	Library add, remove, settings, paths and refresh for Movies/Shows. Rename and other media types are missing.
 /dashboard/libraries/display	NNN	Global display configuration APIs are missing.
 /dashboard/libraries/metadata	NNN	Global metadata configuration is missing. Per-library provider setup lives on the Libraries page.

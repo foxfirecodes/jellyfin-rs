@@ -41,7 +41,7 @@ Upstream [Users](../../original/jellyfin/Jellyfin.Server.Implementations/Users),
 | S22 | List, create, rename, disable and delete local users | I | I | Administrator policy, account CRUD and last-admin protection. See [accounts QA](../server/accounts.py). |
 | S23 | Public sign-in user visibility and password recovery | I | N | User list always empty publicly; add visibility policy, known/unknown user recovery and PIN flow. |
 | S24 | Password management and authentication providers | I | P | Change/reset by administrator and password change by user. Add pluggable authentication/reset providers and related provider policies. |
-| S25 | API keys | I | N | Add API key listing, creation, authentication and revocation. |
+| S25 | API keys | I | P | Stock Web creation, list and revoke with a signed-in administrator on Unix. Header-only keys permit system info and library scan/monitoring. User, playback and management endpoints retain session authorization. Managed restores omit service keys. See [scope and storage](../../specs/media-server.md#api-keys). |
 | S26 | Device listing, capabilities, access rules and revocation | I | P | Lists and revokes signed-in devices. Add device details/options, restricted device policy and meaningful capability registration. See [devices QA](../server/devices.py). |
 | S27 | Quick Connect | I | P | Initiation, approval, polling, expiry and redemption. Add administrator enable/disable. See [Quick Connect QA](../server/quick_connect.py). |
 | S28 | Library and transcoding access policy | I | I | Per-user library and remux, audio/video transcode access enforced on requests and active work. See [library access QA](../server/library_access.py) and [policy QA](../server/transcode_policy.py). |

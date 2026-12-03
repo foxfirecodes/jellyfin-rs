@@ -12,6 +12,7 @@ mod lists;
 mod media_segments;
 mod playback_sessions;
 mod quick_connect;
+mod service_keys;
 mod setup;
 mod subtitle_management;
 mod syncplay;
@@ -200,6 +201,17 @@ pub fn router(state: State) -> Router {
         )
         .route("/users/{user}/policy", post(accounts::save_policy))
         .route("/auth/providers", get(accounts::auth_providers))
+        .route(
+            "/auth/keys",
+            get(service_keys::list)
+                .post(service_keys::create)
+                .layer(axum::middleware::map_response(setup::no_store_response)),
+        )
+        .route(
+            "/auth/keys/{key}",
+            delete(service_keys::revoke)
+                .layer(axum::middleware::map_response(setup::no_store_response)),
+        )
         .route(
             "/auth/passwordresetproviders",
             get(accounts::password_reset_providers),
@@ -450,7 +462,7 @@ pub fn router(state: State) -> Router {
             "/setup",
             get(setup::entry)
                 .post(setup::claim)
-                .layer(axum::middleware::map_response(setup::entry_response)),
+                .layer(axum::middleware::map_response(setup::no_store_response)),
         )
         .route(
             "/startup/configuration",
@@ -809,7 +821,10 @@ async fn public_info(
     (response_headers, Json(info))
 }
 
-async fn system_info(ExtractState(state): ExtractState<State>, _: Scope) -> Json<Value> {
+async fn system_info(
+    ExtractState(state): ExtractState<State>,
+    _: service_keys::MaintenanceAccess,
+) -> Json<Value> {
     let mut info = public_dto(&state.0);
     info["SupportsLibraryMonitor"] = json!(true);
     // Stock Playback settings enumerate this array before enabling the form.

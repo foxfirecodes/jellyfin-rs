@@ -1,4 +1,7 @@
-use super::{ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, key, syncplay::SyncPlay};
+use super::{
+    ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, key,
+    service_keys::MaintenanceAccess, syncplay::SyncPlay,
+};
 use crate::catalog::{ScanOutcome, ScanStart, ScanState, ScanTrigger};
 use axum::{
     Json,
@@ -17,9 +20,9 @@ const SCAN_TASK_NAME: &str = "Scan Media Library";
 
 pub(super) async fn start_library_scan(
     ExtractState(state): ExtractState<State>,
-    scope: Scope,
+    access: MaintenanceAccess,
 ) -> ApiResult<StatusCode> {
-    scope.require_admin()?;
+    access.require_scan_access()?;
     state.0.catalog.queue_scan(ScanStart::Refresh);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -50,18 +53,18 @@ pub(super) async fn stop_scan_task(
 
 pub(super) async fn scheduled_tasks(
     ExtractState(state): ExtractState<State>,
-    scope: Scope,
+    access: MaintenanceAccess,
 ) -> ApiResult<Json<[Value; 1]>> {
-    scope.require_admin()?;
+    access.require_scan_access()?;
     Ok(Json([task_dto(&state.0.catalog.scan_state())]))
 }
 
 pub(super) async fn scheduled_task(
     ExtractState(state): ExtractState<State>,
-    scope: Scope,
+    access: MaintenanceAccess,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    scope.require_admin()?;
+    access.require_scan_access()?;
     check_task_id(&id)?;
     Ok(Json(task_dto(&state.0.catalog.scan_state())))
 }

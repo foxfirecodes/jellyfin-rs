@@ -18,7 +18,7 @@
 | `#/dashboard/backups` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L7) | N | N | P | Stock Web creates, lists and inspects default backups on Rust Server. Optional archive sections and server restart restore are unsupported. Rust recovery uses an offline CLI. |
 | `#/dashboard/branding` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L8) | N | N | N | Compatibility defaults only. Save and splash assets are missing. |
 | `#/dashboard/devices` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L9) | N | N | P | Signed-in devices and revocation work. Device options and richer info are missing. |
-| `#/dashboard/keys` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L11) | N | N | N | API-key CRUD is absent. |
+| `#/dashboard/keys` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L11) | N | N | I | Stock Web lists, creates and revokes maintenance API keys with a signed-in administrator on Unix. |
 | `#/dashboard/libraries` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L12) | N | N | P | Library add, remove, settings, paths and refresh for Movies/Shows. Rename and other media types are missing. |
 | `#/dashboard/libraries/display` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L13) | N | N | N | Global display configuration APIs are missing. |
 | `#/dashboard/libraries/metadata` | [Dashboard](../../original/jellyfin-web/src/apps/dashboard/routes/_asyncRoutes.ts#L14) | N | N | N | Global metadata configuration is missing. Per-library provider setup lives on the Libraries page. |

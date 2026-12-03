@@ -77,13 +77,32 @@ Finish retires setup, starts indexing the libraries, and returns Web to normal s
 
 Run `uv run --offline --script qa/server/browser_setup.py` with the built server, Chromium, FFmpeg and pinned Web image to replay setup through playback with synthetic media. The replay also checks an actively held index, atomic first-user creation, path restrictions, retired credentials, and standalone CLI setup.
 
+### API keys
+
+On a Unix server, sign in as an administrator and open **Dashboard → API Keys**. **New API Key** creates a key with an app label. Refreshing the list displays existing keys, and **Revoke** immediately invalidates the selected key. Labels accept up to 64 UTF-16 code units. The management routes also accept administrator user sessions over HTTP. Their responses use `Cache-Control: no-store`.
+
+Send a service key using `Authorization: MediaBrowser Token="<key>"` or the `X-Emby-Token` header. Service keys support these maintenance operations.
+
+| Method and path | Operation |
+| --- | --- |
+| `GET /System/Info` | Read server identity. |
+| `POST /Library/Refresh` | Queue a library scan. |
+| `GET /ScheduledTasks` | Read the supported library scan task and its status. |
+| `GET /ScheduledTasks/{taskId}` | Read the task by ID. |
+
+Use a signed-in user session for other endpoints. This includes key management, task trigger edits, browsing, playback, devices and SyncPlay. Service keys have no user identity and cannot authenticate from a query string.
+
+The stock dashboard displays the full key and sends it in the path when revoking it. Rust keeps recoverable keys under `api-keys/` in the service data directory with owner-only directory and SQLite file permissions. Redact the key segment of `DELETE /Auth/Keys/{key}` in reverse-proxy access logs. Keys survive ordinary restarts and stay outside managed backup archives. Issue fresh service keys after a managed restore.
+
+Run `uv run --offline --script qa/server/api_keys.py` with a built Rust server, Chromium and the pinned Jellyfin image. The replay exercises the dashboard, a key-driven scan, account-route denial, private storage, revocation after restart and a fresh restore.
+
 ### Managed backups and restore
 
 An administrator can open **Dashboard → Backups → Create Backup** in stock Web. Leave **Metadata**, **Subtitles** and **Trickplay** clear. The default workflow creates a backup of the running Rust server, lists it, and shows its creation date, server version and archive path. The stock restore button starts upstream's in-place restart workflow, which Rust leaves unavailable. Use the offline CLI below to recover into a fresh directory. [Pinned backup API](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/BackupController.cs)
 
 Rust serves `GET /Backup`, `POST /Backup/Create`, `GET /Backup/Manifest?path=…` and its own `GET /Backup/Download?path=…` to administrators. The path can be the listed server path or its filename. Download streams an attachment. Stock Web has no download button. `Create` accepts the default database selection and returns HTTP 400 for optional sections or `Database=false`. Only one creation can run at a time. Archives are kept in `backups/` under the data directory. Retention is manual and there is no delete action, scheduled backup, or background job API.
 
-The Rust `.tar.gz` format contains a versioned manifest, an online SQLite snapshot, and the uploaded Primary and Backdrop images and managed subtitles referenced by that snapshot. Capture shares the catalogue's managed file publication lock. Compression runs after capture, and listing sees the archive only after publication. SQLite carries the server and account IDs, password hashes, device and token records, saved watch positions and favorites, library permissions, folders and settings, scan schedules, and catalogue checkpoints. Restore clears bearer tokens and unfinished playback sessions from the recovered database. Treat the archive as private service state.
+The Rust `.tar.gz` format contains a versioned manifest, an online SQLite snapshot, and the uploaded Primary and Backdrop images and managed subtitles referenced by that snapshot. Capture shares the catalogue's managed file publication lock. Compression runs after capture, and listing sees the archive only after publication. SQLite carries the server and account IDs, password hashes, device and token records, saved watch positions and favorites, library permissions, folders and settings, scan schedules, and catalogue checkpoints. Restore clears bearer tokens and unfinished playback sessions from the recovered database. Reissue [service API keys](#api-keys) after recovery. Treat the archive as private service state.
 
 Stop any existing service before switching its data path. Run the restore separately with an existing parent and a destination that does not exist. It checks the archive format, gzip integrity, permitted entries, supported SQLite schema and integrity, and references to uploaded artwork and managed subtitles before publishing the complete directory. On startup Rust resolves uploads inside the current data directory, including when a container serves the recovered directory at a different mount path. Earlier archives with artwork and no managed subtitles use the same format and remain restorable. The atomic restore command is available on Linux and macOS. Use a Rust build that supports the archive's file types and schema. Upstream Jellyfin archives use a separate format.
 
