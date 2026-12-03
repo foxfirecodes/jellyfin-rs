@@ -3,6 +3,7 @@ use crate::{
     api,
     catalog::{
         Catalog, Library, LibrarySpec, Tmdb,
+        episode_name::absolute_number,
         tmdb::tests::{
             age_checked_items, detail, png, post_json, read_json, request, run_one_timer,
         },
@@ -242,9 +243,9 @@ async fn configured_series_providers_scan_identify_and_restart() {
     let anime = work.join("Anime");
     let unconfigured = work.join("Unconfigured");
     let seed = work.join("sample.mp4");
-    let episode1 = shows.join("Lighthouse Patrol (2021)/Season 01/Lighthouse Patrol S01E01.mp4");
+    let episode1 = shows.join("Lighthouse Patrol (2021)/Season 01/Lighthouse Patrol S01.E01.mp4");
     let episode2 = shows.join("Lighthouse Patrol (2021)/Season 01/Lighthouse Patrol S01E02.mp4");
-    let absolute = anime.join("[Tide] Sora no Tokei (2024) [1080p WEB-DL]/[Tide] Sora no Tokei - 012v2 [1080p] [517217ab].mp4");
+    let absolute = anime.join("[Tide] Sora no Tokei (2024) [1080p WEB-DL]/[Tide] Sora no Tokei - 012v2 (1920x1080 HEVC) [517217ab].mp4");
     let override_episode = absolute.with_file_name("[Tide] Sora no Tokei - 011 [1080p].mp4");
     let unmapped_episode = absolute.with_file_name("[Tide] Sora no Tokei - 013 [1080p].mp4");
     let private = unconfigured.join("Local Control/S01E01.mp4");

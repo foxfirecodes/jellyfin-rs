@@ -1130,7 +1130,7 @@ pub(super) fn match_title(mut titles: Vec<Title>, query: &str, year: Option<u16>
         .then_some(chosen)
 }
 
-fn title_key(name: &str) -> String {
+pub(super) fn title_key(name: &str) -> String {
     ComposingNormalizer::new_nfc()
         .normalize(name)
         .chars()
@@ -1196,29 +1196,4 @@ pub(super) fn series_name(mut name: &str) -> (String, Option<u16>) {
         title.to_owned()
     };
     (title, year)
-}
-
-pub(super) fn absolute_number(raw: &str, series: &str) -> Option<u16> {
-    let (stem, _) = series_name(raw);
-    let (title, number) = stem.rsplit_once(" - ")?;
-    let digits = number
-        .strip_prefix('E')
-        .or_else(|| number.strip_prefix('e'))
-        .unwrap_or(number);
-    let digits = if let Some((digits, version)) = digits.split_once('v') {
-        if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        digits
-    } else {
-        digits
-    };
-    let key = title_key(title);
-    let matched = key == title_key(series) || key == title_key(&series_name(series).0);
-    (matched
-        && !digits.is_empty()
-        && digits.len() <= 4
-        && digits.bytes().all(|byte| byte.is_ascii_digit()))
-    .then(|| digits.parse::<u16>().ok().filter(|number| *number > 0))
-    .flatten()
 }

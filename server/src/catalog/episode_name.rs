@@ -1,0 +1,145 @@
+use super::series_metadata::{series_name, title_key};
+
+pub(super) fn coordinates(stem: &str) -> Option<(u16, u16)> {
+    let lower = stem.to_ascii_lowercase();
+    let tokens = || {
+        lower
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .filter(|token| !token.is_empty())
+    };
+    let mut parts = tokens().peekable();
+    while let Some(part) = parts.next() {
+        if let Some(season) = part.strip_prefix('s') {
+            let numbers = season
+                .split_once('e')
+                .or_else(|| Some((season, parts.peek()?.strip_prefix('e')?)));
+            if let Some((season, episode)) = numbers
+                && let (Ok(season), Ok(episode)) = (season.parse(), episode.parse())
+            {
+                return Some((season, episode));
+            }
+        }
+    }
+    tokens().find_map(|part| {
+        let (season, episode) = part.strip_prefix('s').unwrap_or(part).split_once('x')?;
+        let (season, episode) = (season.parse::<u16>().ok()?, episode.parse::<u16>().ok()?);
+        // Resolution tags occupy the same lexical shape as older 1x02 names.
+        (season < 320 || episode < 144).then_some((season, episode))
+    })
+}
+
+fn without_release_tags(raw: &str) -> &str {
+    let trim = |ch| matches!(ch, ' ' | '_' | '\t');
+    let mut name = raw.trim_matches(trim);
+    if let Some((_, rest)) = name.strip_prefix('[').and_then(|name| name.split_once(']'))
+        && rest.starts_with(trim)
+    {
+        name = rest.trim_start_matches(trim);
+    }
+    loop {
+        let tag = name
+            .strip_suffix(']')
+            .and_then(|stem| stem.rsplit_once('['))
+            .or_else(|| {
+                name.strip_suffix(')')
+                    .and_then(|stem| stem.rsplit_once('('))
+            });
+        let Some((before, _)) = tag else { return name };
+        name = before.trim_end_matches(trim);
+    }
+}
+
+fn number(token: &str) -> Option<u16> {
+    let token = token.to_ascii_lowercase();
+    let token = token
+        .strip_prefix("ep")
+        .or_else(|| token.strip_prefix('e'))
+        .unwrap_or(&token);
+    let digits = if let Some((digits, version)) = token.split_once('v') {
+        if version.is_empty() || !version.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits
+    } else {
+        &token
+    };
+    (digits.len() <= 4 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| digits.parse::<u16>().ok())
+        .flatten()
+        .filter(|&value| value > 0)
+}
+
+fn hyphen_episodes(stem: &str) -> impl Iterator<Item = (&str, u16)> {
+    stem.rmatch_indices(" - ").filter_map(move |(split, _)| {
+        let episode = stem[split + 3..].split_ascii_whitespace().next()?;
+        Some((&stem[..split], number(episode)?))
+    })
+}
+
+pub(super) fn absolute_number(raw: &str, series: &str) -> Option<u16> {
+    let stem = without_release_tags(raw).replace('_', " ");
+    let title = title_key(&series_name(series).0);
+    let exact = title_key(series);
+    hyphen_episodes(&stem).find_map(|(label, episode)| {
+        let key = title_key(label);
+        (key == title || key == exact).then_some(episode)
+    })
+}
+
+pub(super) fn number_in_season(raw: &str) -> Option<u16> {
+    let stem = without_release_tags(raw);
+    let name = stem.replace('_', " ");
+    if let Some((_, episode)) = hyphen_episodes(&name).next() {
+        return Some(episode);
+    }
+    if let Some((_, last)) = stem.rsplit_once('_')
+        && let Some(number) = number(last)
+        && number < 1900
+    {
+        return Some(number);
+    }
+    let first = name.split_ascii_whitespace().next()?;
+    if first.to_ascii_lowercase().starts_with("ep") || first == name {
+        return number(first);
+    }
+    // A season directory can supply the season for filenames such as "03 - The Storm".
+    number(first).filter(|&episode| episode < 1900)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_coordinates_take_precedence_over_video_dimensions() {
+        assert_eq!(
+            coordinates("[1920x1080] Harbor S02.E03 - The Storm"),
+            Some((2, 3))
+        );
+        assert_eq!(coordinates("Harbor 1x09"), Some((1, 9)));
+        assert_eq!(coordinates("Harbor 2024x09"), Some((2024, 9)));
+        assert_eq!(
+            coordinates("[Crew] Harbor - 03 (1920x1080 HEVC FLAC)"),
+            None
+        );
+    }
+
+    #[test]
+    fn trusted_season_folders_allow_numbered_releases_with_aliases_and_tags() {
+        for (stem, episode) in [
+            ("[Crew] Alias - 03 [1080p][AAC][checksum]", 3),
+            ("[Crew] S2 - 04 - The Storm [1920x1080]", 4),
+            ("[Crew]_Alias_EP05_[BD_1080p_AAC]_(Bundle)", 5),
+            ("[Crew]_Alias!_06_(1920x1080_HEVC_FLAC)_[hash]", 6),
+            ("07 - A New Day", 7),
+        ] {
+            assert_eq!(number_in_season(stem), Some(episode), "{stem}");
+        }
+        assert_eq!(number_in_season("Alias - 03-04"), None);
+        assert_eq!(number_in_season("Alias_2024 [1080p]"), None);
+        assert_eq!(
+            absolute_number("[Crew] Other Show - 03 [AAC]", "Harbor"),
+            None
+        );
+    }
+}

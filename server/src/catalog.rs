@@ -1,6 +1,7 @@
 mod anime_episodes;
 mod changes;
 mod durable;
+mod episode_name;
 mod movie_name;
 mod nfo;
 mod series_metadata;
@@ -3614,7 +3615,7 @@ impl Catalog {
                 .context("episode filename")?
                 .to_string_lossy();
             let nfo = Nfo::load(&[path.with_extension("nfo")]);
-            let numbers = episode_numbers(&stem);
+            let numbers = episode_name::coordinates(&stem);
             let directory = path.parent().context("episode directory")?;
             let season_folder = directory
                 .ancestors()
@@ -3634,19 +3635,21 @@ impl Catalog {
                 path.strip_prefix(root)?.as_os_str().as_encoded_bytes(),
             );
             let old = previous.items.get(&id);
-            let absolute = if (absolute_names || old.is_some_and(|item| item.absolute_episode))
-                && nfo.episode.is_none()
-                && numbers.is_none()
-            {
-                series_metadata::absolute_number(&stem, &name.to_string_lossy())
+            let inferred = if nfo.episode.is_some() || numbers.is_some() {
+                None
+            } else if season.is_some() {
+                episode_name::number_in_season(&stem)
+            } else if absolute_names || old.is_some_and(|item| item.absolute_episode) {
+                episode_name::absolute_number(&stem, &name.to_string_lossy())
             } else {
                 None
             };
             let episode = nfo
                 .episode
                 .or(numbers.map(|(_, episode)| episode))
-                .or(absolute);
-            let season = season.or_else(|| absolute.map(|_| 1));
+                .or(inferred);
+            let absolute = season.is_none() && inferred.is_some();
+            let season = season.or_else(|| absolute.then_some(1));
             let (Some(season), Some(episode)) = (season, episode) else {
                 continue;
             };
@@ -3715,7 +3718,7 @@ impl Catalog {
                 &stem,
                 nfo,
             );
-            item.absolute_episode = absolute.is_some();
+            item.absolute_episode = absolute;
             item.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
             item.primary = Artwork::find(
                 &id,
@@ -3725,6 +3728,8 @@ impl Catalog {
             if same_identity
                 && let Some(old) = previous.items.get(&id)
                 && old.absolute_episode == item.absolute_episode
+                && old.kind.index() == item.kind.index()
+                && old.parent_id == item.parent_id
             {
                 item.online.clone_from(&old.online);
             }
@@ -3866,21 +3871,6 @@ fn season_number(name: &str) -> Option<u16> {
     } else {
         name.strip_prefix("season")?.trim().parse().ok()
     }
-}
-
-fn episode_numbers(stem: &str) -> Option<(u16, u16)> {
-    // Match delimited S01E02 and 1x02 markers within the filename.
-    let lower = stem.to_ascii_lowercase();
-    lower
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .find_map(|part| {
-            let (season, episode) = if let Some(part) = part.strip_prefix('s') {
-                part.split_once('e')?
-            } else {
-                part.split_once('x')?
-            };
-            Some((season.parse().ok()?, episode.parse().ok()?))
-        })
 }
 
 fn container(path: &Path) -> Option<&'static str> {
