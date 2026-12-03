@@ -1619,6 +1619,7 @@ async fn get_playback_info(
             .and_then(|value| value.parse().ok())
     });
     let preferences = &scope.session.account.playback;
+    let transcode_policy = scope.session.account.transcode;
     let selected_subtitle = subtitle.or_else(|| item.recommended_subtitle(&video, preferences));
     let external_format = request
         .device_profile
@@ -1733,6 +1734,7 @@ async fn get_playback_info(
         // Web uses this capability to offer a lower streaming quality from Direct Play.
         dto["SupportsTranscoding"] = json!(
             allows(request.enable_transcoding, "enabletranscoding")
+                && transcode_policy.video()
                 && server
                     .remux
                     .as_ref()
@@ -1803,18 +1805,26 @@ async fn get_playback_info(
                 })
         })
         .and_then(|codec| {
-            hls_format(codec.codec(), codec == CopiedVideo::H264).map(|format| {
-                (
-                    Some(HlsVideo::Copy {
-                        index: picture.index,
-                        codec,
-                    }),
-                    format,
-                )
-            })
+            hls_format(codec.codec(), codec == CopiedVideo::H264)
+                .filter(|(_, audio)| {
+                    transcode_policy.allows(false, matches!(audio, HlsAudio::Aac { .. }))
+                })
+                .map(|format| {
+                    (
+                        Some(HlsVideo::Copy {
+                            index: picture.index,
+                            codec,
+                        }),
+                        format,
+                    )
+                })
         });
     let hdr_encode_offer = || {
-        if !remux.software_hevc || burn_in.is_some() || !picture.is_hevc_hdr10() {
+        if !transcode_policy.video()
+            || !remux.software_hevc
+            || burn_in.is_some()
+            || !picture.is_hevc_hdr10()
+        {
             return None;
         }
         let format = hls_format("hevc", false)?;
@@ -1822,6 +1832,9 @@ async fn get_playback_info(
         Some((Some(output), format))
     };
     let av1_encode_offer = || {
+        if !transcode_policy.video() {
+            return None;
+        }
         let input = remux.av1_input(picture)?;
         if burn_in.is_some() || (input.0 == Av1Input::Av1 && !exceeds_bitrate) {
             return None;
@@ -1842,14 +1855,16 @@ async fn get_playback_info(
     }
     let output = if let Some(output) = negotiated_video {
         output
-    } else if (!source_h264
-        || interlaced_h264
-        || exceeds_bitrate
-        || exceeds_size
-        || exceeds_rate
-        || exceeds_level
-        || burn_in.is_some()
-        || force_encode)
+    } else if transcode_policy.video()
+        && (!source_h264
+            || interlaced_h264
+            || exceeds_bitrate
+            || exceeds_size
+            || exceeds_rate
+            || exceeds_level
+            || burn_in.is_some()
+            || !transcode_policy.remux()
+            || force_encode)
         && let Some((input, original_size)) = remux.h264_input(picture)
         && let Some(source_rate) = picture.frame_rate()
     {
@@ -2133,6 +2148,9 @@ async fn get_playback_info(
             burn_in,
         )
         .with_reasons(reasons);
+        if !plan.allows(session.account.transcode) {
+            return Ok(no_stream());
+        }
         let plan = if let Some(source) = recording {
             plan.follow_recording(source)
         } else {

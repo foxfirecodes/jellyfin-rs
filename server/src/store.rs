@@ -41,6 +41,48 @@ pub struct Account {
     pub libraries: LibraryAccess,
     pub playback: PlaybackPreferences,
     pub sync_play: SyncPlayAccess,
+    pub transcode: TranscodePolicy,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub struct TranscodePolicy {
+    #[serde(
+        rename = "EnableAudioPlaybackTranscoding",
+        skip_serializing_if = "Option::is_none"
+    )]
+    audio: Option<bool>,
+    #[serde(
+        rename = "EnableVideoPlaybackTranscoding",
+        skip_serializing_if = "Option::is_none"
+    )]
+    video: Option<bool>,
+    #[serde(
+        rename = "EnablePlaybackRemuxing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    remux: Option<bool>,
+}
+
+impl TranscodePolicy {
+    pub fn audio(self) -> bool {
+        self.audio.unwrap_or(true)
+    }
+
+    pub fn video(self) -> bool {
+        self.video.unwrap_or(true)
+    }
+
+    pub fn remux(self) -> bool {
+        self.remux.unwrap_or(true)
+    }
+
+    pub fn allows(self, encodes_video: bool, encodes_audio: bool) -> bool {
+        if encodes_video || encodes_audio {
+            (!encodes_video || self.video()) && (!encodes_audio || self.audio())
+        } else {
+            self.remux()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -127,9 +169,10 @@ pub struct UserPolicyUpdate {
     pub sync_play: Option<SyncPlayAccess>,
     pub administrator: Option<bool>,
     pub disabled: Option<bool>,
+    pub transcode: TranscodePolicy,
 }
 
-const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> ''";
+const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> '', transcode_policy";
 
 #[derive(Default)]
 pub struct Watch {
@@ -233,6 +276,12 @@ impl Store {
         }
         if version < 7 {
             schema.execute_batch("PRAGMA user_version = 7;")?;
+        }
+        if version < 8 {
+            schema.execute_batch(
+                "ALTER TABLE users ADD COLUMN transcode_policy TEXT NOT NULL DEFAULT '{}';
+                                  PRAGMA user_version = 8;",
+            )?;
         }
         schema.commit()?;
         db.execute("INSERT OR IGNORE INTO server VALUES (1, ?)", [new_id()])?;
@@ -576,13 +625,15 @@ impl Store {
         }
         write.execute(
             "UPDATE users SET library_folders = CASE WHEN ? THEN ? ELSE library_folders END,
-                sync_play = COALESCE(?, sync_play), administrator = ?, disabled = ? WHERE id = ?",
+                sync_play = COALESCE(?, sync_play), administrator = ?, disabled = ?,
+                transcode_policy = json_patch(transcode_policy, ?) WHERE id = ?",
             params![
                 policy.libraries.is_some(),
                 folders,
                 sync_play,
                 administrator,
                 disabled,
+                serde_json::to_string(&policy.transcode)?,
                 id
             ],
         )?;
@@ -967,6 +1018,9 @@ fn read_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
     Ok(Account {
         id: row.get(0)?,
         name: row.get(1)?,
+        transcode: serde_json::from_str(&row.get::<_, String>(8)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(error))
+        })?,
         administrator: row.get(2)?,
         disabled: row.get(6)?,
         has_password: row.get(7)?,

@@ -918,9 +918,11 @@ impl Remux {
         });
     }
 
-    pub fn stop_inaccessible(&self, user_id: &str, access: &crate::store::LibraryAccess) {
+    pub fn stop_disallowed(&self, account: &crate::store::Account) {
         self.remove(|_, entry| {
-            entry.plan.owner.user_id == user_id && !access.allows(&entry.plan.owner.library_id)
+            entry.plan.owner.user_id == account.id
+                && (!account.libraries.allows(&entry.plan.owner.library_id)
+                    || !entry.plan.allows(account.transcode))
         });
     }
 
@@ -1311,6 +1313,13 @@ fn worker_result<T>(cancel: &CancellationToken, result: Result<T>) -> Result<T, 
 }
 
 impl Plan {
+    pub fn allows(&self, policy: crate::store::TranscodePolicy) -> bool {
+        policy.allows(
+            !matches!(self.video, HlsVideo::Copy { .. }),
+            matches!(self.audio, HlsAudio::Aac { .. }),
+        )
+    }
+
     fn keeps_h264_cadence(&self) -> bool {
         matches!(self.video, HlsVideo::H264 { sizing, .. } if self.output.get()
             .is_some_and(|output| output.frame_rate == sizing.source_rate))

@@ -31,6 +31,7 @@ pub(super) async fn own_playback_session(
         .remux
         .as_ref()
         .and_then(|remux| remux.active_for_device(&scope.session.token_hash, device))
+        .filter(|plan| plan.allows(scope.session.account.transcode))
     else {
         return empty();
     };
@@ -120,6 +121,7 @@ pub(super) async fn hls_playlist(
     let remux = state.0.remux.as_ref().ok_or(NOT_FOUND)?;
     let plan = remux
         .find(&play, &scope.session.token_hash, &item.id)
+        .filter(|plan| plan.allows(scope.session.account.transcode))
         .ok_or(NOT_FOUND)?;
     let auth = playlist_auth(&play, &scope.token) + &select_output(&plan, &scope)?;
     match kind {
@@ -237,6 +239,7 @@ pub(super) async fn media(
     let remux = state.0.remux.as_ref().ok_or(NOT_FOUND)?;
     let plan = remux
         .find(&play, &scope.session.token_hash, &item.id)
+        .filter(|plan| plan.allows(scope.session.account.transcode))
         .ok_or(NOT_FOUND)?;
     select_output(&plan, &scope)?;
     if !plan.encoder_accepts_size() {

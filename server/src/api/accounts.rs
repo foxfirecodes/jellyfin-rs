@@ -2,7 +2,9 @@ use super::{
     Account, ApiError, ApiResult, BAD_REQUEST, BTreeSet, ExtractState, HeaderMap, Json, NOT_FOUND,
     Path, Scope, Server, State, StatusCode, UNAUTHORIZED, key, stable_id,
 };
-use crate::store::{LibraryAccess, PlaybackPreferences, SyncPlayAccess, UserPolicyUpdate};
+use crate::store::{
+    LibraryAccess, PlaybackPreferences, SyncPlayAccess, TranscodePolicy, UserPolicyUpdate,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -30,9 +32,9 @@ fn user_dto(server: &Server, user: &Account) -> Value {
             "EnabledFolders": enabled_folders.cloned().unwrap_or_default(),
             "EnableAllDevices": true, "EnabledDevices": [],
             "EnableAllChannels": true, "EnabledChannels": [],
-            "EnableLiveTvAccess": false, "EnableAudioPlaybackTranscoding": false,
-            "EnableVideoPlaybackTranscoding": server.remux.as_ref().is_some_and(|remux| remux.software_h264),
-            "EnablePlaybackRemuxing": server.remux.is_some(),
+            "EnableLiveTvAccess": false, "EnableAudioPlaybackTranscoding": user.transcode.audio(),
+            "EnableVideoPlaybackTranscoding": user.transcode.video(),
+            "EnablePlaybackRemuxing": user.transcode.remux(),
             "EnableContentDownloading": false, "EnableContentDeletion": false, "SyncPlayAccess": user.sync_play
         },
         "Configuration": {
@@ -314,6 +316,8 @@ pub(super) struct Policy {
     is_disabled: Option<bool>,
     #[serde(default)]
     enabled_folders: Vec<String>,
+    #[serde(flatten)]
+    transcode: TranscodePolicy,
 }
 
 pub(super) async fn save_policy(
@@ -348,14 +352,15 @@ pub(super) async fn save_policy(
         sync_play: policy.sync_play_access,
         administrator: policy.is_administrator,
         disabled: policy.is_disabled,
+        transcode: policy.transcode,
     };
     let revoked = state
         .0
         .store
         .set_user_policy(&scope.session, &id, &change)?;
     end_sessions(&state.0, revoked);
-    if let (Some(remux), Some(access)) = (&state.0.remux, change.libraries) {
-        remux.stop_inaccessible(&id, &access);
+    if let (Some(remux), Some(account)) = (&state.0.remux, state.0.store.account(&id)?) {
+        remux.stop_disallowed(&account);
     }
     state
         .0

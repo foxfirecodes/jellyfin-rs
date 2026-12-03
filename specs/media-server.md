@@ -114,6 +114,12 @@ The current policy applies to existing tokens, including requests from a browser
 
 Saving a restriction cancels that account's HLS plans for the denied roots. An older offer stays invalid when access is restored. Other viewers' offers remain usable. A request already authorized and streaming bytes can finish. A fresh stock Web session reads the new library list. A browser may retain cards or bytes it already received. The policy never clears watch history, so a restored library exposes the earlier saved position.
 
+### Per-viewer transcoding permissions
+
+In **Dashboard → Users → Profile**, administrators can independently allow audio encoding, video encoding, and conversion without re-encoding. A combined encode requires both encoding permissions. A copy-only HLS remux requires the remux permission. An audio-only encode can copy video with the audio permission. Direct Play remains available for compatible media. Existing accounts retain all three permissions until an administrator changes them.
+
+The server checks the current policy both when offering a plan and when serving its playlists and fragments. Saving a restriction retires newly disallowed offers and cancels their workers. The viewer can request a fresh offer after permissions are restored. Run `uv run --offline --script qa/server/transcode_policy.py --evidence .private/server-qa/transcode-policy` for the stock Web administrator and Direct Play viewer checks, plus the offer and active-route checks over HTTP.
+
 ### Favorites and manual watched state
 
 Stock Web sends the favorite and watched actions to the account-scoped `/Users/{userId}/FavoriteItems/{itemId}` and `/Users/{userId}/PlayedItems/{itemId}` routes. The native client uses the corresponding `/UserFavoriteItems` and `/UserPlayedItems` routes. POST marks and DELETE clears. Both return the signed-in account's updated state. Favorites lists honor the saved flag, and the flag has no effect on resume ticks. Marking a movie or episode watched clears its resume position and updates play history. Marking unwatched resets the item's play count, date and position. Marking an entire series or season updates its episodes in one transaction. Scoped reads and writes check library access and the authenticated user.

@@ -254,7 +254,8 @@ def upgrade(args, work, evidence):
 
     docker("run", "--rm", "-i", *binds(work, explicit), args.image, "add-user", "--admin",
            "Environment Bootstrap", input=fixture.PASSWORD + "\n")
-    assert version(explicit) == 6
+    current_schema = version(explicit)
+    assert current_schema >= 6
     docker("run", "--rm", "-i", *binds(work, data), "-e", "JELLYFIN_RS_DATA_DIR=/unused",
            args.image, "add-user", "--data", "/data", "Explicit Override", input=fixture.PASSWORD + "\n")
 
@@ -274,12 +275,12 @@ def upgrade(args, work, evidence):
         viewer.call("/Users/Password", {"CurrentPw": fixture.PASSWORD, "NewPw": NEW_PASSWORD})
         assert viewer.call("/Users/Me")["Id"] == account["Id"]
         expect_status(401, peer.call, "/Users/Me")
-    assert version(old) == 5 and version(data) == 6
+    assert version(old) == 5 and version(data) == current_schema
     with closing(sqlite3.connect(data / "server.db")) as db:
         for table in ("users", "tokens", "watch", "preferences"):
             column = "id" if table == "users" else "user_id"
             assert not db.execute(f"SELECT 1 FROM {table} WHERE {column} = ?", [result["user_id"]]).fetchone()
-    return result | {"old_schema": 5, "new_schema": 6, "preserved_resume_ticks": SAVED}
+    return result | {"old_schema": 5, "new_schema": current_schema, "preserved_resume_ticks": SAVED}
 
 
 def main():
