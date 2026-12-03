@@ -134,6 +134,8 @@ def allowlist(server, port, source, item, key):
     request(server, "/System/Info?userId=00000000000000000000000000000001", 401, headers=header)
     viewer = fixture.Server(port)
     viewer.sign_in(OBSERVER, OBSERVER_PASSWORD)
+    viewer_id = viewer.call("/Users/Me")["Id"]
+    target = "0" * 32
     request(viewer, "/System/Info")
     request(viewer, "/ScheduledTasks", 403)
     for path, method in ((KEYS, "GET"), (create_path("Denied"), "POST"), (KEYS + "/" + key, "DELETE")):
@@ -143,6 +145,11 @@ def allowlist(server, port, source, item, key):
         ("/Users/Me", "GET"), ("/Users", "GET"), ("/Items", "GET"),
         (f"/Items/{item}/PlaybackInfo", "GET"), (f"/Items/{item}/Download", "GET"),
         ("/Devices", "GET"), ("/SyncPlay/List", "GET"), ("/Sessions/Logout", "POST"),
+        (f"/Sessions?ControllableByUserId={viewer_id}", "GET"),
+        ("/Sessions/Capabilities?playableMediaTypes=Video&supportsMediaControl=true", "POST"),
+        ("/Sessions/Capabilities/Full", "POST"),
+        (f"/Sessions/{target}/Playing?itemIds={item}&playCommand=PlayNow", "POST"),
+        (f"/Sessions/{target}/Playing/Pause", "POST"),
         ("/Backup", "GET"),
     ):
         request(server, path, 401, method=method, headers=header)

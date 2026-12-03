@@ -74,7 +74,9 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | DELETE | `/Videos/ActiveEncodings` | Close superseded or abandoned encoding offers by play session ID. [Playback API](../../src/jellyfin.rs) |
 | POST | `/Sessions/Playing`, `/Sessions/Playing/Progress`, `/Sessions/Playing/Stopped` | Start, progress/seek and terminal reporting, including journal recovery. [Playback API](../../src/jellyfin.rs), [playback journal](../../src/playback/journal.rs) |
 | GET | `/GetUtcTime`, `/SyncPlay/List` | Measure group clock and list visible groups. [SyncPlay API](../../src/jellyfin/syncplay.rs) |
-| WS | `/socket` | Authenticated SyncPlay notifications and keepalive. [SyncPlay API](../../src/jellyfin/syncplay.rs) |
+| GET | `/Sessions?ControllableByUserId={viewer}` | Discover advertised same-account video receivers. [Play To API](../../src/jellyfin/remote.rs) |
+| POST | `/Sessions/Capabilities/Full`, `/Sessions/{id}/Playing`, `/Sessions/{id}/Playing/{command}` | Advertise the receiver and send Play Now, Pause, Unpause, Stop or Seek. [Play To API](../../src/jellyfin/remote.rs) |
+| WS | `/socket` | Authenticated SyncPlay, Play To and keepalive messages. [Session socket](../../src/jellyfin/syncplay.rs) |
 | POST | `/SyncPlay/New`, `/SyncPlay/Join`, `/SyncPlay/Leave` | Group lifecycle. [SyncPlay controller](../../src/app/syncplay.rs) |
 | POST | `/SyncPlay/SetNewQueue`, `/SyncPlay/Queue`, `/SyncPlay/MovePlaylistItem`, `/SyncPlay/RemoveFromPlaylist`, `/SyncPlay/NextItem`, `/SyncPlay/PreviousItem` | Group queue operations. [SyncPlay controller](../../src/app/syncplay.rs) |
 | POST | `/SyncPlay/Pause`, `/SyncPlay/Unpause`, `/SyncPlay/Stop`, `/SyncPlay/Seek`, `/SyncPlay/Ready`, `/SyncPlay/Buffering`, `/SyncPlay/SetIgnoreWait`, `/SyncPlay/Ping` | Transport, buffer readiness and clock synchronization. [SyncPlay controller](../../src/app/syncplay.rs) |

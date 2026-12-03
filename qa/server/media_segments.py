@@ -15,8 +15,8 @@ from syncplay import SyncTrace, control, menu, position
 from syncplay_native import GROUP, native_click, show_transport
 from growing_ts import stage_web
 from movie_srt import android_session
-from native_offline_download import open_movie, verify_adb_pid
-from native_playback_preferences import Android, Desktop, crop_text
+from native_offline_download import verify_adb_pid
+from native_playback_preferences import Desktop, crop_text
 from native_saved_accounts import active
 from flow_desktop import Candidate
 from smoke import (
@@ -190,6 +190,8 @@ def desktop_account_segments(desktop, profile, server, item, start):
     desktop.click("Connect")
     attached(OBSERVER)
     start()
+    until("The second account did not start playing inside the intro",
+          lambda: (sample := desktop.sample())[1] is False and 0 < sample[0] < 7_000)
     desktop.pause()
     desktop.click("Skip intro", "Playback")
     until("The new account did not keep its default Ask behavior",
@@ -256,10 +258,9 @@ def android_flow(args, path, server, item):
         device = stack.enter_context(android.emulator(path, verify_pid=True))
         trace = stack.enter_context(android_session(android, args.apk.resolve(), device, server, path))
         reset(server, item)
-        ui = Android(device)
-        open_movie(ui)
+        device.open(SIGNAL, wait_for_playback=False)
         until("Android movie details did not offer Play",
-              lambda: crop_text(ui.image(), (45, 1271, 165, 1347)) == "play")
+              lambda: crop_text(device.image(), (45, 1271, 165, 1347)) == "play")
         device.tap(106, 1309)
         until("Android did not begin the direct movie", lambda: device.playing(SIGNAL), timeout=25)
         device.dispatch("pause")

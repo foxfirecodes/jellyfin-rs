@@ -50,7 +50,7 @@ Upstream [Users](../../original/jellyfin/Jellyfin.Server.Implementations/Users),
 | S31 | Favorites, played/unplayed, resume and progress | I | I | Persistent per-user state and change events for supported items. See [user-data QA](../server/user_data.py). |
 | S32 | Other user-data fields and NFO user-data export | I | P | Playback and favorites data maintained in SQLite. Add arbitrary user-data editing, remaining fields and NFO export. |
 | S33 | Playback sessions, now playing and reporting | I | P | Authenticated self-playback, recent errors and administrator dashboard sessions. Add rich session/capability state, viewing updates and additional session users. |
-| S34 | Remote playback and session commands | I | N | Add target selection/capability reporting, Play To, transport, general/system commands and messages. |
+| S34 | Remote playback and session commands | I | P | Same-account live receiver discovery, video capability reporting, Play Now and ordinary video transport. See [Play To](../../specs/play-to.md). |
 | S35 | WebSocket subscriptions, keepalive and notifications | I | P | Keepalive, library/task changes, user-data changes and SyncPlay. Add remaining session, activity, refresh, series/recording and other upstream event contracts. |
 | S36 | SyncPlay membership, time, transport and readiness | I | I | Create/list/join/leave, group detail and clock; start/pause/unpause/stop/seek, buffering/ready and reconnect handling. See [SyncPlay spec](../../specs/syncplay.md) and [WAN replay](../server/syncplay_wan.py). |
 | S37 | SyncPlay queue editing, repeat and shuffle | I | P | Set/append/move/remove/select/next/previous are implemented. Add server repeat and shuffle actions. |

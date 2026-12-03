@@ -11,6 +11,7 @@ use std::collections::HashMap;
 pub enum Play {
     Resume,
     Beginning,
+    At(i64),
     Append,
     Next,
     Shuffle,
@@ -30,7 +31,7 @@ impl From<Vec<Item>> for Selection {
 
 impl Play {
     pub fn queues_following_episodes(self, item: &Item) -> bool {
-        matches!(self, Self::Resume | Self::Beginning)
+        matches!(self, Self::Resume | Self::Beginning | Self::At(_))
             && item.kind == ItemKind::Episode
             && item.series_id.is_some()
     }
@@ -144,8 +145,12 @@ impl Queue {
             .into_iter()
             .enumerate()
             .map(|(index, item)| {
-                let start_ms = if index == selection.index && play == Play::Resume {
-                    item.resume_ms()
+                let start_ms = if index == selection.index {
+                    match play {
+                        Play::Resume => item.resume_ms(),
+                        Play::At(millis) => millis,
+                        _ => 0,
+                    }
                 } else {
                     0
                 };

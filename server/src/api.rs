@@ -12,6 +12,7 @@ mod lists;
 mod media_segments;
 mod playback_sessions;
 mod quick_connect;
+mod remote;
 mod service_keys;
 mod setup;
 mod subtitle_management;
@@ -86,6 +87,7 @@ struct Server {
     watch_changes: tokio::sync::broadcast::Sender<Arc<library::WatchChange>>,
     sessions_revoked: tokio::sync::watch::Sender<()>,
     playback_sessions: playback_sessions::PlaybackSessions,
+    receivers: remote::Receivers,
 }
 
 impl State {
@@ -123,6 +125,7 @@ impl State {
             watch_changes: tokio::sync::broadcast::channel(128).0,
             sessions_revoked: tokio::sync::watch::channel(()).0,
             playback_sessions: playback_sessions::PlaybackSessions::default(),
+            receivers: remote::Receivers::default(),
         }))
     }
 
@@ -392,8 +395,13 @@ pub fn router(state: State) -> Router {
         .route("/serverdiagnostics", get(diagnostics::report))
         .route("/sessions/playing/progress", post(progress))
         .route("/sessions/playing/stopped", post(stopped))
-        .route("/sessions/capabilities", post(capabilities))
-        .route("/sessions/capabilities/full", post(capabilities))
+        .route("/sessions/capabilities", post(remote::capabilities))
+        .route(
+            "/sessions/capabilities/full",
+            post(remote::full_capabilities),
+        )
+        .route("/sessions/{id}/playing", post(remote::play))
+        .route("/sessions/{id}/playing/{command}", post(remote::transport))
         .route("/sessions/logout", post(accounts::logout))
         .route("/socket", get(tasks::socket))
         .route("/branding/configuration", get(branding))
@@ -894,10 +902,6 @@ async fn bitrate_test(scope: Scope) -> impl IntoResponse {
 
 async fn branding() -> Json<Value> {
     Json(json!({ "LoginDisclaimer": "", "CustomCss": "", "SplashscreenEnabled": false }))
-}
-
-async fn capabilities(_: Scope) -> StatusCode {
-    StatusCode::NO_CONTENT
 }
 
 fn default_preference(id: &str, client: &str) -> Value {

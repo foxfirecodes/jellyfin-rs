@@ -47,6 +47,7 @@ mod playback_preferences;
 #[cfg(not(target_os = "android"))]
 mod player;
 mod quick_connect;
+mod remote;
 mod scroll;
 mod search;
 #[cfg(all(target_os = "linux", feature = "flow-qa"))]
@@ -252,6 +253,7 @@ struct Session {
     #[cfg(target_os = "android")]
     refresh_on_return: bool,
     syncplay: syncplay::SyncPlay,
+    remote: remote::Remote,
     #[cfg(not(target_os = "android"))]
     player_overlay: player::Overlay,
     #[cfg(target_os = "android")]
@@ -788,7 +790,10 @@ impl App {
             }
             session.update_search_dialog(ctx, &self.host);
             if self.host.take_back().unwrap_or(false) {
-                if self.show_accounts {
+                if session.remote.menu_open {
+                    session.remote.menu_open = false;
+                    return;
+                } else if self.show_accounts {
                     self.close_accounts();
                     return;
                 } else if egui::Popup::is_any_open(ctx) {
@@ -891,6 +896,9 @@ impl eframe::App for App {
             self.downloads.retain_owner(owner);
             let client = self.session.as_ref().map(|session| &session.client);
             if self.downloads.update(ctx, &self.host, safe, client) {
+                if let Some(session) = &mut self.session {
+                    session.remote_tick(ctx, false);
+                }
                 return;
             }
         }
@@ -931,9 +939,7 @@ impl eframe::App for App {
             }
             #[cfg(target_os = "linux")]
             session.media_keys(ctx, &self.host);
-            session
-                .syncplay
-                .tick(ctx, &session.client, &mut session.playback);
+            session.remote_tick(ctx, !self.show_credentials && self.sign_in.is_none());
             #[cfg(not(target_os = "android"))]
             let previous_player = self.settings.player;
             let action = if self.show_credentials {
@@ -959,6 +965,11 @@ impl eframe::App for App {
             #[cfg(target_os = "android")]
             let player_changed = false;
             session.syncplay.draw_notice(ctx, &self.host);
+            session.remote.draw(
+                ctx,
+                &session.client,
+                session.syncplay.joined() || session.playback.in_sync(),
+            );
             #[cfg(not(target_os = "android"))]
             if let Some(approval) = &mut session.quick_connect_approval
                 && approval.draw(ctx, &session.client)
@@ -1200,6 +1211,7 @@ impl Session {
             #[cfg(target_os = "android")]
             refresh_on_return: false,
             syncplay: syncplay::SyncPlay::default(),
+            remote: remote::Remote::default(),
             #[cfg(not(target_os = "android"))]
             player_overlay: player::Overlay::default(),
             #[cfg(target_os = "android")]
@@ -1569,6 +1581,13 @@ impl Session {
     }
 
     fn play_home_item(&mut self, ctx: &egui::Context, item: Item, play: Play) {
+        self.cancel_remote_open();
+        if !self.syncplay.joined()
+            && !self.playback.in_sync()
+            && self.remote.play(ctx, &self.client, &item, play)
+        {
+            return;
+        }
         let refresh_position = play == Play::Resume
             && self.is_home()
             && !self.home.ready()
@@ -1654,6 +1673,7 @@ impl Session {
     }
 
     fn stop_playback(&mut self) {
+        self.cancel_remote_open();
         if self.playback.in_sync() {
             self.syncplay
                 .intent(PlaybackIntent::Stop, &mut self.playback);
@@ -2017,6 +2037,10 @@ impl Session {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let profile = header_icon(ui, HeaderIcon::Account);
                             egui::Popup::menu(&profile).show(|ui| {
+                                if flow_qa::button(ui, "Play To").clicked() {
+                                    self.remote.open();
+                                    ui.close();
+                                }
                                 #[cfg(target_os = "android")]
                                 if ui
                                     .add_enabled(
