@@ -10,6 +10,7 @@ Before changing behavior, read the spec for each affected surface. During iterat
 | Playback timeline or seek controls | [Playback controls](specs/playback-controls.md) |
 | Linux media keys or MPRIS | [Desktop media keys](specs/desktop-media-keys.md) |
 | Desktop header or library sidebar changes | [Desktop navigation](specs/desktop-navigation.md) |
+| Native Quick Connect sign-in or approval | [Quick Connect](specs/quick-connect.md) |
 
 Use the [visual QA runbook](qa/visual/README.md) for fixtures, replays, and results. Use synthetic media and accounts in tracked examples. Keep private reports and attachments in the private tracker. Treat `target/` as disposable and store signing material and irreplaceable evidence outside it.
 

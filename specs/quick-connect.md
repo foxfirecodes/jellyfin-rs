@@ -7,6 +7,7 @@ Enter the server address and choose **Use Quick Connect**. On Android and Androi
 | Request a code from an enabled server | Show the six digits, including any leading zeros. Poll from the initiating device until approved or the request expires. |
 | Approve the displayed code from a second client | The requester opens Home as the approving account with its library permissions. The requester saves its own token and restores the session on restart. |
 | Cancel a pending request or close the app | Abandon the request locally. A later approval does not sign this client in. |
+| Rotate the phone with a pending code | Keep the same code and continue waiting for approval. |
 | Lose network connectivity while waiting | Keep the code visible and retry until the request expires. |
 | Connect to a server where Quick Connect is disabled, or let the code expire | Show the reason and return to sign-in, where password sign-in is still available. |
 | Enter a malformed, expired, or incorrect code | Show an error and keep the approval form available for another attempt. |
@@ -26,3 +27,5 @@ uv run --offline --script qa/server/native_quick_connect.py --pinned \
 Omit `--pinned` to exercise the Rust server with bundled stock Web. See [server Quick Connect](media-server.md#quick-connect) for the server replay.
 
 For the remote-navigation replay, use the x86_64 APK built from the Android TV branch and pass `--tv APK --tv-image IMAGE_DIRECTORY` instead of `--phone APK`. The image directory is the installed Android TV system image containing `system.img`.
+
+Add `--android-only` to run only the selected Android pairing. Supply a desktop build with the flow probe for that pairing's approval check.

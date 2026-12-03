@@ -137,17 +137,27 @@ def enter_tv_text(device, value):
     def keyboard_visible():
         return "mInputShown=true" in device.shell("dumpsys", "input_method")
 
+    def close_keyboard():
+        device.key("KEYCODE_BACK")
+        until("TV keyboard did not close", lambda: not keyboard_visible())
+
     device.key("KEYCODE_DPAD_CENTER")
     until("TV keyboard did not open", keyboard_visible)
-    device.key("KEYCODE_BACK")
-    until("TV keyboard did not close", lambda: not keyboard_visible())
+    close_keyboard()
     device.text(value)
     device.control(value, widget="android.widget.EditText")
+    if keyboard_visible():
+        close_keyboard()
 
 
 def tv_move(device, key, label):
     device.key(f"KEYCODE_DPAD_{key}")
     until(f"The TV remote did not focus {label}", lambda: focused(device, label))
+
+
+def displayed_android_code(device):
+    return next((node.get("text") for node in device.nodes()
+                 if re.fullmatch(r"[0-9]{6}", node.get("text") or "")), None)
 
 
 def android_offer(device, origin, tv):
@@ -167,8 +177,18 @@ def android_offer(device, origin, tv):
         device.tap(432, 733)
         enter_android(device, "Server address", origin)
         device.click(device.control("Use Quick Connect", widget="android.widget.Button"))
-    return until("Android did not display a Quick Connect code", lambda: next(
-        (node.get("text") for node in device.nodes() if re.fullmatch(r"[0-9]{6}", node.get("text") or "")), None))
+    return until("Android did not display a Quick Connect code", lambda: displayed_android_code(device))
+
+
+def rotate_phone_offer(device, code):
+    device.shell("wm", "user-rotation", "lock", 1)
+    try:
+        until("Phone did not rotate with the Quick Connect dialog open", device.landscape)
+        until("Quick Connect code changed on rotation", lambda: displayed_android_code(device) == code)
+        device.capture("landscape-code")
+    finally:
+        device.shell("wm", "user-rotation", "lock", 0)
+    until("Phone did not return to portrait", lambda: not device.landscape())
 
 
 def android_approve(device, code, tv):
@@ -207,6 +227,8 @@ def android_replay(args, work, evidence, server, viewer, approver):
         try:
             code = android_offer(device, server.origin, tv)
             device.capture("code")
+            if not tv:
+                rotate_phone_offer(device, code)
             web_approve(approver, code)
             android_home(device)
             device.shell("am", "force-stop", android.PACKAGE)
@@ -214,12 +236,13 @@ def android_replay(args, work, evidence, server, viewer, approver):
             android_home(device)
             device.capture("restored-home")
             with ExitStack() as stack:
-                app = Desktop(stack, args.desktop, run, work / "from-phone", "desktop")
+                profile = work / "android-approved-desktop"
+                app = Desktop(stack, args.desktop, run, profile, "desktop")
                 app.window.type_into(app.control("Server address"), server.origin)
                 code = app.offer()
                 android_approve(device, code, tv)
                 app.home()
-                settings_path = next((work / "from-phone").rglob("settings.json"))
+                settings_path = next(profile.rglob("settings.json"))
                 assert_viewer(server, json.loads(settings_path.read_bytes()), viewer)
         finally:
             device.capture("last")
@@ -234,12 +257,15 @@ def main():
     device.add_argument("--phone", type=Path)
     device.add_argument("--tv", type=Path)
     parser.add_argument("--tv-image", type=Path, help="Installed Android TV x86_64 system image directory")
+    parser.add_argument("--android-only", action="store_true", help="Skip the separate desktop and Web replay")
     parser.add_argument("--emulator-port", type=int, default=5580)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--pinned", action="store_true")
     args = parser.parse_args()
     if bool(args.tv) != bool(args.tv_image):
         parser.error("--tv and --tv-image are required together")
+    if args.android_only and not (args.phone or args.tv):
+        parser.error("--android-only needs --phone or --tv")
     evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
@@ -248,11 +274,12 @@ def main():
         server, viewer = stack.enter_context(isolated_server(args.binary, args.pinned, work, evidence))
         approver = stack.enter_context(chromium("chromium", work, evidence, server.origin))
         web_login(approver, server, OBSERVER, OBSERVER_PASSWORD)
-        requester_dir = evidence / "web-requester"
-        requester_dir.mkdir()
-        requester = stack.enter_context(chromium("chromium", work, requester_dir, server.origin))
-        desktop_replay(args, work, evidence, server, viewer, approver, requester)
-        print("Desktop ↔ stock Web passed, including cancel and restored session", flush=True)
+        if not args.android_only:
+            requester_dir = evidence / "web-requester"
+            requester_dir.mkdir()
+            requester = stack.enter_context(chromium("chromium", work, requester_dir, server.origin))
+            desktop_replay(args, work, evidence, server, viewer, approver, requester)
+            print("Desktop ↔ stock Web passed, including cancel and restored session", flush=True)
         if args.phone or args.tv:
             android_replay(args, work, evidence, server, viewer, approver)
             platform = "Android TV" if args.tv else "Android"
