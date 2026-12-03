@@ -607,6 +607,7 @@ impl CatalogState {
                 updated.year = year;
             }
             if let Some(sidecar) = sidecar {
+                updated.browse.include(&sidecar.metadata.browse());
                 if let Some(title) = sidecar.metadata.title {
                     updated.name = title;
                     updated.local_title = true;
@@ -1015,6 +1016,8 @@ pub struct Item {
     name: String,
     year: Option<u16>,
     overview: Option<String>,
+    #[serde(default)]
+    browse: BrowseMetadata,
     pub added: jiff::Timestamp,
     primary: Option<Artwork>,
     backdrops: Vec<Artwork>,
@@ -1034,7 +1037,32 @@ impl Item {
     }
 
     pub fn production_year(&self) -> Option<u16> {
-        self.year.or(self.online.year)
+        self.year
+            .or(self.online.year)
+            .or_else(|| self.premiere_date()?.year().try_into().ok())
+    }
+
+    pub fn sort_title(&self) -> &str {
+        self.browse
+            .sort_title
+            .as_deref()
+            .unwrap_or_else(|| self.display_name())
+    }
+
+    pub fn premiere_date(&self) -> Option<jiff::civil::Date> {
+        self.browse.premiere_date.or(self.online.premiere_date)
+    }
+
+    pub fn community_rating(&self) -> Option<f64> {
+        self.browse.rating.or(self.online.rating)
+    }
+
+    pub fn critic_rating(&self) -> Option<f64> {
+        self.browse.critic_rating
+    }
+
+    pub fn official_rating(&self) -> Option<&str> {
+        self.browse.official_rating.as_deref()
     }
 
     pub fn overview(&self) -> Option<&str> {
@@ -1081,6 +1109,9 @@ impl Item {
             && self.display_name() == other.display_name()
             && self.production_year() == other.production_year()
             && self.overview() == other.overview()
+            && self.browse == other.browse
+            && self.community_rating() == other.community_rating()
+            && self.premiere_date() == other.premiere_date()
             && self.tmdb_id() == other.tmdb_id()
             && self.added == other.added
             && self.primary() == other.primary()
@@ -1211,6 +1242,7 @@ impl Item {
         } else {
             title_from_filename(name)
         };
+        let browse = nfo.browse();
         let title_from_nfo = nfo.title.filter(|title| !title.trim().is_empty());
         let local_title = title_from_nfo.is_some();
         let added = fs::metadata(path)
@@ -1226,6 +1258,7 @@ impl Item {
             name: title_from_nfo.unwrap_or_else(|| title.to_owned()),
             year: nfo.year.or(year),
             overview: nfo.plot,
+            browse,
             primary: None,
             backdrops: Vec::new(),
             thumb: None,
@@ -1482,9 +1515,41 @@ struct Nfo {
     plot: Option<String>,
     season: Option<u16>,
     episode: Option<u16>,
+    sorttitle: Option<String>,
+    premiered: Option<String>,
+    releasedate: Option<String>,
+    rating: Option<String>,
+    criticrating: Option<String>,
+    mpaa: Option<String>,
 }
 
 impl Nfo {
+    fn browse(&self) -> BrowseMetadata {
+        let text = |value: Option<&str>| {
+            value
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let number = |value: Option<&str>, max| {
+            value
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .filter(|n| (0.0..=max).contains(n))
+        };
+        BrowseMetadata {
+            sort_title: text(self.sorttitle.as_deref()),
+            premiere_date: self
+                .premiered
+                .as_ref()
+                .into_iter()
+                .chain(&self.releasedate)
+                .find_map(|date| date.trim().parse().ok()),
+            rating: number(self.rating.as_deref(), 10.0),
+            critic_rating: number(self.criticrating.as_deref(), 100.0),
+            official_rating: text(self.mpaa.as_deref()),
+        }
+    }
+
     fn load(paths: &[PathBuf]) -> Self {
         paths
             .iter()
@@ -1497,6 +1562,28 @@ impl Nfo {
                     .ok()
             })
             .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct BrowseMetadata {
+    sort_title: Option<String>,
+    premiere_date: Option<jiff::civil::Date>,
+    rating: Option<f64>,
+    critic_rating: Option<f64>,
+    official_rating: Option<String>,
+}
+
+impl BrowseMetadata {
+    fn include(&mut self, incoming: &Self) {
+        self.sort_title = incoming.sort_title.clone().or(self.sort_title.take());
+        self.premiere_date = incoming.premiere_date.or(self.premiere_date);
+        self.rating = incoming.rating.or(self.rating);
+        self.critic_rating = incoming.critic_rating.or(self.critic_rating);
+        self.official_rating = incoming
+            .official_rating
+            .clone()
+            .or(self.official_rating.take());
     }
 }
 
@@ -1988,6 +2075,11 @@ impl Catalog {
                 &name.file_title,
                 nfo,
             );
+            if let Some(old) = previous.items.get(&id) {
+                let mut browse = old.browse.clone();
+                browse.include(&movie.browse);
+                movie.browse = browse;
+            }
             movie.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
             movie.primary = match Artwork::movie_primary(&id, path) {
                 Ok(primary) => primary,

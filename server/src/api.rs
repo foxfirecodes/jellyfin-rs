@@ -359,27 +359,35 @@ const BAD_REQUEST: ApiError = ApiError(StatusCode::BAD_REQUEST);
 const UNAUTHORIZED: ApiError = ApiError(StatusCode::UNAUTHORIZED);
 
 #[derive(Default)]
-struct Options(HashMap<String, String>);
+struct Options(HashMap<String, Vec<String>>);
 
 impl Options {
     fn parse(query: Option<&str>) -> Self {
-        Self(
-            url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
-                .map(|(key, value)| (key.to_ascii_lowercase(), value.into_owned()))
-                .collect(),
-        )
+        let mut options = Self::default();
+        for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+            options
+                .0
+                .entry(key.to_ascii_lowercase())
+                .or_default()
+                .push(value.into_owned());
+        }
+        options
     }
 
     fn get(&self, key: &str) -> Option<&str> {
         self.0
             .get(key)
+            .and_then(|values| values.last())
             .map(String::as_str)
             .filter(|value| !value.is_empty())
     }
 
     fn list(&self, key: &str) -> impl Iterator<Item = &str> {
-        self.get(key)
+        self.0
+            .get(key)
             .into_iter()
+            .flatten()
+            .filter(|value| !value.is_empty())
             .flat_map(|value| value.split(','))
             .map(str::trim)
     }

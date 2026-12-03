@@ -57,6 +57,8 @@ pub(super) struct Online {
     pub name: Option<String>,
     pub year: Option<u16>,
     pub overview: Option<String>,
+    pub premiere_date: Option<jiff::civil::Date>,
+    pub rating: Option<f64>,
     pub primary: Option<Artwork>,
     pub backdrops: Vec<Artwork>,
 }
@@ -138,6 +140,7 @@ struct Title {
     name: Option<String>,
     original_name: Option<String>,
     first_air_date: Option<String>,
+    vote_average: Option<f64>,
     overview: Option<String>,
     poster_path: Option<String>,
     backdrop_path: Option<String>,
@@ -559,6 +562,11 @@ impl Pass<'_> {
 
     async fn online(&self, item: &Item, found: Title) -> Online {
         let year = found.year();
+        let premiere_date = found
+            .release_date
+            .as_deref()
+            .or(found.first_air_date.as_deref())
+            .and_then(|date| date.parse().ok());
         let primary = self
             .art(item, item.primary.is_none(), "w500", found.poster_path)
             .await;
@@ -569,6 +577,10 @@ impl Pass<'_> {
             id: Some(found.id),
             name: nonempty(found.title.or(found.name)),
             year,
+            premiere_date,
+            rating: found
+                .vote_average
+                .filter(|rating| (0.0..=10.0).contains(rating)),
             overview: nonempty(found.overview),
             primary,
             backdrops: backdrop.into_iter().collect(),

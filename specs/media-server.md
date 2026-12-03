@@ -58,6 +58,14 @@ Run `uv run --offline --script qa/server/named_libraries.py --evidence .private/
 
 Add `--during-scan` and use a fresh evidence directory to hold a Movies probe while adding Shows in Web. The replay checks the original scan completes, one automatic follow-up indexes Shows, and a restart preserves both libraries and watch data.
 
+### Library alphabet and sort order
+
+Stock Web sends an exact `NameStartsWith` for a letter and `NameLessThan=A` for `#`. Filtering uses the sortable title. Rust's default sort keys apply the English article, punctuation and numeric rules and fold combining marks. Its scope covers the default library configuration. Local NFO `sorttitle`, release date, community/critic rating and parental rating fields supplement browse data. TMDB supplies release dates and community ratings when available. Parental ranking uses the recognized US ratings.
+
+The item query keeps the order of repeated or comma-separated `SortBy` fields. Community Rating in stock Web sends `CommunityRating` followed by `SortName`. Rust orders items before pagination and keeps ties deterministic using the item ID. Random uses a session-specific shuffle so consecutive pages agree. Per-viewer date played and play count use the signed-in account's history.
+
+Run `uv run --offline --script qa/server/library_browse.py --evidence .private/server-qa/library-browse` and repeat with `--pinned`. The Chromium replay clicks B, `#` and Community Rating and checks the visible movie cards. The HTTP checks cover multi-letter prefix, full release date ordering within one year, and paginated Rust rating and shuffle results. [Pinned sort-name rules](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Controller/Entities/BaseItem.cs#L937-L1024)
+
 ### Online metadata
 
 Set `JELLYFIN_RS_TMDB_TOKEN_FILE` to a readable file containing a TMDB API Read Access Token, or supply `JELLYFIN_RS_TMDB_TOKEN` in the service environment. The file takes precedence. With neither set, indexing uses local metadata. [TMDB application authentication](https://developer.themoviedb.org/docs/authentication-application) · [Docker setup and credits](../server/README.md#online-metadata)

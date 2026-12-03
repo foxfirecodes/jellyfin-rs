@@ -10,6 +10,7 @@ use axum::{
     extract::{Path, State as ExtractState},
     http::{HeaderMap, Method, StatusCode},
 };
+use icu_normalizer::{DecomposingNormalizer, properties::CanonicalCombiningClassMapBorrowed};
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
@@ -190,10 +191,12 @@ fn dto(
     let video = item.video();
     let mut data = json!({
         "Id": item.id, "ServerId": server_id, "Name": item.display_name(),
-        "SortName": item.display_name().to_lowercase(), "Type": item.kind.name(),
+        "SortName": numeric_sort_name(&browse_name(item.sort_title())), "Type": item.kind.name(),
         "MediaType": if video.is_some() { "Video" } else { "Unknown" },
         "IsFolder": video.is_none(), "ParentId": item.parent_id, "DisplayPreferencesId": item.id,
         "LocationType": "FileSystem", "ProductionYear": item.production_year(), "Overview": item.overview(),
+        "PremiereDate": item.premiere_date().map(|date| format!("{date}T00:00:00Z")),
+        "CommunityRating": item.community_rating(), "CriticRating": item.critic_rating(), "OfficialRating": item.official_rating(),
         "DateCreated": item.added.to_string(), "PlayAccess": "Full", "CanDelete": false, "CanDownload": false,
         "SpecialFeatureCount": 0, "LocalTrailerCount": 0, "EnableMediaSourceDisplay": true,
         "ImageTags": {}, "BackdropImageTags": [], "ProviderIds": {}, "People": [],
@@ -448,6 +451,65 @@ fn related(catalog: &Catalog, parent: &Item, item: &Item, recursive: bool) -> bo
     }
 }
 
+fn browse_text(value: &str) -> String {
+    let folded = value.trim().to_lowercase();
+    let marks = CanonicalCombiningClassMapBorrowed::new();
+    DecomposingNormalizer::new_nfd()
+        .normalize(&folded)
+        .chars()
+        .filter(|ch| marks.get_u8(*ch) == 0)
+        .filter_map(|ch| match ch {
+            ',' | '&' | '-' | '{' | '}' | '\'' => None,
+            '.' | '+' | '%' => Some(' '),
+            _ => Some(ch),
+        })
+        .collect()
+}
+
+fn browse_name(value: &str) -> String {
+    let normalized = browse_text(value);
+    let name = normalized
+        .split_whitespace()
+        .filter(|word| !matches!(*word, "a" | "an" | "the"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if name.is_empty() { normalized } else { name }
+}
+
+fn numeric_sort_name(value: &str) -> String {
+    let mut key = String::with_capacity(value.len());
+    for group in value
+        .as_bytes()
+        .chunk_by(|left, right| left.is_ascii_digit() == right.is_ascii_digit())
+    {
+        if group[0].is_ascii_digit() {
+            key.extend(std::iter::repeat_n(
+                '0',
+                10usize.saturating_sub(group.len()),
+            ));
+        }
+        key.push_str(
+            std::str::from_utf8(group).expect("ASCII digits cannot split a UTF-8 character"),
+        );
+    }
+    key
+}
+
+fn parental_rank(value: Option<&str>) -> Option<u8> {
+    Some(match value?.trim().trim_start_matches("US-") {
+        "G" | "TV-Y" => 1,
+        "TV-Y7" | "TV-Y7-FV" => 2,
+        "TV-G" => 3,
+        "PG" | "TV-PG" => 4,
+        "PG-13" => 5,
+        "TV-14" => 6,
+        "R" => 7,
+        "TV-MA" => 8,
+        "NC-17" => 9,
+        _ => return None,
+    })
+}
+
 fn matching<'a>(
     scope: &'a Scope,
     history: &WatchHistory,
@@ -469,8 +531,9 @@ fn matching<'a>(
         .get("ids")
         .map(|_| query.list("ids").filter_map(key).collect::<HashSet<_>>());
     let search = query.get("searchterm").map(str::to_lowercase);
-    let lower = query.get("namestartswithorgreater").map(str::to_lowercase);
-    let upper = query.get("namelessthan").map(str::to_lowercase);
+    let prefix = query.get("namestartswith").map(browse_text);
+    let lower = query.get("namestartswithorgreater").map(browse_text);
+    let upper = query.get("namelessthan").map(browse_text);
     let years = query.get("years").map(|_| {
         query
             .list("years")
@@ -514,8 +577,14 @@ fn matching<'a>(
                         .is_some_and(|year| years.contains(&year))
                 })
                 && search.as_ref().is_none_or(|term| name.contains(term))
-                && lower.as_ref().is_none_or(|lower| &name >= lower)
-                && upper.as_ref().is_none_or(|upper| &name < upper)
+                && ((prefix.is_none() && lower.is_none() && upper.is_none()) || {
+                    let name = browse_name(item.sort_title());
+                    prefix
+                        .as_ref()
+                        .is_none_or(|prefix| name.starts_with(prefix))
+                        && lower.as_ref().is_none_or(|lower| &name >= lower)
+                        && upper.as_ref().is_none_or(|upper| &name < upper)
+                })
                 && favorite.is_none_or(|favorite| watch.is_some_and(|row| row.favorite) == favorite)
                 && played.is_none_or(|played| {
                     episode_counts(catalog, item, history).map_or_else(
@@ -551,6 +620,9 @@ pub(super) async fn items(
             "includeitemtypes",
             "ids",
             "mediatypes",
+            "namestartswith",
+            "namestartswithorgreater",
+            "namelessthan",
         ]
         .iter()
         .all(|key| query.get(key).is_none())
@@ -565,6 +637,27 @@ pub(super) async fn items(
     let watch = server.store.watch(&scope.session.account.id)?;
     let mut items = matching(&scope, &watch, recursive)?;
     let sort: Vec<_> = query.list("sortby").map(str::to_ascii_lowercase).collect();
+    let descending: Vec<_> = query
+        .list("sortorder")
+        .map(|order| order.eq_ignore_ascii_case("Descending"))
+        .collect();
+    let names: HashMap<_, _> = items
+        .iter()
+        .map(|item| (&item.id, numeric_sort_name(&browse_name(item.sort_title()))))
+        .collect();
+    let shuffle: HashMap<_, _> = if sort.iter().any(|field| field == "random") {
+        items
+            .iter()
+            .map(|item| {
+                (
+                    &item.id,
+                    crate::store::stable_id(&scope.token, item.id.as_bytes()),
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let runtimes: HashMap<_, _> = if sort.iter().any(|field| field == "runtime") {
         items
             .iter()
@@ -574,37 +667,52 @@ pub(super) async fn items(
         HashMap::new()
     };
     let parent_index = |item: &Item| catalog.parent(item).and_then(|parent| parent.kind.index());
+    let play_count = |item: &Item| watch.get(&item.id).map_or(0, |row| row.play_count);
+    let release_date = |item: &Item| (item.production_year(), item.premiere_date());
     items.sort_by(|left, right| {
         sort.iter()
-            .map(|field| match field.as_str() {
-                "datecreated" => left.added.cmp(&right.added),
-                "premieredate" => left.production_year().cmp(&right.production_year()),
-                "runtime" => runtimes.get(&left.id).cmp(&runtimes.get(&right.id)),
-                "dateplayed" => watched_at(&watch, left).cmp(&watched_at(&watch, right)),
-                "indexnumber" => left.kind.index().cmp(&right.kind.index()),
-                "parentindexnumber" => parent_index(left).cmp(&parent_index(right)),
-                "sortname" | "seriessortname" | "name" => left
-                    .display_name()
-                    .to_lowercase()
-                    .cmp(&right.display_name().to_lowercase()),
-                _ => std::cmp::Ordering::Equal,
+            .enumerate()
+            .map(|(index, field)| {
+                let order = match field.as_str() {
+                    "datecreated" | "dateadded" => left.added.cmp(&right.added),
+                    "premieredate" => release_date(left).cmp(&release_date(right)),
+                    "productionyear" => left.production_year().cmp(&right.production_year()),
+                    "communityrating" => left
+                        .community_rating()
+                        .unwrap_or_default()
+                        .total_cmp(&right.community_rating().unwrap_or_default()),
+                    "criticrating" => left
+                        .critic_rating()
+                        .unwrap_or_default()
+                        .total_cmp(&right.critic_rating().unwrap_or_default()),
+                    "officialrating" => parental_rank(left.official_rating())
+                        .cmp(&parental_rank(right.official_rating())),
+                    "playcount" => play_count(left).cmp(&play_count(right)),
+                    "random" => shuffle[&left.id].cmp(&shuffle[&right.id]),
+                    "runtime" => runtimes.get(&left.id).cmp(&runtimes.get(&right.id)),
+                    "dateplayed" => watched_at(&watch, left).cmp(&watched_at(&watch, right)),
+                    "indexnumber" => left.kind.index().cmp(&right.kind.index()),
+                    "parentindexnumber" => parent_index(left).cmp(&parent_index(right)),
+                    "sortname" | "seriessortname" | "name" => {
+                        names[&left.id].cmp(&names[&right.id])
+                    }
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if descending.get(index).or(descending.first()) == Some(&true) {
+                    order.reverse()
+                } else {
+                    order
+                }
             })
             .find(|order| order.is_ne())
             .unwrap_or_else(|| {
-                left.kind.index().cmp(&right.kind.index()).then_with(|| {
-                    left.display_name()
-                        .to_lowercase()
-                        .cmp(&right.display_name().to_lowercase())
-                })
+                left.kind
+                    .index()
+                    .cmp(&right.kind.index())
+                    .then_with(|| names[&left.id].cmp(&names[&right.id]))
+                    .then_with(|| left.id.cmp(&right.id))
             })
     });
-    if query
-        .list("sortorder")
-        .next()
-        .is_some_and(|order| order.eq_ignore_ascii_case("Descending"))
-    {
-        items.reverse();
-    }
     Ok(item_page(&scope, &server.store.server_id, &watch, &items))
 }
 
