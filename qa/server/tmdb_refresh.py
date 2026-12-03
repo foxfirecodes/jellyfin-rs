@@ -56,27 +56,28 @@ def main():
               lambda: browser.js(f"({scan_button})?.disabled"))
         browser.snap(args.evidence / "scan-running.png")
 
-        def missing_refresh(item):
+        def refresh_metadata(item, method="Search for missing metadata"):
+            before = len(browser.network)
             browser.select("[...document.querySelectorAll('[data-action=menu], .btnMoreCommands')].find(e => e.checkVisibility())")
             browser.click("button, [role=option]", text="Refresh metadata")
             until("The refresh dialog didn't open", lambda: browser.js(
                 "document.querySelector('#selectMetadataRefreshMode')?.checkVisibility()"))
             assert browser.js("""(() => {
               const select = document.querySelector('#selectMetadataRefreshMode');
-              const option = [...select.options].find(o => o.textContent.trim() === 'Search for missing metadata');
+              const option = [...select.options].find(o => o.textContent.trim() === METHOD);
               if (!option) return false;
               select.value = option.value;
               select.dispatchEvent(new Event('change', {bubbles: true}));
               return true;
-            })()""")
+            })()""".replace("METHOD", json.dumps(method)))
             browser.snap(args.evidence / "search-for-missing.png")
             browser.click(".formDialogFooter button", text="Refresh")
             until("Stock Web item refresh did not return 204", lambda: browser.js("true") and any(
                 row["path"].lower() == f"/items/{item}/refresh" and row.get("status") == 204
-                for row in browser.network))
+                for row in browser.network[before:]))
 
         browser.invoke("Page.navigate", url=f"{args.origin}/web/#/details?id={args.other}")
-        missing_refresh(args.other)
+        refresh_metadata(args.other)
         (args.work / "item-queued").touch()
         until("The fixture startup didn't finish", (args.work / "startup-finished").exists, 20)
         browser.invoke("Page.navigate", url=args.origin + "/web/#/dashboard/libraries")
@@ -97,12 +98,16 @@ def main():
 
         browser.invoke("Page.navigate", url=f"{args.origin}/web/#/details?id={args.item}")
         details(0)
-        missing_refresh(args.item)
+        refresh_metadata(args.item)
         refresh, = [row for row in browser.actions if row["path"].lower() == refresh_path]
         assert refresh["query"] == {
             "metadatarefreshmode": "FullRefresh", "imagerefreshmode": "FullRefresh",
             "replaceallmetadata": "false", "replaceallimages": "false",
         }, refresh
+        (args.work / "healthy-requested").touch()
+        until("The healthy item check didn't finish", (args.work / "missing-finished").exists, 15)
+        details(0)
+        refresh_metadata(args.item, "Replace all metadata")
         # The notification may be delayed. Use a fresh detail page for this check.
         until("The item refresh didn't publish", (args.work / "refresh-finished").exists, 15)
         open_overview = browser.js("document.querySelector('.itemOverview')?.innerText ?? document.body.innerText.includes('KPop provider fixture revision 1')")

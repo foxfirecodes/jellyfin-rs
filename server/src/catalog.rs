@@ -253,11 +253,12 @@ pub enum RefreshError {
 pub enum ItemRefreshMode {
     Scan,
     Missing,
+    Replace { metadata: bool, images: bool },
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ItemRefreshJob {
-    Video(String),
+    Video(String, ItemRefreshMode),
     Library(String, ItemRefreshMode),
 }
 
@@ -430,7 +431,7 @@ impl CatalogState {
         let job = if library {
             ItemRefreshJob::Library(id.clone(), mode)
         } else {
-            ItemRefreshJob::Video(id.clone())
+            ItemRefreshJob::Video(id.clone(), mode)
         };
         let mut outcome = Ok(());
         if !self.item_refreshes.send_if_modified(|jobs| {
@@ -484,7 +485,7 @@ impl CatalogState {
                             .map(|_| "completed")
                     } else {
                         owner
-                            .refresh_item(item, catalog.library_root(item))
+                            .refresh_item(item, catalog.library_root(item), mode)
                             .await
                             .map(|changed| if changed { "updated" } else { "unchanged" })
                     };
@@ -529,29 +530,19 @@ impl CatalogState {
     ) -> Result<()> {
         let lookup = match mode {
             ItemRefreshMode::Scan => Lookup::Due,
-            ItemRefreshMode::Missing => Lookup::Refresh,
+            ItemRefreshMode::Missing => Lookup::Missing,
+            ItemRefreshMode::Replace { metadata, images } => Lookup::Replace { metadata, images },
         };
         let owner = self.clone();
         let target = id.to_owned();
         let runtime = tokio::runtime::Handle::current();
         let (mut next, rows) = tokio::task::spawn_blocking(move || {
-            let mut next = runtime.block_on(previous.rescan(
+            let next = runtime.block_on(previous.rescan(
                 &owner,
                 &owner.shutdown,
                 lookup,
                 Some(&target),
             ))?;
-            if lookup == Lookup::Refresh {
-                // Searching for missing fields keeps a previously matched item on a miss.
-                for item in next.items.values_mut() {
-                    if item.online.id.is_none()
-                        && let Some(old) = previous.items.get(&item.id)
-                        && old.online.id.is_some()
-                    {
-                        Arc::make_mut(item).online = old.online.clone();
-                    }
-                }
-            }
             let rows = next.encode_catalogue();
             Ok::<_, anyhow::Error>((next, rows))
         })
@@ -574,7 +565,12 @@ impl CatalogState {
         Ok(())
     }
 
-    async fn refresh_item(&self, item: &Item, location: &LibraryRoot) -> Result<bool> {
+    async fn refresh_item(
+        &self,
+        item: &Item,
+        location: &LibraryRoot,
+        mode: ItemRefreshMode,
+    ) -> Result<bool> {
         location.verify()?;
         let root = &location.path;
         let last = item.video().context("item has no video")?;
@@ -613,7 +609,14 @@ impl CatalogState {
             None
         };
         let online = if let Some(provider) = &self.tmdb {
-            let pass = provider.pass(Lookup::Refresh, &self.shutdown);
+            let lookup = match mode {
+                ItemRefreshMode::Scan => Lookup::Refresh,
+                ItemRefreshMode::Missing => Lookup::Missing,
+                ItemRefreshMode::Replace { metadata, images } => {
+                    Lookup::Replace { metadata, images }
+                }
+            };
+            let pass = provider.pass(lookup, &self.shutdown);
             let catalog = self.snapshot();
             Some(match item.kind {
                 Kind::Movie(_) => {
@@ -634,7 +637,10 @@ impl CatalogState {
                 Kind::Episode(..) => {
                     let season = catalog.parent(item).context("episode has no season")?;
                     let series = catalog.parent(season).context("episode has no series")?;
-                    if let (Some(series_id), Some(number)) = (series.online.id, season.kind.index())
+                    if pass.complete(item) {
+                        item.online.clone()
+                    } else if let (Some(series_id), Some(number)) =
+                        (series.online.id, season.kind.index())
                         && let Some(season) = pass.season(series_id, number).await
                     {
                         pass.episode(item, &season).await
@@ -2382,13 +2388,12 @@ impl Catalog {
                     }
                 };
             if let Some(metadata) = metadata {
-                movie.online = metadata.movie(&movie, &name).await;
-                if movie.online.id.is_none()
-                    && metadata.preserve_previous()
-                    && let Some(old) = previous.items.get(&id)
-                {
+                if let Some(old) = previous.items.get(&id) {
                     movie.online = old.online.clone();
                 }
+                movie.online = metadata.movie(&movie, &name).await;
+            } else if let Some(old) = previous.items.get(&id) {
+                movie.online = old.online.clone();
             }
             let movie = Arc::new(movie);
             if !previous.items.contains_key(&id)
@@ -2455,7 +2460,7 @@ impl Catalog {
         let name = root.file_name().context("series directory name")?;
         let series_id = stable_id(library, name.as_encoded_bytes());
         let mut series = None::<Arc<Item>>;
-        let mut seasons = BTreeMap::<u16, (Arc<Item>, Option<tmdb::Season>)>::new();
+        let mut seasons = BTreeMap::<u16, (Arc<Item>, Option<Option<tmdb::Season>>)>::new();
         for entry in WalkDir::new(root)
             .min_depth(1)
             .follow_links(false)
@@ -2515,6 +2520,10 @@ impl Catalog {
                     .collect();
                 item.thumb = Artwork::find(&series_id, root, &["thumb", "landscape"]);
                 if let Some(metadata) = metadata {
+                    item.online = previous
+                        .items
+                        .get(&series_id)
+                        .map_or_else(Online::default, |old| old.online.clone());
                     item.online = metadata.series(&item, &name.to_string_lossy()).await;
                 }
                 series = Some(Arc::new(item));
@@ -2529,15 +2538,11 @@ impl Catalog {
                         .filter(|(_, number)| *number == season)
                         .map(|(path, _)| path);
                     let mut item = make_season(&series_id, season, folder, root);
-                    let record = if let (Some(metadata), Some(id)) = (metadata, series.online.id) {
-                        metadata.season(id, season).await
-                    } else {
-                        None
-                    };
-                    if let (Some(metadata), Some(record)) = (metadata, &record) {
-                        item.online = metadata.season_fields(&item, record).await;
-                    }
-                    entry.insert((Arc::new(item), record))
+                    item.online = previous
+                        .items
+                        .get(&item.id)
+                        .map_or_else(Online::default, |old| old.online.clone());
+                    entry.insert((Arc::new(item), None))
                 }
             };
             let mut item = Item::new(
@@ -2554,8 +2559,28 @@ impl Catalog {
                 directory,
                 &[&format!("{stem}-thumb"), &format!("{stem}-poster"), &stem],
             );
-            if let (Some(metadata), Some(record)) = (metadata, record) {
-                item.online = metadata.episode(&item, record).await;
+            item.online = previous
+                .items
+                .get(&id)
+                .map_or_else(Online::default, |old| old.online.clone());
+            if let Some(metadata) = metadata
+                && let Some(series_id) = series.online.id
+                && (!metadata.complete(season_item) || !metadata.complete(&item))
+            {
+                if record.is_none() {
+                    let fetched = metadata.season(series_id, season).await;
+                    if let Some(fetched) = &fetched {
+                        let online = metadata.season_fields(season_item, fetched).await;
+                        Arc::make_mut(season_item).online = online;
+                        if let Some(published) = self.items.get_mut(&season_item.id) {
+                            *published = season_item.clone();
+                        }
+                    }
+                    *record = Some(fetched);
+                }
+                if let Some(Some(record)) = record {
+                    item.online = metadata.episode(&item, record).await;
+                }
             }
             let branch = [series.clone(), season_item.clone(), Arc::new(item)];
             if !previous.items.contains_key(&id)

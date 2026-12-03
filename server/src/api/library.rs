@@ -575,13 +575,7 @@ pub(super) async fn refresh_item(
     if !(item.is_video() || matches!(item.kind, Kind::Library(..)))
         || !non_destructive("metadatarefreshmode")
         || !non_destructive("imagerefreshmode")
-        || [
-            "replaceallmetadata",
-            "replaceallimages",
-            "regeneratetrickplay",
-        ]
-        .into_iter()
-        .any(|field| scope.query.flag(field) == Some(true))
+        || scope.query.flag("regeneratetrickplay") == Some(true)
     {
         eprintln!(
             "INFO Item refresh rejected item={} reason=unsupported-options",
@@ -589,7 +583,14 @@ pub(super) async fn refresh_item(
         );
         return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
     }
-    let mode = if scope
+    let replace_metadata = scope.query.flag("replaceallmetadata") == Some(true);
+    let replace_images = scope.query.flag("replaceallimages") == Some(true);
+    let mode = if replace_metadata || replace_images {
+        ItemRefreshMode::Replace {
+            metadata: replace_metadata,
+            images: replace_images,
+        }
+    } else if scope
         .query
         .get("metadatarefreshmode")
         .is_some_and(|mode| mode.eq_ignore_ascii_case("FullRefresh"))

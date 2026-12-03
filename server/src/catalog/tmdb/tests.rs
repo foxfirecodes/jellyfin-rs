@@ -80,7 +80,8 @@ async fn provider(
             json!({"results": [
                 {"id": 103, "title": "KPop Demon Hunters", "release_date": "2024-01-01"},
                 {"id": 803796, "title": "KPop Demon Hunters", "release_date": "2025-06-20",
-                 "overview": format!("KPop provider fixture revision {revision}"), "poster_path": "/kpop.png"},
+                 "overview": format!("KPop provider fixture revision {revision}"), "poster_path": "/kpop.png",
+                 "backdrop_path": "/kpop-backdrop.png"},
                 {"id": 104, "title": "KPop Demon Hunters Sing Along", "release_date": "2025-08-01"}
             ]})
         }
@@ -103,7 +104,7 @@ async fn provider(
             })
         }
         ("/3/search/movie", Some("Beacon")) => json!({"results": [
-            {"id": 20, "title": "Beacon", "overview": "Remote text", "poster_path": "/local-must-win.png"}
+            {"id": 20, "title": "Beacon", "overview": "Remote text", "poster_path": "/local-must-win.png", "backdrop_path": "/beacon.png"}
         ]}),
         ("/3/search/movie", Some("Twin")) => json!({"results": [
             {"id": 30, "title": "Twin", "release_date": "1992-01-01"},
@@ -112,6 +113,10 @@ async fn provider(
         ("/3/search/movie", Some("Retry")) => json!({"results": [
             {"id": 32, "title": "Retry", "overview": "Recovered"}
         ]}),
+        ("/3/movie/20", None) => json!({"id":20, "title":"Beacon", "overview":"Remote text",
+            "poster_path":"/local-must-win.png", "backdrop_path":"/beacon.png"}),
+        ("/3/movie/112", None) => json!({"id":112, "title":"The Man Who Knew Too Much",
+            "release_date":"1956-01-01", "overview":"Repaired missing plot", "poster_path":"/man.png"}),
         ("/3/search/tv", Some("Lantern")) if query["first_air_date_year"] == "2024" => json!({
             "results": [{"id": 40, "name": "Lantern", "first_air_date": "2024-01-01",
                 "overview": "Series summary", "poster_path": "/series.png"}]
@@ -418,9 +423,9 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
     );
 
     let movies_id = row(&views, "Movies")["Id"].as_str().unwrap().to_owned();
-    let refresh_library = |mode: &str| {
+    let refresh_library = |mode: &str, replace: bool| {
         let uri = format!(
-            "/Items/{movies_id}/Refresh?metadataRefreshMode={mode}&imageRefreshMode={mode}"
+            "/Items/{movies_id}/Refresh?metadataRefreshMode={mode}&imageRefreshMode={mode}&ReplaceAllMetadata={replace}"
         );
         let catalog = state.catalog_for_test();
         let mut jobs = catalog.item_refreshes.subscribe();
@@ -440,10 +445,21 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
             .unwrap();
         }
     };
-    refresh_library("Default").await;
+    refresh_library("Default", false).await;
     assert_eq!(*fixture.calls.lock().unwrap(), calls);
     fixture.revision.store(2, Ordering::Relaxed);
-    refresh_library("FullRefresh").await;
+    refresh_library("FullRefresh", false).await;
+    assert_eq!(
+        detail(&app, &movie_id, &admin).await["Overview"],
+        "Movie provider revision 0"
+    );
+    let after_missing = fixture.calls.lock().unwrap().clone();
+    assert!(
+        after_missing[calls.len()..]
+            .iter()
+            .all(|call| !call.contains("Moonstone"))
+    );
+    refresh_library("FullRefresh", true).await;
     assert_eq!(
         detail(&app, &movie_id, &admin).await["Overview"],
         "Movie provider revision 2"
@@ -457,7 +473,7 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
         "Local plot"
     );
     assert!(
-        fixture.calls.lock().unwrap()[calls.len()..]
+        fixture.calls.lock().unwrap()[after_missing.len()..]
             .iter()
             .all(|call| call.contains("/search/movie"))
     );
@@ -993,7 +1009,7 @@ async fn movie_release_evidence_survives_lookup_and_restart() {
         request(
             &app,
             "POST",
-            &format!("/Items/{amber_id}/Refresh?MetadataRefreshMode=FullRefresh"),
+            &format!("/Items/{amber_id}/Refresh?MetadataRefreshMode=FullRefresh&ReplaceAllMetadata=true"),
             &token
         )
         .await
@@ -1213,17 +1229,6 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
             StatusCode::NO_CONTENT
         );
     }
-    assert_eq!(
-        request(
-            &app,
-            "POST",
-            &format!("/Items/{item}/Refresh?ReplaceAllMetadata=true"),
-            &admin
-        )
-        .await
-        .status(),
-        StatusCode::NOT_IMPLEMENTED
-    );
     assert!(fixture.calls.lock().unwrap().is_empty());
     drop(held);
     tokio::time::timeout(Duration::from_secs(15), state.drain_catalog())
@@ -1260,8 +1265,40 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
         );
     }
     fixture.revision.store(1, Ordering::Relaxed);
+    let wait_pending = || async {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            state
+                .catalog_for_test()
+                .item_refreshes
+                .subscribe()
+                .wait_for(|jobs| jobs.pending.is_empty()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    };
+    let calls_before_missing = fixture.calls.lock().unwrap().len();
     fs::write(work.path().join("scan-finished"), "").unwrap();
     if let Some(mut child) = web_task {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !work.path().join("healthy-requested").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "stock Web driver exited"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        wait_pending().await;
+        assert_eq!(fixture.calls.lock().unwrap().len(), calls_before_missing);
+        assert_eq!(
+            detail(&app, &id, &admin).await["Overview"],
+            "KPop provider fixture revision 0"
+        );
+        fs::write(work.path().join("missing-finished"), "").unwrap();
         refreshed(&app, &id, &admin, "KPop provider fixture revision 1").await;
         fs::write(work.path().join("refresh-finished"), "").unwrap();
         assert!(
@@ -1276,8 +1313,30 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
             request(&app, "POST", &refresh, &admin).await.status(),
             StatusCode::NO_CONTENT
         );
+        wait_pending().await;
+        assert_eq!(fixture.calls.lock().unwrap().len(), calls_before_missing);
+        assert_eq!(
+            request(
+                &app,
+                "POST",
+                &format!("{refresh}&ReplaceAllMetadata=true"),
+                &admin
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
     }
     refreshed(&app, &id, &admin, "KPop provider fixture revision 1").await;
+    assert_eq!(
+        request(&app, "POST", &other_refresh, &admin).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    refreshed(&app, &json!(other), &admin, "Repaired missing plot").await;
+    assert_eq!(
+        detail(&app, &json!(other), &admin).await["ProviderIds"]["Tmdb"],
+        "112"
+    );
     let calls = fixture.calls.lock().unwrap();
     assert_eq!(
         calls

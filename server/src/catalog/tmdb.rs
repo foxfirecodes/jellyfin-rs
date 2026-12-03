@@ -41,6 +41,8 @@ pub(super) enum Lookup {
     Cached,
     Due,
     Refresh,
+    Missing,
+    Replace { metadata: bool, images: bool },
 }
 
 pub(super) struct Pass<'a> {
@@ -175,6 +177,12 @@ struct Episode {
     still_path: Option<String>,
 }
 
+fn art_available(art: &Artwork) -> bool {
+    art.path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+}
+
 impl Tmdb {
     pub(super) fn cache_root(&self) -> &Path {
         &self.cache
@@ -236,7 +244,68 @@ impl Tmdb {
 
 impl Pass<'_> {
     pub(super) fn preserve_previous(&self) -> bool {
-        self.lookup == Lookup::Cached || self.unavailable.load(Ordering::Relaxed)
+        self.lookup == Lookup::Cached
+            || self.lookup == Lookup::Missing
+            || matches!(self.lookup, Lookup::Replace { .. })
+            || self.unavailable.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn complete(&self, item: &Item) -> bool {
+        self.lookup == Lookup::Missing
+            && item.online.id.is_some()
+            && (item.local_title || item.online.name.is_some())
+            && item.overview().is_some_and(|text| !text.trim().is_empty())
+            && item.primary().is_some_and(art_available)
+            && (!matches!(item.kind, Kind::Movie(_) | Kind::Series)
+                || item.backdrops().iter().any(art_available))
+    }
+
+    fn keep_art(&self) -> bool {
+        matches!(
+            self.lookup,
+            Lookup::Missing | Lookup::Replace { images: false, .. }
+        )
+    }
+
+    fn reconcile(&self, item: &Item, mut incoming: Online) -> Online {
+        let saved = &item.online;
+        if incoming.id.is_none() && self.preserve_previous() {
+            return saved.clone();
+        }
+        if matches!(
+            self.lookup,
+            Lookup::Missing
+                | Lookup::Replace {
+                    metadata: false,
+                    ..
+                }
+        ) && saved.id.is_some()
+        {
+            incoming.id = saved.id;
+            incoming.name = saved.name.clone().or(incoming.name);
+            incoming.year = saved.year.or(incoming.year);
+            incoming.premiere_date = saved.premiere_date.or(incoming.premiere_date);
+            incoming.overview = saved.overview.clone().or(incoming.overview);
+            incoming.rating = saved.rating.or(incoming.rating);
+        }
+        if self.keep_art() {
+            incoming.primary = saved
+                .primary
+                .as_ref()
+                .filter(|art| art_available(art))
+                .cloned()
+                .or(incoming.primary);
+            let existing: Vec<_> = saved
+                .backdrops
+                .iter()
+                .filter(|art| art_available(art))
+                .cloned()
+                .collect();
+            if !existing.is_empty() {
+                incoming.backdrops = existing;
+            }
+        }
+        incoming
     }
 
     async fn fetch(
@@ -402,6 +471,12 @@ impl Pass<'_> {
     }
 
     pub(super) async fn movie(&self, item: &Item, name: &MovieName) -> Online {
+        if self.complete(item) {
+            return item.online.clone();
+        }
+        if let Some(id) = self.saved_lookup(item) {
+            return self.by_id(item, "movie", id).await;
+        }
         let title = title_words(&name.file_title, TitleForm::MovieQuery);
         let folder = name
             .folder_title
@@ -411,22 +486,63 @@ impl Pass<'_> {
         if let Some(folder) = folder.as_deref() {
             let online = self.title(item, "movie", folder, item.year).await;
             if online.id.is_some() {
-                return online;
+                return self.reconcile(item, online);
             }
         }
         let online = self.title(item, "movie", &title, item.year).await;
-        match (online.id, item.year) {
+        let found = match (online.id, item.year) {
             (None, Some(year)) => {
                 self.provider_order_movie(item, folder.as_deref().unwrap_or(&title), year)
                     .await
             }
             _ => online,
-        }
+        };
+        self.reconcile(item, found)
     }
 
     pub(super) async fn series(&self, item: &Item, source_name: &str) -> Online {
+        if self.complete(item) {
+            return item.online.clone();
+        }
+        if let Some(id) = self.saved_lookup(item) {
+            return self.by_id(item, "tv", id).await;
+        }
         let (title, year) = title_from_filename(source_name);
-        self.title(item, "tv", title, item.year.or(year)).await
+        let found = self.title(item, "tv", title, item.year.or(year)).await;
+        self.reconcile(item, found)
+    }
+
+    fn saved_lookup(&self, item: &Item) -> Option<u32> {
+        (matches!(
+            self.lookup,
+            Lookup::Missing
+                | Lookup::Replace {
+                    metadata: false,
+                    ..
+                }
+        ))
+        .then_some(item.online.id)
+        .flatten()
+    }
+
+    async fn by_id(&self, item: &Item, kind: &str, id: u32) -> Online {
+        let endpoint = format!("{kind}/{id}");
+        let key = stable_id("tmdb-details", endpoint.as_bytes());
+        let record = self
+            .metadata(
+                &endpoint,
+                &[("language", "en-US")],
+                &key,
+                &[],
+                async |record: Title| Ok((record.id == id).then_some(record)),
+            )
+            .await;
+        let incoming = if let Some(record) = record {
+            self.online(item, record).await
+        } else {
+            Online::default()
+        };
+        self.reconcile(item, incoming)
     }
 
     async fn title(&self, item: &Item, kind: &str, title: &str, year: Option<u16>) -> Online {
@@ -568,10 +684,23 @@ impl Pass<'_> {
             .or(found.first_air_date.as_deref())
             .and_then(|date| date.parse().ok());
         let primary = self
-            .art(item, item.primary.is_none(), "w500", found.poster_path)
+            .art(
+                item,
+                item.primary.is_none()
+                    && !(self.keep_art()
+                        && item.online.primary.as_ref().is_some_and(art_available)),
+                "w500",
+                found.poster_path,
+            )
             .await;
         let backdrop = self
-            .art(item, item.backdrops.is_empty(), "w780", found.backdrop_path)
+            .art(
+                item,
+                item.backdrops.is_empty()
+                    && !(self.keep_art() && item.online.backdrops.iter().any(art_available)),
+                "w780",
+                found.backdrop_path,
+            )
             .await;
         Online {
             id: Some(found.id),
@@ -730,23 +859,34 @@ impl Pass<'_> {
     }
 
     pub(super) async fn season_fields(&self, item: &Item, season: &Season) -> Online {
-        Online {
-            id: Some(season.id),
-            name: nonempty(season.name.clone()),
-            overview: nonempty(season.overview.clone()),
-            primary: self
-                .art(
-                    item,
-                    item.primary.is_none(),
-                    "w500",
-                    season.poster_path.clone(),
-                )
-                .await,
-            ..Online::default()
+        if self.complete(item) {
+            return item.online.clone();
         }
+        self.reconcile(
+            item,
+            Online {
+                id: Some(season.id),
+                name: nonempty(season.name.clone()),
+                overview: nonempty(season.overview.clone()),
+                primary: self
+                    .art(
+                        item,
+                        item.primary.is_none()
+                            && !(self.keep_art()
+                                && item.online.primary.as_ref().is_some_and(art_available)),
+                        "w500",
+                        season.poster_path.clone(),
+                    )
+                    .await,
+                ..Online::default()
+            },
+        )
     }
 
     pub(super) async fn episode(&self, item: &Item, season: &Season) -> Online {
+        if self.complete(item) {
+            return item.online.clone();
+        }
         let Kind::Episode(number, _) = item.kind else {
             unreachable!("TMDb episode lookup requires an episode");
         };
@@ -757,20 +897,25 @@ impl Pass<'_> {
         else {
             return Online::default();
         };
-        Online {
-            id: Some(episode.id),
-            name: nonempty(episode.name.clone()),
-            overview: nonempty(episode.overview.clone()),
-            primary: self
-                .art(
-                    item,
-                    item.primary.is_none(),
-                    "w300",
-                    episode.still_path.clone(),
-                )
-                .await,
-            ..Online::default()
-        }
+        self.reconcile(
+            item,
+            Online {
+                id: Some(episode.id),
+                name: nonempty(episode.name.clone()),
+                overview: nonempty(episode.overview.clone()),
+                primary: self
+                    .art(
+                        item,
+                        item.primary.is_none()
+                            && !(self.keep_art()
+                                && item.online.primary.as_ref().is_some_and(art_available)),
+                        "w300",
+                        episode.still_path.clone(),
+                    )
+                    .await,
+                ..Online::default()
+            },
+        )
     }
 
     async fn art(
