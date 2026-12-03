@@ -1,6 +1,12 @@
 use super::series_metadata::{series_name, title_key};
 
-pub(super) fn coordinates(stem: &str) -> Option<(u16, u16)> {
+pub(super) struct EpisodeNumbers {
+    pub season: u16,
+    pub first: u16,
+    pub last: Option<u16>,
+}
+
+pub(super) fn coordinates(stem: &str) -> Option<EpisodeNumbers> {
     let lower = stem.to_ascii_lowercase();
     let tokens = || {
         lower
@@ -13,10 +19,15 @@ pub(super) fn coordinates(stem: &str) -> Option<(u16, u16)> {
             let numbers = season
                 .split_once('e')
                 .or_else(|| Some((season, parts.peek()?.strip_prefix('e')?)));
-            if let Some((season, episode)) = numbers
-                && let (Ok(season), Ok(episode)) = (season.parse(), episode.parse())
+            if let Some((season, episodes)) = numbers
+                && let Ok(season) = season.parse()
+                && let Some((first, last)) = explicit_range(episodes)
             {
-                return Some((season, episode));
+                return Some(EpisodeNumbers {
+                    season,
+                    first,
+                    last,
+                });
             }
         }
     }
@@ -24,8 +35,26 @@ pub(super) fn coordinates(stem: &str) -> Option<(u16, u16)> {
         let (season, episode) = part.strip_prefix('s').unwrap_or(part).split_once('x')?;
         let (season, episode) = (season.parse::<u16>().ok()?, episode.parse::<u16>().ok()?);
         // Resolution tags occupy the same lexical shape as older 1x02 names.
-        (season < 320 || episode < 144).then_some((season, episode))
+        (season < 320 || episode < 144).then_some(EpisodeNumbers {
+            season,
+            first: episode,
+            last: None,
+        })
     })
+}
+
+fn explicit_range(episodes: &str) -> Option<(u16, Option<u16>)> {
+    let mut numbers = episodes.split('e').map(str::parse::<u16>);
+    let first = numbers.next()?.ok()?;
+    let mut last = first;
+    for number in numbers {
+        let number = number.ok()?;
+        if number <= last {
+            return None;
+        }
+        last = number;
+    }
+    Some((first, (last != first).then_some(last)))
 }
 
 fn without_release_tags(raw: &str) -> &str {
@@ -112,16 +141,18 @@ mod tests {
 
     #[test]
     fn explicit_coordinates_take_precedence_over_video_dimensions() {
+        let parsed =
+            |stem| coordinates(stem).map(|numbers| (numbers.season, numbers.first, numbers.last));
         assert_eq!(
-            coordinates("[1920x1080] Harbor S02.E03 - The Storm"),
-            Some((2, 3))
+            parsed("[1920x1080] Harbor S02.E03 - The Storm"),
+            Some((2, 3, None))
         );
-        assert_eq!(coordinates("Harbor 1x09"), Some((1, 9)));
-        assert_eq!(coordinates("Harbor 2024x09"), Some((2024, 9)));
-        assert_eq!(
-            coordinates("[Crew] Harbor - 03 (1920x1080 HEVC FLAC)"),
-            None
-        );
+        assert_eq!(parsed("Harbor.S01E09E10.1080p"), Some((1, 9, Some(10))));
+        assert_eq!(parsed("Harbor S02.E09E10E12"), Some((2, 9, Some(12))));
+        assert_eq!(parsed("Harbor S01E09E01"), None);
+        assert_eq!(parsed("Harbor 1x09"), Some((1, 9, None)));
+        assert_eq!(parsed("Harbor 2024x09"), Some((2024, 9, None)));
+        assert_eq!(parsed("[Crew] Harbor - 03 (1920x1080 HEVC FLAC)"), None);
     }
 
     #[test]

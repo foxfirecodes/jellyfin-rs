@@ -322,6 +322,9 @@ fn dto(
     if let Some(number) = item.kind.index() {
         data["IndexNumber"] = json!(number);
     }
+    if let Some(last) = item.episode_end {
+        data["IndexNumberEnd"] = json!(last);
+    }
     if let Kind::Library(library, _) = item.kind {
         data["CollectionType"] = json!(library.collection_type());
     }

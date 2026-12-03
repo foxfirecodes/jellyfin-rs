@@ -53,7 +53,8 @@ impl AnimeEpisodes {
         number: u16,
         absolute_filename: bool,
     ) -> Option<TvdbEpisodePosition> {
-        let mut matches = self.0.get(&anilist)?.iter().filter_map(|range| {
+        let ranges = self.0.get(&anilist)?;
+        let mut matches = ranges.iter().filter_map(|range| {
             let mut target = range.target;
             if season == 1 {
                 // AniList numbering is relative to one entry, which can cover part of a TVDB season.
@@ -62,7 +63,7 @@ impl AnimeEpisodes {
                 }
                 target.number += number - range.first;
             } else {
-                // Explicit specials and later seasons must fall inside a mapped aired range.
+                // Prefer exact mappings, including across seasons and for specials.
                 if absolute_filename
                     || season != target.season
                     || number < target.number
@@ -74,10 +75,28 @@ impl AnimeEpisodes {
             }
             Some(target)
         });
-        let candidate = matches.next()?;
-        matches
-            .all(|episode| episode == candidate)
-            .then_some(candidate)
+        if let Some(candidate) = matches.next() {
+            return matches
+                .all(|episode| episode == candidate)
+                .then_some(candidate);
+        }
+        if absolute_filename || season == 1 {
+            return None;
+        }
+        // A base-series match can anchor explicitly numbered later seasons and
+        // specials. A cour with an offset or a split across series cannot.
+        let anchor = ranges.iter().find(|range| {
+            range.first == 1 && range.target.season == 1 && range.target.number == 1
+        })?;
+        let series = anchor.target.series;
+        if ranges.iter().any(|range| range.target.series != series) {
+            return None;
+        }
+        Some(TvdbEpisodePosition {
+            series,
+            season,
+            number,
+        })
     }
 }
 
@@ -123,5 +142,26 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn explicit_later_seasons_and_specials_use_a_unique_base_series() {
+        let rows = AnimeEpisodes::parse(
+            "1\t1\t12\t40\t1\t1\n2\t1\t12\t40\t2\t13\n3\t1\t12\t40\t1\t1\n3\t13\t24\t41\t1\t1",
+        );
+        for season in [0, 2, 5] {
+            assert_eq!(
+                rows.find(1, season, 7, false),
+                Some(TvdbEpisodePosition {
+                    series: 40,
+                    season,
+                    number: 7,
+                })
+            );
+        }
+        assert_eq!(rows.find(1, 1, 13, false), None);
+        assert_eq!(rows.find(1, 2, 7, true), None);
+        assert_eq!(rows.find(2, 3, 7, false), None);
+        assert_eq!(rows.find(3, 2, 7, false), None);
     }
 }

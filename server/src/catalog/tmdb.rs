@@ -1111,8 +1111,8 @@ impl Pass<'_> {
         if self.complete(item) {
             return item.online.clone();
         }
-        let Kind::Episode(number, _) = item.kind else {
-            unreachable!("TMDb episode lookup requires an episode");
+        let Some(number) = item.kind.index() else {
+            return item.online.clone();
         };
         let Some(episode) = season
             .episodes

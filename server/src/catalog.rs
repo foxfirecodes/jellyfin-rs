@@ -1465,6 +1465,7 @@ impl CatalogState {
                 } else if let (Some(pass), Some(series_id)) = (&pass, series.online.id)
                     && settings.enabled(MetadataKind::Episode, Provider::Tmdb)
                     && !item.absolute_episode
+                    && item.kind.index().is_some()
                     && !pass.complete(item)
                     && let Some(season) = pass.season(series_id, number).await
                 {
@@ -1977,7 +1978,7 @@ pub enum Kind {
     Movie(Arc<Video>),
     Series,
     Season(u16),
-    Episode(u16, Arc<Video>),
+    Episode(Option<u16>, Arc<Video>),
 }
 
 impl Kind {
@@ -1993,7 +1994,8 @@ impl Kind {
 
     pub fn index(&self) -> Option<u16> {
         match self {
-            Self::Season(number) | Self::Episode(number, _) => Some(*number),
+            Self::Season(number) => Some(*number),
+            Self::Episode(number, _) => *number,
             _ => None,
         }
     }
@@ -2022,6 +2024,8 @@ pub struct Item {
     identified_series: Option<ProviderId>,
     #[serde(default)]
     absolute_episode: bool,
+    #[serde(default)]
+    pub episode_end: Option<u16>,
     #[serde(default)]
     uploaded_primary: Option<Artwork>,
     #[serde(default)]
@@ -2162,6 +2166,7 @@ impl Item {
             && self.version_label == other.version_label
             && self.kind.name() == other.kind.name()
             && self.kind.index() == other.kind.index()
+            && self.episode_end == other.episode_end
             && self.display_name() == other.display_name()
             && self.production_year() == other.production_year()
             && self.overview() == other.overview()
@@ -2329,6 +2334,7 @@ impl Item {
             identified_tmdb: None,
             identified_series: None,
             absolute_episode: false,
+            episode_end: None,
             uploaded_primary: None,
             library_locations: None,
             media_root: None,
@@ -3347,7 +3353,10 @@ impl Catalog {
             let siblings = self.children.entry(parent.clone()).or_default();
             if let Some(index) = item.kind.index() {
                 let offset = siblings.partition_point(|id| {
-                    (self.items[id].kind.index(), id) < (Some(index), &item.id)
+                    self.items[id]
+                        .kind
+                        .index()
+                        .is_some_and(|existing| (existing, id) < (index, &item.id))
                 });
                 siblings.insert(offset, item.id.clone());
             } else {
@@ -3628,7 +3637,7 @@ impl Catalog {
                 });
             let season = nfo
                 .season
-                .or(numbers.map(|(season, _)| season))
+                .or(numbers.as_ref().map(|numbers| numbers.season))
                 .or(season_folder.map(|(_, number)| number));
             let id = stable_id(
                 &series_id,
@@ -3646,11 +3655,11 @@ impl Catalog {
             };
             let episode = nfo
                 .episode
-                .or(numbers.map(|(_, episode)| episode))
+                .or(numbers.as_ref().map(|numbers| numbers.first))
                 .or(inferred);
             let absolute = season.is_none() && inferred.is_some();
             let season = season.or_else(|| absolute.then_some(1));
-            let (Some(season), Some(episode)) = (season, episode) else {
+            let Some(season) = season.filter(|&season| season == 0 || episode.is_some()) else {
                 continue;
             };
             let Some(video) = previous
@@ -3719,6 +3728,9 @@ impl Catalog {
                 nfo,
             );
             item.absolute_episode = absolute;
+            item.episode_end = numbers
+                .filter(|numbers| episode == Some(numbers.first))
+                .and_then(|numbers| numbers.last);
             item.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
             item.primary = Artwork::find(
                 &id,
@@ -3736,7 +3748,7 @@ impl Catalog {
             if let Some(metadata) = metadata
                 && let Some(series_id) = series.online.id
                 && (tmdb_seasons && !metadata.complete(season_item)
-                    || tmdb_episodes && !item.absolute_episode && !metadata.complete(&item))
+                    || tmdb_episodes && episode.is_some() && !absolute && !metadata.complete(&item))
             {
                 if record.is_none() {
                     let fetched = metadata.season(series_id, season).await;
@@ -3755,12 +3767,14 @@ impl Catalog {
                     *record = Some(fetched);
                 }
                 if tmdb_episodes
-                    && !item.absolute_episode
+                    && episode.is_some()
+                    && !absolute
                     && let Some(Some(record)) = record
                 {
                     item.online = metadata.episode(&item, record).await;
                 } else if tmdb_episodes
-                    && !item.absolute_episode
+                    && episode.is_some()
+                    && !absolute
                     && lookup.automatic()
                     && !metadata.complete(&item)
                     && metadata.network_allowed()
@@ -3991,6 +4005,9 @@ impl Video {
             if growing {
                 video.clock = TransportClock::Growing;
             } else if let Some(remux) = remux
+                // Broadcast recordings can reset their clock. Blu-ray .m2ts
+                // inputs use the descriptor runtime and the ordinary HLS index.
+                && file.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
                 && let Some(duration) = remux.transport_runtime(file, cancel).await?
             {
                 video.duration = Some(duration);

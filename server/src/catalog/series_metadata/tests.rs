@@ -167,6 +167,12 @@ async fn mock(State(fixture): State<Arc<Fixture>>, request: Request<Body>) -> Re
                 {"id":104,"seriesId":92,"seasonNumber":2,"number":36,"name":"The New Cour","overview":"Updated TVDB episode synopsis"}
             ]}))
         }
+        "/tvdb/series/93/episodes/official/eng" => {
+            assert!(with_query.contains("season=3"));
+            v4(json!({"series":{"id":93},"episodes":[
+                {"id":105,"seriesId":93,"seasonNumber":3,"number":8,"name":"Across the Estuary","overview":"A later season episode","image":image("still")}
+            ]}))
+        }
         "/anilist/" => {
             assert!(auth.is_none());
             let body: Value = serde_json::from_slice(&to_bytes(body, 4096).await.unwrap()).unwrap();
@@ -181,6 +187,11 @@ async fn mock(State(fixture): State<Arc<Fixture>>, request: Request<Body>) -> Re
                 }
                 None if body["variables"]["name"] == "Quiet Orbit" => {
                     json!({"data":{"Page":{"media":[]}}})
+                }
+                None if body["variables"]["name"] == "Sky Survey" => {
+                    let mut record = anime(204, 2023, "Sky Survey");
+                    record["title"]["romaji"] = Value::Null;
+                    json!({"data":{"Page":{"media":[record]}}})
                 }
                 None => panic!("unexpected anime search from an unconfigured library"),
             }
@@ -248,6 +259,8 @@ async fn configured_series_providers_scan_identify_and_restart() {
     let absolute = anime.join("[Tide] Sora no Tokei (2024) [1080p WEB-DL]/[Tide] Sora no Tokei - 012v2 (1920x1080 HEVC) [517217ab].mp4");
     let override_episode = absolute.with_file_name("[Tide] Sora no Tokei - 011 [1080p].mp4");
     let unmapped_episode = absolute.with_file_name("[Tide] Sora no Tokei - 013 [1080p].mp4");
+    let later = anime.join("Sky Survey/Season 03/Sky Survey S03E08E09.mp4");
+    let special = anime.join("Sky Survey/Specials/[Crew] Sky Survey - A Return.mp4");
     let private = unconfigured.join("Local Control/S01E01.mp4");
     assert!(
         std::process::Command::new("ffmpeg")
@@ -279,6 +292,8 @@ async fn configured_series_providers_scan_identify_and_restart() {
         &absolute,
         &override_episode,
         &unmapped_episode,
+        &later,
+        &special,
         &private,
         &shows.join("Fallback Crew (2024)/S01E01.mp4"),
     ] {
@@ -334,7 +349,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
     let configured = || {
         let mut settings = SeriesMetadata {
             episode_mappings: Some(anime_episodes::AnimeEpisodes::parse(
-                "202\t1\t12\t91\t2\t13\n203\t1\t12\t92\t2\t25",
+                "202\t1\t12\t91\t2\t13\n203\t1\t12\t92\t2\t25\n204\t1\t12\t93\t1\t1",
             )),
             ..SeriesMetadata::default()
         };
@@ -490,6 +505,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
     };
     let tv_id = existing_id("Lighthouse Patrol");
     let anime_id = existing_id("[Tide] Sora");
+    let survey = existing_id("Sky Survey");
     let episodes = |id: String| format!("/Shows/{id}/Episodes?Season=1");
     let tv_episodes = episodes(tv_id.as_str().unwrap().to_owned());
     let anime_episodes = episodes(anime_id.as_str().unwrap().to_owned());
@@ -503,6 +519,16 @@ async fn configured_series_providers_scan_identify_and_restart() {
         [11, 12, 13]
     );
     let absolute_id = &anime_before[1]["Id"];
+    let survey_episodes = format!("/Shows/{}/Episodes", survey.as_str().unwrap());
+    let survey_before = rows(&app, &survey_episodes, &viewer_token).await;
+    let later_id = &survey_before
+        .iter()
+        .find(|item| item["ParentIndexNumber"] == 3)
+        .unwrap()["Id"];
+    let special_id = &survey_before
+        .iter()
+        .find(|item| item["ParentIndexNumber"] == 0)
+        .unwrap()["Id"];
     let ep_id = &tv_before[0]["Id"];
     store
         .set_favorite(&operator.id, ep_id.as_str().unwrap(), true)
@@ -636,6 +662,16 @@ async fn configured_series_providers_scan_identify_and_restart() {
     assert_eq!(absolute_ep["ParentIndexNumber"], 1);
     assert!(absolute_ep["ImageTags"]["Primary"].is_string());
     assert_eq!(absolute_ep["UserData"]["IsFavorite"], true);
+    let later_episode = detail(&app, later_id, &viewer_token).await;
+    assert_eq!(later_episode["ProviderIds"], json!({"Tvdb":"105"}));
+    assert_eq!(later_episode["Overview"], "A later season episode");
+    assert_eq!(later_episode["ParentIndexNumber"], 3);
+    assert_eq!(later_episode["IndexNumber"], 8);
+    assert_eq!(later_episode["IndexNumberEnd"], 9);
+    let unnumbered_special = detail(&app, special_id, &viewer_token).await;
+    assert_eq!(unnumbered_special["ParentIndexNumber"], 0);
+    assert!(unnumbered_special.get("IndexNumber").is_none());
+    assert_eq!(unnumbered_special["ProviderIds"], json!({}));
     let local = detail(&app, &anime_before[0]["Id"], &viewer_token).await;
     assert_eq!(local["Name"], "Chapter Eleven");
     assert_eq!(local["Overview"], "Local anime chapter");
@@ -664,7 +700,7 @@ async fn configured_series_providers_scan_identify_and_restart() {
                 .iter()
                 .filter(|path| path.contains("/episodes/official/eng"))
                 .count(),
-            2
+            3
         );
         assert!(calls.iter().any(
             |path| path.starts_with("/tvdb/series/91/episodes/official/eng?")
