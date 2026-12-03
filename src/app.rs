@@ -36,6 +36,7 @@ mod navigation;
 mod play_queue;
 #[cfg(not(target_os = "android"))]
 mod player;
+mod quick_connect;
 mod scroll;
 #[cfg(all(target_os = "linux", feature = "flow-qa"))]
 pub(crate) use scroll::calibration::run as run_scroll_calibration;
@@ -56,6 +57,7 @@ pub struct App {
     #[cfg(target_os = "android")]
     first_update: bool,
     sign_in: Option<Job<Option<SignIn>>>,
+    quick_connect: Option<quick_connect::SignIn>,
     show_credentials: bool,
     session: Option<Session>,
     message: Option<String>,
@@ -71,6 +73,7 @@ struct SignIn {
 
 enum SessionAction {
     SignOut,
+    QuickConnect,
     SaveLibraryView {
         id: String,
         view: LibraryView,
@@ -144,6 +147,10 @@ impl Settings {
 
 struct Session {
     client: Client,
+    #[cfg(not(target_os = "android"))]
+    quick_connect_approval: Option<quick_connect::Approval>,
+    #[cfg(target_os = "android")]
+    quick_connect_approval: Option<Job<()>>,
     library_views: HashMap<String, LibraryView>,
     destination: Destination,
     history: Vec<(Destination, Page)>,
@@ -334,6 +341,7 @@ impl App {
             #[cfg(target_os = "android")]
             first_update: true,
             sign_in: None,
+            quick_connect: None,
             show_credentials: false,
             settings,
             session: None,
@@ -353,12 +361,25 @@ impl App {
             return;
         }
         let id = self.settings.device_id;
+        self.begin_sign_in(ctx, move || {
+            Ok((
+                Client::sign_in(&server, &username, &password, id)?,
+                username,
+            ))
+        });
+    }
+
+    fn begin_sign_in(
+        &mut self,
+        ctx: &egui::Context,
+        authenticate: impl FnOnce() -> Result<(Client, String)> + Send + 'static,
+    ) {
         let cache_root = self.cache_root.clone();
         self.message = None;
         #[cfg(target_os = "android")]
         let journal = self.host.journal().cloned();
         self.sign_in = Some(Job::start(ctx, move || {
-            let client = Client::sign_in(&server, &username, &password, id)?;
+            let (client, username) = authenticate()?;
             #[cfg(target_os = "android")]
             if let Some(journal) = journal {
                 journal.recover(&client);
@@ -577,7 +598,8 @@ impl App {
                             .color(Color32::from_rgb(174, 187, 211)),
                     );
                     ui.add_space(24.0);
-                    ui.add_enabled_ui(self.sign_in.is_none(), |ui| {
+                    let can_connect = self.sign_in.is_none() && self.quick_connect.is_none();
+                    ui.add_enabled_ui(can_connect, |ui| {
                         #[cfg(not(target_os = "android"))]
                         {
                             ui.label("Server address");
@@ -613,6 +635,9 @@ impl App {
                                     self.login.username.clone(),
                                     password,
                                 );
+                            }
+                            if flow_qa::button(ui, "Use Quick Connect").clicked() {
+                                self.start_quick_connect(ctx, self.login.server.clone());
                             }
                         }
                         #[cfg(target_os = "android")]
@@ -659,6 +684,20 @@ impl App {
         let refresh_page = self.host.take_page_refresh().unwrap_or(false);
         if let Some(session) = &mut self.session {
             session.refresh_on_return |= refresh_page;
+            if let Ok(Some(code)) = self.host.take_quick_connect_code() {
+                session.quick_connect_approval =
+                    Some(quick_connect::approve(ctx, &session.client, code));
+            }
+            if let Some(result) = session.quick_connect_approval.as_ref().and_then(Job::take) {
+                session.quick_connect_approval = None;
+                let error = result
+                    .err()
+                    .map(|error| format!("{error:#}"))
+                    .unwrap_or_default();
+                if let Err(error) = self.host.finish_quick_connect_approval(&error) {
+                    self.message = Some(error.to_string());
+                }
+            }
             if let Ok(Some(action)) = self.host.take_player_sync_action() {
                 session.syncplay.player_menu_action(
                     ctx,
@@ -710,6 +749,15 @@ impl App {
                 }
             }
         } else {
+            if self.host.take_quick_connect_cancel().unwrap_or(false) {
+                self.close_quick_connect();
+            }
+            if let Ok(Some(server)) = self.host.take_quick_connect_server() {
+                if self.settings.access_token.is_none() {
+                    self.settings.server.clone_from(&server);
+                }
+                self.start_quick_connect(ctx, server);
+            }
             if let Ok(Some([server, name, password])) = self.host.take_credentials() {
                 if self.settings.access_token.is_none() {
                     self.settings.server.clone_from(&server);
@@ -718,7 +766,11 @@ impl App {
                 self.connect(ctx, server, name, password);
             }
             if self.host.take_back().unwrap_or(false) {
-                self.host.finish();
+                if self.quick_connect.is_some() {
+                    self.close_quick_connect();
+                } else {
+                    self.host.finish();
+                }
             }
         }
     }
@@ -760,6 +812,7 @@ impl eframe::App for App {
             self.android_input(ctx);
         }
         let safe = self.host.safe_area(ctx);
+        self.poll_quick_connect(ctx);
         self.poll_sign_in(ctx);
         if let Some(session) = &mut self.session {
             if let Update::Ended(ended) = session.playback.poll(
@@ -810,6 +863,12 @@ impl eframe::App for App {
             #[cfg(target_os = "android")]
             let player_changed = false;
             session.syncplay.draw_notice(ctx, &self.host);
+            #[cfg(not(target_os = "android"))]
+            if let Some(approval) = &mut session.quick_connect_approval
+                && approval.draw(ctx, &session.client)
+            {
+                session.quick_connect_approval = None;
+            }
             let account = session.client.account_key();
             let next_up_changed = self
                 .settings
@@ -857,6 +916,16 @@ impl eframe::App for App {
                 }
                 #[cfg(not(target_os = "android"))]
                 Some(SessionAction::Feedback) => self.open_feedback(),
+                Some(SessionAction::QuickConnect) => {
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        session.quick_connect_approval = Some(quick_connect::Approval::default());
+                    }
+                    #[cfg(target_os = "android")]
+                    if let Err(error) = self.host.prompt_quick_connect_approval() {
+                        self.message = Some(error.to_string());
+                    }
+                }
                 Some(SessionAction::SaveLibraryView { .. }) | None => {}
             }
         } else if self.settings.access_token.is_some() && !self.show_credentials {
@@ -870,6 +939,8 @@ impl eframe::App for App {
                 .as_ref()
                 .and_then(|session| session.playback.now_playing(session.player_tracks())),
         );
+        #[cfg(not(target_os = "android"))]
+        self.draw_quick_connect(ctx);
         #[cfg(not(target_os = "android"))]
         self.draw_feedback(ctx);
         #[cfg(feature = "flow-qa")]
@@ -964,6 +1035,7 @@ impl Session {
             home: Home::new(ctx, &client, next_up, startup),
             starting_home,
             client,
+            quick_connect_approval: None,
             library_views,
             destination: Destination::Home,
             history: vec![],
@@ -1694,6 +1766,10 @@ impl Session {
                                 #[cfg(not(target_os = "android"))]
                                 if flow_qa::button(ui, "Feedback").clicked() {
                                     session_action = Some(SessionAction::Feedback);
+                                    ui.close();
+                                }
+                                if flow_qa::button(ui, "Quick Connect").clicked() {
+                                    session_action = Some(SessionAction::QuickConnect);
                                     ui.close();
                                 }
                                 if flow_qa::button(ui, "Sign out").clicked() {

@@ -5,7 +5,7 @@
 """Approve a virtual playback device from stock Web and check token ownership."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import re
@@ -21,6 +21,27 @@ from smoke import (
 )
 
 
+def web_offer(browser, origin):
+    browser.invoke("Page.navigate", url=origin + "/web/")
+    control(browser, "Use Quick Connect")
+
+    def displayed_code():
+        match = re.search(r"\b[0-9]{6}\b", browser.js("document.body.innerText"))
+        return match[0] if match else None
+
+    return until("Stock Web did not display a Quick Connect code", displayed_code)
+
+
+def web_approve(browser, code):
+    browser.invoke("Page.navigate", url=browser.origin + "/web/")
+    browser.click("button:has(.MuiAvatar-root), button.headerUserButton")
+    control(browser, "Quick Connect")
+    browser.select("""[...document.querySelectorAll('input')].find(e =>
+        e.checkVisibility() && (e.id.toLowerCase().includes('code') || e.inputMode === 'numeric'))""")
+    browser.invoke("Input.insertText", text=code)
+    control(browser, "Authorize")
+
+
 def web_replay(executable, work, evidence, admin):
     rows = {}
     with ExitStack() as stack:
@@ -30,22 +51,9 @@ def web_replay(executable, work, evidence, admin):
         phone.invoke("Emulation.setDeviceMetricsOverride", width=430, height=900, deviceScaleFactor=1, mobile=True)
         try:
             web_login(phone, admin, OBSERVER, OBSERVER_PASSWORD)
-            tv.invoke("Page.navigate", url=admin.origin + "/web/")
-            control(tv, "Use Quick Connect")
-
-            def displayed_code():
-                text = tv.js("document.body.innerText")
-                match = re.search(r"\b[0-9]{6}\b", text)
-                return match[0] if match else None
-
-            code = until("Stock Web did not display a Quick Connect code", displayed_code)
-            phone.click("button:has(.MuiAvatar-root), button.headerUserButton")
-            control(phone, "Quick Connect")
+            code = web_offer(tv, admin.origin)
+            web_approve(phone, code)
             rows["phone_controls"] = inspect(phone)
-            phone.select("""[...document.querySelectorAll('input')].find(e =>
-                e.checkVisibility() && (e.id.toLowerCase().includes('code') || e.inputMode === 'numeric'))""")
-            phone.invoke("Input.insertText", text=code)
-            control(phone, "Authorize")
 
             def approved():
                 return tv.js("""[...document.querySelectorAll('a')].some(e=>
@@ -107,6 +115,29 @@ def wire_checks(admin, viewer):
             "revoked_approver": 401, "second_session": True, "allowed_libraries": ["Shows"]}
 
 
+@contextmanager
+def isolated_server(binary, pinned, work, evidence):
+    with ExitStack() as stack:
+        media = work / "media"
+        fixture.make_assets(media)
+        if pinned:
+            admin, _ = stack.enter_context(upstream(work, media))
+            admin.call("/Users/New", {"Name": OBSERVER, "Password": OBSERVER_PASSWORD})
+        else:
+            web = stage_web(work)
+            data = work / "db"
+            create_accounts(binary, data, admin=True)
+            admin = stack.enter_context(rust_server(binary, listen_port(), data, media / "Movies",
+                                                     web, evidence, shows=media / "Shows"))
+            admin.sign_in()
+        viewer, viewer_id = sign_in_client(admin, OBSERVER, OBSERVER_PASSWORD)
+        policy = viewer.call("/Users/Me")["Policy"]
+        admin.call(f"/Users/{viewer_id}/Policy", policy | {
+            "EnableAllFolders": False, "EnabledFolders": [root_ids(admin)["Shows"]],
+        })
+        yield admin, viewer
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/jellyfin-server")
@@ -121,23 +152,7 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     with cleanup_on_signal(), ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=WORK, prefix="quick-connect-")))
-        media = work / "media"
-        fixture.make_assets(media)
-        if args.pinned:
-            admin, _ = stack.enter_context(upstream(work, media))
-            admin.call("/Users/New", {"Name": OBSERVER, "Password": OBSERVER_PASSWORD})
-        else:
-            web = stage_web(work)
-            data = work / "db"
-            create_accounts(args.binary, data, admin=True)
-            admin = stack.enter_context(rust_server(args.binary, listen_port(), data, media / "Movies",
-                                                     web, evidence, shows=media / "Shows"))
-            admin.sign_in()
-        viewer, viewer_id = sign_in_client(admin, OBSERVER, OBSERVER_PASSWORD)
-        policy = viewer.call("/Users/Me")["Policy"]
-        admin.call(f"/Users/{viewer_id}/Policy", policy | {
-            "EnableAllFolders": False, "EnabledFolders": [root_ids(admin)["Shows"]],
-        })
+        admin, viewer = stack.enter_context(isolated_server(args.binary, args.pinned, work, evidence))
         web_replay(args.chromium, work, evidence, admin)
         if not args.pinned:
             (evidence / "http.json").write_text(json.dumps(wire_checks(admin, viewer), indent=2) + "\n")

@@ -226,6 +226,78 @@ impl Host {
         })
     }
 
+    pub fn take_quick_connect_server(&self) -> Result<Option<String>> {
+        self.take_text(jni_str!("takeQuickConnectServer"))
+    }
+
+    pub fn take_quick_connect_code(&self) -> Result<Option<String>> {
+        self.take_text(jni_str!("takeQuickConnectCode"))
+    }
+
+    pub fn take_quick_connect_cancel(&self) -> Result<bool> {
+        self.with(|env, activity| {
+            Ok(env
+                .call_method(
+                    activity,
+                    jni_str!("takeQuickConnectCancel"),
+                    jni_sig!(() -> bool),
+                    &[],
+                )?
+                .z()?)
+        })
+    }
+
+    pub fn show_quick_connect(&self, message: &str, code: &str) -> Result<()> {
+        self.with(|env, activity| {
+            let message = env.new_string(message)?;
+            let code = env.new_string(code)?;
+            env.call_method(
+                activity,
+                jni_str!("showQuickConnect"),
+                jni_sig!((JString, JString) -> ()),
+                &[JValue::Object(&message), JValue::Object(&code)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn dismiss_quick_connect(&self) {
+        let _ = self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("dismissQuickConnect"),
+                jni_sig!(() -> ()),
+                &[],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn prompt_quick_connect_approval(&self) -> Result<()> {
+        self.with(|env, activity| {
+            env.call_method(
+                activity,
+                jni_str!("promptQuickConnectApproval"),
+                jni_sig!(() -> ()),
+                &[],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn finish_quick_connect_approval(&self, error: &str) -> Result<()> {
+        self.with(|env, activity| {
+            let error = env.new_string(error)?;
+            env.call_method(
+                activity,
+                jni_str!("finishQuickConnectApproval"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&error)],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn show_search(&self, term: &str) -> Result<()> {
         self.with(|env, activity| {
             let term = env.new_string(term)?;

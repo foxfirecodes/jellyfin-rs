@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 pub mod assets;
 pub mod home;
+pub mod quick_connect;
 pub mod syncplay;
 
 pub const PAGE_SIZE: usize = 48;
@@ -430,6 +431,8 @@ struct Authentication {
 #[serde(rename_all = "PascalCase")]
 struct User {
     id: String,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -758,15 +761,19 @@ impl Client {
     }
 
     pub fn sign_in(server: &str, username: &str, password: &str, device_id: Uuid) -> Result<Self> {
-        let mut client = Self::new(server, device_id)?;
+        let client = Self::new(server, device_id)?;
         let response = client.post(
             &["Users", "AuthenticateByName"],
             &json!({"Username": username, "Pw": password}),
         );
         let auth: Authentication = read(response).context("Sign-in failed")?;
-        client.set_token(auth.access_token)?;
-        client.user_id = auth.user.id;
-        Ok(client)
+        client.authenticated(auth).map(|(client, _)| client)
+    }
+
+    fn authenticated(mut self, auth: Authentication) -> Result<(Self, String)> {
+        self.set_token(auth.access_token)?;
+        self.user_id = auth.user.id;
+        Ok((self, auth.user.name))
     }
 
     pub fn restore(server: &str, token: String, device_id: Uuid) -> Result<Option<Self>> {
@@ -1340,10 +1347,13 @@ impl Client {
     }
 
     fn post(&self, path: &[&str], body: &impl Serialize) -> http::RequestBuilder {
+        self.post_request(path).json(body)
+    }
+
+    fn post_request(&self, path: &[&str]) -> http::RequestBuilder {
         self.http
             .post(self.url(path))
             .header(reqwest::header::AUTHORIZATION, &self.authorization)
-            .json(body)
     }
 }
 
@@ -1444,6 +1454,10 @@ fn send(request: http::RequestBuilder) -> Result<http::Response> {
         .send()
         .map_err(reqwest::Error::without_url)
         .context("Jellyfin request failed")?;
+    send_response(response)
+}
+
+fn send_response(response: http::Response) -> Result<http::Response> {
     let status = response.status();
     match status {
         StatusCode::UNAUTHORIZED => Err(Unauthorized.into()),

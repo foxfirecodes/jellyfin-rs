@@ -45,6 +45,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -56,6 +57,14 @@ public final class HostActivity extends NativeActivity {
     private final MediaExports mediaExports = new MediaExports(this);
     private final AssetPicker assetPicker = new AssetPicker(this);
     private final AtomicReference<String[]> credentials = new AtomicReference<>();
+    private final AtomicReference<String> quickConnectServer = new AtomicReference<>();
+    private final AtomicReference<String> quickConnectCode = new AtomicReference<>();
+    private final AtomicBoolean quickConnectCancelled = new AtomicBoolean();
+    private AlertDialog quickConnectStatus;
+    private TextView quickConnectMessage;
+    private TextView quickConnectDisplayCode;
+    private AlertDialog quickConnectApproval;
+    private EditText quickConnectApprovalCode;
     private final AtomicReference<String> search = new AtomicReference<>();
     private final AtomicReference<String> syncGroupName = new AtomicReference<>();
     private final AtomicReference<String> syncMenuAction = new AtomicReference<>();
@@ -187,15 +196,107 @@ public final class HostActivity extends NativeActivity {
             EditText server = field(fields, "Server address", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, lastServer);
             EditText name = field(fields, "Username", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, lastName);
             EditText password = field(fields, "Password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, "");
-            new AlertDialog.Builder(this).setTitle("Connect to Jellyfin").setView(fields)
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Connect to Jellyfin").setView(fields)
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Connect", (dialog, which) -> credentials.set(new String[] {
+                .setNeutralButton("Use Quick Connect", null)
+                .setPositiveButton("Connect", (view, which) -> credentials.set(new String[] {
                     server.getText().toString(), name.getText().toString(), password.getText().toString()
                 })).show();
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> {
+                String address = server.getText().toString().trim();
+                if (address.isEmpty()) {
+                    server.setError("Enter the Jellyfin server address");
+                    return;
+                }
+                quickConnectServer.set(address);
+                dialog.dismiss();
+            });
         });
     }
 
     public String[] takeCredentials() { return credentials.getAndSet(null); }
+
+    public String takeQuickConnectServer() { return quickConnectServer.getAndSet(null); }
+    public String takeQuickConnectCode() { return quickConnectCode.getAndSet(null); }
+    public boolean takeQuickConnectCancel() { return quickConnectCancelled.getAndSet(false); }
+
+    public void showQuickConnect(String message, String code) {
+        runOnUiThread(() -> {
+            if (quickConnectStatus == null) {
+                LinearLayout fields = form();
+                quickConnectMessage = new TextView(this);
+                quickConnectMessage.setTextSize(16);
+                fields.addView(quickConnectMessage);
+                quickConnectDisplayCode = new TextView(this);
+                quickConnectDisplayCode.setTextSize(36);
+                quickConnectDisplayCode.setGravity(Gravity.CENTER);
+                fields.addView(quickConnectDisplayCode);
+                quickConnectStatus = new AlertDialog.Builder(this).setTitle("Quick Connect")
+                    .setView(fields)
+                    .setOnCancelListener(dialog -> quickConnectCancelled.set(true))
+                    .setNegativeButton("Cancel", (dialog, which) -> quickConnectCancelled.set(true))
+                    .show();
+            }
+            quickConnectMessage.setText(message);
+            quickConnectDisplayCode.setText(code);
+            quickConnectDisplayCode.setVisibility(code.isEmpty() ? View.GONE : View.VISIBLE);
+        });
+    }
+
+    public void dismissQuickConnect() {
+        runOnUiThread(() -> {
+            if (quickConnectStatus != null) {
+                quickConnectStatus.dismiss();
+                quickConnectStatus = null;
+                quickConnectMessage = null;
+                quickConnectDisplayCode = null;
+            }
+        });
+    }
+
+    public void promptQuickConnectApproval() {
+        runOnUiThread(() -> {
+            if (quickConnectApproval != null) return;
+            LinearLayout fields = form();
+            EditText code = field(fields, "Six-digit code", InputType.TYPE_CLASS_NUMBER, "");
+            code.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(6)});
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Quick Connect")
+                .setView(fields)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Authorize", null).create();
+            quickConnectApproval = dialog;
+            quickConnectApprovalCode = code;
+            dialog.setOnDismissListener(view -> {
+                quickConnectApproval = null;
+                quickConnectApprovalCode = null;
+            });
+            dialog.show();
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+                dialog.setCancelable(false);
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+                view.setEnabled(false);
+                code.setEnabled(false);
+                quickConnectCode.set(code.getText().toString());
+            });
+        });
+    }
+
+    public void finishQuickConnectApproval(String error) {
+        runOnUiThread(() -> {
+            AlertDialog dialog = quickConnectApproval;
+            if (dialog == null) return;
+            if (error.isEmpty()) {
+                dialog.dismiss();
+                Toast.makeText(this, "Device approved", Toast.LENGTH_SHORT).show();
+            } else {
+                dialog.setCancelable(true);
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                quickConnectApprovalCode.setEnabled(true);
+                quickConnectApprovalCode.setError(error);
+            }
+        });
+    }
 
     public void showSearch(String current) {
         runOnUiThread(() -> {

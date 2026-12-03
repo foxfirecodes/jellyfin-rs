@@ -114,7 +114,7 @@ Run `uv run --offline --script qa/server/autoplay.py --evidence .private/server-
 
 Choose **Use Quick Connect** at sign-in. From the already signed-in stock Web account menu, open **Quick Connect** and approve the displayed code. Rust issues a new token for the approving account and applies that account's library policy. Pending approvals live for ten minutes in memory. Redemption requires the initiating device ID and the one-time secret, and checks that the approving session still exists. Revoking the new token leaves the approving token usable.
 
-Run `uv run --offline --script qa/server/quick_connect.py --evidence .private/server-qa/quick-connect` and repeat with `--pinned` for the two-profile Web flow. The virtual sign-in client gets the Shows-only viewer's libraries. Rust's HTTP checks cover premature and cross-device redemption, unauthenticated approval, replay, revocation of the approver before redemption, and separate token lifetime. [Pinned Quick Connect endpoints](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/QuickConnectController.cs)
+Run `uv run --offline --script qa/server/quick_connect.py --evidence .private/server-qa/quick-connect` and repeat with `--pinned` for the two-profile Web flow. The virtual sign-in client gets the Shows-only viewer's libraries. Rust's HTTP checks cover premature and cross-device redemption, unauthenticated approval, replay, revocation of the approver before redemption, and separate token lifetime. [Native client replay](quick-connect.md) · [Pinned Quick Connect endpoints](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/QuickConnectController.cs)
 
 ### Signed-in devices
 
