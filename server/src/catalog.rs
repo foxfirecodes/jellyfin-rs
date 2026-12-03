@@ -885,7 +885,9 @@ impl CatalogState {
         let _scan = self.scan.borrow();
         ensure!(!self.shutdown.is_cancelled(), "library refresh cancelled");
         let current = self.current.write().expect("published catalogue");
-        if let Err(error) = rows.and_then(|rows| self.store.replace_catalogue(&rows)) {
+        if let Err(error) =
+            rows.and_then(|rows| self.store.replace_catalogue(&rows, &next.version_aliases()))
+        {
             report::warn(
                 format_args!("Could not save reconciled catalogue library_id={id}"),
                 format_args!("{error:#}"),
@@ -1242,7 +1244,7 @@ impl CatalogState {
                     (_, None) => return,
                     (None, Some(Ok(Ok((mut next, rows))))) => {
                         if let Some(rows) = rows
-                            && let Err(error) = rows.and_then(|rows| self.store.replace_catalogue(&rows))
+                            && let Err(error) = rows.and_then(|rows| self.store.replace_catalogue(&rows, &next.version_aliases()))
                         {
                             report::warn(format_args!("Could not save reconciled catalogue"), format_args!("{error:#}"));
                         }
@@ -1510,9 +1512,21 @@ pub struct Item {
     library_locations: Option<Vec<LibraryRoot>>,
     #[serde(default)]
     media_root: Option<LibraryRoot>,
+    #[serde(default)]
+    version_owner: Option<String>,
+    #[serde(default)]
+    version_label: Option<String>,
 }
 
 impl Item {
+    pub fn watch_id(&self) -> &str {
+        self.version_owner.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn alternate_version(&self) -> bool {
+        self.version_owner.is_some()
+    }
+
     pub fn locations(&self) -> &[LibraryRoot] {
         let Kind::Library(_, original) = &self.kind else {
             return &[];
@@ -1626,6 +1640,7 @@ impl Item {
             && self.community_rating() == other.community_rating()
             && self.premiere_date() == other.premiere_date()
             && self.tmdb_id() == other.tmdb_id()
+            && self.online.match_note == other.online.match_note
             && self.added == other.added
             && self.primary() == other.primary()
             && self.backdrops() == other.backdrops()
@@ -1728,8 +1743,11 @@ impl Item {
             .flatten();
         let file = video.source.file();
         json!({
-            "Id": self.id, "Name": file.and_then(|file| file.path.file_stem())
-                .map_or(Cow::Borrowed(self.name.as_str()), |name| name.to_string_lossy()),
+            "Id": self.id, "Name": self.version_label.as_deref().map_or_else(
+                || file.and_then(|file| file.path.file_stem())
+                    .map_or(Cow::Borrowed(self.name.as_str()), |name| name.to_string_lossy()),
+                Cow::Borrowed,
+            ),
             "Protocol": "File", "Type": "Default", "Container": video.container, "Size": file.map(Source::size),
             "RunTimeTicks": video.duration_ticks(), "Bitrate": video.bitrate,
             "SupportsDirectPlay": direct && file.is_some(), "SupportsDirectStream": false, "SupportsTranscoding": false,
@@ -1782,6 +1800,8 @@ impl Item {
             uploaded_primary: None,
             library_locations: None,
             media_root: None,
+            version_owner: None,
+            version_label: None,
         }
     }
 }
@@ -2753,6 +2773,29 @@ impl Catalog {
             .flat_map(|season| self.children(&season.id))
     }
 
+    pub fn movie_versions<'a>(&'a self, item: &'a Item) -> impl Iterator<Item = &'a Item> {
+        let owner = item.watch_id();
+        std::iter::once(item).chain(
+            item.parent_id
+                .as_deref()
+                .filter(|_| item.version_label.is_some())
+                .into_iter()
+                .flat_map(|parent| self.children(parent))
+                .filter(move |sibling| sibling.id != item.id && sibling.watch_id() == owner),
+        )
+    }
+
+    fn version_aliases(&self) -> Vec<(&str, &str)> {
+        self.items
+            .values()
+            .filter_map(|item| {
+                item.version_owner
+                    .as_deref()
+                    .map(|owner| (item.id.as_str(), owner))
+            })
+            .collect()
+    }
+
     fn insert(&mut self, item: Arc<Item>) {
         if let Some(parent) = &item.parent_id {
             let siblings = self.children.entry(parent.clone()).or_default();
@@ -2780,6 +2823,7 @@ impl Catalog {
         metadata: Option<&Pass<'_>>,
         progress: &ScanProgress,
     ) -> Result<()> {
+        let mut variants = BTreeMap::<PathBuf, Vec<Item>>::new();
         for entry in WalkDir::new(&root.path)
             .follow_links(false)
             .follow_root_links(false)
@@ -2868,14 +2912,73 @@ impl Catalog {
             } else if let Some(old) = previous.items.get(&id) {
                 movie.online = old.online.clone();
             }
-            let movie = Arc::new(movie);
-            if !previous.items.contains_key(&id)
-                && !owner.publish_verified(library, root, cancel, std::slice::from_ref(&movie))?
+            if let Some(label) = movie_version_label(&root.path, path)
+                && (previous
+                    .items
+                    .get(&id)
+                    .is_some_and(|item| item.version_label.is_some())
+                    || has_movie_versions(&root.path, path))
             {
-                continue;
+                movie.version_label = Some(label);
+                variants
+                    .entry(path.parent().expect("video in its folder").to_owned())
+                    .or_default()
+                    .push(movie);
+            } else {
+                let movie = Arc::new(movie);
+                if !previous.items.contains_key(&id)
+                    && !owner.publish_verified(
+                        library,
+                        root,
+                        cancel,
+                        std::slice::from_ref(&movie),
+                    )?
+                {
+                    continue;
+                }
+                self.insert(movie);
             }
-            self.insert(movie);
             progress.ready.set(progress.ready.get() + 1);
+        }
+        for (folder, mut group) in variants {
+            let primary = group
+                .iter()
+                .min_by_key(|item| {
+                    let old = previous.items.get(&item.id);
+                    (
+                        old.is_none_or(|old| old.alternate_version()),
+                        item.added,
+                        &item.id,
+                    )
+                })
+                .expect("version folder has a verified file")
+                .id
+                .clone();
+            let multiple = group.len() > 1;
+            let versioned = multiple
+                || group.iter().any(|item| {
+                    previous
+                        .items
+                        .get(&item.id)
+                        .is_some_and(|old| old.version_label.is_some())
+                });
+            let name = folder
+                .file_name()
+                .expect("version directory")
+                .to_string_lossy();
+            let (title, year) = title_from_filename(&name);
+            for mut item in group.drain(..) {
+                if !versioned {
+                    item.version_label = None;
+                } else {
+                    item.version_owner = (item.id != primary).then(|| primary.clone());
+                    if !item.local_title {
+                        item.name = title.to_owned();
+                    }
+                    item.year = item.year.or(year);
+                }
+                self.insert(Arc::new(item));
+            }
         }
         Ok(())
     }
@@ -4304,6 +4407,37 @@ mod track_tests {
     }
 }
 
+fn movie_version_label(root: &Path, movie: &Path) -> Option<String> {
+    let folder = movie.parent().filter(|folder| *folder != root)?;
+    let name = folder.file_name()?.to_str()?;
+    let stem = movie.file_stem()?.to_str()?;
+    let suffix = stem.strip_prefix(name)?;
+    if suffix.is_empty() {
+        Some("Original".into())
+    } else {
+        suffix
+            .strip_prefix(" - ")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+fn has_movie_versions(root: &Path, movie: &Path) -> bool {
+    movie
+        .parent()
+        .and_then(|parent| fs::read_dir(parent).ok())
+        .is_some_and(|entries| {
+            entries.flatten().any(|entry| {
+                let other = entry.path();
+                other != movie
+                    && container(&other).is_some()
+                    && entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && movie_version_label(root, &other).is_some()
+            })
+        })
+}
+
 fn dedicated_movie_directory(root: &Path, movie: &Path) -> Result<bool> {
     let parent = movie.parent().context("movie directory")?;
     if parent == root {
@@ -4312,7 +4446,12 @@ fn dedicated_movie_directory(root: &Path, movie: &Path) -> Result<bool> {
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
         let path = entry.path();
-        if path != movie && container(&path).is_some() && entry.file_type()?.is_file() {
+        if path != movie
+            && container(&path).is_some()
+            && entry.file_type()?.is_file()
+            && (movie_version_label(root, movie).is_none()
+                || movie_version_label(root, &path).is_none())
+        {
             return Ok(false);
         }
     }

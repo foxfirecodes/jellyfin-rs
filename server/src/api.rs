@@ -532,12 +532,23 @@ impl Scope {
         Ok(item)
     }
 
+    fn media_variant<'a>(&'a self, item: &'a Item, source: Option<&str>) -> ApiResult<&'a Item> {
+        let Some(source) = source.filter(|source| !source.is_empty()) else {
+            return Ok(item);
+        };
+        let selected = self.item(source)?;
+        if selected.watch_id() != item.watch_id() {
+            return Err(NOT_FOUND);
+        }
+        Ok(selected)
+    }
+
     fn visible_items(&self) -> impl Iterator<Item = &Item> {
         self.catalog
             .items
             .values()
             .map(Arc::as_ref)
-            .filter(|item| self.visible(item))
+            .filter(|item| self.visible(item) && !item.alternate_version())
     }
 
     fn artwork_cookie(&self) -> HeaderMap {
@@ -943,7 +954,8 @@ async fn video(
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (item, video) = video_item(&scope, &id)?;
+    let item = scope.media_variant(scope.item(&id)?, scope.query.get("mediasourceid"))?;
+    let video = item.video().ok_or(NOT_FOUND)?;
     if !scope.catalog.verify_root(item).await {
         return Err(ApiError(StatusCode::CONFLICT));
     }
@@ -961,10 +973,6 @@ async fn video(
             || file.split_once('.').is_some_and(|(name, ext)| {
                 name.eq_ignore_ascii_case("stream") && ext.eq_ignore_ascii_case(&video.container)
             }))
-        || scope
-            .query
-            .get("mediasourceid")
-            .is_some_and(|source| key(source).as_deref() != Some(&item.id))
     {
         return Err(NOT_FOUND);
     }
@@ -1576,10 +1584,7 @@ async fn get_playback_info(
     id: &str,
     request: PlaybackRequest,
 ) -> ApiResult<Json<Value>> {
-    let (item, video) = video_item(scope, id)?;
-    if !scope.catalog.verify_root(item).await {
-        return Err(ApiError(StatusCode::CONFLICT));
-    }
+    let requested = scope.item(id)?;
     if let Some(user) = &request.user_id {
         check_user(user, &scope.session.account)?;
     }
@@ -1587,8 +1592,10 @@ async fn get_playback_info(
         .media_source_id
         .as_deref()
         .or_else(|| scope.query.get("mediasourceid"));
-    if source.is_some_and(|source| key(source).as_deref() != Some(&item.id)) {
-        return Err(NOT_FOUND);
+    let item = scope.media_variant(requested, source)?;
+    let video = item.video().ok_or(NOT_FOUND)?;
+    if !scope.catalog.verify_root(item).await {
+        return Err(ApiError(StatusCode::CONFLICT));
     }
     let (live, recording) = if let Some(file) = video.source.file() {
         let growing = cfg!(unix)
@@ -2306,16 +2313,15 @@ fn report(
     report: PlaybackReport,
     event: PlaybackEvent,
 ) -> ApiResult<StatusCode> {
-    let (item, video) = video_item(&scope, &report.item_id)?;
+    let requested = scope.item(&report.item_id)?;
+    let item = scope
+        .media_variant(requested, report.media_source_id.as_deref())
+        .map_err(|_| BAD_REQUEST)?;
+    let video = item.video().ok_or(NOT_FOUND)?;
     if report
-        .media_source_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .is_some_and(|id| key(id).as_deref() != Some(&item.id))
-        || report
-            .play_session_id
-            .as_ref()
-            .is_some_and(|id| id.len() > 128)
+        .play_session_id
+        .as_ref()
+        .is_some_and(|id| id.len() > 128)
         || report.position_ticks.is_some_and(|position| position < 0)
     {
         return Err(BAD_REQUEST);
@@ -2340,7 +2346,7 @@ fn report(
     }
     let saved = server.store.playback(
         &scope.session,
-        &item.id,
+        item.watch_id(),
         duration,
         &report,
         event,
@@ -2360,7 +2366,8 @@ fn report(
     )?;
     if saved {
         if event == PlaybackEvent::Stop {
-            library::notify_watch(server, &scope, [&item.id], true);
+            let watched = scope.item(item.watch_id())?;
+            library::notify_watch(server, &scope, [&watched.id], true);
         }
         server.playback_sessions.reported(
             &scope,

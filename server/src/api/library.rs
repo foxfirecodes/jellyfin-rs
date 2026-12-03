@@ -164,9 +164,9 @@ fn watch_dto(
     duration: Option<i64>,
 ) -> Value {
     let empty = Watch::default();
-    let watch = history.get(&item.id).unwrap_or(&empty);
+    let watch = history.get(item.watch_id()).unwrap_or(&empty);
     let mut data = json!({
-        "Key": item.id, "ItemId": item.id, "PlaybackPositionTicks": watch.ticks, "Played": watch.played,
+        "Key": item.watch_id(), "ItemId": item.id, "PlaybackPositionTicks": watch.ticks, "Played": watch.played,
         "PlayCount": watch.play_count, "IsFavorite": watch.favorite,
     });
     if let Some(stamp) = watch
@@ -203,6 +203,7 @@ pub(super) async fn set_favorite(
     method: Method,
 ) -> ApiResult<Json<Value>> {
     let item = scope.item(&id)?;
+    let item = scope.item(item.watch_id())?;
     state
         .0
         .store
@@ -218,6 +219,7 @@ pub(super) async fn set_played(
     method: Method,
 ) -> ApiResult<Json<Value>> {
     let item = scope.item(&id)?;
+    let item = scope.item(item.watch_id())?;
     let catalog = &scope.catalog;
     let targets: Vec<_> = match item.kind {
         Kind::Movie(_) | Kind::Episode(..) => vec![&item.id],
@@ -354,11 +356,19 @@ fn dto(
         data["VideoType"] = json!("VideoFile");
         data["Container"] = json!(video.container);
         data["RunTimeTicks"] = json!(video.duration_ticks());
+        data["MediaSourceCount"] = json!(catalog.movie_versions(item).count());
         if let Some(prefs) = prefs {
             data["Chapters"] = json!(video.chapters.as_deref().unwrap_or_default());
-            let source = item.media_source(&video, true, prefs);
-            data["MediaStreams"] = source["MediaStreams"].clone();
-            data["MediaSources"] = json!([source]);
+            let versions: Vec<_> = catalog
+                .movie_versions(item)
+                .filter_map(|variant| {
+                    variant
+                        .video()
+                        .map(|video| variant.media_source(&video, true, prefs))
+                })
+                .collect();
+            data["MediaStreams"] = versions[0]["MediaStreams"].clone();
+            data["MediaSources"] = json!(versions);
         }
     }
     data

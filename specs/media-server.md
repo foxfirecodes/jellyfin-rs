@@ -158,6 +158,12 @@ Local NFO `actor`, `director`, `writer` and `genre` entries populate the details
 
 Run `uv run --offline --script qa/server/credits_genres.py --evidence .private/server-qa/credits-genres` and repeat with `--pinned` to open a cast member and genre from a movie in real Chromium. The synthetic viewer can see credit shared with a restricted show without being able to discover the show or its exclusive credits and genre on Rust.
 
+### Movie versions
+
+Put versions of the same movie in the same folder using names such as `Signal (2024)/Signal (2024).mp4` and `Signal (2024)/Signal (2024) - 360p.mp4`. A scan groups matching sibling files into one movie card. Stock Web's version picker still negotiates and streams the selected file, with that file's streams and chapters. The server keeps the prior movie ID when its primary file survives and still accepts authorized lookups of the individual version IDs. Versions in other folders or libraries are separate.
+
+Favorites and resume belong to the listed movie. The catalogue transaction consolidates old per-file rows using the latest dated resume, any saved favorite or played flag, and the highest play count. This supports matching timelines for alternate encodes of the same edit. Use `uv run --offline --script qa/server/movie_versions.py --evidence .private/server-qa/movie-versions` for adding a version and playing it in stock Web. The optional `--legacy-binary` check seeds independent old IDs and watch state before upgrading. Use `--pinned` for reference picker playback.
+
 ### Uploaded posters
 
 Administrators can open **Edit images** on a movie or series and select a PNG, JPEG, or WebP file as its Primary image. Rust validates the bytes and dimensions, stores the original under the data directory, and makes it the current Primary image even when the library has a local poster. Replacing or deleting an uploaded poster cleans up the earlier upload. Deletion makes the indexed local or provider poster available again. The library files stay read-only. Uploads are capped at a 12 MiB base64 request and 16 megapixels. The remote image picker and backdrop uploads are outside this scope.

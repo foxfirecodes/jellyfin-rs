@@ -434,7 +434,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn replace_catalogue(&self, libraries: &CatalogueRows) -> Result<()> {
+    pub fn replace_catalogue(
+        &self,
+        libraries: &CatalogueRows,
+        aliases: &[(&str, &str)],
+    ) -> Result<()> {
         let mut db = self.db()?;
         let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
@@ -459,6 +463,23 @@ impl Store {
                     upsert.execute(params![library, id, payload])?;
                 }
             }
+        }
+        for (alias, owner) in aliases {
+            write.execute(
+                "INSERT INTO watch(user_id, item_id, ticks, played, play_count, last_played_ms, favorite, playback, stopped, playback_owner)
+                 SELECT user_id, ?1, ticks, played, play_count, last_played_ms, favorite, playback, stopped, playback_owner
+                   FROM watch WHERE item_id = ?2
+                 ON CONFLICT(user_id, item_id) DO UPDATE SET
+                   ticks = CASE WHEN COALESCE(excluded.last_played_ms, -1) > COALESCE(watch.last_played_ms, -1)
+                       THEN excluded.ticks ELSE watch.ticks END,
+                   last_played_ms = CASE WHEN COALESCE(excluded.last_played_ms, -1) > COALESCE(watch.last_played_ms, -1)
+                       THEN excluded.last_played_ms ELSE watch.last_played_ms END,
+                   played = watch.played OR excluded.played,
+                   play_count = MAX(watch.play_count, excluded.play_count),
+                   favorite = watch.favorite OR excluded.favorite",
+                params![owner, alias],
+            )?;
+            write.execute("DELETE FROM watch WHERE item_id = ?", [alias])?;
         }
         write.commit()?;
         Ok(())
