@@ -2080,7 +2080,7 @@ fn media_command(program: &str) -> Command {
             "-protocol_whitelist",
             "file",
             "-format_whitelist",
-            "mov,matroska,webm,flv,mpegts",
+            "mov,matroska,webm,flv,mpegts,avi",
         ]);
     command
 }

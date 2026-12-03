@@ -3880,7 +3880,8 @@ fn container(path: &Path) -> Option<&'static str> {
         "webm" => Some("webm"),
         "mov" => Some("mov"),
         "flv" => Some("flv"),
-        "ts" => Some("ts"),
+        "avi" => Some("avi"),
+        "ts" | "m2ts" => Some("ts"),
         _ => None,
     }
 }
@@ -4072,10 +4073,10 @@ impl Video {
             "-protocol_whitelist",
             "file",
             "-format_whitelist",
-            if container == "ts" {
-                "mpegts"
-            } else {
-                "mov,matroska,webm,flv"
+            match container {
+                "ts" => "mpegts",
+                "avi" => "avi",
+                _ => "mov,matroska,webm,flv",
             },
         ]);
         command

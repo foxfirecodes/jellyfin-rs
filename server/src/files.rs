@@ -201,7 +201,7 @@ pub async fn serve(root: &Path, path: PathBuf, method: Method, headers: HeaderMa
 async fn serve_file(file: PathBuf, method: Method, headers: HeaderMap) -> Response {
     let transport_stream = file
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"));
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("m2ts"));
     let mut request = Request::new(Body::empty());
     *request.method_mut() = method;
     *request.headers_mut() = headers;

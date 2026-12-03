@@ -1155,9 +1155,13 @@ impl Pass<'_> {
         }
         let (filename, ext) = image_path(&source)?;
         let key = stable_id(size, filename.as_bytes());
-        let target = self.provider.cache.join(format!("{key}.{ext}"));
-        if let Ok(Some(art)) = Artwork::read_cached(&item.id, &target, &self.provider.cache) {
-            return Some(art);
+        let cache_path = |extension| self.provider.cache.join(format!("{key}.{extension}"));
+        for extension in [ext, "jpg", "png", "webp"] {
+            if let Ok(Some(art)) =
+                Artwork::read_cached(&item.id, &cache_path(extension), &self.provider.cache)
+            {
+                return Some(art);
+            }
         }
         if !self.network_allowed() {
             return None;
@@ -1167,18 +1171,24 @@ impl Pass<'_> {
             .images
             .join(&format!("{size}/{filename}"))
             .ok()?;
-        let request = self.provider.client.get(url);
-        let result = async {
-            let Some(bytes) = self.fetch(request, IMAGE_BYTES).await? else {
-                return Ok(None);
+        let bytes = match self.fetch(self.provider.client.get(url), IMAGE_BYTES).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return None,
+            Err(error) => {
+                self.failure(error);
+                return None;
+            }
+        };
+        let save = || {
+            let format = image::guess_format(&bytes)?;
+            let extension = match format {
+                image::ImageFormat::Jpeg => "jpg",
+                image::ImageFormat::Png => "png",
+                image::ImageFormat::WebP => "webp",
+                _ => anyhow::bail!("unsupported artwork format"),
             };
-            ensure!(
-                image::guess_format(&bytes)? == image::ImageFormat::from_extension(ext).unwrap(),
-                "unexpected TMDb image type"
-            );
-            let (width, height) = image::ImageReader::new(Cursor::new(&bytes))
-                .with_guessed_format()?
-                .into_dimensions()?;
+            let (width, height) =
+                image::ImageReader::with_format(Cursor::new(&bytes), format).into_dimensions()?;
             ensure!(
                 width > 0
                     && height > 0
@@ -1190,14 +1200,17 @@ impl Pass<'_> {
             if self.cancel.is_cancelled() {
                 return Ok(None);
             }
+            let target = cache_path(extension);
             self.write(&target, &bytes)?;
             Artwork::read_cached(&item.id, &target, &self.provider.cache)
-        }
-        .await;
-        match result {
+        };
+        match save() {
             Ok(art) => art,
-            Err(error) => {
-                self.failure(error);
+            Err(_) => {
+                eprintln!(
+                    "WARN TMDb artwork could not be validated or cached item={}",
+                    item.id
+                );
                 None
             }
         }

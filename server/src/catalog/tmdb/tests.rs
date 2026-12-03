@@ -24,6 +24,7 @@ use tower::ServiceExt;
 struct Fixture {
     revision: AtomicUsize,
     overloaded: AtomicBool,
+    malformed_season_art: AtomicBool,
     calls: Mutex<Vec<String>>,
     movie_results: HashMap<(&'static str, u16), Vec<Value>>,
 }
@@ -50,6 +51,9 @@ async fn provider(
     if path.starts_with("/images/") {
         if headers.contains_key(reqwest::header::AUTHORIZATION) {
             return StatusCode::BAD_REQUEST.into_response();
+        }
+        if path.ends_with("/season.png") && fixture.malformed_season_art.load(Ordering::Relaxed) {
+            return ([("content-type", "image/png")], b"broken artwork").into_response();
         }
         return ([("content-type", "image/png")], png([180, 30, 60])).into_response();
     }
@@ -99,7 +103,7 @@ async fn provider(
                     {"id": 12, "title": "Moonstone", "release_date": "2005-01-01"},
                     {"id": 10, "title": "Moonstone Remastered", "original_title": "Moonstone",
                      "release_date": "2024-05-15", "overview": format!("Movie provider revision {revision}"),
-                     "poster_path": "/movie.png", "backdrop_path": "/movie-backdrop.png"}
+                     "poster_path": "/movie.jpg", "backdrop_path": "/movie-backdrop.png"}
                 ]
             })
         }
@@ -273,7 +277,10 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
     )
     .unwrap();
 
-    let fixture = Arc::new(Fixture::default());
+    let fixture = Arc::new(Fixture {
+        malformed_season_art: AtomicBool::new(true),
+        ..Fixture::default()
+    });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let provider_app = Router::new().fallback(provider).with_state(fixture.clone());
@@ -412,6 +419,7 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
     let shows = read_json(&app, &read_rows("Series,Season,Episode"), &viewer).await;
     assert_eq!(row(&shows, "Lantern")["Overview"], "Series summary");
     assert_eq!(row(&shows, "Book One")["ProviderIds"]["Tmdb"], "55");
+    assert!(row(&shows, "Book One")["ImageTags"]["Primary"].is_null());
     let episode = row(&shows, "The Bell");
     let episode_id = &episode["Id"];
     assert_eq!(episode["SeasonName"], "Book One");
@@ -462,12 +470,15 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
         1
     );
     assert!(calls.iter().all(|call| !call.contains("local-must-win")));
+    fixture.malformed_season_art.store(false, Ordering::Relaxed);
     scan(app.clone(), state.clone(), admin.clone()).await;
+    let retried = fixture.calls.lock().unwrap().clone();
     assert_eq!(
-        *fixture.calls.lock().unwrap(),
-        calls,
-        "fresh positive and negative cache"
+        &retried[calls.len()..],
+        ["/images/w500/season.png"],
+        "reuse existing results and retry the broken artwork"
     );
+    let calls = retried;
 
     let movies_id = row(&views, "Movies")["Id"].as_str().unwrap().to_owned();
     let refresh_library = |mode: &str, replace: bool| {
