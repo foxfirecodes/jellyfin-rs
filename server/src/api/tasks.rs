@@ -156,11 +156,13 @@ pub(super) async fn socket(
             Watch(std::sync::Arc<super::library::WatchChange>),
             SyncPlay(std::sync::Arc<super::syncplay::Event>),
             KeepAlive,
+            Reauthorize,
         }
 
         let mut updates = state.0.catalog.subscribe_scan();
         let mut library = state.0.catalog.subscribe_library();
         let mut watch = state.0.watch_changes.subscribe();
+        let mut revocations = state.0.sessions_revoked.subscribe();
         let mut syncplay = state
             .0
             .syncplay
@@ -170,6 +172,7 @@ pub(super) async fn socket(
         loop {
             let change = tokio::select! {
                 _ = state.0.catalog.stopping() => break,
+                _ = revocations.changed() => Change::Reauthorize,
                 incoming = socket.recv() => match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let Ok(request) = serde_json::from_str::<SocketRequest>(&text) else {
@@ -263,6 +266,7 @@ pub(super) async fn socket(
                     json!({"MessageType": "ScheduledTasksInfo", "Data": [task]})
                 }
                 Change::Task => break,
+                Change::Reauthorize => continue,
                 Change::KeepAlive => {
                     state
                         .0

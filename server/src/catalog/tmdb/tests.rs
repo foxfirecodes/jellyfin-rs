@@ -279,11 +279,11 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
         })
         .unwrap();
     let (operator, admin) = store
-        .sign_in("operator", "test-fixture-password")
+        .sign_in("operator", "test-fixture-password", &Default::default())
         .unwrap()
         .unwrap();
     let (account, viewer) = store
-        .sign_in("anime-viewer", "test-fixture-password")
+        .sign_in("anime-viewer", "test-fixture-password", &Default::default())
         .unwrap()
         .unwrap();
     let local_poster = beacon.join("poster.png");
@@ -809,7 +809,7 @@ async fn movie_release_evidence_survives_lookup_and_restart() {
         .add_user("auditor", "synthetic-audit-password", true)
         .unwrap();
     let (account, token) = store
-        .sign_in("auditor", "synthetic-audit-password")
+        .sign_in("auditor", "synthetic-audit-password", &Default::default())
         .unwrap()
         .unwrap();
     let provider = make_provider();
@@ -1064,7 +1064,7 @@ async fn stock_refresh_modes_queue_during_startup_and_look_up_clean_movie_names(
         .add_user("operator", "test-fixture-password", true)
         .unwrap();
     let (account, admin) = store
-        .sign_in("operator", "test-fixture-password")
+        .sign_in("operator", "test-fixture-password", &Default::default())
         .unwrap()
         .unwrap();
     let catalog = |provider| {

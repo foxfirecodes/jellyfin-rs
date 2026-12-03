@@ -22,6 +22,22 @@ pub struct Store {
     pub server_id: String,
 }
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct ClientDevice {
+    pub id: String,
+    pub name: String,
+    pub app: String,
+    pub version: String,
+}
+
+pub struct DeviceSignIn {
+    pub key: String,
+    pub client: ClientDevice,
+    pub user_id: String,
+    pub user_name: String,
+    pub activity_ms: Option<i64>,
+}
+
 const PACKET_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const PACKET_INDEX_ENTRIES: u32 = 16;
 const CATALOGUE_ITEM_BYTES: usize = 4 * 1024 * 1024;
@@ -286,6 +302,16 @@ impl Store {
                                   PRAGMA user_version = 8;",
             )?;
         }
+        if version < 9 {
+            schema.execute_batch(
+                "ALTER TABLE tokens ADD COLUMN device_key TEXT;
+                 ALTER TABLE tokens ADD COLUMN device_client TEXT;
+                 ALTER TABLE tokens ADD COLUMN activity_ms INTEGER;
+                 UPDATE tokens SET device_key = lower(hex(randomblob(16)));
+                 CREATE INDEX tokens_device ON tokens(device_key);
+                 PRAGMA user_version = 9;",
+            )?;
+        }
         schema.commit()?;
         db.execute("INSERT OR IGNORE INTO server VALUES (1, ?)", [new_id()])?;
         let server_id = db.query_row("SELECT id FROM server", [], |row| row.get(0))?;
@@ -512,7 +538,12 @@ impl Store {
         read_account_by_id(&db, &id)
     }
 
-    pub fn sign_in(&self, name: &str, password: &str) -> Result<Option<(Account, String)>> {
+    pub fn sign_in(
+        &self,
+        name: &str,
+        password: &str,
+        device: &ClientDevice,
+    ) -> Result<Option<(Account, String)>> {
         if name.len() > 128 || password.len() > 1024 {
             return Ok(None);
         }
@@ -538,15 +569,28 @@ impl Store {
         let db = self.db()?;
         // Password verification runs outside the DB lock. Recheck before issuing a token.
         if db.execute(
-            "INSERT INTO tokens SELECT ?, id FROM users WHERE id = ? AND NOT disabled AND password = ?",
-            params![token_hash(&token), id, hash],
-        )? == 0 {
+            "INSERT INTO tokens (hash, user_id, device_key, device_client, activity_ms)
+             SELECT ?, id, ?, ?, ? FROM users WHERE id = ? AND NOT disabled AND password = ?",
+            params![
+                token_hash(&token),
+                device_key(&id, device),
+                serde_json::to_string(device)?,
+                jiff::Timestamp::now().as_millisecond(),
+                id,
+                hash
+            ],
+        )? == 0
+        {
             return Ok(None);
         }
         Ok(Some((read_account_by_id(&db, &id)?, token)))
     }
 
-    pub fn quick_connect_sign_in(&self, approver: &[u8]) -> Result<Option<(Account, String)>> {
+    pub fn quick_connect_sign_in(
+        &self,
+        approver: &[u8],
+        device: &ClientDevice,
+    ) -> Result<Option<(Account, String)>> {
         let mut db = self.db()?;
         let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let account = write
@@ -564,15 +608,71 @@ impl Store {
         };
         let token = new_access_token()?;
         write.execute(
-            "INSERT INTO tokens (hash, user_id) VALUES (?, ?)",
-            params![token_hash(&token), account.id],
+            "INSERT INTO tokens (hash, user_id, device_key, device_client, activity_ms) VALUES (?, ?, ?, ?, ?)",
+            params![token_hash(&token), account.id, device_key(&account.id, device),
+                serde_json::to_string(device)?, jiff::Timestamp::now().as_millisecond()],
         )?;
         write.commit()?;
         Ok(Some((account, token)))
     }
 
     pub fn authorize(&self, token: &str) -> Result<Option<Session>> {
-        self.session_by_hash(&token_hash(token))
+        let session = self.session_by_hash(&token_hash(token))?;
+        if let Some(session) = &session {
+            let now = jiff::Timestamp::now().as_millisecond();
+            self.db()?.execute(
+                "UPDATE tokens SET activity_ms = ? WHERE hash = ? AND (activity_ms IS NULL OR activity_ms <= ?)",
+                params![now, session.token_hash, now - 60_000],
+            )?;
+        }
+        Ok(session)
+    }
+
+    pub fn devices(&self, user: Option<&str>) -> Result<Vec<DeviceSignIn>> {
+        let db = self.db()?;
+        let mut query = db.prepare(
+            "SELECT device_key, device_client, id, name, activity_ms FROM (
+                SELECT device_key, device_client, users.id, users.name, activity_ms,
+                    ROW_NUMBER() OVER (PARTITION BY device_key ORDER BY activity_ms DESC, hash) AS rank
+                FROM tokens JOIN users ON tokens.user_id = users.id
+                WHERE NOT disabled AND (?1 IS NULL OR user_id = ?1)
+             ) WHERE rank = 1 ORDER BY activity_ms DESC, device_key",
+        )?;
+        let rows = query.query_map([user], |row| {
+            let details = row.get::<_, Option<String>>(1)?;
+            let client = details
+                .as_deref()
+                .and_then(|details| serde_json::from_str(details).ok())
+                .unwrap_or_default();
+            Ok(DeviceSignIn {
+                key: row.get(0)?,
+                client,
+                user_id: row.get(2)?,
+                user_name: row.get(3)?,
+                activity_ms: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn revoke_devices(&self, actor: &Session, keys: &[String]) -> Result<Option<Vec<Vec<u8>>>> {
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authorize_user_write(&write, actor, None)?;
+        let mut revoked = Vec::new();
+        for key in keys {
+            let mut query =
+                write.prepare("DELETE FROM tokens WHERE device_key = ? RETURNING hash")?;
+            let hashes = query
+                .query_map([key], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if hashes.is_empty() {
+                return Ok(None);
+            }
+            revoked.extend(hashes);
+        }
+        write.commit()?;
+        Ok(Some(revoked))
     }
 
     pub fn session_by_hash(&self, token_hash: &[u8]) -> Result<Option<Session>> {
@@ -950,6 +1050,14 @@ fn hash_password(password: &str) -> Result<String> {
         .hash_password(password.as_bytes(), &salt)
         .map_err(|error| anyhow!("hash password: {error}"))?
         .to_string())
+}
+
+fn device_key(user: &str, client: &ClientDevice) -> String {
+    if client.id.is_empty() {
+        new_id()
+    } else {
+        stable_id(user, client.id.as_bytes())
+    }
 }
 
 fn new_access_token() -> Result<String> {

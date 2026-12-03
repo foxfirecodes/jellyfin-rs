@@ -1,8 +1,8 @@
 use super::{
     ApiError, ApiResult, BAD_REQUEST, ExtractState, HeaderMap, Json, NOT_FOUND, Options, RawQuery,
-    Response, Scope, State, StatusCode, UNAUTHORIZED, accounts, header,
-    media_browser_authorization, media_browser_parameter,
+    Response, Scope, State, StatusCode, UNAUTHORIZED, accounts, client_device, header,
 };
+use crate::store::ClientDevice;
 use axum::response::IntoResponse;
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -22,10 +22,7 @@ pub(super) struct QuickConnect(Mutex<HashMap<Uuid, Pending>>);
 
 struct Pending {
     code: String,
-    device: String,
-    name: String,
-    client: String,
-    version: String,
+    device: ClientDevice,
     created: Timestamp,
     expiry: Instant,
     approved: Option<Vec<u8>>,
@@ -44,8 +41,8 @@ impl Pending {
     fn dto(&self, secret: Uuid) -> Value {
         json!({
             "Code": self.code, "Secret": secret.simple().to_string(),
-            "Authenticated": self.approved.is_some(), "DeviceId": self.device,
-            "DeviceName": self.name, "AppName": self.client, "AppVersion": self.version,
+            "Authenticated": self.approved.is_some(), "DeviceId": self.device.id,
+            "DeviceName": self.device.name, "AppName": self.device.app, "AppVersion": self.device.version,
             "DateAdded": self.created,
         })
     }
@@ -55,17 +52,14 @@ fn private(value: Value) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
 
-fn field<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    media_browser_authorization(headers)
-        .and_then(|value| media_browser_parameter(value, name))
-        .filter(|value| !value.is_empty() && value.len() <= 256)
-}
-
 pub(super) async fn initiate(
     ExtractState(state): ExtractState<State>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let device = field(&headers, "deviceid").ok_or(BAD_REQUEST)?;
+    let device = client_device(&headers);
+    if device.id.is_empty() {
+        return Err(BAD_REQUEST);
+    }
     let mut pending = state.0.quick_connect.pending();
     if pending.len() >= MAX_PENDING {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS));
@@ -80,10 +74,7 @@ pub(super) async fn initiate(
     let secret = Uuid::new_v4();
     let request = Pending {
         code,
-        device: device.to_owned(),
-        name: field(&headers, "device").unwrap_or_default().to_owned(),
-        client: field(&headers, "client").unwrap_or_default().to_owned(),
-        version: field(&headers, "version").unwrap_or_default().to_owned(),
+        device,
         created: Timestamp::now(),
         expiry: Instant::now() + LIFETIME,
         approved: None,
@@ -136,11 +127,14 @@ pub(super) async fn authenticate(
 ) -> ApiResult<Response> {
     let mut pending = state.0.quick_connect.pending();
     let request = pending.get(&body.secret).ok_or(NOT_FOUND)?;
-    if field(&headers, "deviceid") != Some(request.device.as_str()) {
+    if client_device(&headers).id != request.device.id {
         return Err(UNAUTHORIZED);
     }
     let approver = request.approved.as_ref().ok_or(UNAUTHORIZED)?;
-    let result = state.0.store.quick_connect_sign_in(approver)?;
+    let result = state
+        .0
+        .store
+        .quick_connect_sign_in(approver, &request.device)?;
     pending.remove(&body.secret);
     let (account, token) = result.ok_or(UNAUTHORIZED)?;
     Ok(private(accounts::authentication_result(

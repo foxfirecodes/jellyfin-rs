@@ -1,6 +1,6 @@
 use super::{
     Account, ApiError, ApiResult, BAD_REQUEST, BTreeSet, ExtractState, HeaderMap, Json, NOT_FOUND,
-    Path, Scope, Server, State, StatusCode, UNAUTHORIZED, key, stable_id,
+    Path, Scope, Server, State, StatusCode, UNAUTHORIZED, client_device, key, stable_id,
 };
 use crate::store::{
     LibraryAccess, PlaybackPreferences, SyncPlayAccess, TranscodePolicy, UserPolicyUpdate,
@@ -59,12 +59,16 @@ pub(super) struct Credentials {
 
 pub(super) async fn sign_in(
     ExtractState(state): ExtractState<State>,
+    headers: HeaderMap,
     Json(body): Json<Credentials>,
 ) -> ApiResult<Json<Value>> {
     let store = state.0.store.clone();
-    let (account, token) = password_job(&state, move || store.sign_in(&body.username, &body.pw))
-        .await?
-        .ok_or(UNAUTHORIZED)?;
+    let device = client_device(&headers);
+    let (account, token) = password_job(&state, move || {
+        store.sign_in(&body.username, &body.pw, &device)
+    })
+    .await?
+    .ok_or(UNAUTHORIZED)?;
     Ok(Json(authentication_result(&state.0, &account, &token)))
 }
 
@@ -200,12 +204,62 @@ pub(super) async fn remove(
 }
 
 fn end_sessions(server: &Server, revoked: Vec<Vec<u8>>) {
+    if !revoked.is_empty() {
+        server.sessions_revoked.send_replace(());
+    }
     for token in revoked {
         server.syncplay.logout(&token);
         if let Some(remux) = &server.remux {
             remux.stop(&token, None, None);
         }
     }
+}
+
+pub(super) async fn devices(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
+    scope.require_admin()?;
+    let user = scope
+        .query
+        .get("userid")
+        .map(|value| key(value).ok_or(BAD_REQUEST))
+        .transpose()?;
+    let devices = state.0.store.devices(user.as_deref())?;
+    let items: Vec<_> = devices.into_iter().map(|device| {
+        let name = if device.client.name.is_empty() { "Unnamed device" } else { &device.client.name };
+        json!({
+            "Id": device.key, "Name": name, "AppName": device.client.app, "AppVersion": device.client.version,
+            "LastUserId": device.user_id, "LastUserName": device.user_name,
+            "DateLastActivity": device.activity_ms.and_then(|value| jiff::Timestamp::from_millisecond(value).ok()),
+        })
+    }).collect();
+    Ok(Json(
+        json!({"Items": items, "TotalRecordCount": items.len(), "StartIndex": 0}),
+    ))
+}
+
+pub(super) async fn revoke_devices(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    let devices = scope
+        .query
+        .list("id")
+        .map(|id| key(id).ok_or(BAD_REQUEST))
+        .collect::<ApiResult<BTreeSet<_>>>()?;
+    if devices.is_empty() {
+        return Err(BAD_REQUEST);
+    }
+    let _offers = state.0.playback_access.lock().expect("playback access");
+    let revoked = state
+        .0
+        .store
+        .revoke_devices(&scope.session, &devices.into_iter().collect::<Vec<_>>())?
+        .ok_or(BAD_REQUEST)?;
+    end_sessions(&state.0, revoked);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn auth_providers(scope: Scope) -> ApiResult<Json<Value>> {
@@ -374,9 +428,6 @@ pub(super) async fn logout(
     scope: Scope,
 ) -> ApiResult<StatusCode> {
     state.0.store.logout(&scope.session)?;
-    state.0.syncplay.logout(&scope.session.token_hash);
-    if let Some(remux) = &state.0.remux {
-        remux.stop(&scope.session.token_hash, None, None);
-    }
+    end_sessions(&state.0, vec![scope.session.token_hash]);
     Ok(StatusCode::NO_CONTENT)
 }

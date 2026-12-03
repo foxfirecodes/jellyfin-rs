@@ -66,6 +66,7 @@ struct Server {
     syncplay: syncplay::SyncPlay,
     quick_connect: quick_connect::QuickConnect,
     watch_changes: tokio::sync::broadcast::Sender<Arc<library::WatchChange>>,
+    sessions_revoked: tokio::sync::watch::Sender<()>,
 }
 
 impl State {
@@ -95,6 +96,7 @@ impl State {
             syncplay: syncplay::SyncPlay::default(),
             quick_connect: quick_connect::QuickConnect::default(),
             watch_changes: tokio::sync::broadcast::channel(128).0,
+            sessions_revoked: tokio::sync::watch::channel(()).0,
         }))
     }
 
@@ -221,7 +223,10 @@ pub fn router(state: State) -> Router {
         )
         .route("/library/mediafolders", get(media_folders))
         .route("/channels", get(empty_admin_page))
-        .route("/devices", get(empty_admin_page))
+        .route(
+            "/devices",
+            get(accounts::devices).delete(accounts::revoke_devices),
+        )
         .route("/scheduledtasks", get(tasks::scheduled_tasks))
         .route("/scheduledtasks/{id}", get(tasks::scheduled_task))
         .route(
@@ -440,12 +445,13 @@ impl FromRequestParts<State> for Scope {
         let token = access_token(&parts.headers, &query)?.to_owned();
         let session = state.0.store.authorize(&token)?.ok_or(UNAUTHORIZED)?;
         // These account mutations authorize the selected target in their handlers.
-        let account_mutation = parts.method == Method::POST
-            && matches!(
-                parts.uri.path(),
-                "/users" | "/users/password" | "/users/configuration"
-            );
-        if !account_mutation && let Some(user) = query.get("userid") {
+        let selects_account = (parts.method == Method::GET && parts.uri.path() == "/devices")
+            || (parts.method == Method::POST
+                && matches!(
+                    parts.uri.path(),
+                    "/users" | "/users/password" | "/users/configuration"
+                ));
+        if !selects_account && let Some(user) = query.get("userid") {
             check_user(user, &session.account)?;
         }
         Ok(Self {
@@ -543,6 +549,22 @@ fn media_browser_authorization(headers: &HeaderMap) -> Option<&str> {
         .get(header::AUTHORIZATION)
         .or_else(|| headers.get("x-emby-authorization"))
         .and_then(|value| value.to_str().ok())
+}
+
+fn client_device(headers: &HeaderMap) -> crate::store::ClientDevice {
+    let field = |name| {
+        media_browser_authorization(headers)
+            .and_then(|value| media_browser_parameter(value, name))
+            .filter(|value| value.len() <= 256)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    crate::store::ClientDevice {
+        id: field("deviceid"),
+        name: field("device"),
+        app: field("client"),
+        version: field("version"),
+    }
 }
 
 fn media_browser_parameter<'a>(value: &'a str, parameter: &str) -> Option<&'a str> {

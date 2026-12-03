@@ -110,6 +110,12 @@ Choose **Use Quick Connect** at sign-in. From the already signed-in stock Web ac
 
 Run `uv run --offline --script qa/server/quick_connect.py --evidence .private/server-qa/quick-connect` and repeat with `--pinned` for the two-profile Web flow. The virtual sign-in client gets the Shows-only viewer's libraries. Rust's HTTP checks cover premature and cross-device redemption, unauthenticated approval, replay, revocation of the approver before redemption, and separate token lifetime. [Pinned Quick Connect endpoints](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/QuickConnectController.cs)
 
+### Signed-in devices
+
+**Dashboard → Devices** lists signed-in clients for administrators. Activity timestamps update at most once per minute of requests. Removing a row revokes the tokens for that client ID on the selected account, closes its control sockets and ends its SyncPlay membership and HLS jobs. Other devices and accounts keep their tokens, and watch history is unchanged. A byte stream already authorized can finish sending, but new requests require sign-in. Upgraded tokens whose original client is unknown appear as individually revocable unnamed devices.
+
+Run `uv run --offline --script qa/server/devices.py --evidence .private/server-qa/devices` for the two-device Web dashboard replay. Rust's checks cover persistence across restart, viewer permission, open socket closure, and denied and surviving HLS routes. Use `--pinned` for the corresponding dashboard action and token check. [Pinned device routes](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/DevicesController.cs)
+
 ### Account library access
 
 An administrator can open **Dashboard → Users**, select an account, and use its **Access** tab. Clearing **Enable access to all libraries** exposes each configured movie or show library. Saving uses `POST /Users/{id}/Policy` with `EnableAllFolders` and `EnabledFolders`. Rust persists those choices in SQLite. Accounts default to all configured libraries until a restriction is saved. An empty selection with all-library access off grants no libraries. The policy route also preserves or updates the [SyncPlay permission](syncplay.md#rust-media-server).
