@@ -254,6 +254,13 @@ public final class HostActivity extends NativeActivity {
                 View connect = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
                 password.setNextFocusDownId(connect.getId());
                 connect.setNextFocusUpId(password.getId());
+                View cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+                View quickConnect = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+                connect.setNextFocusLeftId(cancel.getId());
+                cancel.setNextFocusLeftId(quickConnect.getId());
+                quickConnect.setNextFocusRightId(cancel.getId());
+                quickConnect.setNextFocusUpId(server.getId());
+                navigateRemoteFields(dialog);
             }
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> {
                 String address = server.getText().toString().trim();
@@ -323,8 +330,19 @@ public final class HostActivity extends NativeActivity {
                 quickConnectApproval = null;
                 quickConnectApprovalCode = null;
             });
+            if (television) {
+                code.setId(View.generateViewId());
+                code.requestFocus();
+                dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            }
             dialog.show();
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            View authorize = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            if (television) {
+                code.setNextFocusDownId(authorize.getId());
+                authorize.setNextFocusUpId(code.getId());
+                navigateRemoteFields(dialog);
+            }
+            authorize.setOnClickListener(view -> {
                 dialog.setCancelable(false);
                 dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
                 view.setEnabled(false);
@@ -348,6 +366,21 @@ public final class HostActivity extends NativeActivity {
                 quickConnectApprovalCode.setEnabled(true);
                 quickConnectApprovalCode.setError(error);
             }
+        });
+    }
+
+    private void navigateRemoteFields(AlertDialog dialog) {
+        dialog.setOnKeyListener((view, key, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN || (key != KeyEvent.KEYCODE_DPAD_UP
+                    && key != KeyEvent.KEYCODE_DPAD_DOWN)) return false;
+            View current = dialog.getCurrentFocus();
+            if (!(current instanceof EditText)) return false;
+            WindowInsets insets = current.getRootWindowInsets();
+            if (Build.VERSION.SDK_INT >= 30 && insets != null
+                    && insets.isVisible(WindowInsets.Type.ime())) return false;
+            int direction = key == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP : View.FOCUS_DOWN;
+            View next = current.focusSearch(direction);
+            return next != null && next.requestFocus(direction);
         });
     }
 

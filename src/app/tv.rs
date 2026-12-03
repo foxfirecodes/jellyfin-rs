@@ -208,7 +208,9 @@ fn panel(safe: egui::Margin) -> egui::CentralPanel {
 
 impl App {
     pub(super) fn draw_tv_sign_in(&mut self, ctx: &egui::Context, safe: egui::Margin) {
-        let mut focus = self.tv_login.frame(ctx, self.sign_in.is_none());
+        let can_connect = self.sign_in.is_none() && self.quick_connect.is_none();
+        let saved = self.has_saved_session();
+        let mut focus = self.tv_login.frame(ctx, can_connect);
         let mut connect = false;
         let mut retry = false;
         let mut feedback = false;
@@ -226,7 +228,7 @@ impl App {
                     super::error_label(ui, message);
                     ui.add_space(12.0);
                 }
-                if self.has_saved_session() {
+                if saved {
                     focus.row(true);
                     retry = focus.button(ui, Id::new("retry-session"), "Retry saved session");
                 }
@@ -259,6 +261,7 @@ enum Action {
     HomeTab(Tab),
     Search,
     SyncPlay,
+    QuickConnect,
     Feedback,
     SignOut,
     Open(Item),
@@ -401,6 +404,7 @@ impl Session {
                     *message = Some(error.to_string());
                 }
             }
+            Some(Action::QuickConnect) => return Some(SessionAction::QuickConnect),
             Some(Action::SignOut) => return Some(SessionAction::SignOut),
             Some(Action::Open(item)) => {
                 *message = None;
@@ -480,22 +484,56 @@ fn header(
     ) {
         action = Some(Action::Search);
     }
+    let gap = ui.spacing().item_spacing.x;
+    let sync_width = 46.0;
+    let quick_connect_width = 146.0;
+    let actions_width = if home_tab.is_some() {
+        sync_width + gap + quick_connect_width
+    } else {
+        sync_width
+    };
+    let actions = Rect::from_min_max(
+        egui::pos2(bounds.right() - actions_width, bounds.top()),
+        bounds.max,
+    );
     let mut right = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(bounds)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            .max_rect(actions)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     if focus.paint_button(
         &mut right,
         Id::new("syncplay"),
         material_glyph('\u{e7ef}', 24.0),
-        Some(46.0),
+        Some(sync_width),
         group_name.is_some(),
     ) {
         action = Some(Action::SyncPlay);
     }
+    if home_tab.is_some()
+        && focus.paint_button(
+            &mut right,
+            Id::new("quick-connect"),
+            RichText::new("Quick Connect").size(18.0),
+            Some(quick_connect_width),
+            true,
+        )
+    {
+        action = Some(Action::QuickConnect);
+    }
     if let Some(group) = group_name {
-        right.add(egui::Label::new(RichText::new(group).size(16.0)).truncate());
+        let status = Rect::from_min_max(
+            egui::pos2(tabs.right() + gap, bounds.top()),
+            egui::pos2(actions.left() - gap, bounds.bottom()),
+        );
+        if status.is_positive() {
+            let mut label = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(status)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            label.add(egui::Label::new(RichText::new(group).size(16.0)).truncate());
+        }
     }
     action
 }
