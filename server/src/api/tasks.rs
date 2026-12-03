@@ -1,5 +1,5 @@
-use super::{ApiError, ApiResult, NOT_FOUND, Scope, State, key, syncplay::SyncPlay};
-use crate::catalog::{ScanOutcome, ScanStart, ScanState};
+use super::{ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, key, syncplay::SyncPlay};
+use crate::catalog::{ScanOutcome, ScanStart, ScanState, ScanTrigger};
 use axum::{
     Json,
     extract::{Path, State as ExtractState, WebSocketUpgrade, ws::Message},
@@ -74,6 +74,39 @@ fn check_task_id(id: &str) -> ApiResult<()> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct TriggerUpdate {
+    #[serde(flatten)]
+    trigger: ScanTrigger,
+    max_runtime_ticks: Option<u64>,
+    max_runtime_ms: Option<u64>,
+}
+
+pub(super) async fn set_scan_triggers(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+    Json(triggers): Json<Vec<TriggerUpdate>>,
+) -> ApiResult<StatusCode> {
+    scope.require_admin()?;
+    check_task_id(&id)?;
+    if triggers.len() > 16
+        || triggers.iter().any(|entry| {
+            !entry.trigger.valid()
+                || entry.max_runtime_ticks.unwrap_or(0) != 0
+                || entry.max_runtime_ms.unwrap_or(0) != 0
+        })
+    {
+        return Err(BAD_REQUEST);
+    }
+    state
+        .0
+        .catalog
+        .set_scan_triggers(triggers.into_iter().map(|entry| entry.trigger).collect())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 fn task_dto(state: &ScanState) -> Value {
     let mut task = json!({
         "Id": SCAN_TASK_ID,
@@ -83,7 +116,7 @@ fn task_dto(state: &ScanState) -> Value {
         "Category": "Library",
         "State": if state.cancelling() { "Cancelling" } else if state.running() { "Running" } else { "Idle" },
         "IsHidden": false,
-        "Triggers": [],
+        "Triggers": state.triggers,
     });
     if let Some(run) = &state.last {
         let mut result = json!({

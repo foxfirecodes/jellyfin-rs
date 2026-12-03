@@ -103,6 +103,7 @@ impl State {
     }
 
     pub fn start_catalog(&self) {
+        tokio::spawn(self.0.catalog.clone().run_schedule());
         if self.0.catalog.snapshot().libraries().next().is_some() {
             self.0
                 .catalog
@@ -223,6 +224,10 @@ pub fn router(state: State) -> Router {
         .route("/devices", get(empty_admin_page))
         .route("/scheduledtasks", get(tasks::scheduled_tasks))
         .route("/scheduledtasks/{id}", get(tasks::scheduled_task))
+        .route(
+            "/scheduledtasks/{id}/triggers",
+            post(tasks::set_scan_triggers),
+        )
         .route(
             "/scheduledtasks/running/{id}",
             post(tasks::start_scan_task).delete(tasks::stop_scan_task),

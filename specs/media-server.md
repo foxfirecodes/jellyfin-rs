@@ -42,6 +42,10 @@ The saved root identity protects against an inaccessible mount or an empty subst
 
 The startup scan uses the **Scan Media Library** scheduled task and the same ownership and cancellation rules as a manual scan. Successful initial indexing preserves the last recorded task result. A cancelled, aborted or failed startup scan records its outcome. FFprobe startup failure keeps the HTTP service and library views available, with a Failed task that can be retried after fixing FFprobe. Startup TMDB reads the local cache only. An explicitly configured loopback live feed is probed in the background and a manual scan can retry an unavailable feed.
 
+Administrators can add daily, weekly, or interval triggers in **Dashboard → Scheduled Tasks → Scan Media Library**. The schedule is saved in the data volume. Calendar times use the server's local time zone. Interval timers begin when the server is idle or a trigger is saved, and reset after a scan finishes. A scheduled run uses the same single scan owner as Start. Busy time and downtime do not create a queue of missed timer runs. Removing all triggers disables recurring scans. Startup reconciliation still runs. A per-trigger run time limit is unsupported.
+
+Run `uv run --offline --script qa/server/scan_schedule.py --evidence .private/server-qa/scan-schedule` for the stock Web daily trigger, restart, and a shorter interval exercised over HTTP. Use `--pinned` for the reference Web trigger save. The Rust replay indexes a different new movie in each of two runs, denies a viewer's trigger update, and observes that scans stop recurring once the schedule is cleared.
+
 Container logs report when the listener is ready and when the scan starts or finishes. Each library reports media files checked and prepared, elapsed time, and a progress line every ten seconds while waiting on an asynchronous probe. Default scan diagnostics use library names and item IDs. `JELLYFIN_RS_LOG=debug` includes diagnostic file paths and tool details. [Compose logging](../server/README.md#startup-and-logs)
 
 ### Named libraries

@@ -131,6 +131,22 @@ def capture_details(browser, evidence, task_id):
     browser.snap(evidence / "task-details.png")
 
 
+def add_daily_trigger(browser, admin, evidence):
+    task_id = task(admin)["Id"]
+    capture_details(browser, evidence, task_id)
+    browser.click("button", text="Add Trigger")
+    browser.snap(evidence / "trigger-dialog.png")
+    (evidence / "trigger-dialog.txt").write_text(browser.js("document.body.innerText"))
+    browser.click("button", text="Add")
+    row = until("Web did not save a recurring library scan", lambda:
+                next((t for t in task(admin)["Triggers"] if t["Type"] == "DailyTrigger"), None))
+    path = f"/ScheduledTasks/{task_id}/Triggers".lower()
+    until("Stock Web did not receive 204 when saving its trigger", lambda: browser.js("true") and any(
+        request["path"].lower() == path and request.get("status") == 204 for request in browser.network))
+    browser.snap(evidence / "trigger-saved.png")
+    return row
+
+
 def measure_upstream(args, parent, media, evidence, admin, viewer, container):
     evidence.mkdir()
     task_id = task(admin)["Id"]

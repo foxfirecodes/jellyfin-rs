@@ -1,4 +1,4 @@
-use crate::catalog::{LibrarySpec, ScanExecution};
+use crate::catalog::{LibrarySpec, ScanExecution, ScanTrigger};
 use anyhow::{Context, Result, anyhow, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use jellyfin_protocol::PlaybackReport;
@@ -225,6 +225,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS library_scan (
                 slot INTEGER PRIMARY KEY CHECK (slot = 1), result TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS library_scan_schedule (
+                slot INTEGER PRIMARY KEY CHECK (slot = 1), triggers TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS managed_libraries (
                 name TEXT PRIMARY KEY COLLATE NOCASE, spec TEXT NOT NULL
              );
@@ -414,6 +417,34 @@ impl Store {
         self.db()?.execute(
             "INSERT INTO library_scan VALUES (1, ?) ON CONFLICT (slot) DO UPDATE SET result = excluded.result",
             [serde_json::to_string(result)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn library_scan_triggers(&self) -> Result<Vec<ScanTrigger>> {
+        let payload: Option<String> = self
+            .db()?
+            .query_row(
+                "SELECT triggers FROM library_scan_schedule WHERE slot = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(Vec::new());
+        };
+        let triggers: Vec<ScanTrigger> = serde_json::from_str(&payload)?;
+        ensure!(
+            triggers.len() <= 16 && triggers.iter().all(ScanTrigger::valid),
+            "invalid scan schedule"
+        );
+        Ok(triggers)
+    }
+
+    pub fn save_library_scan_triggers(&self, triggers: &[ScanTrigger]) -> Result<()> {
+        self.db()?.execute(
+            "INSERT INTO library_scan_schedule VALUES (1, ?) ON CONFLICT (slot) DO UPDATE SET triggers = excluded.triggers",
+            [serde_json::to_string(triggers)?],
         )?;
         Ok(())
     }

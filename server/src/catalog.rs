@@ -58,10 +58,78 @@ pub struct CatalogState {
     shutdown: CancellationToken,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ScanState {
     request: Option<ScanRequest>,
     pub last: Option<ScanExecution>,
+    pub triggers: Vec<ScanTrigger>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "Type")]
+pub enum ScanTrigger {
+    IntervalTrigger {
+        #[serde(rename = "IntervalTicks")]
+        ticks: u64,
+    },
+    DailyTrigger {
+        #[serde(rename = "TimeOfDayTicks")]
+        ticks: u64,
+    },
+    WeeklyTrigger {
+        #[serde(rename = "DayOfWeek")]
+        weekday: ScanWeekday,
+        #[serde(rename = "TimeOfDayTicks")]
+        ticks: u64,
+    },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum ScanWeekday {
+    Sunday,
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+}
+
+impl ScanTrigger {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::IntervalTrigger { ticks } => (10_000_000..=6_048_000_000_000).contains(ticks),
+            Self::DailyTrigger { ticks } | Self::WeeklyTrigger { ticks, .. } => {
+                *ticks < 864_000_000_000
+            }
+        }
+    }
+
+    fn delay(&self, now: &jiff::Zoned) -> Option<Duration> {
+        use jiff::civil::Time;
+        let (ticks, weekday) = match self {
+            Self::IntervalTrigger { ticks } => return Some(Duration::from_nanos(ticks * 100)),
+            Self::DailyTrigger { ticks } => (*ticks, None),
+            Self::WeeklyTrigger { ticks, weekday } => (*ticks, Some(*weekday as i8)),
+        };
+        let time = Time::MIN
+            .checked_add(Duration::from_nanos(ticks * 100))
+            .ok()?;
+        for days in 0..=7 {
+            let date = now.date().checked_add(jiff::Span::new().days(days)).ok()?;
+            if weekday.is_none_or(|day| date.weekday().to_sunday_zero_offset() == day) {
+                let due = date
+                    .to_datetime(time)
+                    .to_zoned(now.time_zone().clone())
+                    .ok()?;
+                if due > *now {
+                    return Duration::try_from(due.timestamp().duration_since(now.timestamp()))
+                        .ok();
+                }
+            }
+        }
+        None
+    }
 }
 
 impl ScanState {
@@ -213,6 +281,13 @@ impl CatalogState {
             );
             None
         });
+        let triggers = store.library_scan_triggers().unwrap_or_else(|error| {
+            report::warn(
+                format_args!("Could not load library scan triggers"),
+                format_args!("{error:#}"),
+            );
+            Vec::new()
+        });
         Self {
             current: RwLock::new(Arc::new(catalog)),
             changes: LibraryNotifications::new(),
@@ -224,6 +299,7 @@ impl CatalogState {
             scan: tokio::sync::watch::Sender::new(ScanState {
                 request: None,
                 last,
+                triggers,
             }),
             shutdown: CancellationToken::new(),
         }
@@ -692,6 +768,50 @@ impl CatalogState {
         self.scan.borrow().clone()
     }
 
+    pub fn set_scan_triggers(&self, triggers: Vec<ScanTrigger>) -> Result<()> {
+        let mut result = Ok(());
+        self.scan.send_if_modified(|state| {
+            result = self.store.save_library_scan_triggers(&triggers);
+            if result.is_err() {
+                return false;
+            }
+            state.triggers = triggers;
+            true
+        });
+        result
+    }
+
+    pub async fn run_schedule(self: Arc<Self>) {
+        let mut scan = self.subscribe_scan();
+        loop {
+            let next = {
+                let state = scan.borrow_and_update();
+                let now = jiff::Zoned::now();
+                (!state.running())
+                    .then(|| {
+                        state
+                            .triggers
+                            .iter()
+                            .filter_map(|trigger| trigger.delay(&now))
+                            .min()
+                    })
+                    .flatten()
+            };
+            let elapsed = async {
+                match next {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => break,
+                _ = scan.changed() => continue,
+                _ = elapsed => self.queue_scan(ScanStart::Scheduled),
+            }
+        }
+    }
+
     pub fn subscribe_scan(&self) -> tokio::sync::watch::Receiver<ScanState> {
         self.scan.subscribe()
     }
@@ -845,14 +965,35 @@ impl CatalogState {
 
 #[cfg(test)]
 mod scan_tests {
-    use super::{ScanStart, ScanState, ScanStop};
+    use super::{ScanStart, ScanState, ScanStop, ScanTrigger, ScanWeekday};
+    use std::time::Duration;
+
+    #[test]
+    fn daily_and_weekly_scans_use_the_next_local_time() {
+        let local = "2026-03-07T12:00:00-05:00[America/New_York]"
+            .parse()
+            .unwrap();
+        let eight_thirty = 8 * 36_000_000_000 + 30 * 600_000_000;
+        let daily = ScanTrigger::DailyTrigger {
+            ticks: eight_thirty,
+        };
+        let weekly = ScanTrigger::WeeklyTrigger {
+            ticks: eight_thirty,
+            weekday: ScanWeekday::Monday,
+        };
+        assert_eq!(
+            daily.delay(&local),
+            Some(Duration::from_secs(19 * 3600 + 1800))
+        );
+        assert_eq!(
+            weekly.delay(&local),
+            Some(Duration::from_secs(43 * 3600 + 1800))
+        );
+    }
 
     #[test]
     fn scheduled_starts_and_stop_do_not_change_the_queued_refresh() {
-        let mut scan = ScanState {
-            request: None,
-            last: None,
-        };
+        let mut scan = ScanState::default();
         assert!(scan.request_start(ScanStart::Scheduled));
         assert!(!scan.request_start(ScanStart::Scheduled));
         assert!(!scan.request.as_ref().unwrap().follow_up);
@@ -869,10 +1010,7 @@ mod scan_tests {
 
     #[test]
     fn refresh_queues_once_after_a_user_stop() {
-        let mut scan = ScanState {
-            request: None,
-            last: None,
-        };
+        let mut scan = ScanState::default();
         assert!(scan.request_start(ScanStart::Scheduled));
         assert!(scan.request_stop(ScanStop::User));
         assert!(!scan.request_start(ScanStart::Scheduled));
@@ -883,10 +1021,7 @@ mod scan_tests {
 
     #[test]
     fn additions_share_a_follow_up_without_cancelling_the_active_scan() {
-        let mut scan = ScanState {
-            request: None,
-            last: None,
-        };
+        let mut scan = ScanState::default();
         assert!(scan.request_start(ScanStart::Scheduled));
         assert!(scan.request_start(ScanStart::LibraryAdded));
         assert!(!scan.request_start(ScanStart::LibraryAdded));
