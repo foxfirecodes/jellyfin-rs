@@ -31,7 +31,7 @@ impl MovieName {
     }
 }
 
-fn parse(stem: &str) -> (&str, Option<u16>) {
+pub(super) fn parse(stem: &str) -> (&str, Option<u16>) {
     if let Some((title, year)) = release_year(stem) {
         return (clean_release(title), Some(year));
     }

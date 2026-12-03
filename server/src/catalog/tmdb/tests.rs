@@ -153,6 +153,23 @@ async fn provider(
             "seasons":[{"season_number":1,"episode_count":2}]}),
         ("/3/tv/41", None) => json!({"id":41, "number_of_seasons":1,
             "seasons":[{"season_number":1,"episode_count":1}]}),
+        ("/3/search/tv", Some("Regional Harbor")) if query["first_air_date_year"] == "2017" => {
+            if query.get("page").is_some_and(|page| page == "2") {
+                json!({"total_pages":2,"results":[{"id":47,"name":"Harbor Patrol",
+                    "first_air_date":"2017-05-11","overview":"Alternate group synopsis"}]})
+            } else {
+                json!({"total_pages":2,"results":[{"id":46,"name":"Harbor Restaurant",
+                    "first_air_date":"2017-01-04"}]})
+            }
+        }
+        ("/3/tv/46/alternative_titles", None) => json!({"id":46,"results":[]}),
+        ("/3/tv/47/alternative_titles", None) => json!({"id":47,"results":[
+            {"title":"Regional Harbor","iso_3166_1":"US"}
+        ]}),
+        ("/3/tv/47/season/1", None) => json!({"id":48,"episodes":[
+            {"id":49,"episode_number":1,"name":"First Harbor","overview":"The first plot"},
+            {"id":50,"episode_number":2,"name":"Second Harbor","overview":"The second plot"}
+        ]}),
         ("/3/tv/40/season/1", None) => json!({
             "id": 55, "name": "Book One", "overview": "Season summary", "poster_path": "/season.png",
             "episodes": [
@@ -237,8 +254,10 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
     let beacon = movies.join("Beacon");
     let anime = work.path().join("Anime");
     let episodes = anime.join("Lantern (US) (2024)/Season 01");
+    let other_show = anime.join("Unrecognized Directory/Season 01");
     fs::create_dir_all(&beacon).unwrap();
     fs::create_dir_all(&episodes).unwrap();
+    fs::create_dir_all(&other_show).unwrap();
     let movie = movies.join("Moonstone (2024).mp4");
     assert!(
         Command::new("ffmpeg")
@@ -267,6 +286,8 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
         movies.join("Twin.mp4"),
         episodes.join("Lantern S01E01.mp4"),
         episodes.join("Lantern S01E02.mp4"),
+        other_show.join("Regional.Harbor.2017.S01E01.mp4"),
+        other_show.join("Regional Harbor (2017) S01E02.mp4"),
     ];
     for path in &clips {
         fs::copy(&movie, path).unwrap();
@@ -427,6 +448,8 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
     let shows = read_json(&app, &read_rows("Series,Season,Episode"), &viewer).await;
     assert_eq!(row(&shows, "Lantern")["Overview"], "Series summary");
     assert_eq!(row(&shows, "Lantern")["ProviderIds"]["Tmdb"], "40");
+    assert_eq!(row(&shows, "Harbor Patrol")["ProviderIds"]["Tmdb"], "47");
+    assert_eq!(row(&shows, "Second Harbor")["Overview"], "The second plot");
     assert_eq!(row(&shows, "Book One")["ProviderIds"]["Tmdb"], "55");
     assert!(row(&shows, "Book One")["ImageTags"]["Primary"].is_null());
     let episode = row(&shows, "The Bell");
@@ -481,6 +504,11 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
     assert!(calls.iter().all(|call| !call.contains("local-must-win")));
     assert!(calls.iter().any(|call| call == "/3/tv/41"));
     assert!(calls.iter().all(|call| call != "/3/tv/39"));
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.contains("Regional+Harbor") && call.contains("page=2"))
+    );
     fixture.malformed_season_art.store(false, Ordering::Relaxed);
     scan(app.clone(), state.clone(), admin.clone()).await;
     let retried = fixture.calls.lock().unwrap().clone();

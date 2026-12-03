@@ -1,4 +1,4 @@
-use super::{Artwork, Item, Kind, MovieName, title_from_filename};
+use super::{Artwork, Item, Kind, MovieName};
 use crate::{report, store::stable_id};
 use anyhow::{Context, Result, ensure};
 use icu_normalizer::ComposingNormalizer;
@@ -26,6 +26,8 @@ const POSITIVE_TTL: Duration = Duration::from_secs(7 * 86_400);
 const NO_MATCH_TTL: Duration = Duration::from_secs(86_400);
 const MAX_TIED_MATCHES: usize = 6;
 const MAX_MOVIE_SEARCH_PAGES: u32 = 15;
+const MAX_SERIES_SEARCH_PAGES: u32 = 3;
+const MAX_SERIES_ALIAS_CANDIDATES: usize = 4;
 const TICKS_PER_SECOND: i64 = 1_000 * TICKS_PER_MS;
 
 pub struct Tmdb {
@@ -241,6 +243,13 @@ struct Title {
     provider_order_tie: bool,
 }
 
+pub(super) struct SeriesSource<'a> {
+    pub folder: &'a str,
+    pub episode_ends: BTreeMap<u16, u16>,
+    pub episode_label: Option<(String, Option<u16>)>,
+}
+
+#[derive(Clone, Copy)]
 struct SeriesSearch<'a> {
     country: Option<&'static str>,
     episode_ends: &'a BTreeMap<u16, u16>,
@@ -257,6 +266,17 @@ struct SeriesFacts {
 struct SeasonFacts {
     season_number: u16,
     episode_count: u16,
+}
+
+#[derive(Deserialize)]
+struct SeriesAliases {
+    id: u32,
+    results: Vec<SeriesAlias>,
+}
+
+#[derive(Deserialize)]
+struct SeriesAlias {
+    title: String,
 }
 
 impl SeriesFacts {
@@ -691,12 +711,7 @@ impl Pass<'_> {
         self.reconcile(item, found)
     }
 
-    pub(super) async fn series(
-        &self,
-        item: &Item,
-        source_name: &str,
-        episode_ends: &BTreeMap<u16, u16>,
-    ) -> Online {
+    pub(super) async fn series(&self, item: &Item, source: SeriesSource<'_>) -> Online {
         if self.complete(item) {
             return item.online.clone();
         }
@@ -706,19 +721,32 @@ impl Pass<'_> {
         if let Some(id) = self.saved_lookup(item) {
             return self.by_id(item, "tv", id).await;
         }
-        let (title, year) = title_from_filename(source_name);
+        let (title, year) = super::movie_name::parse(source.folder);
         let (title, country) = split_series_country(title);
-        let found = self
-            .title(
-                item,
-                title,
-                item.year.or(year),
-                Some(SeriesSearch {
-                    country,
-                    episode_ends,
-                }),
-            )
-            .await;
+        let (title, inner_year) = super::movie_name::parse(title);
+        let series = Some(SeriesSearch {
+            country,
+            episode_ends: &source.episode_ends,
+        });
+        let folder_key = super::series_metadata::title_key(title);
+        let file_year = source.episode_label.as_ref().and_then(|(name, year)| {
+            (super::series_metadata::title_key(name) == folder_key)
+                .then_some(*year)
+                .flatten()
+        });
+        let year = item.year.or(year).or(inner_year).or(file_year);
+        let mut found = self.title(item, title, year, series).await;
+        if found.id.is_none()
+            && let Some((label, file_year)) = source.episode_label
+            && super::series_metadata::title_key(&label) != folder_key
+        {
+            let fallback = self.title(item, &label, year.or(file_year), series).await;
+            if fallback.id.is_some() {
+                found = fallback;
+            } else {
+                found.match_note = found.match_note.max(fallback.match_note);
+            }
+        }
         self.reconcile(item, found)
     }
 
@@ -844,6 +872,16 @@ impl Pass<'_> {
             "tmdb-series-title-v3",
             format!("{legacy_title}\0{year:?}").as_bytes(),
         );
+        let series_v4 = series.as_ref().map(|series| {
+            stable_id(
+                "tmdb-series-title-v4",
+                format!(
+                    "{legacy_title}\0{year:?}\0{:?}\0{:?}",
+                    series.country, series.episode_ends
+                )
+                .as_bytes(),
+            )
+        });
         let duration = item
             .video()
             .and_then(|video| video.duration_ticks())
@@ -853,11 +891,16 @@ impl Pass<'_> {
             format!("{legacy_title}\0{year:?}\0{duration:?}").as_bytes(),
         );
         let movie_legacy = [v3.as_str(), v2.as_str(), v1.as_str()];
-        let series_legacy = [series_v3.as_str(), v2.as_str(), v1.as_str()];
+        let series_legacy = [
+            series_v4.as_deref().unwrap_or_default(),
+            series_v3.as_str(),
+            v2.as_str(),
+            v1.as_str(),
+        ];
         let series_key;
         let (key, legacy, query_title) = if let Some(series) = &series {
             series_key = stable_id(
-                "tmdb-series-title-v4",
+                "tmdb-series-title-v5",
                 format!(
                     "{legacy_title}\0{year:?}\0{:?}\0{:?}",
                     series.country, series.episode_ends
@@ -869,7 +912,7 @@ impl Pass<'_> {
                 if series.country.is_none() {
                     &series_legacy[..]
                 } else {
-                    &[][..]
+                    &series_legacy[..1]
                 },
                 Cow::Owned(title_words(title, TitleForm::MovieQuery)),
             )
@@ -903,7 +946,8 @@ impl Pass<'_> {
                 legacy,
                 async |response: Search| {
                     let selected = if let Some(series) = series {
-                        self.match_series(response, title, year, series).await
+                        self.match_series(response, title, year, series, &query)
+                            .await
                     } else if let (Some(year), Some(duration)) = (year, duration) {
                         self.match_movie(response, &query, title, year, duration)
                             .await?
@@ -959,13 +1003,92 @@ impl Pass<'_> {
         title: &str,
         year: Option<u16>,
         series: SeriesSearch<'_>,
+        query: &[(&str, &str)],
     ) -> Result<Title, &'static str> {
-        if let Some(country) = series.country {
-            response
-                .results
-                .retain(|record| record.origin_country.iter().any(|code| code == country));
-        }
+        let allow = |record: &Title| {
+            series
+                .country
+                .is_none_or(|country| record.origin_country.iter().any(|code| code == country))
+        };
+        response.results.retain(allow);
+        let additional = async {
+            for page in 2..=response
+                .total_pages
+                .unwrap_or(1)
+                .min(MAX_SERIES_SEARCH_PAGES)
+            {
+                if !rank_matches(&response.results, title, year, TitleForm::SeriesMatch)
+                    .1
+                    .is_empty()
+                {
+                    break;
+                }
+                let number = page.to_string();
+                let mut params = query.to_vec();
+                params.push(("page", &number));
+                let more = match self.json::<Search>("search/tv", &params).await {
+                    Ok(Some(page)) => page,
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.failure(error);
+                        break;
+                    }
+                };
+                response
+                    .results
+                    .extend(more.results.into_iter().filter(allow));
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(8), additional).await;
         let (_, matches) = rank_matches(&response.results, title, year, TitleForm::SeriesMatch);
+        if matches.is_empty() && self.network_allowed() {
+            let key = title_words(title, TitleForm::SeriesMatch);
+            let aliases = async {
+                let mut candidates = Vec::new();
+                for record in response
+                    .results
+                    .iter()
+                    .filter(|record| {
+                        year.is_none_or(|expected| {
+                            record
+                                .year()
+                                .is_some_and(|actual| expected.abs_diff(actual) <= 1)
+                        })
+                    })
+                    .take(MAX_SERIES_ALIAS_CANDIDATES)
+                {
+                    let path = format!("tv/{}/alternative_titles", record.id);
+                    let names = match self.json::<SeriesAliases>(&path, &[]).await {
+                        Ok(Some(names)) => names,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            self.failure(error);
+                            break;
+                        }
+                    };
+                    if names.id == record.id
+                        && names
+                            .results
+                            .iter()
+                            .any(|name| title_words(&name.title, TitleForm::SeriesMatch) == key)
+                    {
+                        if !candidates.iter().any(|row: &&Title| row.id == record.id) {
+                            candidates.push(record);
+                        }
+                    }
+                }
+                candidates
+            };
+            let mut aliases = tokio::time::timeout(Duration::from_secs(8), aliases)
+                .await
+                .unwrap_or_default();
+            if let Some(year) = year
+                && aliases.iter().any(|record| record.year() == Some(year))
+            {
+                aliases.retain(|record| record.year() == Some(year));
+            }
+            return select_match(aliases, TitleForm::SeriesMatch);
+        }
         if !series.episode_ends.is_empty() && (2..=MAX_TIED_MATCHES).contains(&matches.len()) {
             let choose = async {
                 let mut winner = None;

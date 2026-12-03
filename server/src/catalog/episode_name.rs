@@ -1,6 +1,7 @@
 use super::series_metadata::{series_name, title_key};
 
 pub(super) struct EpisodeNumbers {
+    start: usize,
     pub season: u16,
     pub first: u16,
     pub last: Option<u16>,
@@ -10,20 +11,31 @@ pub(super) fn coordinates(stem: &str) -> Option<EpisodeNumbers> {
     let lower = stem.to_ascii_lowercase();
     let tokens = || {
         lower
-            .split(|character: char| !character.is_ascii_alphanumeric())
-            .filter(|token| !token.is_empty())
+            .char_indices()
+            .filter(|&(index, character)| {
+                character.is_ascii_alphanumeric()
+                    && (index == 0 || !lower.as_bytes()[index - 1].is_ascii_alphanumeric())
+            })
+            .map(|(index, _)| {
+                let token = lower[index..]
+                    .split(|character: char| !character.is_ascii_alphanumeric())
+                    .next()
+                    .expect("alphanumeric token");
+                (index, token)
+            })
     };
     let mut parts = tokens().peekable();
-    while let Some(part) = parts.next() {
+    while let Some((start, part)) = parts.next() {
         if let Some(season) = part.strip_prefix('s') {
             let numbers = season
                 .split_once('e')
-                .or_else(|| Some((season, parts.peek()?.strip_prefix('e')?)));
+                .or_else(|| Some((season, parts.peek()?.1.strip_prefix('e')?)));
             if let Some((season, episodes)) = numbers
                 && let Ok(season) = season.parse()
                 && let Some((first, last)) = explicit_range(episodes)
             {
                 return Some(EpisodeNumbers {
+                    start,
                     season,
                     first,
                     last,
@@ -31,16 +43,28 @@ pub(super) fn coordinates(stem: &str) -> Option<EpisodeNumbers> {
             }
         }
     }
-    tokens().find_map(|part| {
+    tokens().find_map(|(start, part)| {
         let (season, episode) = part.strip_prefix('s').unwrap_or(part).split_once('x')?;
         let (season, episode) = (season.parse::<u16>().ok()?, episode.parse::<u16>().ok()?);
         // Resolution tags occupy the same lexical shape as older 1x02 names.
         (season < 320 || episode < 144).then_some(EpisodeNumbers {
+            start,
             season,
             first: episode,
             last: None,
         })
     })
+}
+
+pub(super) fn series_label(stem: &str) -> Option<(&str, Option<u16>)> {
+    let stem = without_release_tags(stem);
+    let marker = coordinates(stem)?;
+    if marker.season == 0 {
+        return None;
+    }
+    let label = stem[..marker.start].trim_end_matches([' ', '.', '_', '-']);
+    let (name, year) = super::movie_name::parse(label);
+    (!title_key(name).is_empty()).then_some((name, year))
 }
 
 fn explicit_range(episodes: &str) -> Option<(u16, Option<u16>)> {
@@ -172,5 +196,20 @@ mod tests {
             absolute_number("[Crew] Other Show - 03 [AAC]", "Harbor"),
             None
         );
+    }
+
+    #[test]
+    fn series_labels_end_before_the_episode_marker() {
+        assert_eq!(
+            series_label("[Crew] L'étoile.2017.S01E01.1080p"),
+            Some(("L'étoile", Some(2017)))
+        );
+        assert_eq!(
+            series_label("Unnamed S02.E07 - A title (2024)"),
+            Some(("Unnamed", None))
+        );
+        assert_eq!(series_label("S01E01 - A title"), None);
+        assert_eq!(series_label("Show S00E01"), None);
+        assert_eq!(series_label("Show - 12 (1920x1080)"), None);
     }
 }

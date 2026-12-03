@@ -576,8 +576,17 @@ impl CatalogState {
                     } else {
                         name.clone()
                     };
-                    let episodes = self.snapshot().numbered_season_ends(&item.id);
-                    let incoming = metadata.series(item, &query, &episodes).await;
+                    let catalog = self.snapshot();
+                    let incoming = metadata
+                        .series(
+                            item,
+                            tmdb::SeriesSource {
+                                folder: &query,
+                                episode_ends: catalog.numbered_season_ends(&item.id),
+                                episode_label: catalog.series_episode_label(&item.id),
+                            },
+                        )
+                        .await;
                     if incoming.id.is_some() || order == [Provider::Tmdb] && saved.is_none() {
                         return incoming;
                     }
@@ -3356,6 +3365,35 @@ impl Catalog {
                 Some((number, last))
             })
             .collect()
+    }
+
+    fn series_episode_label(&self, series: &str) -> Option<(String, Option<u16>)> {
+        let series = self.items.get(series)?;
+        let mut labels = BTreeMap::new();
+        let mut total = 0;
+        for episode in self
+            .episodes(series)
+            .filter(|episode| !episode.absolute_episode)
+        {
+            let Some(video) = episode.video() else {
+                continue;
+            };
+            let Some(stem) = video.source.file().and_then(|file| file.path.file_stem()) else {
+                continue;
+            };
+            let name = stem.to_string_lossy();
+            let Some((title, year)) = episode_name::series_label(&name) else {
+                continue;
+            };
+            let (count, _) = labels
+                .entry((series_metadata::title_key(title), year))
+                .or_insert_with(|| (0, title.to_owned()));
+            *count += 1;
+            total += 1;
+        }
+        labels.into_iter().find_map(|((_, year), (count, name))| {
+            (count >= 2 && count > total / 2).then_some((name, year))
+        })
     }
 
     pub fn movie_versions<'a>(&'a self, item: &'a Item) -> impl Iterator<Item = &'a Item> {
