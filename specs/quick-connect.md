@@ -15,7 +15,7 @@ Keep the one-time secret in memory and out of diagnostics and settings. The clie
 
 ## Verification
 
-Build the desktop client with `--features flow-qa` and supply a debug x86_64 APK for the optional phone leg. The replay launches a disposable server and client profiles. It checks both directions between the desktop and stock Web, then uses stock Web to approve Android and Android to approve a second desktop. It also checks cancellation, session restore, and the restricted viewer's library access.
+Build the desktop client with `--features flow-qa` and supply a debug x86_64 APK for the optional phone leg. The replay launches a disposable server and client profiles. It checks both directions between the desktop and stock Web, then uses stock Web to approve Android and Android to approve a second desktop. It also checks cancellation, session restore, and the restricted viewer's library access. The Android legs use Tesseract to verify the visible library and locate the phone's account menu.
 
 ```sh
 cargo build --locked --release --features flow-qa --bin jellyfin-rs
@@ -24,3 +24,5 @@ uv run --offline --script qa/server/native_quick_connect.py --pinned \
 ```
 
 Omit `--pinned` to exercise the Rust server with bundled stock Web. See [server Quick Connect](media-server.md#quick-connect) for the server replay.
+
+For the remote-navigation replay, use the x86_64 APK built from the Android TV branch and pass `--tv APK --tv-image IMAGE_DIRECTORY` instead of `--phone APK`. The image directory is the installed Android TV system image containing `system.img`.

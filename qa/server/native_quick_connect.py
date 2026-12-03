@@ -6,9 +6,11 @@
 
 import argparse
 from contextlib import ExitStack
+import csv
 import json
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -101,50 +103,121 @@ def enter_android(device, label, value):
     device.text(value)
 
 
-def android_settings(device):
-    value = device.shell("run-as", android.PACKAGE, "cat", "files/settings.json", check=False)
-    return json.loads(value) if value else None
+def text_positions(device):
+    result = subprocess.check_output(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+                                     input=device.image(), stderr=subprocess.DEVNULL, timeout=8)
+    lines = {}
+    for word in csv.DictReader(result.decode().splitlines(), delimiter="\t"):
+        if word["text"].strip():
+            key = tuple(word[field] for field in ("block_num", "par_num", "line_num"))
+            lines.setdefault(key, []).append(word)
+    return {" ".join(word["text"] for word in line).casefold(): (
+        sum(int(word["left"]) + int(word["width"]) // 2 for word in line) // len(line),
+        sum(int(word["top"]) + int(word["height"]) // 2 for word in line) // len(line),
+    ) for line in lines.values()}
+
+
+def android_home(device):
+    def restricted():
+        labels = text_positions(device)
+        if any(label.startswith("recently added in shows") for label in labels):
+            return labels
+        return None
+
+    labels = until("Android did not open the restricted Home page", restricted)
+    assert "movies" not in labels
+
+
+def focused(device, name):
+    return any(node.get("focused") == "true"
+               and (node.get("text") or "").casefold() == name.casefold() for node in device.nodes())
+
+
+def enter_tv_text(device, value):
+    def keyboard_visible():
+        return "mInputShown=true" in device.shell("dumpsys", "input_method")
+
+    device.key("KEYCODE_DPAD_CENTER")
+    until("TV keyboard did not open", keyboard_visible)
+    device.key("KEYCODE_BACK")
+    until("TV keyboard did not close", lambda: not keyboard_visible())
+    device.text(value)
+    device.control(value, widget="android.widget.EditText")
+
+
+def tv_move(device, key, label):
+    device.key(f"KEYCODE_DPAD_{key}")
+    until(f"The TV remote did not focus {label}", lambda: focused(device, label))
+
+
+def android_offer(device, origin, tv):
+    if tv:
+        device.resume()
+        until("TV sign-in did not render", lambda: "connect to jellyfin" in text_positions(device))
+        device.key("KEYCODE_DPAD_CENTER")
+        device.control("Use Quick Connect", widget="android.widget.Button")
+        enter_tv_text(device, origin)
+        for key, label in (("DOWN", "Username"), ("DOWN", "Password"), ("DOWN", "Connect"),
+                           ("LEFT", "Cancel"), ("LEFT", "Use Quick Connect")):
+            tv_move(device, key, label)
+        device.key("KEYCODE_DPAD_CENTER")
+    else:
+        device.launch_portrait()
+        time.sleep(1.2)
+        device.tap(432, 733)
+        enter_android(device, "Server address", origin)
+        device.click(device.control("Use Quick Connect", widget="android.widget.Button"))
+    return until("Android did not display a Quick Connect code", lambda: next(
+        (node.get("text") for node in device.nodes() if re.fullmatch(r"[0-9]{6}", node.get("text") or "")), None))
+
+
+def android_approve(device, code, tv):
+    if tv:
+        device.key("KEYCODE_DPAD_UP")
+        for _ in range(6):
+            device.key("KEYCODE_DPAD_RIGHT")
+        device.capture("remote-quick-connect")
+        device.key("KEYCODE_DPAD_CENTER")
+        device.control("Six-digit code", widget="android.widget.EditText")
+        enter_tv_text(device, code)
+        tv_move(device, "DOWN", "Authorize")
+        device.capture("approve")
+        device.key("KEYCODE_DPAD_CENTER")
+    else:
+        device.tap(793, 128)
+        point = until("Android account menu did not show Quick Connect",
+                      lambda: text_positions(device).get("quick connect"))
+        device.tap(*point)
+        enter_android(device, "Six-digit code", code)
+        device.capture("approve")
+        device.click(device.control("Authorize", widget="android.widget.Button"))
 
 
 def android_replay(args, work, evidence, server, viewer, approver):
-    run = evidence / "phone"
+    tv = args.tv is not None
+    run = evidence / ("tv" if tv else "phone")
     run.mkdir()
     android.PORT = args.emulator_port
     android.SERIAL = f"emulator-{android.PORT}"
     android.ADB = [android.SDK / "platform-tools/adb", "-s", android.SERIAL]
     port = urlsplit(server.origin).port
-    with android.emulator(run) as device:
-        device.adb("install", args.phone)
+    with android.emulator(run, tv_image=args.tv_image) as device:
+        device.adb("install", args.tv if tv else args.phone)
         device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
         try:
-            device.launch_portrait()
-            time.sleep(1.2)
-            device.tap(432, 733)
-            enter_android(device, "Server address", server.origin)
-            device.click(device.control("Use Quick Connect", widget="android.widget.Button"))
-
-            def displayed_code():
-                return next((node.get("text") for node in device.nodes()
-                             if re.fullmatch(r"[0-9]{6}", node.get("text") or "")), None)
-
-            code = until("Android did not display a Quick Connect code", displayed_code)
+            code = android_offer(device, server.origin, tv)
             device.capture("code")
             web_approve(approver, code)
-            settings = until("Android did not save its Quick Connect session", lambda: android_settings(device))
-            assert_viewer(server, settings, viewer)
+            android_home(device)
             device.shell("am", "force-stop", android.PACKAGE)
-            device.launch_portrait()
-            time.sleep(2)
+            device.resume()
+            android_home(device)
+            device.capture("restored-home")
             with ExitStack() as stack:
                 app = Desktop(stack, args.desktop, run, work / "from-phone", "desktop")
                 app.window.type_into(app.control("Server address"), server.origin)
                 code = app.offer()
-                device.tap(793, 128)
-                device.capture("account")
-                device.tap(675, 255)
-                enter_android(device, "Six-digit code", code)
-                device.capture("approve")
-                device.click(device.control("Authorize", widget="android.widget.Button"))
+                android_approve(device, code, tv)
                 app.home()
                 settings_path = next((work / "from-phone").rglob("settings.json"))
                 assert_viewer(server, json.loads(settings_path.read_bytes()), viewer)
@@ -157,11 +230,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/jellyfin-server")
     parser.add_argument("--desktop", type=Path, default=ROOT / "target/release/jellyfin-rs")
-    parser.add_argument("--phone", type=Path)
+    device = parser.add_mutually_exclusive_group()
+    device.add_argument("--phone", type=Path)
+    device.add_argument("--tv", type=Path)
+    parser.add_argument("--tv-image", type=Path, help="Installed Android TV x86_64 system image directory")
     parser.add_argument("--emulator-port", type=int, default=5580)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--pinned", action="store_true")
     args = parser.parse_args()
+    if bool(args.tv) != bool(args.tv_image):
+        parser.error("--tv and --tv-image are required together")
     evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
@@ -175,9 +253,10 @@ def main():
         requester = stack.enter_context(chromium("chromium", work, requester_dir, server.origin))
         desktop_replay(args, work, evidence, server, viewer, approver, requester)
         print("Desktop ↔ stock Web passed, including cancel and restored session", flush=True)
-        if args.phone:
+        if args.phone or args.tv:
             android_replay(args, work, evidence, server, viewer, approver)
-            print("Stock Web → Android → Desktop passed, including restored Android session", flush=True)
+            platform = "Android TV" if args.tv else "Android"
+            print(f"Stock Web → {platform} → Desktop passed, including restored session", flush=True)
 
 
 if __name__ == "__main__":

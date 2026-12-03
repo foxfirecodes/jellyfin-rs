@@ -18,7 +18,7 @@ const CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 pub(super) enum SignIn {
     Starting(Job<Request>),
     Waiting {
-        request: Request,
+        request: Box<Request>,
         expires: Instant,
         check_at: Instant,
         check: Option<Job<Poll>>,
@@ -29,7 +29,7 @@ pub(super) enum SignIn {
 enum Progress {
     Unchanged,
     Updated,
-    Approved(Request),
+    Approved(Box<Request>),
 }
 
 impl SignIn {
@@ -57,7 +57,7 @@ impl SignIn {
             Self::Starting(job) => {
                 if let Some(result) = job.take() {
                     *self = Self::Waiting {
-                        request: result?,
+                        request: Box::new(result?),
                         expires: now + CODE_LIFETIME,
                         check_at: now,
                         check: None,

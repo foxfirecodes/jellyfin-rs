@@ -36,10 +36,12 @@ def web_approve(browser, code):
     browser.invoke("Page.navigate", url=browser.origin + "/web/")
     browser.click("button:has(.MuiAvatar-root), button.headerUserButton")
     control(browser, "Quick Connect")
+    controls = inspect(browser)
     browser.select("""[...document.querySelectorAll('input')].find(e =>
         e.checkVisibility() && (e.id.toLowerCase().includes('code') || e.inputMode === 'numeric'))""")
     browser.invoke("Input.insertText", text=code)
     control(browser, "Authorize")
+    return controls
 
 
 def web_replay(executable, work, evidence, admin):
@@ -52,8 +54,7 @@ def web_replay(executable, work, evidence, admin):
         try:
             web_login(phone, admin, OBSERVER, OBSERVER_PASSWORD)
             code = web_offer(tv, admin.origin)
-            web_approve(phone, code)
-            rows["phone_controls"] = inspect(phone)
+            rows["phone_controls"] = web_approve(phone, code)
 
             def approved():
                 return tv.js("""[...document.querySelectorAll('a')].some(e=>

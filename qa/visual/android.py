@@ -62,9 +62,13 @@ def require(condition, message):
 
 
 @contextmanager
-def emulator(run, *, native_size=(1080, 2424)):
-    if not (SDK / IMAGE / "system.img").is_file():
-        raise RuntimeError(f"Install the Android SDK image {IMAGE.replace('/', ';')}")
+def emulator(run, *, native_size=(1080, 2424), tv_image=None):
+    image = tv_image.resolve() if tv_image else SDK / IMAGE
+    if not (image / "system.img").is_file():
+        raise RuntimeError(f"Android SDK image not found at {image}")
+    target = image.parent.parent.name
+    tag = image.parent.name
+    display = (1920, 1080, 320) if tv_image else (*native_size, 420)
     for port in (PORT, PORT + 1):
         with socket.socket() as probe:
             probe.settimeout(0.5)
@@ -79,12 +83,12 @@ def emulator(run, *, native_size=(1080, 2424)):
         avd = avds / "JellyfinLifecycle.avd"
         avd.mkdir(parents=True)
         (avds / "JellyfinLifecycle.ini").write_text(
-            f"avd.ini.encoding=UTF-8\npath={avd}\ntarget=android-37.0\n")
+            f"avd.ini.encoding=UTF-8\npath={avd}\ntarget={target}\n")
         (avd / "config.ini").write_text(
-            f"AvdId=JellyfinLifecycle\nimage.sysdir.1={IMAGE}/\n"
+            f"AvdId=JellyfinLifecycle\nimage.sysdir.1={image}/\n"
             "abi.type=x86_64\nhw.cpu.arch=x86_64\nhw.cpu.ncore=4\n"
-            "tag.id=google_apis_playstore_ps16k\nPlayStore.enabled=true\n"
-            f"hw.lcd.width={native_size[0]}\nhw.lcd.height={native_size[1]}\nhw.lcd.density=420\n"
+            f"tag.id={tag}\nPlayStore.enabled=true\n"
+            f"hw.lcd.width={display[0]}\nhw.lcd.height={display[1]}\nhw.lcd.density={display[2]}\n"
             "hw.keyboard=yes\nhw.mainKeys=no\nhw.accelerometer=yes\nhw.gyroscope=yes\n"
             "hw.gpu.enabled=yes\nvm.heapSize=228\ndisk.dataPartition.size=6442450944\n")
         process = subprocess.Popen([
@@ -108,14 +112,14 @@ def emulator(run, *, native_size=(1080, 2424)):
             until("Android did not finish booting", booted, 150)
             require(device.adb("emu", "avd", "name").splitlines()[0] == b"JellyfinLifecycle",
                     "Device on the QA port is not the disposable emulator")
-            device.shell("wm", "size", "864x1776")
+            device.shell("wm", "size", "1920x1080" if tv_image else "864x1776")
             # WindowManager can reject a second display override while applying the first on cold boot.
             density_error = ""
 
             def density_set():
                 nonlocal density_error
                 try:
-                    device.shell("wm", "density", "420", timeout=5)
+                    device.shell("wm", "density", display[2], timeout=5)
                     return True
                 except subprocess.CalledProcessError as error:
                     density_error = (error.stderr or error.stdout).decode(errors="replace").strip()
