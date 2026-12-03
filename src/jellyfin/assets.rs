@@ -55,7 +55,16 @@ pub struct RemoteSubtitle {
     pub provider_name: String,
     pub format: Option<String>,
     pub is_hash_match: Option<bool>,
+    pub forced: Option<bool>,
+    pub hearing_impaired: Option<bool>,
     pub author: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SubtitleManagement {
+    pub upload_formats: Vec<String>,
+    pub can_search: bool,
 }
 
 impl Client {
@@ -185,7 +194,8 @@ impl Client {
             self.post(
                 &["Items", id, "RemoteSearch", "Subtitles", subtitle],
                 &json!({}),
-            ),
+            )
+            .timeout(Duration::from_secs(35)),
         )
     }
 
@@ -197,7 +207,12 @@ impl Client {
                 .filter(|track| track.kind == "Subtitle" && track.is_external == Some(true))
                 .count()
         };
-        let before = count(self.item_details(id)?);
+        let details = self.item_details(id)?;
+        if details.subtitle_management.is_some() {
+            send(request)?;
+            return Ok(());
+        }
+        let before = count(details);
         send(request)?;
         // Jellyfin queues the stream refresh after saves and can return 204 when a provider fails.
         for _ in 0..12 {

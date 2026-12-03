@@ -2,6 +2,7 @@ mod api;
 mod backup;
 mod catalog;
 mod files;
+mod open_subtitles;
 mod process;
 mod remux;
 mod report;
@@ -204,6 +205,7 @@ fn main() -> Result<()> {
             if remux.is_none() {
                 eprintln!("WARN FFmpeg unavailable; playback transcoding is disabled");
             }
+            let open_subtitles = open_subtitles::OpenSubtitles::configured()?;
             let state = api::State::new(
                 store,
                 catalog,
@@ -212,7 +214,8 @@ fn main() -> Result<()> {
                 remux.clone(),
                 tmdb,
                 series_metadata,
-            );
+            )
+            .with_open_subtitles(open_subtitles);
             let app = api::router(state.clone());
             runtime.block_on(async {
                 let listener = TcpListener::bind(listen)

@@ -713,6 +713,10 @@ impl Client {
     }
 
     pub fn delete_external_subtitle(&self, id: &str, selected: &super::MediaStream) -> Result<()> {
+        ensure!(
+            selected.can_remove_subtitle != Some(false),
+            "The subtitle is a read-only library sidecar"
+        );
         let current = self.item_details(id)?;
         ensure!(
             current
@@ -722,6 +726,7 @@ impl Client {
                 .any(|track| {
                     track.kind == "Subtitle"
                         && track.is_external == Some(true)
+                        && track.can_remove_subtitle != Some(false)
                         && track.index == selected.index
                         && track.path == selected.path
                         && track.codec == selected.codec

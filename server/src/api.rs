@@ -8,6 +8,7 @@ mod library;
 mod library_admin;
 mod playback_sessions;
 mod quick_connect;
+mod subtitle_management;
 mod syncplay;
 mod tasks;
 
@@ -59,6 +60,7 @@ const COMPAT_VERSION: &str = "12.4.0";
 pub struct State(Arc<Server>);
 
 struct Server {
+    open_subtitles: Option<crate::open_subtitles::OpenSubtitles>,
     store: Arc<Store>,
     catalog: Arc<CatalogState>,
     web: Option<PathBuf>,
@@ -93,6 +95,7 @@ impl State {
             series_metadata,
         ));
         Self(Arc::new(Server {
+            open_subtitles: None,
             store,
             catalog,
             web,
@@ -108,6 +111,16 @@ impl State {
             sessions_revoked: tokio::sync::watch::channel(()).0,
             playback_sessions: playback_sessions::PlaybackSessions::default(),
         }))
+    }
+
+    pub(crate) fn with_open_subtitles(
+        mut self,
+        provider: Option<crate::open_subtitles::OpenSubtitles>,
+    ) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure an unshared server")
+            .open_subtitles = provider;
+        self
     }
 
     pub fn stop_catalog(&self) {
@@ -348,6 +361,19 @@ pub fn router(state: State) -> Router {
         .route("/backup/manifest", get(backup::manifest))
         .route("/backup/download", get(backup::download))
         .route("/items/{id}/metadataeditor", get(library::metadata_editor))
+        .route(
+            "/videos/{id}/subtitles",
+            post(subtitle_management::upload)
+                .layer(DefaultBodyLimit::max(subtitle_management::MAX_UPLOAD_JSON)),
+        )
+        .route(
+            "/videos/{id}/subtitles/{index}",
+            delete(subtitle_management::remove),
+        )
+        .route(
+            "/items/{id}/remotesearch/subtitles/{value}",
+            get(subtitle_management::search).post(subtitle_management::download),
+        )
         .with_state(state.clone());
     Router::new()
         .route("/", get(web_redirect))
@@ -1005,7 +1031,7 @@ async fn video(
 async fn subtitle(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
-    Path((id, source, index, file)): Path<(String, String, usize, String)>,
+    Path((id, source, index, file)): Path<(String, String, i32, String)>,
 ) -> ApiResult<Response> {
     let (item, video) = video_item(&scope, &id)?;
     if !scope.catalog.verify_root(item).await {
@@ -1029,14 +1055,14 @@ async fn subtitle(
     }
     if file.eq_ignore_ascii_case("Stream.ass")
         && let Some((track, _)) = item.embedded_subtitles(&video).find(|(track, codec)| {
-            *codec == EmbeddedSubtitle::Ass && item.wire_stream_index(track.index) as usize == index
+            *codec == EmbeddedSubtitle::Ass && item.wire_stream_index(track.index) == index
         })
     {
         let remux = state.0.remux.as_ref().ok_or(NOT_FOUND)?;
         let bytes = remux.text_asset(input, TextAsset::Ass(track.index)).await?;
         return Ok(subtitle_response("text/x-ssa", bytes));
     }
-    let track = item.subtitles.get(index).ok_or(NOT_FOUND)?.clone();
+    let track = item.external_subtitle(index).ok_or(NOT_FOUND)?.clone();
     let format = file
         .to_ascii_lowercase()
         .strip_prefix("stream.")
@@ -1725,9 +1751,8 @@ async fn get_playback_info(
             .device_profile
             .as_ref()
             .is_some_and(DeviceProfile::accepts_external_ass);
-    let external_sidecar = selected_subtitle
-        .and_then(|index| usize::try_from(index).ok())
-        .is_some_and(|index| index < item.subtitles.len() && external_format.is_some());
+    let external_sidecar = external_format.is_some()
+        && selected_subtitle.is_some_and(|index| item.external_subtitle(index).is_some());
     let embedded = selected_subtitle.and_then(|selected| {
         item.embedded_subtitles(&video)
             .find(|(track, _)| item.wire_stream_index(track.index) == selected)
@@ -1750,10 +1775,15 @@ async fn get_playback_info(
             dto["RunTimeTicks"] = Value::Null;
         }
         if let Some(format) = external_format {
-            for index in 0..item.subtitles.len() {
-                let track = &mut dto["MediaStreams"][index];
-                track["DeliveryMethod"] = json!("External");
-                track["DeliveryUrl"] = json!(subtitle_url(index as i32, format.extension()));
+            for track in dto["MediaStreams"].as_array_mut().expect("media streams") {
+                if let Some(index) = track["Index"]
+                    .as_i64()
+                    .and_then(|index| i32::try_from(index).ok())
+                    && item.external_subtitle(index).is_some()
+                {
+                    track["DeliveryMethod"] = json!("External");
+                    track["DeliveryUrl"] = json!(subtitle_url(index, format.extension()));
+                }
             }
         }
         if request.device_profile.is_some()
@@ -1811,9 +1841,7 @@ async fn get_playback_info(
         let mut dto = media_source(true);
         dto["DefaultAudioStreamIndex"] =
             json!(audio.map(|track| item.wire_stream_index(track.index)));
-        let external_index = subtitle
-            .and_then(|index| usize::try_from(index).ok())
-            .filter(|index| *index < item.subtitles.len());
+        let external_index = subtitle.filter(|&index| item.external_subtitle(index).is_some());
         if external_index.is_some() && request.device_profile.is_some() && external_format.is_none()
         {
             return Ok(no_stream());

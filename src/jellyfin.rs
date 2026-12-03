@@ -52,6 +52,8 @@ pub struct Item {
     pub user_data: Option<UserData>,
     pub overview: Option<String>,
     pub media_streams: Option<Vec<MediaStream>>,
+    #[serde(rename = "JellyfinRustSubtitleManagement", skip_serializing)]
+    pub subtitle_management: Option<assets::SubtitleManagement>,
     pub media_sources: Option<Vec<ItemMediaSource>>,
     #[serde(skip)]
     pub playback_options: PlaybackOptions,
@@ -87,6 +89,8 @@ pub struct MediaStream {
     pub index: i32,
     pub language: Option<String>,
     pub is_external: Option<bool>,
+    #[serde(rename = "JellyfinRustCanRemoveSubtitle", skip_serializing)]
+    pub can_remove_subtitle: Option<bool>,
     pub video_range: Option<String>,
     supports_external_stream: Option<bool>,
     #[serde(skip_serializing)]

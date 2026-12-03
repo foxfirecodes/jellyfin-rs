@@ -515,6 +515,13 @@ pub(super) async fn item(
     } else {
         json!([])
     };
+    let local_video = item
+        .video()
+        .is_some_and(|video| video.source.file().is_some());
+    data["JellyfinRustSubtitleManagement"] = json!({
+        "UploadFormats": if local_video { &["srt"][..] } else { &[][..] },
+        "CanSearch": local_video && state.0.open_subtitles.is_some(),
+    });
     Ok(Json(data))
 }
 
