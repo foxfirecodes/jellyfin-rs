@@ -229,16 +229,17 @@ impl Active {
                     self.change = None;
                     return false;
                 }
-                if let PlayerStatus::Playing {
-                    position: current,
-                    buffering: false,
-                } = status
+                #[cfg(not(target_os = "android"))]
+                let frame_ready = self.player.has_video_frame();
+                #[cfg(target_os = "android")]
+                let frame_ready = true;
+                if frame_ready
+                    && let PlayerStatus::Playing {
+                        position: current,
+                        buffering: false,
+                    } = status
                     && current.millis.saturating_add(1_500) >= position.millis
                 {
-                    #[cfg(not(target_os = "android"))]
-                    if !self.player.has_video_frame() {
-                        return true;
-                    }
                     if let Some((quality, mut stream)) = candidate.take() {
                         stream.source.previous_play_session_id =
                             Some(self.stream.source.play_session_id.clone());

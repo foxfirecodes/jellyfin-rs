@@ -239,7 +239,7 @@ impl Player {
     }
 
     pub fn has_video_frame(&self) -> bool {
-        self.native_video() || self.frames.lock().unwrap().is_some()
+        self.native_video() || self.surface.is_some() || self.frames.lock().unwrap().is_some()
     }
 
     pub fn controls(&self) -> Controls {
@@ -407,5 +407,48 @@ impl Drop for Player {
             // GStreamer must release its subsurfaces before eframe closes the display.
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_only_frame_of_a_paused_replacement_stays_ready_after_paint() {
+        let preferences = Preferences::default();
+        let (commands, _receiver) = mpsc::channel();
+        let mut player = Player {
+            state: Arc::new(Mutex::new(State {
+                status: PlayerStatus::Loading,
+                controls: Controls::with_preferences(preferences),
+            })),
+            details: Vec::new(),
+            frames: FrameSlot::default(),
+            commands,
+            preferences,
+            surface: None,
+            size: [0, 0],
+            #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+            native_worker: None,
+            #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+            subtitle_textures: None,
+        };
+        assert!(!player.has_video_frame());
+        *player.frames.lock().unwrap() = Some(Arc::new(egui::ColorImage::new(
+            [1, 1],
+            vec![egui::Color32::WHITE],
+        )));
+        assert!(player.has_video_frame());
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(player.paint(ui, ui.max_rect()));
+            });
+        });
+
+        assert!(player.frames.lock().unwrap().is_none());
+        assert!(player.has_video_frame());
     }
 }
