@@ -63,14 +63,18 @@ pub(super) async fn sign_in(
     let (account, token) = password_job(&state, move || store.sign_in(&body.username, &body.pw))
         .await?
         .ok_or(UNAUTHORIZED)?;
-    Ok(Json(json!({
-        "User": user_dto(&state.0, &account),
-        "AccessToken": token, "ServerId": state.0.store.server_id,
+    Ok(Json(authentication_result(&state.0, &account, &token)))
+}
+
+pub(super) fn authentication_result(server: &Server, account: &Account, token: &str) -> Value {
+    json!({
+        "User": user_dto(server, account),
+        "AccessToken": token, "ServerId": server.store.server_id,
         "SessionInfo": {
-            "Id": stable_id(&state.0.store.server_id, token.as_bytes()), "UserId": account.id,
-            "UserName": account.name, "ServerId": state.0.store.server_id
+            "Id": stable_id(&server.store.server_id, token.as_bytes()), "UserId": account.id,
+            "UserName": account.name, "ServerId": server.store.server_id
         }
-    })))
+    })
 }
 
 async fn password_job<T: Send + 'static>(

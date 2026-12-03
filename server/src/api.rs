@@ -3,6 +3,7 @@ mod artwork;
 mod hls;
 mod library;
 mod library_admin;
+mod quick_connect;
 mod syncplay;
 mod tasks;
 
@@ -63,6 +64,7 @@ struct Server {
     remux: Option<Arc<Remux>>,
     playback_access: Mutex<()>,
     syncplay: syncplay::SyncPlay,
+    quick_connect: quick_connect::QuickConnect,
 }
 
 impl State {
@@ -90,6 +92,7 @@ impl State {
             remux,
             playback_access: Mutex::new(()),
             syncplay: syncplay::SyncPlay::default(),
+            quick_connect: quick_connect::QuickConnect::default(),
         }))
     }
 
@@ -282,7 +285,14 @@ pub fn router(state: State) -> Router {
             "/branding/css",
             get(|| async { ([(header::CONTENT_TYPE, "text/css")], "") }),
         )
-        .route("/quickconnect/enabled", get(|| async { Json(false) }))
+        .route("/quickconnect/enabled", get(|| async { Json(true) }))
+        .route("/quickconnect/initiate", post(quick_connect::initiate))
+        .route("/quickconnect/connect", get(quick_connect::status))
+        .route("/quickconnect/authorize", post(quick_connect::authorize))
+        .route(
+            "/users/authenticatewithquickconnect",
+            post(quick_connect::authenticate),
+        )
         .with_state(state.clone());
     Router::new()
         .route("/", get(web_redirect))

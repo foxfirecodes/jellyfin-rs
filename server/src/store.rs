@@ -454,11 +454,7 @@ impl Store {
         if disabled {
             return Err(UserError::Forbidden.into());
         }
-        let mut secret = [0; 32];
-        SystemRandom::new()
-            .fill(&mut secret)
-            .map_err(|_| anyhow!("generate access token"))?;
-        let token: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        let token = new_access_token()?;
         let db = self.db()?;
         // Password verification runs outside the DB lock. Recheck before issuing a token.
         if db.execute(
@@ -468,6 +464,31 @@ impl Store {
             return Ok(None);
         }
         Ok(Some((read_account_by_id(&db, &id)?, token)))
+    }
+
+    pub fn quick_connect_sign_in(&self, approver: &[u8]) -> Result<Option<(Account, String)>> {
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let account = write
+            .query_row(
+                &format!(
+                    "SELECT {ACCOUNT_FIELDS} FROM users WHERE NOT disabled AND id =
+                       (SELECT user_id FROM tokens WHERE hash = ?)"
+                ),
+                [approver],
+                read_account,
+            )
+            .optional()?;
+        let Some(account) = account else {
+            return Ok(None);
+        };
+        let token = new_access_token()?;
+        write.execute(
+            "INSERT INTO tokens (hash, user_id) VALUES (?, ?)",
+            params![token_hash(&token), account.id],
+        )?;
+        write.commit()?;
+        Ok(Some((account, token)))
     }
 
     pub fn authorize(&self, token: &str) -> Result<Option<Session>> {
@@ -847,6 +868,14 @@ fn hash_password(password: &str) -> Result<String> {
         .hash_password(password.as_bytes(), &salt)
         .map_err(|error| anyhow!("hash password: {error}"))?
         .to_string())
+}
+
+fn new_access_token() -> Result<String> {
+    let mut secret = [0; 32];
+    SystemRandom::new()
+        .fill(&mut secret)
+        .map_err(|_| anyhow!("generate access token"))?;
+    Ok(secret.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn verify_password(password: &str, hash: &str) -> Result<bool> {
