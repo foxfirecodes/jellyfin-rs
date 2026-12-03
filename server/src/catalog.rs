@@ -576,7 +576,8 @@ impl CatalogState {
                     } else {
                         name.clone()
                     };
-                    let incoming = metadata.series(item, &query).await;
+                    let episodes = self.snapshot().numbered_season_ends(&item.id);
+                    let incoming = metadata.series(item, &query, &episodes).await;
                     if incoming.id.is_some() || order == [Provider::Tmdb] && saved.is_none() {
                         return incoming;
                     }
@@ -1824,6 +1825,24 @@ impl CatalogState {
 mod scan_tests {
     use super::{ScanStart, ScanState, ScanStop, ScanTrigger, ScanWeekday};
     use std::time::Duration;
+
+    #[test]
+    fn probe_failure_reports_the_error_class_without_the_path() {
+        let invalid =
+            anyhow::anyhow!("/library/test.mkv: Invalid data found when processing input");
+        assert_eq!(
+            super::media_probe_reason(&invalid),
+            "Media probe failed: invalid media data"
+        );
+        let timeout = anyhow::anyhow!("media tool timed out").context("ffprobe /library/test.mkv");
+        assert_eq!(
+            super::media_probe_reason(&timeout),
+            "Media probe failed: probe deadline exceeded"
+        );
+        let unknown =
+            anyhow::anyhow!("/library/test.mkv: unexpected details").context("probe source");
+        assert_eq!(super::media_probe_reason(&unknown), "Media probe failed");
+    }
 
     #[test]
     fn daily_and_weekly_scans_use_the_next_local_time() {
@@ -3325,6 +3344,20 @@ impl Catalog {
             .flat_map(|season| self.children(&season.id))
     }
 
+    fn numbered_season_ends(&self, series: &str) -> BTreeMap<u16, u16> {
+        self.children(series)
+            .filter_map(|season| {
+                let number = season.kind.index().filter(|&number| number > 0)?;
+                let last = self
+                    .children(&season.id)
+                    .filter(|episode| !episode.absolute_episode)
+                    .filter_map(|episode| episode.episode_end.or_else(|| episode.kind.index()))
+                    .max()?;
+                Some((number, last))
+            })
+            .collect()
+    }
+
     pub fn movie_versions<'a>(&'a self, item: &'a Item) -> impl Iterator<Item = &'a Item> {
         let owner = item.watch_id();
         std::iter::once(item).chain(
@@ -3837,14 +3870,15 @@ impl Catalog {
             }
             Err(error) => {
                 if !cancel.is_cancelled() {
-                    owner.record_scan_issue(path, root, library, Some(id), "Media probe failed");
+                    let reason = media_probe_reason(&error);
+                    owner.record_scan_issue(path, root, library, Some(id), reason);
                     let action = if previous.is_some() {
                         "kept previous descriptors"
                     } else {
                         "skipped new file"
                     };
                     report::warn(
-                        format_args!("Could not read video item={id} ({action})"),
+                        format_args!("Could not read video item={id} ({action}): {reason}"),
                         format_args!("{error:#}"),
                     );
                 }
@@ -3852,6 +3886,39 @@ impl Catalog {
             }
         }
     }
+}
+
+fn media_probe_reason(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    return "Media probe failed: permission denied";
+                }
+                std::io::ErrorKind::NotFound => return "Media probe failed: file or tool missing",
+                _ => {}
+            }
+        }
+        if cause.is::<serde_json::Error>() {
+            return "Media probe failed: invalid probe metadata";
+        }
+        // Only report known result classes. FFprobe can include filenames and
+        // stream metadata before these errors in its stderr.
+        let message = cause.to_string();
+        if message.ends_with("Permission denied") {
+            return "Media probe failed: permission denied";
+        }
+        if message.ends_with("Invalid data found when processing input") {
+            return "Media probe failed: invalid media data";
+        }
+        if message.ends_with(" has no timed video") {
+            return "Media probe failed: no timed video";
+        }
+        if message == "media tool timed out" || message.contains("packet scan timed out") {
+            return "Media probe failed: probe deadline exceeded";
+        }
+    }
+    "Media probe failed"
 }
 
 fn make_season(series: &str, number: u16, folder: Option<&Path>, show_root: &Path) -> Item {

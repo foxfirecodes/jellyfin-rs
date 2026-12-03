@@ -7,6 +7,7 @@ use reqwest::{Client, StatusCode, Url, header::HeaderValue, redirect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     env, fs,
     io::{Cursor, Read, Write},
     ops::AsyncFnOnce,
@@ -23,7 +24,7 @@ const METADATA_BYTES: usize = 2 * 1024 * 1024;
 const IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const POSITIVE_TTL: Duration = Duration::from_secs(7 * 86_400);
 const NO_MATCH_TTL: Duration = Duration::from_secs(86_400);
-const MAX_TIED_MOVIES: usize = 6;
+const MAX_TIED_MATCHES: usize = 6;
 const MAX_MOVIE_SEARCH_PAGES: u32 = 15;
 const TICKS_PER_SECOND: i64 = 1_000 * TICKS_PER_MS;
 
@@ -234,8 +235,46 @@ struct Title {
     overview: Option<String>,
     poster_path: Option<String>,
     backdrop_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    origin_country: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     provider_order_tie: bool,
+}
+
+struct SeriesSearch<'a> {
+    country: Option<&'static str>,
+    episode_ends: &'a BTreeMap<u16, u16>,
+}
+
+#[derive(Deserialize)]
+struct SeriesFacts {
+    id: u32,
+    number_of_seasons: usize,
+    seasons: Vec<SeasonFacts>,
+}
+
+#[derive(Deserialize)]
+struct SeasonFacts {
+    season_number: u16,
+    episode_count: u16,
+}
+
+impl SeriesFacts {
+    fn covers(&self, episode_ends: &BTreeMap<u16, u16>) -> Option<bool> {
+        let seasons = self
+            .seasons
+            .iter()
+            .filter(|season| season.season_number != 0)
+            .map(|season| (season.season_number, season.episode_count))
+            .collect::<BTreeMap<_, _>>();
+        (seasons.len() == self.number_of_seasons && seasons.values().all(|&count| count > 0)).then(
+            || {
+                episode_ends
+                    .iter()
+                    .all(|(season, &end)| seasons.get(season).is_some_and(|&count| count >= end))
+            },
+        )
+    }
 }
 
 impl Title {
@@ -628,13 +667,13 @@ impl Pass<'_> {
             .filter(|folder| !folder.is_empty() && folder.to_lowercase() != title.to_lowercase());
         let mut note = None;
         if let Some(folder) = folder.as_deref() {
-            let online = self.title(item, "movie", folder, item.year).await;
+            let online = self.title(item, folder, item.year, None).await;
             if online.id.is_some() {
                 return self.reconcile(item, online);
             }
             note = online.match_note;
         }
-        let mut online = self.title(item, "movie", &title, item.year).await;
+        let mut online = self.title(item, &title, item.year, None).await;
         let found = match (online.id, item.year) {
             (None, Some(year)) => {
                 let fallback = self
@@ -652,7 +691,12 @@ impl Pass<'_> {
         self.reconcile(item, found)
     }
 
-    pub(super) async fn series(&self, item: &Item, source_name: &str) -> Online {
+    pub(super) async fn series(
+        &self,
+        item: &Item,
+        source_name: &str,
+        episode_ends: &BTreeMap<u16, u16>,
+    ) -> Online {
         if self.complete(item) {
             return item.online.clone();
         }
@@ -663,7 +707,18 @@ impl Pass<'_> {
             return self.by_id(item, "tv", id).await;
         }
         let (title, year) = title_from_filename(source_name);
-        let found = self.title(item, "tv", title, item.year.or(year)).await;
+        let (title, country) = split_series_country(title);
+        let found = self
+            .title(
+                item,
+                title,
+                item.year.or(year),
+                Some(SeriesSearch {
+                    country,
+                    episode_ends,
+                }),
+            )
+            .await;
         self.reconcile(item, found)
     }
 
@@ -755,14 +810,21 @@ impl Pass<'_> {
             .collect())
     }
 
-    async fn title(&self, item: &Item, kind: &str, title: &str, year: Option<u16>) -> Online {
+    async fn title(
+        &self,
+        item: &Item,
+        title: &str,
+        year: Option<u16>,
+        series: Option<SeriesSearch<'_>>,
+    ) -> Online {
         let title = title.trim();
         if title.is_empty() || title.len() > 512 {
             return Online::default();
         }
-        let year_field = match kind {
-            "movie" => "primary_release_year",
-            _ => "first_air_date_year",
+        let (kind, year_field) = if series.is_some() {
+            ("tv", "first_air_date_year")
+        } else {
+            ("movie", "primary_release_year")
         };
         let legacy_title = title
             .to_lowercase()
@@ -778,7 +840,7 @@ impl Pass<'_> {
             "tmdb-movie-title-v3",
             format!("{legacy_title}\0{year:?}").as_bytes(),
         );
-        let series_key = stable_id(
+        let series_v3 = stable_id(
             "tmdb-series-title-v3",
             format!("{legacy_title}\0{year:?}").as_bytes(),
         );
@@ -790,12 +852,33 @@ impl Pass<'_> {
             "tmdb-movie-title-v4",
             format!("{legacy_title}\0{year:?}\0{duration:?}").as_bytes(),
         );
-        let legacy = [v3.as_str(), v2.as_str(), v1.as_str()];
-        let (key, legacy, comparison) = if kind == "movie" {
-            (movie_key.as_str(), &legacy[..], TitleForm::MovieMatch)
+        let movie_legacy = [v3.as_str(), v2.as_str(), v1.as_str()];
+        let series_legacy = [series_v3.as_str(), v2.as_str(), v1.as_str()];
+        let series_key;
+        let (key, legacy, query_title) = if let Some(series) = &series {
+            series_key = stable_id(
+                "tmdb-series-title-v4",
+                format!(
+                    "{legacy_title}\0{year:?}\0{:?}\0{:?}",
+                    series.country, series.episode_ends
+                )
+                .as_bytes(),
+            );
+            (
+                series_key.as_str(),
+                if series.country.is_none() {
+                    &series_legacy[..]
+                } else {
+                    &[][..]
+                },
+                Cow::Owned(title_words(title, TitleForm::MovieQuery)),
+            )
         } else {
-            (series_key.as_str(), &legacy[1..], TitleForm::SeriesMatch)
+            (movie_key.as_str(), &movie_legacy[..], Cow::Borrowed(title))
         };
+        if query_title.is_empty() {
+            return Online::default();
+        }
         if self.network_allowed() && report::debug_enabled() {
             eprintln!(
                 "DEBUG TMDb query item={} kind={kind} title={title:?} year={year:?}",
@@ -804,7 +887,7 @@ impl Pass<'_> {
         }
         let year_value = year.map(|year| year.to_string());
         let mut query = vec![
-            ("query", title),
+            ("query", query_title.as_ref()),
             ("include_adult", "false"),
             ("language", "en-US"),
         ];
@@ -819,13 +902,13 @@ impl Pass<'_> {
                 key,
                 legacy,
                 async |response: Search| {
-                    let selected = if kind == "movie"
-                        && let (Some(year), Some(duration)) = (year, duration)
-                    {
+                    let selected = if let Some(series) = series {
+                        self.match_series(response, title, year, series).await
+                    } else if let (Some(year), Some(duration)) = (year, duration) {
                         self.match_movie(response, &query, title, year, duration)
                             .await?
                     } else {
-                        best_match(response, title, year, comparison)
+                        best_match(response, title, year, TitleForm::MovieMatch)
                     };
                     Ok(match selected {
                         Ok(found) => {
@@ -868,6 +951,45 @@ impl Pass<'_> {
             };
         };
         self.online(item, found).await
+    }
+
+    async fn match_series(
+        &self,
+        mut response: Search,
+        title: &str,
+        year: Option<u16>,
+        series: SeriesSearch<'_>,
+    ) -> Result<Title, &'static str> {
+        if let Some(country) = series.country {
+            response
+                .results
+                .retain(|record| record.origin_country.iter().any(|code| code == country));
+        }
+        let (_, matches) = rank_matches(&response.results, title, year, TitleForm::SeriesMatch);
+        if !series.episode_ends.is_empty() && (2..=MAX_TIED_MATCHES).contains(&matches.len()) {
+            let choose = async {
+                let mut winner = None;
+                for record in &matches {
+                    let facts = self
+                        .json::<SeriesFacts>(&format!("tv/{}", record.id), &[])
+                        .await
+                        .ok()??;
+                    if facts.id != record.id {
+                        return None;
+                    }
+                    if facts.covers(series.episode_ends)? {
+                        if winner.replace(*record).is_some() {
+                            return None;
+                        }
+                    }
+                }
+                winner.cloned()
+            };
+            if let Ok(Some(winner)) = tokio::time::timeout(Duration::from_secs(10), choose).await {
+                return Ok(winner);
+            }
+        }
+        select_match(matches, TitleForm::SeriesMatch)
     }
 
     async fn provider_order_movie(&self, item: &Item, title: &str, year: u16) -> Online {
@@ -996,12 +1118,12 @@ impl Pass<'_> {
             }
             if match_count > 1
                 && rank == Some((2, 2))
-                && match_count <= MAX_TIED_MOVIES
+                && match_count <= MAX_TIED_MATCHES
                 && let Some(finished) = self.complete_movie_search(response, query).await?
             {
                 let (rank, movies) =
                     rank_matches(&finished.results, title, Some(year), TitleForm::MovieMatch);
-                if rank == Some((2, 2)) && movies.len() >= 2 && movies.len() <= MAX_TIED_MOVIES {
+                if rank == Some((2, 2)) && movies.len() >= 2 && movies.len() <= MAX_TIED_MATCHES {
                     let mut closest = None;
                     for movie in movies {
                         let Some(distance) = self
@@ -1315,10 +1437,14 @@ fn best_match(
     year: Option<u16>,
     comparison: TitleForm,
 ) -> Result<Title, &'static str> {
-    match rank_matches(&response.results, title, year, comparison)
-        .1
-        .as_slice()
-    {
+    select_match(
+        rank_matches(&response.results, title, year, comparison).1,
+        comparison,
+    )
+}
+
+fn select_match(matches: Vec<&Title>, comparison: TitleForm) -> Result<Title, &'static str> {
+    match matches.as_slice() {
         [first, remaining @ ..] if remaining.is_empty() || comparison == TitleForm::SeriesMatch => {
             let mut title = (*first).clone();
             title.provider_order_tie = !remaining.is_empty();
@@ -1327,6 +1453,26 @@ fn best_match(
         [] => Err("no-match"),
         _ => Err("ambiguous"),
     }
+}
+
+fn split_series_country(title: &str) -> (&str, Option<&'static str>) {
+    if let Some((name, suffix)) = title
+        .strip_suffix(')')
+        .and_then(|text| text.rsplit_once(" ("))
+    {
+        let country = match suffix.to_ascii_uppercase().as_str() {
+            "US" | "U.S." | "USA" => Some("US"),
+            "UK" | "U.K." | "GB" => Some("GB"),
+            "CA" => Some("CA"),
+            "AU" => Some("AU"),
+            "NZ" => Some("NZ"),
+            _ => None,
+        };
+        if country.is_some() {
+            return (name.trim_end(), country);
+        }
+    }
+    (title, None)
 }
 
 fn rank_matches<'a>(

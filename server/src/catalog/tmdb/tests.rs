@@ -143,12 +143,16 @@ async fn provider(
         ]}),
         ("/3/search/tv", Some("Lantern")) if query["first_air_date_year"] == "2024" => json!({
             "results": [
-                {"id": 39, "name": "Lantern", "first_air_date": "2023-01-01"},
-                {"id": 40, "name": "Lantern", "first_air_date": "2024-01-01",
-                 "overview": "Series summary", "poster_path": "/series.png"},
-                {"id": 41, "name": "Lantern", "first_air_date": "2024-02-01"}
+                {"id": 39, "name": "Lantern", "first_air_date": "2024-01-01", "origin_country": ["GB"]},
+                {"id": 41, "name": "Lantern", "first_air_date": "2024-02-01", "origin_country": ["US"]},
+                {"id": 40, "name": "Lantern", "first_air_date": "2024-01-01", "origin_country": ["US"],
+                 "overview": "Series summary", "poster_path": "/series.png"}
             ]
         }),
+        ("/3/tv/40", None) => json!({"id":40, "number_of_seasons":1,
+            "seasons":[{"season_number":1,"episode_count":2}]}),
+        ("/3/tv/41", None) => json!({"id":41, "number_of_seasons":1,
+            "seasons":[{"season_number":1,"episode_count":1}]}),
         ("/3/tv/40/season/1", None) => json!({
             "id": 55, "name": "Book One", "overview": "Season summary", "poster_path": "/season.png",
             "episodes": [
@@ -232,7 +236,7 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
     let movies = work.path().join("Movies");
     let beacon = movies.join("Beacon");
     let anime = work.path().join("Anime");
-    let episodes = anime.join("Lantern (2024)/Season 01");
+    let episodes = anime.join("Lantern (US) (2024)/Season 01");
     fs::create_dir_all(&beacon).unwrap();
     fs::create_dir_all(&episodes).unwrap();
     let movie = movies.join("Moonstone (2024).mp4");
@@ -475,6 +479,8 @@ async fn scan_and_item_refresh_publish_scoped_metadata_and_reuse_it_after_restar
         1
     );
     assert!(calls.iter().all(|call| !call.contains("local-must-win")));
+    assert!(calls.iter().any(|call| call == "/3/tv/41"));
+    assert!(calls.iter().all(|call| call != "/3/tv/39"));
     fixture.malformed_season_art.store(false, Ordering::Relaxed);
     scan(app.clone(), state.clone(), admin.clone()).await;
     let retried = fixture.calls.lock().unwrap().clone();
