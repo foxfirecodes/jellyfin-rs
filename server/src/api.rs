@@ -769,13 +769,25 @@ async fn preference(
 ) -> ApiResult<Json<Value>> {
     let client = scope.query.get("client").unwrap_or("emby");
     let default = || default_preference(&id, client);
-    Ok(Json(
-        state
-            .0
-            .store
-            .preference(&scope.session.account.id, &id, client)?
-            .unwrap_or_else(default),
-    ))
+    let mut preferences = state
+        .0
+        .store
+        .preference(&scope.session.account.id, &id, client)?
+        .unwrap_or_else(default);
+    if id == "usersettings" {
+        if !preferences["CustomPrefs"].is_object() {
+            preferences["CustomPrefs"] = json!({});
+        }
+        let episode_images = preferences["CustomPrefs"]
+            .as_object_mut()
+            .expect("custom display preferences")
+            .entry("useEpisodeImagesInNextUpAndResume")
+            .or_insert(Value::Null);
+        if !matches!(episode_images.as_str(), Some("true" | "false")) {
+            *episode_images = json!(episode_images.as_bool().unwrap_or(true).to_string());
+        }
+    }
+    Ok(Json(preferences))
 }
 
 async fn save_preference(

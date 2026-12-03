@@ -7,6 +7,7 @@
 !server/src/catalog/subtitle-languages.tsv
 !server/data/anilist-tvdb.tsv
 !server/data/anibridge-MIT.txt
+!server/web/home-episode-images.pl
 !crates/jellyfin-protocol/Cargo.toml
 !crates/jellyfin-protocol/src/**/*.rs
 !src/lib.rs

@@ -93,10 +93,7 @@ impl Editor {
                             &mut self.draft.libraries.hide_played_in_latest,
                             "Hide watched content from Recently Added Media",
                         );
-                        ui.checkbox(
-                            &mut self.draft.episode_images,
-                            "Use episode images in Next Up and Continue Watching",
-                        );
+                        ui.checkbox(&mut self.draft.episode_images, "Use episode images on Home");
                         ui.checkbox(&mut self.next_up.rewatching, "Enable Rewatching in Next Up");
                         ui.horizontal(|ui| {
                             ui.label("Max days in Next Up");

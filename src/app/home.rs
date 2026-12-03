@@ -285,7 +285,10 @@ impl Source {
     }
 
     fn style(&self, prefs: &Preferences) -> RailStyle {
-        let mut style = RailStyle::default();
+        let mut style = RailStyle {
+            home_episode_images: Some(prefs.episode_images),
+            ..RailStyle::default()
+        };
         match self {
             Self::LibraryTiles | Self::LibraryButtons => {
                 style.library = true;
@@ -298,11 +301,9 @@ impl Source {
                 } else {
                     Shape::Wide
                 };
-                style.inherit_episode = !prefs.episode_images;
                 style.clear_resume = true;
             }
             Self::NextUp => {
-                style.inherit_episode = !prefs.episode_images;
                 style.series_first = true;
             }
             Self::Latest(view) => {
@@ -312,7 +313,6 @@ impl Source {
                     _ => Shape::Wide,
                 };
                 style.count = true;
-                style.parent_poster = true;
                 style.series_first = view.collection_type.as_deref() == Some("tvshows");
                 style.show_title = view.collection_type.as_deref() != Some("photos");
                 style.second_line = matches!(

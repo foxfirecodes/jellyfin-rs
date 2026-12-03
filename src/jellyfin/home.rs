@@ -179,7 +179,11 @@ impl Preferences {
             .context("Jellyfin did not return user settings")?;
         Ok(Self {
             sections,
-            episode_images: custom["useEpisodeImagesInNextUpAndResume"].as_str() == Some("true"),
+            episode_images: match &custom["useEpisodeImagesInNextUpAndResume"] {
+                Value::Bool(enabled) => *enabled,
+                Value::String(value) => value != "false",
+                _ => true,
+            },
             libraries: serde_json::from_value(libraries.clone())
                 .context("Could not read Home library settings")?,
             landing_screens: custom
@@ -966,13 +970,60 @@ mod tests {
 
     #[test]
     fn episode_artwork_can_use_the_series_or_the_episode() {
-        let item: Item = serde_json::from_value(json!({
+        let mut item: Item = serde_json::from_value(json!({
             "Type":"Episode", "Id":"episode", "Name":"Second episode",
             "ImageTags":{"Primary":"episode-image"},
-            "ParentBackdropItemId":"series", "ParentBackdropImageTags":["series-backdrop"]
+            "ParentBackdropItemId":"series", "ParentBackdropImageTags":["series-backdrop"],
+            "SeriesId":"series", "SeriesPrimaryImageTag":"series-poster"
         }))
         .unwrap();
         assert_eq!(item.image(true, true).unwrap().item_id, "series");
         assert_eq!(item.image(true, false).unwrap().item_id, "episode");
+        for wide in [true, false] {
+            assert_eq!(
+                item.home_episode_image(wide, true).unwrap().tag,
+                "episode-image"
+            );
+            assert_eq!(
+                item.home_episode_image(wide, false).unwrap().tag,
+                "series-backdrop"
+            );
+        }
+        item.parent_backdrop_image_tags = None;
+        assert_eq!(
+            item.home_episode_image(true, false).unwrap().tag,
+            "series-poster"
+        );
+        item.series_primary_image_tag = None;
+        assert!(item.home_episode_image(true, false).is_none());
+        item.series_primary_image_tag = Some("series-poster".into());
+        item.image_tags = None;
+        assert_eq!(
+            item.home_episode_image(true, true).unwrap().tag,
+            "series-poster"
+        );
+    }
+
+    #[test]
+    fn episode_artwork_defaults_on_but_preserves_opt_out() {
+        let user = json!({"Configuration": {}});
+        for (preference, expected) in [
+            (Value::Null, true),
+            (json!("false"), false),
+            (json!(false), false),
+        ] {
+            let display = json!({"CustomPrefs": {"useEpisodeImagesInNextUpAndResume": preference}});
+            assert_eq!(
+                Preferences::from_response(&display, &user)
+                    .unwrap()
+                    .episode_images,
+                expected
+            );
+        }
+        assert!(
+            Preferences::from_response(&json!({"CustomPrefs": {}}), &user)
+                .unwrap()
+                .episode_images
+        );
     }
 }

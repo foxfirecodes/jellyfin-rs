@@ -66,6 +66,7 @@ pub struct Item {
     pub parent_backdrop_item_id: Option<String>,
     pub parent_backdrop_image_tags: Option<Vec<String>>,
     pub series_primary_image_tag: Option<String>,
+    pub series_thumb_image_tag: Option<String>,
     pub album_id: Option<String>,
     pub album_primary_image_tag: Option<String>,
     pub start_date: Option<String>,
@@ -351,6 +352,16 @@ pub struct ImageRef {
     pub tag: String,
 }
 
+impl ImageRef {
+    fn new(id: &str, kind: &'static str, tag: &str) -> Self {
+        Self {
+            item_id: id.to_owned(),
+            kind,
+            tag: tag.to_owned(),
+        }
+    }
+}
+
 impl Item {
     pub fn series_poster(&self) -> Option<ImageRef> {
         Some(ImageRef {
@@ -361,41 +372,15 @@ impl Item {
     }
 
     pub fn image(&self, landscape: bool, inherit_episode: bool) -> Option<ImageRef> {
-        let image = |id: &str, kind, tag: &str| ImageRef {
-            item_id: id.to_owned(),
-            kind,
-            tag: tag.to_owned(),
-        };
-        let own = |kind| {
-            self.image_tags
-                .as_ref()?
-                .get(kind)
-                .map(|tag| image(&self.id, kind, tag))
-        };
-        let backdrop = || {
-            self.backdrop_image_tags
-                .as_ref()?
-                .first()
-                .map(|tag| image(&self.id, "Backdrop", tag))
-        };
-        let inherited = || {
-            self.parent_thumb_item_id
-                .as_deref()
-                .zip(self.parent_thumb_image_tag.as_deref())
-                .map(|(id, tag)| image(id, "Thumb", tag))
-                .or_else(|| {
-                    self.parent_backdrop_item_id
-                        .as_deref()
-                        .zip(self.parent_backdrop_image_tags.as_ref()?.first())
-                        .map(|(id, tag)| image(id, "Backdrop", tag))
-                })
-        };
+        let own = |kind| self.tagged_image(kind);
+        let backdrop = || self.backdrop_image();
+        let inherited = || self.parent_landscape_image();
         let series = || self.series_poster();
         let album = || {
             self.album_id
                 .as_deref()
                 .zip(self.album_primary_image_tag.as_deref())
-                .map(|(id, tag)| image(id, "Primary", tag))
+                .map(|(id, tag)| ImageRef::new(id, "Primary", tag))
         };
         if landscape && inherit_episode && self.kind == ItemKind::Episode {
             inherited()
@@ -417,6 +402,61 @@ impl Item {
                 .or_else(|| own("Thumb"))
                 .or_else(backdrop)
         }
+    }
+
+    fn tagged_image(&self, kind: &'static str) -> Option<ImageRef> {
+        Some(ImageRef::new(
+            &self.id,
+            kind,
+            self.image_tags.as_ref()?.get(kind)?,
+        ))
+    }
+
+    fn backdrop_image(&self) -> Option<ImageRef> {
+        Some(ImageRef::new(
+            &self.id,
+            "Backdrop",
+            self.backdrop_image_tags.as_ref()?.first()?,
+        ))
+    }
+
+    fn parent_landscape_image(&self) -> Option<ImageRef> {
+        self.parent_thumb_item_id
+            .as_deref()
+            .zip(self.parent_thumb_image_tag.as_deref())
+            .map(|(id, tag)| ImageRef::new(id, "Thumb", tag))
+            .or_else(|| {
+                Some(ImageRef::new(
+                    self.parent_backdrop_item_id.as_deref()?,
+                    "Backdrop",
+                    self.parent_backdrop_image_tags.as_ref()?.first()?,
+                ))
+            })
+    }
+
+    pub(crate) fn home_episode_image(
+        &self,
+        landscape: bool,
+        episode_images: bool,
+    ) -> Option<ImageRef> {
+        if episode_images {
+            let primary = || self.tagged_image("Primary");
+            let landscape_image = || self.tagged_image("Thumb").or_else(|| self.backdrop_image());
+            let own = if landscape {
+                landscape_image().or_else(primary)
+            } else {
+                primary().or_else(landscape_image)
+            };
+            if own.is_some() {
+                return own;
+            }
+        }
+        self.series_id
+            .as_deref()
+            .zip(self.series_thumb_image_tag.as_deref())
+            .map(|(id, tag)| ImageRef::new(id, "Thumb", tag))
+            .or_else(|| self.parent_landscape_image())
+            .or_else(|| self.series_poster())
     }
 }
 

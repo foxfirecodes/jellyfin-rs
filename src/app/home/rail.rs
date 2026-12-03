@@ -23,8 +23,7 @@ pub struct RailStyle {
     pub library: bool,
     pub show_title: bool,
     pub second_line: bool,
-    pub inherit_episode: bool,
-    pub parent_poster: bool,
+    pub home_episode_images: Option<bool>,
     pub series_first: bool,
     pub instant_mix: bool,
     pub count: bool,
@@ -43,8 +42,7 @@ impl Default for RailStyle {
             library: false,
             show_title: true,
             second_line: true,
-            inherit_episode: false,
-            parent_poster: false,
+            home_episode_images: None,
             series_first: false,
             instant_mix: false,
             count: false,
@@ -194,10 +192,14 @@ pub fn draw(
 }
 
 pub(super) fn image_for(item: &Item, style: RailStyle) -> Option<ImageRef> {
-    (style.parent_poster && item.kind == ItemKind::Episode)
-        .then(|| item.series_poster())
-        .flatten()
-        .or_else(|| item.image(matches!(style.shape, Shape::Wide), style.inherit_episode))
+    let landscape = matches!(style.shape, Shape::Wide);
+    if item.kind == ItemKind::Episode
+        && let Some(episode_images) = style.home_episode_images
+    {
+        item.home_episode_image(landscape, episode_images)
+    } else {
+        item.image(landscape, false)
+    }
 }
 
 fn card(

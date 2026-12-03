@@ -1,5 +1,9 @@
 FROM jellyfin/jellyfin:12.4@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771 AS jellyfin
 
+FROM jellyfin AS web
+COPY server/web/home-episode-images.pl /home-episode-images.pl
+RUN perl /home-episode-images.pl /jellyfin/jellyfin-web
+
 FROM rust:1.98.0-slim-trixie@sha256:17d1ba895198f9934c6314ec5346a0d5115372f3243390c3d731e242f35c2f27 AS build
 WORKDIR /source
 # The locked workspace also needs the client and winit manifests and target entry points.
@@ -22,7 +26,7 @@ RUN apt-get update \
        ocl-icd-libopencl1 \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 0700 -o 1000 -g 1000 /data /transcodes
-COPY --from=jellyfin /jellyfin/jellyfin-web/ /usr/share/jellyfin/web/
+COPY --from=web /jellyfin/jellyfin-web/ /usr/share/jellyfin/web/
 COPY --from=jellyfin /usr/lib/jellyfin-ffmpeg/ /usr/lib/jellyfin-ffmpeg/
 COPY --from=jellyfin /usr/share/doc/jellyfin-ffmpeg8/ /usr/share/doc/jellyfin-ffmpeg8/
 COPY --from=build /source/target/release/jellyfin-server /usr/local/bin/jellyfin-server
