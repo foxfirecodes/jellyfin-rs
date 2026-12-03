@@ -1200,6 +1200,14 @@ impl Item {
         self.browse.official_rating.as_deref()
     }
 
+    pub fn genres(&self) -> &[String] {
+        &self.browse.genres
+    }
+
+    pub fn credits(&self) -> &[Credit] {
+        &self.browse.credits
+    }
+
     pub fn overview(&self) -> Option<&str> {
         let local = self.overview.as_deref();
         local
@@ -1659,6 +1667,34 @@ struct Nfo {
     rating: Option<String>,
     criticrating: Option<String>,
     mpaa: Option<String>,
+    #[serde(default, rename = "genre")]
+    genres: Vec<String>,
+    #[serde(default, rename = "actor")]
+    actors: Vec<NfoActor>,
+    #[serde(default, rename = "director")]
+    directors: Vec<String>,
+    #[serde(default, rename = "writer")]
+    writers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct NfoActor {
+    name: Option<String>,
+    role: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credit {
+    pub name: String,
+    pub role: Option<String>,
+    pub kind: CreditKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CreditKind {
+    Actor,
+    Director,
+    Writer,
 }
 
 impl Nfo {
@@ -1674,6 +1710,40 @@ impl Nfo {
                 .and_then(|value| value.trim().parse::<f64>().ok())
                 .filter(|n| (0.0..=max).contains(n))
         };
+        let mut genre_names = BTreeSet::new();
+        let genres = self
+            .genres
+            .iter()
+            .filter_map(|name| text(Some(name)))
+            .filter(|name| genre_names.insert(name.to_lowercase()))
+            .collect();
+        let credits = self
+            .actors
+            .iter()
+            .filter_map(|actor| {
+                Some(Credit {
+                    name: text(actor.name.as_deref())?,
+                    role: text(actor.role.as_deref()),
+                    kind: CreditKind::Actor,
+                })
+            })
+            .chain(
+                [
+                    (&self.directors, CreditKind::Director),
+                    (&self.writers, CreditKind::Writer),
+                ]
+                .into_iter()
+                .flat_map(|(names, kind)| {
+                    names.iter().filter_map(move |name| {
+                        Some(Credit {
+                            name: text(Some(name))?,
+                            role: None,
+                            kind,
+                        })
+                    })
+                }),
+            )
+            .collect();
         BrowseMetadata {
             sort_title: text(self.sorttitle.as_deref()),
             premiere_date: self
@@ -1685,6 +1755,8 @@ impl Nfo {
             rating: number(self.rating.as_deref(), 10.0),
             critic_rating: number(self.criticrating.as_deref(), 100.0),
             official_rating: text(self.mpaa.as_deref()),
+            genres,
+            credits,
         }
     }
 
@@ -1710,6 +1782,10 @@ struct BrowseMetadata {
     rating: Option<f64>,
     critic_rating: Option<f64>,
     official_rating: Option<String>,
+    #[serde(default)]
+    genres: Vec<String>,
+    #[serde(default)]
+    credits: Vec<Credit>,
 }
 
 impl BrowseMetadata {
@@ -1722,6 +1798,12 @@ impl BrowseMetadata {
             .official_rating
             .clone()
             .or(self.official_rating.take());
+        if !incoming.genres.is_empty() {
+            self.genres.clone_from(&incoming.genres);
+        }
+        if !incoming.credits.is_empty() {
+            self.credits.clone_from(&incoming.credits);
+        }
     }
 }
 

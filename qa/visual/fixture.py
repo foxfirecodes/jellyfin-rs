@@ -199,10 +199,11 @@ class Server:
         print(f"{self.origin} · {USER} / {PASSWORD}")
 
 
-def start(port, *, container=CONTAINER, media=MEDIA, readonly=True, server_port=8096, options=()):
+def start(port, *, container=CONTAINER, media=MEDIA, readonly=True, server_port=8096, options=(), prepared=False):
     info = container_info(container)
     if info is None:
-        make_assets(media)
+        if not prepared:
+            make_assets(media)
         mount = f"type=bind,src={media},dst=/media" + (",readonly" if readonly else "")
         execute("docker", "run", "--detach", "--rm", "--name", container,
                 "--label", f"{LABEL}={ROOT}", "--hostname", "visual-qa",

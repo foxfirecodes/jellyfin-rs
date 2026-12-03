@@ -251,7 +251,8 @@ pub fn router(state: State) -> Router {
         .route("/shows/{id}/episodes", get(episodes))
         .route("/studios", get(empty_page))
         .route("/artists", get(empty_page))
-        .route("/persons", get(empty_page))
+        .route("/persons", get(library::persons))
+        .route("/genres", get(library::genres))
         .route("/getutctime", get(syncplay::utc_time))
         .route("/syncplay/list", get(syncplay::list))
         .route(

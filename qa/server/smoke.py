@@ -126,11 +126,11 @@ def rust_server(binary, port, data, movies, web, evidence, *, shows=None, env=No
 
 
 @contextmanager
-def upstream(scratch, media, *, container=None):
+def upstream(scratch, media, *, container=None, prepared=False):
     port = listen_port()
     container = container or f"jellyfin-rs-server-qa-{uuid.uuid4().hex[:10]}"
     try:
-        fixture.start(port, container=container, media=media)
+        fixture.start(port, container=container, media=media, prepared=prepared)
         server = fixture.Server(port)
         server.sign_in()
         item = signal_item(server)

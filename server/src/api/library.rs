@@ -3,7 +3,7 @@ use super::{
     key,
 };
 use crate::{
-    catalog::{Catalog, Item, ItemRefreshMode, Kind, RefreshError, Track},
+    catalog::{Catalog, Credit, Item, ItemRefreshMode, Kind, RefreshError, Track},
     store::{Account, PlaybackPreferences, Watch},
 };
 use axum::{
@@ -20,6 +20,18 @@ use std::{
 };
 
 type WatchHistory = HashMap<String, Watch>;
+
+fn person_id(name: &str) -> String {
+    super::stable_id("person", name.to_lowercase().as_bytes())
+}
+
+fn genre_id(name: &str) -> String {
+    super::stable_id("genre", name.to_lowercase().as_bytes())
+}
+
+fn credit_dto(credit: &Credit) -> Value {
+    json!({"Id": person_id(&credit.name), "Name": credit.name, "Role": credit.role, "Type": credit.kind})
+}
 
 pub(super) struct WatchChange {
     user_id: String,
@@ -274,8 +286,11 @@ fn dto(
         "CommunityRating": item.community_rating(), "CriticRating": item.critic_rating(), "OfficialRating": item.official_rating(),
         "DateCreated": item.added.to_string(), "PlayAccess": "Full", "CanDelete": false, "CanDownload": false,
         "SpecialFeatureCount": 0, "LocalTrailerCount": 0, "EnableMediaSourceDisplay": true,
-        "ImageTags": {}, "BackdropImageTags": [], "ProviderIds": {}, "People": [],
-        "Genres": [], "GenreItems": [], "Studios": [], "Taglines": [], "Chapters": [], "Trickplay": {},
+        "ImageTags": {}, "BackdropImageTags": [], "ProviderIds": {},
+        "People": item.credits().iter().map(credit_dto).collect::<Vec<_>>(),
+        "Genres": item.genres(),
+        "GenreItems": item.genres().iter().map(|name| json!({"Id": genre_id(name), "Name": name})).collect::<Vec<_>>(),
+        "Studios": [], "Taglines": [], "Chapters": [], "Trickplay": {},
         "UserData": watch_dto(catalog, item, history, video.as_ref().and_then(|video| video.duration_ticks())),
     });
     if let Some(id) = item.tmdb_id() {
@@ -425,7 +440,42 @@ pub(super) async fn item(
     scope: Scope,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let item = scope.item(&id)?;
+    let Ok(item) = scope.item(&id) else {
+        let id = key(&id).ok_or(NOT_FOUND)?;
+        let server_id = &state.0.store.server_id;
+        let mut credited = scope
+            .visible_items()
+            .filter_map(|item| {
+                let person = item
+                    .credits()
+                    .iter()
+                    .find(|credit| person_id(&credit.name) == id)?;
+                Some((&person.name, &item.kind))
+            })
+            .peekable();
+        if let Some((name, _)) = credited.peek() {
+            let mut dto = named_dto(name, &id, "Person", server_id);
+            let (mut movies, mut shows, mut episodes) = (0, 0, 0);
+            for (_, kind) in credited {
+                match kind {
+                    Kind::Movie(_) => movies += 1,
+                    Kind::Series => shows += 1,
+                    Kind::Episode(..) => episodes += 1,
+                    _ => {}
+                }
+            }
+            dto["MovieCount"] = json!(movies);
+            dto["SeriesCount"] = json!(shows);
+            dto["EpisodeCount"] = json!(episodes);
+            return Ok(Json(dto));
+        }
+        for item in scope.visible_items() {
+            if let Some(genre) = item.genres().iter().find(|genre| genre_id(genre) == id) {
+                return Ok(Json(named_dto(genre, &id, "Genre", server_id)));
+            }
+        }
+        return Err(NOT_FOUND);
+    };
     let history = state.0.store.watch(&scope.session.account.id)?;
     Ok(Json(dto(
         &scope.catalog,
@@ -434,6 +484,69 @@ pub(super) async fn item(
         &history,
         Some(&scope.session.account.playback),
     )))
+}
+
+fn named_dto(name: &str, id: &str, kind: &str, server: &str) -> Value {
+    json!({
+        "Name": name, "Id": id, "Type": kind, "ServerId": server, "IsFolder": false,
+        "ImageTags": {}, "BackdropImageTags": [], "ProviderIds": {},
+    })
+}
+
+fn named_values<'a>(items: impl IntoIterator<Item = &'a Item>, people: bool) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    for item in items {
+        if people {
+            names.extend(item.credits().iter().map(|credit| credit.name.as_str()));
+        } else {
+            names.extend(item.genres().iter().map(String::as_str));
+        }
+    }
+    names
+}
+
+fn named_page(state: State, mut scope: Scope, people: bool) -> ApiResult<Json<Value>> {
+    let history = state.0.store.watch(&scope.session.account.id)?;
+    let search = scope.query.get("searchterm").map(str::to_lowercase);
+    scope.query.0.remove("searchterm");
+    let query = &scope.query;
+    let start = query.number("startindex").unwrap_or(0);
+    let limit = query.number("limit").unwrap_or(usize::MAX);
+    let mut seen = HashSet::new();
+    let names: Vec<_> = named_values(matching(&scope, &history, true)?, people)
+        .into_iter()
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            search.as_ref().is_none_or(|term| lower.contains(term)) && seen.insert(lower)
+        })
+        .collect();
+    let kind = if people { "Person" } else { "Genre" };
+    Ok(page(
+        names.iter().skip(start).take(limit).map(|name| {
+            let id = if people {
+                person_id(name)
+            } else {
+                genre_id(name)
+            };
+            named_dto(name, &id, kind, &state.0.store.server_id)
+        }),
+        names.len(),
+        start,
+    ))
+}
+
+pub(super) async fn persons(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
+    named_page(state, scope, true)
+}
+
+pub(super) async fn genres(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+) -> ApiResult<Json<Value>> {
+    named_page(state, scope, false)
 }
 
 pub(super) async fn user_item(
@@ -616,6 +729,10 @@ fn matching<'a>(
             .filter_map(|year| year.parse::<u16>().ok())
             .collect::<HashSet<_>>()
     });
+    let genre_ids: HashSet<_> = query.list("genreids").filter_map(key).collect();
+    let genre_names: HashSet<_> = query.list("genres").map(str::to_lowercase).collect();
+    let person_ids: HashSet<_> = query.list("personids").filter_map(key).collect();
+    let person = query.get("person");
     let filters: Vec<_> = query.list("filters").map(str::to_ascii_lowercase).collect();
     let has_filter = |filter: &str| filters.iter().any(|f| f == filter);
     let favorite = query
@@ -651,6 +768,26 @@ fn matching<'a>(
                 && years.as_ref().is_none_or(|years| {
                     item.production_year()
                         .is_some_and(|year| years.contains(&year))
+                })
+                && (query.get("genreids").is_none()
+                    || item
+                        .genres()
+                        .iter()
+                        .any(|genre| genre_ids.contains(&genre_id(genre))))
+                && (genre_names.is_empty()
+                    || item
+                        .genres()
+                        .iter()
+                        .any(|genre| genre_names.contains(&genre.to_lowercase())))
+                && (query.get("personids").is_none()
+                    || item
+                        .credits()
+                        .iter()
+                        .any(|credit| person_ids.contains(&person_id(&credit.name))))
+                && person.is_none_or(|name| {
+                    item.credits()
+                        .iter()
+                        .any(|credit| credit.name.eq_ignore_ascii_case(name))
                 })
                 && search.as_ref().is_none_or(|term| name.contains(term))
                 && ((prefix.is_none() && lower.is_none() && upper.is_none()) || {
@@ -699,6 +836,10 @@ pub(super) async fn items(
             "namestartswith",
             "namestartswithorgreater",
             "namelessthan",
+            "genres",
+            "genreids",
+            "personids",
+            "person",
         ]
         .iter()
         .all(|key| query.get(key).is_none())
@@ -1046,12 +1187,14 @@ pub(super) async fn filters(
     scope: Scope,
 ) -> ApiResult<Json<Value>> {
     let watch = state.0.store.watch(&scope.session.account.id)?;
-    let years: BTreeSet<_> = matching(&scope, &watch, true)?
-        .into_iter()
+    let items = matching(&scope, &watch, true)?;
+    let years: BTreeSet<_> = items
+        .iter()
+        .copied()
         .filter_map(Item::production_year)
         .collect();
     Ok(Json(
-        json!({ "Genres": [], "Tags": [], "OfficialRatings": [], "Years": years }),
+        json!({ "Genres": named_values(items, false), "Tags": [], "OfficialRatings": [], "Years": years }),
     ))
 }
 
@@ -1077,6 +1220,8 @@ pub(super) async fn language_filters(
             .filter_map(|track| track.language.as_deref())
     }));
     Ok(Json(json!({
-        "Genres": [], "Tags": [], "AudioLanguages": languages("audio"), "SubtitleLanguages": subtitles
+        "Genres": named_values(items.iter().copied(), false).into_iter()
+            .map(|name| json!({"Name": name, "Id": genre_id(name)})).collect::<Vec<_>>(),
+        "Tags": [], "AudioLanguages": languages("audio"), "SubtitleLanguages": subtitles
     })))
 }

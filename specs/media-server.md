@@ -138,6 +138,12 @@ Rust sends `UserDataChanged` on the authenticated WebSocket after a favorite or 
 
 Run `uv run --offline --script qa/server/user_data.py --evidence .private/server-qa/user-data-actions` with Chromium and the pinned fixture available. The paired replay checks the actual controls, a separate viewer, Continue Watching, Next Up, and restart. Add `--passive-only` for two open Chromium profiles on the same account plus a third on a different account. The paired Rust and pinned check observes all four mark/clear controls updating without navigation and verifies that the other account sees no event or data changes.
 
+### Credits, filmographies and genres
+
+Local NFO `actor`, `director`, `writer` and `genre` entries populate the details page. Stock Web opens a credited person's filmography and genre listings from the same controls as pinned Jellyfin. Filmography counts, filtered movies and series, and names exposed by genre and person queries come from libraries the current viewer can access. This slice uses local NFO names and roles. It does not fetch person biographies, headshots or credits absent from the NFO.
+
+Run `uv run --offline --script qa/server/credits_genres.py --evidence .private/server-qa/credits-genres` and repeat with `--pinned` to open a cast member and genre from a movie in real Chromium. The synthetic viewer can see credit shared with a restricted show without being able to discover the show or its exclusive credits and genre on Rust.
+
 ### Refresh an existing file
 
 Create an operator with `add-user --data /path/to/server-data --admin operator`, supplying the password on standard input as above. In stock Web, open a movie or episode and choose **Refresh metadata → Scan for new and updated files**. Web posts `/Items/{id}/Refresh` with both refresh modes set to `Default`. On both pinned Jellyfin and Rust, HTTP 204 acknowledges the background refresh. The Rust route requires an administrator and refreshes the media descriptors of an indexed movie or episode.
