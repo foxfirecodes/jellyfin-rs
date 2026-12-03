@@ -2,7 +2,7 @@ use super::{Client, Item, ItemKind, ItemPage, LiveView, PAGE_SIZE, read};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BrowseOptions {
     pub sort: LibrarySort,
@@ -10,6 +10,67 @@ pub struct BrowseOptions {
     pub played: Option<bool>,
     pub favorites: bool,
     pub alphabet: Option<char>,
+    pub facets: Facets,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Facets {
+    pub genres: Vec<String>,
+    pub years: Vec<u16>,
+    pub audio: Vec<String>,
+    pub subtitles: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct GenreFacet {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum LanguageFacet {
+    Pair {
+        #[serde(rename = "Name")]
+        name: String,
+        #[serde(rename = "Value")]
+        value: String,
+    },
+    Code(String),
+}
+
+impl LanguageFacet {
+    pub fn choice(&self) -> (&str, &str) {
+        match self {
+            Self::Pair { name, value } => (name, value),
+            Self::Code(code) => (code, code),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct LibraryFacets {
+    pub genres: Vec<GenreFacet>,
+    pub audio_languages: Vec<LanguageFacet>,
+    pub subtitle_languages: Vec<LanguageFacet>,
+    pub years: Vec<u16>,
+}
+
+#[derive(Deserialize)]
+struct LibraryYears {
+    #[serde(default, rename = "Years")]
+    years: Vec<u16>,
+}
+
+fn video_kind(view: &Item) -> Option<&'static str> {
+    match view.collection_type.as_deref() {
+        Some("movies") => Some("Movie"),
+        Some("tvshows") => Some("Series"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -164,7 +225,7 @@ impl Client {
         view: &Item,
         landing: Landing,
         start: usize,
-        options: BrowseOptions,
+        options: &BrowseOptions,
     ) -> Result<ItemPage> {
         if view.collection_type.as_deref() == Some("livetv") {
             let context = match landing.key {
@@ -178,7 +239,7 @@ impl Client {
             return self.live_items(context, start, PAGE_SIZE);
         }
         if landing.key.is_empty() {
-            return self.library_children(&view.id, start, options);
+            return self.library_children(view, start, options);
         }
         if landing.key == "suggestions" {
             return Ok(ItemPage {
@@ -219,9 +280,9 @@ impl Client {
 
     pub fn library_children(
         &self,
-        id: &str,
+        view: &Item,
         start: usize,
-        options: BrowseOptions,
+        options: &BrowseOptions,
     ) -> Result<ItemPage> {
         let order = if options.descending {
             "Descending"
@@ -229,10 +290,13 @@ impl Client {
             "Ascending"
         };
         let mut request = self.get(&["Items"]).query(&[
-            ("parentId", id),
+            ("parentId", view.id.as_str()),
             ("sortBy", options.sort.field()),
             ("sortOrder", order),
         ]);
+        if let Some(kind) = video_kind(view) {
+            request = request.query(&[("recursive", "true"), ("includeItemTypes", kind)]);
+        }
         if let Some(played) = options.played {
             request = request.query(&[("isPlayed", played)]);
         }
@@ -244,14 +308,48 @@ impl Client {
             Some(letter) => request.query(&[("nameStartsWith", letter.to_string())]),
             None => request,
         };
+        let facets = &options.facets;
+        let choices: Vec<_> = [
+            ("genreIds", facets.genres.join(",")),
+            (
+                "years",
+                facets
+                    .years
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            ("audioLanguages", facets.audio.join(",")),
+            ("subtitleLanguages", facets.subtitles.join(",")),
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .collect();
+        request = request.query(&choices);
         self.items(request, start)
     }
 
-    pub fn library_queue(&self, id: &str, options: BrowseOptions) -> Result<Vec<Item>> {
+    pub fn library_facets(&self, view: &Item) -> Result<LibraryFacets> {
+        let Some(kind) = video_kind(view) else {
+            return Ok(LibraryFacets::default());
+        };
+        let query = [
+            ("parentId", view.id.as_str()),
+            ("includeItemTypes", kind),
+            ("userId", self.user_id.as_str()),
+        ];
+        let mut facets: LibraryFacets = read(self.get(&["Items", "Filters2"]).query(&query))?;
+        let legacy: LibraryYears = read(self.get(&["Items", "Filters"]).query(&query))?;
+        facets.years = legacy.years;
+        Ok(facets)
+    }
+
+    pub fn library_queue(&self, view: &Item, options: &BrowseOptions) -> Result<Vec<Item>> {
         let mut queue = Vec::new();
         let mut start = 0;
         loop {
-            let page = self.library_children(id, start, options)?;
+            let page = self.library_children(view, start, options)?;
             for item in page.items {
                 if item.playable() {
                     queue.push(item);
@@ -267,5 +365,27 @@ impl Client {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_legacy_years_and_both_language_option_shapes() {
+        let options: LibraryFacets = serde_json::from_value(serde_json::json!({
+            "Genres": [{"Name": "Mystery", "Id": "fixture"}],
+            "AudioLanguages": [{"Name": "French (fra)", "Value": "fra"}],
+            "SubtitleLanguages": ["deu"]
+        }))
+        .unwrap();
+        assert_eq!(options.audio_languages[0].choice(), ("French (fra)", "fra"));
+        assert_eq!(options.subtitle_languages[0].choice(), ("deu", "deu"));
+        let legacy: LibraryYears = serde_json::from_value(serde_json::json!({
+            "Genres": ["Mystery"], "Years": [2024]
+        }))
+        .unwrap();
+        assert_eq!(legacy.years, vec![2024]);
     }
 }

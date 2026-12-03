@@ -3,7 +3,7 @@ use super::{
     key,
 };
 use crate::{
-    catalog::{Catalog, Credit, Item, ItemRefreshMode, Kind, RefreshError, Track},
+    catalog::{Catalog, Credit, Item, ItemRefreshMode, Kind, RefreshError},
     store::{Account, PlaybackPreferences, Watch},
 };
 use axum::{
@@ -20,6 +20,10 @@ use std::{
 };
 
 type WatchHistory = HashMap<String, Watch>;
+
+mod facets;
+mod hints;
+pub(super) use hints::search_hints;
 
 fn person_id(name: &str) -> String {
     super::stable_id("person", name.to_lowercase().as_bytes())
@@ -270,7 +274,7 @@ pub(super) async fn set_played_legacy(
     set_played(state, scope, Path(id), method).await
 }
 
-fn dto(
+pub(super) fn dto(
     catalog: &Catalog,
     server_id: &str,
     item: &Item,
@@ -385,7 +389,11 @@ fn dto(
     data
 }
 
-fn page(values: impl IntoIterator<Item = Value>, count: usize, start: usize) -> Json<Value> {
+pub(super) fn page(
+    values: impl IntoIterator<Item = Value>,
+    count: usize,
+    start: usize,
+) -> Json<Value> {
     Json(json!({
         "Items": values.into_iter().collect::<Vec<_>>(),
         "TotalRecordCount": count, "StartIndex": start,
@@ -431,16 +439,27 @@ pub(super) async fn empty_admin_page(scope: Scope) -> ApiResult<Json<Value>> {
 pub(super) async fn views(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
-) -> (HeaderMap, Json<Value>) {
-    (
-        scope.artwork_cookie(),
-        item_page(
-            &scope,
-            &state.0.store.server_id,
-            &HashMap::new(),
-            &scope.views(),
-        ),
-    )
+) -> ApiResult<(HeaderMap, Json<Value>)> {
+    Ok((scope.artwork_cookie(), view_page(&state.0, &scope)?))
+}
+
+fn view_page(server: &super::Server, scope: &Scope) -> ApiResult<Json<Value>> {
+    let mut rows = super::lists::list_views(server, scope)?;
+    let history = HashMap::new();
+    rows.extend(scope.views().into_iter().map(|item| {
+        dto(
+            &scope.catalog,
+            &server.store.server_id,
+            item,
+            &history,
+            None,
+        )
+    }));
+    rows.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
+    let count = rows.len();
+    let start = scope.query.number("startindex").unwrap_or(0);
+    let limit = scope.query.number("limit").unwrap_or(count);
+    Ok(page(rows.into_iter().skip(start).take(limit), count, start))
 }
 
 pub(super) async fn media_folders(
@@ -462,6 +481,9 @@ pub(super) async fn item(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let Ok(item) = scope.item(&id) else {
+        if let Some(list) = super::lists::detail(&state.0, &scope, &id)? {
+            return Ok(Json(list));
+        }
         let id = key(&id).ok_or(NOT_FOUND)?;
         let server_id = &state.0.store.server_id;
         let mut credited = scope
@@ -498,13 +520,148 @@ pub(super) async fn item(
         return Err(NOT_FOUND);
     };
     let history = state.0.store.watch(&scope.session.account.id)?;
-    Ok(Json(dto(
+    let mut data = dto(
         &scope.catalog,
         &state.0.store.server_id,
         item,
         &history,
         Some(&scope.session.account.playback),
-    )))
+    );
+    if state.0.remux.is_some() {
+        data["Trickplay"] = super::trickplay::layout(&scope, item);
+    }
+    data["JellyfinRustMetadataFields"] = if item.can_identify() {
+        json!(["Name", "Overview"])
+    } else {
+        json!([])
+    };
+    data["JellyfinRustImageUploadTypes"] = if item.can_identify() {
+        json!(["Primary", "Backdrop"])
+    } else {
+        json!([])
+    };
+    let local_video = item
+        .video()
+        .is_some_and(|video| video.source.file().is_some());
+    data["JellyfinRustSubtitleManagement"] = json!({
+        "UploadFormats": if local_video { &["srt"][..] } else { &[][..] },
+        "CanSearch": local_video && state.0.open_subtitles.is_some(),
+    });
+    Ok(Json(data))
+}
+
+pub(super) async fn metadata_editor(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if let Ok(item) = scope.item(&id) {
+        scope.require_admin()?;
+        if !item.can_identify() {
+            return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+        }
+    } else {
+        let list = super::lists::detail(&state.0, &scope, &id)?.ok_or(NOT_FOUND)?;
+        if list["Type"] != "BoxSet" || !super::lists::manage_collections(&scope.session.account) {
+            return Err(super::FORBIDDEN);
+        }
+    }
+    Ok(Json(json!({
+        "ParentalRatingOptions": [], "ExternalIdInfos": [], "Countries": [],
+        "Cultures": crate::catalog::cultures(), "ContentTypeOptions": [],
+    })))
+}
+
+pub(super) async fn edit_metadata(
+    ExtractState(state): ExtractState<State>,
+    scope: Scope,
+    Path(id): Path<String>,
+    Json(mut fields): Json<serde_json::Map<String, Value>>,
+) -> ApiResult<StatusCode> {
+    if let Some(status) = super::lists::edit_collection(&state.0, &scope, &id, &mut fields)? {
+        return Ok(status);
+    }
+    scope.require_admin()?;
+    let item = scope.item(&id)?;
+    if !item.can_identify() {
+        return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+    }
+    let title = fields
+        .remove("Name")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && name.len() <= 512)
+                .map(str::to_owned)
+                .ok_or(BAD_REQUEST)
+        })
+        .transpose()?;
+    let overview = fields
+        .remove("Overview")
+        .map(|value| match value {
+            Value::Null => Ok(String::new()),
+            Value::String(text) if text.len() <= 64 * 1024 => Ok(text),
+            _ => Err(BAD_REQUEST),
+        })
+        .transpose()?;
+    if !fields.is_empty() {
+        // Stock Web posts its whole form, including empty controls and numbers as strings.
+        let history = state.0.store.watch(&scope.session.account.id)?;
+        let current = dto(
+            &scope.catalog,
+            &state.0.store.server_id,
+            item,
+            &history,
+            Some(&scope.session.account.playback),
+        );
+        for (field, value) in fields {
+            if !unchanged_editor_field(&value, &current[&field]) {
+                return Err(ApiError(StatusCode::NOT_IMPLEMENTED));
+            }
+        }
+    }
+    if !state
+        .0
+        .catalog
+        .edit_item_text(&item.id, title, overview)
+        .await?
+    {
+        return Err(NOT_FOUND);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) fn unchanged_editor_field(incoming: &Value, current: &Value) -> bool {
+    if incoming == current {
+        return true;
+    }
+    match (incoming, current) {
+        (Value::String(text), Value::Number(number)) => text.parse::<f64>().ok() == number.as_f64(),
+        (Value::String(left), Value::String(right)) => left
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .zip(right.parse::<jiff::Timestamp>().ok())
+            .is_some_and(|(left, right)| left.as_millisecond() == right.as_millisecond()),
+        (Value::Object(left), Value::Object(right)) => {
+            left.iter().chain(right).all(|(field, _)| {
+                unchanged_editor_field(
+                    left.get(field).unwrap_or(&Value::Null),
+                    right.get(field).unwrap_or(&Value::Null),
+                )
+            })
+        }
+        (Value::Null, value) | (value, Value::Null) => match value {
+            Value::String(text) => text.is_empty(),
+            Value::Bool(value) => !value,
+            Value::Array(items) => items.is_empty(),
+            Value::Object(values) => values
+                .values()
+                .all(|value| unchanged_editor_field(value, &Value::Null)),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn named_dto(name: &str, id: &str, kind: &str, server: &str) -> Value {
@@ -633,38 +790,48 @@ pub(super) async fn refresh_item(
 
 pub(super) async fn virtual_folders(
     ExtractState(state): ExtractState<State>,
-    scope: Scope,
-) -> ApiResult<Json<Vec<Value>>> {
-    scope.require_admin()?;
-    let mut folders = Vec::new();
-    for view in scope.catalog.views() {
-        let Kind::Library(library, _) = view.kind else {
-            continue;
-        };
-        let locations: Vec<_> = view
-            .locations()
-            .iter()
-            .map(|root| root.path.to_string_lossy())
-            .collect();
-        let path_infos: Vec<_> = locations.iter().map(|path| json!({"Path":path})).collect();
-        let metadata = state.0.store.library_metadata(&view.id)?;
-        let type_options = super::library_admin::saved_metadata_options(library, &metadata, &state);
-        folders.push(json!({
-            "Name": view.display_name(), "ItemId": view.id, "Locations": locations,
-            "PrimaryImageItemId": view.primary().map(|_| &view.id),
-            "CollectionType": library.collection_type(),
-            "LibraryOptions": {
-                "Enabled": true, "EnableRealtimeMonitor": false,
-                "PathInfos": path_infos, "TypeOptions": type_options,
-                // Stock Web reads both arrays before wiring up the provider controls.
-                "CustomTagDelimiters": ["/", "|", ";", "\\"], "DelimiterWhitelist": [],
-            },
-        }));
-    }
-    Ok(Json(folders))
+    access: super::library_admin::LibraryAccess,
+) -> ApiResult<(HeaderMap, Json<Vec<Value>>)> {
+    access.run(&state, |_, setup| {
+        let mut folders = Vec::new();
+        for view in state.0.catalog.snapshot().views() {
+            let Kind::Library(library, _) = view.kind else {
+                continue;
+            };
+            if let Some(setup) = setup
+                && view
+                    .locations()
+                    .iter()
+                    .any(|location| setup.directory(&location.path).is_err())
+            {
+                continue;
+            }
+            let locations: Vec<_> = view
+                .locations()
+                .iter()
+                .map(|root| root.path.to_string_lossy())
+                .collect();
+            let path_infos: Vec<_> = locations.iter().map(|path| json!({"Path":path})).collect();
+            let metadata = state.0.store.library_metadata(&view.id)?;
+            let type_options =
+                super::library_admin::saved_metadata_options(library, &metadata, &state);
+            folders.push(json!({
+                "Name": view.display_name(), "ItemId": view.id, "Locations": locations,
+                "PrimaryImageItemId": view.primary().map(|_| &view.id),
+                "CollectionType": library.collection_type(),
+                "LibraryOptions": {
+                    "Enabled": true, "EnableRealtimeMonitor": view.enable_realtime_monitor,
+                    "PathInfos": path_infos, "TypeOptions": type_options,
+                    // Stock Web reads both arrays before wiring up the provider controls.
+                    "CustomTagDelimiters": ["/", "|", ";", "\\"], "DelimiterWhitelist": [],
+                },
+            }));
+        }
+        Ok((super::setup::no_store(), Json(folders)))
+    })
 }
 
-fn related(catalog: &Catalog, parent: &Item, item: &Item, recursive: bool) -> bool {
+pub(super) fn related(catalog: &Catalog, parent: &Item, item: &Item, recursive: bool) -> bool {
     if recursive {
         catalog
             .ancestors(item)
@@ -674,7 +841,7 @@ fn related(catalog: &Catalog, parent: &Item, item: &Item, recursive: bool) -> bo
     }
 }
 
-fn browse_text(value: &str) -> String {
+pub(super) fn browse_text(value: &str) -> String {
     let folded = value.trim().to_lowercase();
     let marks = CanonicalCombiningClassMapBorrowed::new();
     DecomposingNormalizer::new_nfd()
@@ -689,7 +856,7 @@ fn browse_text(value: &str) -> String {
         .collect()
 }
 
-fn browse_name(value: &str) -> String {
+pub(super) fn browse_name(value: &str) -> String {
     let normalized = browse_text(value);
     let name = normalized
         .split_whitespace()
@@ -697,6 +864,13 @@ fn browse_name(value: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     if name.is_empty() { normalized } else { name }
+}
+
+pub(super) fn search_text(value: &str) -> String {
+    browse_text(value)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn numeric_sort_name(value: &str) -> String {
@@ -753,7 +927,10 @@ fn matching<'a>(
     let ids = query
         .get("ids")
         .map(|_| query.list("ids").filter_map(key).collect::<HashSet<_>>());
-    let search = query.get("searchterm").map(str::to_lowercase);
+    let search = query
+        .get("searchterm")
+        .filter(|term| !term.trim().is_empty())
+        .map(search_text);
     let prefix = query.get("namestartswith").map(browse_text);
     let lower = query.get("namestartswithorgreater").map(browse_text);
     let upper = query.get("namelessthan").map(browse_text);
@@ -765,6 +942,8 @@ fn matching<'a>(
     });
     let genre_ids: HashSet<_> = query.list("genreids").filter_map(key).collect();
     let genre_names: HashSet<_> = query.list("genres").map(str::to_lowercase).collect();
+    let audio_languages = facets::requested(query, "audiolanguages");
+    let subtitle_languages = facets::requested(query, "subtitlelanguages");
     let person_ids: HashSet<_> = query.list("personids").filter_map(key).collect();
     let person = query.get("person");
     let filters: Vec<_> = query.list("filters").map(str::to_ascii_lowercase).collect();
@@ -784,7 +963,6 @@ fn matching<'a>(
     Ok(scope
         .visible_items()
         .filter(|item| {
-            let name = item.display_name().to_lowercase();
             let watch = history.get(&item.id);
             parent.is_none_or(|parent| related(catalog, parent, item, recursive))
                 && includes("includeitemtypes", item.kind.name())
@@ -823,7 +1001,13 @@ fn matching<'a>(
                         .iter()
                         .any(|credit| credit.name.eq_ignore_ascii_case(name))
                 })
-                && search.as_ref().is_none_or(|term| name.contains(term))
+                && search.as_ref().is_none_or(|term| {
+                    !term.is_empty()
+                        && (search_text(item.display_name()).contains(term)
+                            || search_text(item.sort_title()).contains(term))
+                })
+                && facets::matches(catalog, item, "audio", &audio_languages)
+                && facets::matches(catalog, item, "subtitle", &subtitle_languages)
                 && ((prefix.is_none() && lower.is_none() && upper.is_none()) || {
                     let name = browse_name(item.sort_title());
                     prefix
@@ -859,6 +1043,9 @@ pub(super) async fn items(
     let server = &state.0;
     let catalog = &scope.catalog;
     let query = &scope.query;
+    if let Some(children) = super::lists::children(server, &scope)? {
+        return Ok(children);
+    }
     let recursive = query.flag("recursive") == Some(true);
     if !recursive
         && [
@@ -872,18 +1059,16 @@ pub(super) async fn items(
             "namelessthan",
             "genres",
             "genreids",
+            "years",
+            "audiolanguages",
+            "subtitlelanguages",
             "personids",
             "person",
         ]
         .iter()
         .all(|key| query.get(key).is_none())
     {
-        return Ok(item_page(
-            &scope,
-            &server.store.server_id,
-            &HashMap::new(),
-            &scope.views(),
-        ));
+        return view_page(server, &scope);
     }
     let watch = server.store.watch(&scope.session.account.id)?;
     let mut items = matching(&scope, &watch, recursive)?;
@@ -964,7 +1149,25 @@ pub(super) async fn items(
                     .then_with(|| left.id.cmp(&right.id))
             })
     });
-    Ok(item_page(&scope, &server.store.server_id, &watch, &items))
+    let lists = super::lists::listings(server, &scope, &watch, None)?;
+    if lists.is_empty() {
+        return Ok(item_page(&scope, &server.store.server_id, &watch, &items));
+    }
+    // Explicit list queries typically contain only lists. For a mixed query apply
+    // the normal catalog sort first and then append the sorted list records.
+    let start = query.number("startindex").unwrap_or(0);
+    let count = items.len() + lists.len();
+    let limit = query.number("limit").unwrap_or(count);
+    Ok(page(
+        items
+            .into_iter()
+            .map(|item| dto(catalog, &server.store.server_id, item, &watch, None))
+            .chain(lists)
+            .skip(start)
+            .take(limit),
+        count,
+        start,
+    ))
 }
 
 pub(super) async fn seasons(
@@ -1220,6 +1423,7 @@ pub(super) async fn filters(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
 ) -> ApiResult<Json<Value>> {
+    check_query_user(&scope)?;
     let watch = state.0.store.watch(&scope.session.account.id)?;
     let items = matching(&scope, &watch, true)?;
     let years: BTreeSet<_> = items
@@ -1236,26 +1440,29 @@ pub(super) async fn language_filters(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
 ) -> ApiResult<Json<Value>> {
+    check_query_user(&scope)?;
     let watch = state.0.store.watch(&scope.session.account.id)?;
-    let items = matching(&scope, &watch, true)?;
-    let videos: Vec<_> = items.iter().filter_map(|item| item.video()).collect();
-    let languages = |kind| {
-        videos
-            .iter()
-            .flat_map(|video| &video.tracks)
-            .filter(|track| track.codec_type == kind)
-            .filter_map(Track::language)
-            .collect::<BTreeSet<_>>()
-    };
-    let mut subtitles = languages("subtitle");
-    subtitles.extend(items.iter().flat_map(|item| {
-        item.subtitles
-            .iter()
-            .filter_map(|track| track.language.as_deref())
-    }));
+    let recursive = scope.query.flag("recursive") != Some(false)
+        || scope
+            .query
+            .get("parentid")
+            .and_then(|id| scope.item(id).ok())
+            .is_some_and(|item| matches!(item.kind, Kind::Library(..)));
+    let items = matching(&scope, &watch, recursive)?;
     Ok(Json(json!({
         "Genres": named_values(items.iter().copied(), false).into_iter()
             .map(|name| json!({"Name": name, "Id": genre_id(name)})).collect::<Vec<_>>(),
-        "Tags": [], "AudioLanguages": languages("audio"), "SubtitleLanguages": subtitles
+        "Tags": [],
+        "AudioLanguages": facets::options(&scope.catalog, &items, "audio"),
+        "SubtitleLanguages": facets::options(&scope.catalog, &items, "subtitle"),
     })))
+}
+
+fn check_query_user(scope: &Scope) -> ApiResult<()> {
+    if let Some(id) = scope.query.get("userid")
+        && key(id).as_deref() != Some("00000000000000000000000000000000")
+    {
+        check_user(id, &scope.session.account)?;
+    }
+    Ok(())
 }

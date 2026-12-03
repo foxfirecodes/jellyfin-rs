@@ -1,5 +1,6 @@
-use super::{flow_qa, timestamp};
+use super::{flow_qa, play_queue, timestamp};
 use crate::{
+    jellyfin::Quality,
     platform::{
         PlaybackIntent, Player, PlayerCommand as Command, PlayerControls, PlayerPreferences, Track,
     },
@@ -10,7 +11,10 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
+mod chapters;
 mod icons;
+mod queue;
+mod seek_preview;
 use icons::Icon;
 
 const BLUE: Color32 = Color32::from_rgb(0, 164, 220);
@@ -23,6 +27,8 @@ pub enum Action {
     Favorite,
     Skip(PlaybackIntent),
     SyncPlay,
+    Queue(play_queue::Action),
+    Quality(Quality),
 }
 
 #[derive(Default)]
@@ -33,6 +39,8 @@ pub struct Overlay {
     fullscreen: bool,
     menu_open: bool,
     info_open: bool,
+    queue_open: bool,
+    seek_images: seek_preview::Images,
     pub has_frame: bool,
 }
 
@@ -51,6 +59,7 @@ impl Overlay {
         preferences: &mut PlayerPreferences,
         favorite_enabled: bool,
         tracks: (bool, bool),
+        local_queue: Option<&play_queue::Queue>,
         transport: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let native_video = view
@@ -62,12 +71,35 @@ impl Overlay {
         } else {
             Color32::BLACK
         };
-        egui::CentralPanel::default()
+        self.queue_open &= local_queue.is_some();
+        let queue_was_open = self.queue_open;
+        let action = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(background))
             .show(ctx, |ui| {
-                self.draw_video(ui, view, preferences, favorite_enabled, tracks, transport)
+                self.draw_video(
+                    ui,
+                    view,
+                    preferences,
+                    favorite_enabled,
+                    tracks,
+                    local_queue.is_some(),
+                    transport,
+                )
             })
-            .inner
+            .inner;
+        if self.queue_open
+            && let Some(queue) = local_queue
+        {
+            let (close, edit) = queue::show(ctx, queue, !queue_was_open);
+            if close {
+                self.queue_open = false;
+                self.last_activity = ctx.input(|input| input.time);
+            }
+            if let Some(edit) = edit {
+                return Some(Action::Queue(edit));
+            }
+        }
+        action
     }
 
     fn draw_video(
@@ -77,6 +109,7 @@ impl Overlay {
         preferences: &mut PlayerPreferences,
         favorite_enabled: bool,
         tracks: (bool, bool),
+        local_queue: bool,
         transport: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let rect = ui.max_rect();
@@ -108,7 +141,7 @@ impl Overlay {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         };
         let key = |key| ctx.input(|input| input.key_pressed(key));
-        if key(Key::Escape) && !self.menu_open {
+        if key(Key::Escape) && !self.menu_open && !self.queue_open {
             self.pending_click = None;
             if self.info_open {
                 self.info_open = false;
@@ -173,6 +206,7 @@ impl Overlay {
         let visible = !view.started
             || view.audio_only
             || self.menu_open
+            || self.queue_open
             || now - self.last_activity < HIDE_AFTER;
         let over_controls =
             pointer.is_some_and(|p| p.y < rect.top() + 48.0 || p.y > rect.bottom() - 106.0);
@@ -194,10 +228,10 @@ impl Overlay {
             surface.max.y -= 106.0;
         }
         let surface = ui.interact(surface, Id::new("video-surface"), Sense::click());
-        if view.started && (surface.double_clicked() || key(Key::F)) {
+        if view.started && !self.queue_open && (surface.double_clicked() || key(Key::F)) {
             self.pending_click = None;
             toggle_fullscreen(self);
-        } else if view.started && surface.clicked() {
+        } else if view.started && !self.queue_open && surface.clicked() {
             self.pending_click = Some(now + 0.30);
             ctx.request_repaint_after(Duration::from_millis(300));
         }
@@ -222,6 +256,17 @@ impl Overlay {
                 );
             }
         }
+        if let Some(message) = view.quality_notice {
+            egui::Area::new(Id::new("playback-quality-notice"))
+                .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -110.0))
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.label(message);
+                    });
+                });
+        }
         let player = view.player.as_deref();
         let command = |command| match command {
             Command::Pause(paused) => transport(PlaybackIntent::Pause(paused)),
@@ -235,8 +280,9 @@ impl Overlay {
         let position = view.position.millis;
         let paused = view.position.paused;
         let duration = view
-            .item
-            .duration_ms()
+            .timeline
+            .and_then(|timeline| timeline.duration_ms)
+            .or_else(|| view.item.duration_ms())
             .or(controls.duration_ms)
             .filter(|&ms| ms > 0);
         let jump = |offset| {
@@ -250,7 +296,7 @@ impl Overlay {
                 ));
             }
         };
-        if view.started && !self.menu_open {
+        if view.started && !self.menu_open && !self.queue_open {
             let focused = ctx.memory(|memory| memory.focused());
             let slider_focused = ["Seek", "Volume"]
                 .into_iter()
@@ -272,6 +318,11 @@ impl Overlay {
         if !visible {
             return None;
         }
+        let chapters = view
+            .timeline
+            .map_or(&[][..], |timeline| timeline.chapters.as_slice());
+        let chapter_button = !chapters.is_empty() && controls.seekable;
+        let chapter_x = rect.right() - if local_queue { 176.0 } else { 130.0 };
 
         gradient(
             ui,
@@ -288,13 +339,25 @@ impl Overlay {
             true,
             false,
         );
-        text(
-            ui,
-            pos2(rect.left() + 62.0, rect.top() + 25.0),
-            Align2::LEFT_CENTER,
-            view.item.playback_title(),
-            15.0,
-        );
+        ui.painter()
+            .with_clip_rect(Rect::from_min_max(
+                rect.min,
+                pos2(
+                    if chapter_button {
+                        chapter_x - 23.0
+                    } else {
+                        rect.right() - if local_queue { 153.0 } else { 107.0 }
+                    },
+                    rect.top() + 48.0,
+                ),
+            ))
+            .text(
+                pos2(rect.left() + 62.0, rect.top() + 25.0),
+                Align2::LEFT_CENTER,
+                view.item.playback_title(),
+                FontId::proportional(15.0),
+                Color32::WHITE,
+            );
         if back.clicked() {
             return Some(Action::Stop);
         }
@@ -327,6 +390,39 @@ impl Overlay {
             self.info_open = !self.info_open;
             ctx.request_repaint();
         }
+        if local_queue
+            && icon(
+                ui,
+                pos2(rect.right() - 130.0, rect.top() + 24.0),
+                46.0,
+                Icon::Queue,
+                "Play queue",
+                "header",
+                true,
+                self.queue_open,
+            )
+            .clicked()
+        {
+            self.info_open = false;
+            self.pending_click = None;
+            self.queue_open = true;
+        }
+        let chapter_menu = chapter_button
+            && chapters::menu(
+                &icon(
+                    ui,
+                    pos2(chapter_x, rect.top() + 24.0),
+                    46.0,
+                    Icon::Chapters,
+                    "Chapters",
+                    "header",
+                    view.started && !view.quality_pending,
+                    false,
+                ),
+                chapters,
+                position,
+                |millis| command(Command::Seek(millis)),
+            );
 
         gradient(
             ui,
@@ -373,7 +469,11 @@ impl Overlay {
                     REWIND_MS as f32 / duration as f32,
                     FORWARD_MS as f32 / duration as f32,
                 ],
-                Some(duration),
+                Some(seek_preview::Preview {
+                    duration,
+                    timeline: view.timeline,
+                    images: &mut self.seek_images,
+                }),
             ) {
                 command(Command::Seek(seek_position(duration, value)));
             }
@@ -463,13 +563,36 @@ impl Overlay {
         let settings_x = rect.right() - if view.audio_only { 36.9 } else { 86.9 };
         let settings = transport(ui, settings_x, Icon::Settings, "Settings", view.started);
         let settings = egui::Popup::menu(&settings);
-        let mut menu_open = settings.is_open();
+        let mut menu_open = settings.is_open() || chapter_menu;
+        let mut quality_change = None;
         if view.started {
             settings.show(|ui| {
                 let aspect_ratio =
                     !view.audio_only && player.is_none_or(|player| !player.native_video());
                 settings_menu(ui, preferences, aspect_ratio, view.sync);
+                if let Some((current, options)) = view.quality {
+                    let menu = ui.menu_button("Quality", |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(350.0)
+                            .show(ui, |ui| {
+                                for &quality in options {
+                                    let label = quality.label();
+                                    let option = ui.selectable_label(quality == current, &label);
+                                    if flow_qa::control(option, &label, "option", "Quality")
+                                        .clicked()
+                                    {
+                                        quality_change = Some(quality);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+                    flow_qa::control(menu.response, "Quality", "button", "Settings");
+                }
             });
+        }
+        if let Some(quality) = quality_change {
+            return Some(Action::Quality(quality));
         }
 
         let mut right = settings_x - 50.0;
@@ -508,14 +631,20 @@ impl Overlay {
         }
         if let Some(player) = player {
             if controls.audio.len() > 1 {
-                let audio = transport(ui, right, Icon::Audio, "Audio", true);
+                let audio = transport(ui, right, Icon::Audio, "Audio", !view.quality_pending);
                 let menu = egui::Popup::menu(&audio);
                 menu_open |= menu.is_open();
                 menu.show(|ui| track_menu(ui, &controls.audio, controls.audio_id, false, player));
                 right -= 50.0;
             }
             if !controls.subtitles.is_empty() {
-                let subtitles = transport(ui, right, Icon::Subtitles, "Subtitles", true);
+                let subtitles = transport(
+                    ui,
+                    right,
+                    Icon::Subtitles,
+                    "Subtitles",
+                    !view.quality_pending,
+                );
                 let menu = egui::Popup::menu(&subtitles);
                 menu_open |= menu.is_open();
                 menu.show(|ui| {
@@ -602,7 +731,7 @@ fn icon(
         ui.painter()
             .circle_filled(center, size * 0.5, Color32::from_white_alpha(35));
     }
-    let color = if selected && matches!(glyph, Icon::Group | Icon::Info) {
+    let color = if selected && matches!(glyph, Icon::Group | Icon::Info | Icon::Queue) {
         BLUE
     } else if selected {
         Color32::from_rgb(212, 78, 78)
@@ -625,7 +754,7 @@ fn slider(
     value: f32,
     enabled: bool,
     steps: [f32; 2],
-    preview_duration: Option<i64>,
+    preview: Option<seek_preview::Preview<'_>>,
 ) -> Option<f32> {
     if left >= right {
         return None;
@@ -655,6 +784,17 @@ fn slider(
     );
     ui.painter()
         .line_segment([pos2(left, y), pos2(knob, y)], Stroke::new(2.0_f32, BLUE));
+    if let Some(preview) = &preview
+        && let Some(timeline) = preview.timeline
+    {
+        chapters::markers(
+            ui.painter(),
+            left..=right,
+            y,
+            preview.duration,
+            &timeline.chapters,
+        );
+    }
     ui.painter().circle_filled(pos2(knob, y), 7.5, BLUE);
     if response.has_focus() {
         ui.painter()
@@ -677,8 +817,8 @@ fn slider(
     } else {
         None
     };
-    if let Some(duration) = preview_duration {
-        let preview = change.or_else(|| {
+    if let Some(preview) = preview {
+        let target = change.or_else(|| {
             if response.dragged() {
                 pointer
             } else if response.hovered() {
@@ -687,21 +827,9 @@ fn slider(
                 None
             }
         });
-        if let Some(preview) = preview {
-            let label = timestamp(seek_position(duration, preview));
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(label, FontId::proportional(14.0), Color32::WHITE);
-            let size = galley.size() + vec2(14.0, 8.0);
-            let bounds = ui.clip_rect().shrink(2.0);
-            let x = egui::lerp(left..=right, preview).clamp(
-                bounds.left() + size.x * 0.5,
-                (bounds.right() - size.x * 0.5).max(bounds.left() + size.x * 0.5),
-            );
-            let rect = Rect::from_center_size(pos2(x, y - 15.0 - size.y * 0.5), size);
-            ui.painter().rect_filled(rect, 4, Color32::from_gray(24));
-            ui.painter()
-                .galley(rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
+        if let Some(target) = target {
+            let millis = seek_position(preview.duration, target);
+            preview.paint(ui, pos2(egui::lerp(left..=right, target), y - 15.0), millis);
         }
     }
     change

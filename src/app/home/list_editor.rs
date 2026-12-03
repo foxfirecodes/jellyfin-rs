@@ -1,4 +1,5 @@
 use super::{Client, Item, Job, egui, error_label};
+use crate::app::flow_qa;
 use crate::jellyfin::home::lists::ListKind;
 
 pub struct ListEditor {
@@ -21,10 +22,11 @@ pub enum Outcome {
 
 impl ListEditor {
     pub fn new(ctx: &egui::Context, client: &Client, kind: ListKind, items: Vec<Item>) -> Self {
+        let lists = (!items.is_empty()).then(|| Self::load(ctx, client, kind));
         Self {
             kind,
             ids: items.into_iter().map(|item| item.id).collect(),
-            lists: Some(Self::load(ctx, client, kind)),
+            lists,
             choices: vec![],
             selected: None,
             name: String::new(),
@@ -61,7 +63,11 @@ impl ListEditor {
         }
         let modal = egui::Modal::new(egui::Id::new("add-to-list")).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 40.0).clamp(200.0, 385.0));
-            ui.heading(self.kind.label());
+            ui.heading(if self.ids.is_empty() {
+                self.kind.create_label()
+            } else {
+                self.kind.label()
+            });
             if self.saving.is_some() {
                 ui.spinner();
                 return false;
@@ -69,17 +75,24 @@ impl ListEditor {
             if self.lists.is_some() {
                 ui.spinner();
             } else {
-                egui::ComboBox::from_id_salt("list")
-                    .width(ui.available_width())
-                    .selected_text(self.selected.map_or("New", |i| &self.choices[i].name))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.selected, None, "New");
-                        for (i, item) in self.choices.iter().enumerate() {
-                            ui.selectable_value(&mut self.selected, Some(i), &item.name);
-                        }
-                    });
+                if !self.ids.is_empty() {
+                    egui::ComboBox::from_id_salt("list")
+                        .width(ui.available_width())
+                        .selected_text(self.selected.map_or("New", |i| &self.choices[i].name))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.selected, None, "New");
+                            for (i, item) in self.choices.iter().enumerate() {
+                                ui.selectable_value(&mut self.selected, Some(i), &item.name);
+                            }
+                        });
+                }
                 if self.selected.is_none() {
-                    ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Name"));
+                    flow_qa::control(
+                        ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Name")),
+                        "Name",
+                        "text",
+                        "Add to list",
+                    );
                     ui.checkbox(
                         &mut self.option,
                         match self.kind {
@@ -98,13 +111,17 @@ impl ListEditor {
                 }
             }
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
+                if flow_qa::control(
+                    ui.add_enabled(
                         self.lists.is_none()
                             && (self.selected.is_some() || !self.name.trim().is_empty()),
                         egui::Button::new("Save").fill(egui::Color32::from_rgb(37, 88, 145)),
-                    )
-                    .clicked()
+                    ),
+                    "Save",
+                    "button",
+                    "Add to list",
+                )
+                .clicked()
                 {
                     let client = client.clone();
                     let kind = self.kind;

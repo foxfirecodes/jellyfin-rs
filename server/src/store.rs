@@ -1,4 +1,9 @@
-use crate::catalog::{LibraryMetadata, LibraryRoot, LibrarySpec, ScanExecution, ScanTrigger};
+mod lists;
+pub(crate) use lists::{Entry, ListKind, ListRole, ListWrite, MediaList};
+
+use crate::catalog::{
+    LibraryMetadata, LibraryOptions, LibraryRoot, LibrarySpec, ScanExecution, ScanTrigger,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use jellyfin_protocol::PlaybackReport;
@@ -6,12 +11,14 @@ use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Type};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, types::Type,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs,
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -22,6 +29,13 @@ pub struct Store {
     pub server_id: String,
     pub artwork: PathBuf,
 }
+
+pub(crate) const SCHEMA_VERSION: u32 = 10;
+pub(crate) const LAST_BACKUP_SCHEMA: u32 = 9;
+pub(crate) fn migrate_lists(db: &Connection) -> Result<()> {
+    lists::migrate_v10(db)
+}
+const SERVICE_LOCK: &str = ".server.lock";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct ClientDevice {
@@ -59,6 +73,7 @@ pub struct Account {
     pub playback: PlaybackPreferences,
     pub sync_play: SyncPlayAccess,
     pub transcode: TranscodePolicy,
+    pub collection_management: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -187,11 +202,12 @@ pub struct UserPolicyUpdate {
     pub administrator: Option<bool>,
     pub disabled: Option<bool>,
     pub transcode: TranscodePolicy,
+    pub collection_management: Option<bool>,
 }
 
-const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> '', transcode_policy";
+const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> '', transcode_policy, collection_management";
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Watch {
     pub ticks: i64,
     pub played: bool,
@@ -207,16 +223,75 @@ pub enum PlaybackEvent {
     Stop,
 }
 
+fn create_data_directory(directory: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory)?;
+    Ok(())
+}
+
+pub(crate) fn lock_service(directory: &Path) -> Result<File> {
+    create_data_directory(directory)?;
+    let lock = open_service_lock(directory, true)?;
+    lock.try_lock_shared()
+        .context("data directory is locked for offline import")?;
+    Ok(lock)
+}
+
+pub(crate) fn lock_import(directory: &Path, apply: bool) -> Result<Option<File>> {
+    let lock = match open_service_lock(directory, apply) {
+        Ok(lock) => lock,
+        Err(error) if !apply && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    lock.try_lock()
+        .context("data directory is in use; stop the Rust server before importing")?;
+    Ok(Some(lock))
+}
+
+fn open_service_lock(directory: &Path, create: bool) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false)
+        .open(directory.join(SERVICE_LOCK))
+}
+
+pub(crate) fn read_snapshot(path: &Path) -> Result<Connection> {
+    let path = path.canonicalize().context("open SQLite snapshot")?;
+    ensure!(
+        fs::metadata(&path)?.is_file(),
+        "SQLite snapshot must be a regular file"
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        ensure!(
+            !Path::new(&sidecar).try_exists()?,
+            "{} has an SQLite sidecar; use a standalone snapshot or stop the target cleanly",
+            path.display()
+        );
+    }
+    let mut url =
+        url::Url::from_file_path(&path).map_err(|_| anyhow!("invalid SQLite snapshot path"))?;
+    url.query_pairs_mut().append_pair("immutable", "1");
+    let db = Connection::open_with_flags(
+        url.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema = OFF;")?;
+    Ok(db)
+}
+
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(directory)?;
+        create_data_directory(directory)?;
         let mut db = Connection::open(directory.join("server.db"))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -253,6 +328,9 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS library_metadata (
                 library_id TEXT PRIMARY KEY, settings TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS library_monitoring (
+                library_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS packet_indexes (
                 key TEXT NOT NULL UNIQUE, payload BLOB NOT NULL
@@ -319,6 +397,9 @@ impl Store {
                  PRAGMA user_version = 9;",
             )?;
         }
+        if version < 10 {
+            migrate_lists(&schema)?;
+        }
         schema.commit()?;
         db.execute("INSERT OR IGNORE INTO server VALUES (1, ?)", [new_id()])?;
         let server_id = db.query_row("SELECT id FROM server", [], |row| row.get(0))?;
@@ -335,6 +416,80 @@ impl Store {
             .map_err(|_| anyhow!("server database lock was poisoned"))
     }
 
+    pub(crate) fn has_accounts(&self) -> Result<bool> {
+        Ok(self
+            .db()?
+            .query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |row| row.get(0))?)
+    }
+
+    pub(crate) fn probe(&self) -> Result<bool> {
+        Ok(self.db()?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE NOT disabled) FROM server WHERE slot = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn snapshot_database(&self, path: &Path) -> Result<()> {
+        self.db()?.backup(rusqlite::MAIN_DB, path, None)?;
+        Ok(())
+    }
+
+    pub(crate) fn data_directory(&self) -> &Path {
+        self.artwork.parent().expect("data directory")
+    }
+
+    pub(crate) fn import_target(directory: &Path) -> Result<Self> {
+        let database = directory.join("server.db");
+        ensure!(
+            database.symlink_metadata()?.is_file(),
+            "target server.db must be a regular file"
+        );
+        let db = read_snapshot(&database)?;
+        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(
+            version == SCHEMA_VERSION,
+            "unsupported Rust database schema {version}; start the current Rust server and scan before importing"
+        );
+        let server_id =
+            db.query_row("SELECT id FROM server WHERE slot = 1", [], |row| row.get(0))?;
+        Ok(Self {
+            db: Mutex::new(db),
+            server_id,
+            artwork: directory.join("artwork"),
+        })
+    }
+
+    pub(crate) fn insert_imported_watch<'a>(
+        self,
+        rows: impl IntoIterator<Item = (&'a str, &'a str, &'a Watch)>,
+    ) -> Result<usize> {
+        let path = self.data_directory().join("server.db");
+        drop(self);
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = {
+            let mut insert = write.prepare("INSERT INTO watch(user_id, item_id, ticks, played, play_count, last_played_ms, favorite)
+                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, item_id) DO NOTHING")?;
+            let mut inserted = 0;
+            for (user, item, row) in rows {
+                inserted += insert.execute(params![
+                    user,
+                    item,
+                    row.ticks,
+                    row.played,
+                    row.play_count,
+                    row.last_played_ms,
+                    row.favorite
+                ])?;
+            }
+            inserted
+        };
+        write.commit()?;
+        Ok(inserted)
+    }
+
     pub fn libraries(&self) -> Result<Vec<LibrarySpec>> {
         let db = self.db()?;
         let mut query = db.prepare("SELECT spec FROM managed_libraries ORDER BY name")?;
@@ -347,7 +502,7 @@ impl Store {
     pub fn add_library(
         &self,
         spec: &LibrarySpec,
-        metadata: Option<(&str, &LibraryMetadata)>,
+        options: Option<(&str, &LibraryOptions)>,
     ) -> Result<()> {
         let mut db = self.db()?;
         let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -355,8 +510,8 @@ impl Store {
             "INSERT INTO managed_libraries (name, spec) VALUES (?, ?)",
             params![spec.name, serde_json::to_string(spec)?],
         )?;
-        if let Some((id, metadata)) = metadata {
-            Self::save_library_metadata(&write, id, metadata)?;
+        if let Some((id, options)) = options {
+            Self::write_library_options(&write, id, options)?;
         }
         write.commit()?;
         Ok(())
@@ -374,6 +529,10 @@ impl Store {
             )?;
             write.execute(
                 "DELETE FROM library_metadata WHERE library_id = ?",
+                [library],
+            )?;
+            write.execute(
+                "DELETE FROM library_monitoring WHERE library_id = ?",
                 [library],
             )?;
         }
@@ -431,6 +590,17 @@ impl Store {
             .unwrap_or_default())
     }
 
+    pub fn library_monitor_enabled(&self, library: &str) -> Result<Option<bool>> {
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT enabled FROM library_monitoring WHERE library_id = ?",
+                [library],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     fn save_library_metadata(
         db: &Connection,
         library: &str,
@@ -459,12 +629,27 @@ impl Store {
         Ok(())
     }
 
+    fn write_library_options(
+        db: &Connection,
+        library: &str,
+        options: &LibraryOptions,
+    ) -> Result<()> {
+        Self::save_library_metadata(db, library, &options.metadata)?;
+        if let Some(enabled) = options.enable_realtime_monitor {
+            db.execute(
+                "INSERT INTO library_monitoring VALUES (?, ?) ON CONFLICT (library_id) DO UPDATE SET enabled = excluded.enabled",
+                params![library, enabled],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn save_library_options(
         &self,
         library: &str,
         locations: Option<&[LibraryRoot]>,
         removed: &BTreeSet<String>,
-        metadata: &LibraryMetadata,
+        options: &LibraryOptions,
     ) -> Result<()> {
         let mut db = self.db()?;
         let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -474,7 +659,7 @@ impl Store {
                 params![library, serde_json::to_string(locations)?],
             )?;
         }
-        Self::save_library_metadata(&write, library, metadata)?;
+        Self::write_library_options(&write, library, options)?;
         for id in removed {
             write.execute(
                 "DELETE FROM catalogue_v1 WHERE library_id = ? AND item_id = ?",
@@ -660,13 +845,40 @@ impl Store {
         if let Some(actor) = actor {
             authorize_user_write(&db, actor, None)?;
         }
+        Self::insert_user(&db, name, &password, administrator)
+    }
+
+    pub(crate) fn create_first_admin(&self, name: &str, password: &str) -> Result<Option<Account>> {
+        validate_name(name)?;
+        if password.trim().is_empty() {
+            return Err(UserError::Invalid.into());
+        }
+        let password = hash_password(password)?;
+        let mut db = self.db()?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if write.query_row("SELECT EXISTS (SELECT 1 FROM users)", [], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Ok(None);
+        }
+        let account = Self::insert_user(&write, name, &password, true)?;
+        write.commit()?;
+        Ok(Some(account))
+    }
+
+    fn insert_user(
+        db: &Connection,
+        name: &str,
+        password: &str,
+        administrator: bool,
+    ) -> Result<Account> {
         let id = new_id();
         db.execute(
             "INSERT INTO users (id, name, password, administrator) VALUES (?, ?, ?, ?)",
             params![id, name, password, administrator],
         )
         .map_err(user_write_error)?;
-        read_account_by_id(&db, &id)
+        read_account_by_id(db, &id)
     }
 
     pub fn sign_in(
@@ -888,7 +1100,8 @@ impl Store {
         write.execute(
             "UPDATE users SET library_folders = CASE WHEN ? THEN ? ELSE library_folders END,
                 sync_play = COALESCE(?, sync_play), administrator = ?, disabled = ?,
-                transcode_policy = json_patch(transcode_policy, ?) WHERE id = ?",
+                transcode_policy = json_patch(transcode_policy, ?),
+                collection_management = COALESCE(?, collection_management) WHERE id = ?",
             params![
                 policy.libraries.is_some(),
                 folders,
@@ -896,6 +1109,7 @@ impl Store {
                 administrator,
                 disabled,
                 serde_json::to_string(&policy.transcode)?,
+                policy.collection_management,
                 id
             ],
         )?;
@@ -963,6 +1177,7 @@ impl Store {
         let revoked = revoke_tokens(&write, id, None)?;
         write.execute("DELETE FROM watch WHERE user_id = ?", [id])?;
         write.execute("DELETE FROM preferences WHERE user_id = ?", [id])?;
+        lists::remove_user_lists(&write, id)?;
         write.execute("DELETE FROM users WHERE id = ?", [id])?;
         write.commit()?;
         Ok(revoked)
@@ -1191,7 +1406,7 @@ fn device_key(user: &str, client: &ClientDevice) -> String {
     }
 }
 
-fn new_access_token() -> Result<String> {
+pub(crate) fn new_access_token() -> Result<String> {
     let mut secret = [0; 32];
     SystemRandom::new()
         .fill(&mut secret)
@@ -1292,6 +1507,7 @@ fn read_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
             rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(error))
         })?,
         administrator: row.get(2)?,
+        collection_management: row.get(9)?,
         disabled: row.get(6)?,
         has_password: row.get(7)?,
         libraries,

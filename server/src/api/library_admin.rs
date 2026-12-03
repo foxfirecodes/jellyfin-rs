@@ -1,12 +1,66 @@
-use super::{ApiError, ApiResult, BAD_REQUEST, FORBIDDEN, NOT_FOUND, Scope, State};
-use crate::catalog::{
-    Kind, Library, LibraryError, LibraryMetadata, LibrarySpec, MetadataKind, Provider,
-    ProviderSelection, ScanStart,
+use super::{
+    ApiError, ApiResult, BAD_REQUEST, FORBIDDEN, NOT_FOUND, Options, Scope, Setup, State,
+    UNAUTHORIZED,
+    setup::{SetupRequest, no_store},
 };
-use axum::{Json, extract::State as ExtractState, http::StatusCode};
+use crate::catalog::{
+    Kind, Library, LibraryError, LibraryMetadata, LibraryOptions, LibrarySpec, MetadataKind,
+    Provider, ProviderSelection, ScanStart,
+};
+use axum::{
+    Json,
+    extract::{FromRequestParts, State as ExtractState},
+    http::{HeaderMap, StatusCode, request::Parts},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+pub(super) enum LibraryAccess {
+    Admin(Scope),
+    Setup(SetupRequest),
+}
+
+impl FromRequestParts<State> for LibraryAccess {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &State) -> ApiResult<Self> {
+        match Scope::from_request_parts(parts, state).await {
+            Ok(scope) => {
+                scope.require_admin()?;
+                Ok(Self::Admin(scope))
+            }
+            Err(ApiError(StatusCode::UNAUTHORIZED)) if state.0.setup.is_some() => {
+                SetupRequest::from_request_parts(parts, state)
+                    .await
+                    .map(Self::Setup)
+                    .map_err(|error| {
+                        if error.0 == StatusCode::NOT_FOUND {
+                            UNAUTHORIZED
+                        } else {
+                            error
+                        }
+                    })
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl LibraryAccess {
+    pub(super) fn run<T>(
+        &self,
+        state: &State,
+        work: impl FnOnce(&Options, Option<&Setup>) -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        match self {
+            Self::Admin(scope) => work(&scope.query, None),
+            Self::Setup(request) => {
+                request.with_library(state, |setup| work(&request.query, Some(setup)))
+            }
+        }
+    }
+}
 
 impl From<LibraryError> for ApiError {
     fn from(error: LibraryError) -> Self {
@@ -30,6 +84,7 @@ pub(super) struct AddFolder {
 #[serde(rename_all = "PascalCase")]
 struct FolderOptions {
     path_infos: Option<Vec<FolderPath>>,
+    enable_realtime_monitor: Option<bool>,
     #[serde(default)]
     type_options: Vec<TypeOptions>,
 }
@@ -112,8 +167,8 @@ struct FolderPath {
     path: PathBuf,
 }
 
-fn folder_name(scope: &Scope) -> ApiResult<&str> {
-    let name = scope.query.get("name").ok_or(BAD_REQUEST)?;
+fn folder_name(query: &Options) -> ApiResult<&str> {
+    let name = query.get("name").ok_or(BAD_REQUEST)?;
     if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
         return Err(BAD_REQUEST);
     }
@@ -122,41 +177,45 @@ fn folder_name(scope: &Scope) -> ApiResult<&str> {
 
 pub(super) async fn add(
     ExtractState(state): ExtractState<State>,
-    scope: Scope,
+    access: LibraryAccess,
     body: Option<Json<AddFolder>>,
 ) -> ApiResult<StatusCode> {
-    scope.require_admin()?;
-    let name = folder_name(&scope)?.to_owned();
-    let kind = match scope.query.get("collectiontype") {
-        Some(value) if value.eq_ignore_ascii_case("movies") => Library::Movies,
-        Some(value) if value.eq_ignore_ascii_case("tvshows") => Library::Shows,
-        _ => return Err(BAD_REQUEST),
-    };
-    let options = body
-        .and_then(|Json(body)| body.library_options)
-        .unwrap_or_default();
-    let path = if scope.query.get("paths").is_some() {
-        let mut paths = scope.query.list("paths");
-        let path = paths.next().ok_or(BAD_REQUEST)?;
-        if paths.next().is_some() {
-            return Err(BAD_REQUEST);
-        }
-        PathBuf::from(path)
-    } else {
-        let Some([entry]) = options.path_infos.as_deref() else {
-            return Err(BAD_REQUEST);
+    access.run(&state, |query, setup| {
+        let name = folder_name(query)?.to_owned();
+        let kind = match query.get("collectiontype") {
+            Some(value) if value.eq_ignore_ascii_case("movies") => Library::Movies,
+            Some(value) if value.eq_ignore_ascii_case("tvshows") => Library::Shows,
+            _ => return Err(BAD_REQUEST),
         };
-        entry.path.clone()
-    };
-    let path = directory(&path)?;
-    state.0.catalog.add_library(
-        LibrarySpec { name, kind, path },
-        &metadata_options(kind, options.type_options)?,
-    )?;
-    if scope.query.flag("refreshlibrary") == Some(true) {
-        state.0.catalog.queue_scan(ScanStart::LibraryAdded);
-    }
-    Ok(StatusCode::NO_CONTENT)
+        let options = body
+            .and_then(|Json(body)| body.library_options)
+            .unwrap_or_default();
+        let path = if query.get("paths").is_some() {
+            let mut paths = query.list("paths");
+            let path = paths.next().ok_or(BAD_REQUEST)?;
+            if paths.next().is_some() {
+                return Err(BAD_REQUEST);
+            }
+            PathBuf::from(path)
+        } else {
+            let Some([entry]) = options.path_infos.as_deref() else {
+                return Err(BAD_REQUEST);
+            };
+            entry.path.clone()
+        };
+        let path = scoped_directory(setup, &path)?;
+        state.0.catalog.add_library(
+            LibrarySpec { name, kind, path },
+            &LibraryOptions {
+                metadata: metadata_options(kind, options.type_options)?,
+                enable_realtime_monitor: options.enable_realtime_monitor,
+            },
+        )?;
+        if setup.is_none() && query.flag("refreshlibrary") == Some(true) {
+            state.0.catalog.queue_scan(ScanStart::LibraryAdded);
+        }
+        Ok(StatusCode::NO_CONTENT)
+    })
 }
 
 pub(super) async fn remove(
@@ -166,7 +225,7 @@ pub(super) async fn remove(
     scope.require_admin()?;
     {
         let _offers = state.0.playback_access.lock().expect("playback access");
-        state.0.catalog.remove_library(folder_name(&scope)?)?;
+        state.0.catalog.remove_library(folder_name(&scope.query)?)?;
     }
     if scope.query.flag("refreshlibrary") == Some(true) {
         state.0.catalog.queue_scan(ScanStart::Refresh);
@@ -227,7 +286,7 @@ pub(super) async fn add_path(
         &state,
         &scope,
         &view.id,
-        &LibraryMetadata::default(),
+        &LibraryOptions::default(),
         move |paths| {
             paths.push(new_path);
             Ok(())
@@ -240,7 +299,7 @@ pub(super) async fn remove_path(
     scope: Scope,
 ) -> ApiResult<StatusCode> {
     scope.require_admin()?;
-    let name = folder_name(&scope)?;
+    let name = folder_name(&scope.query)?;
     let view = scope
         .catalog
         .libraries()
@@ -251,7 +310,7 @@ pub(super) async fn remove_path(
         &state,
         &scope,
         &view.id,
-        &LibraryMetadata::default(),
+        &LibraryOptions::default(),
         move |paths| {
             let existing = paths
                 .iter()
@@ -273,10 +332,16 @@ pub(super) async fn library_options(
     let Kind::Library(library, _) = view.kind else {
         return Err(NOT_FOUND);
     };
-    let metadata = metadata_options(library, body.library_options.type_options)?;
-    let paths = body
-        .library_options
-        .path_infos
+    let FolderOptions {
+        path_infos,
+        type_options,
+        enable_realtime_monitor,
+    } = body.library_options;
+    let options = LibraryOptions {
+        metadata: metadata_options(library, type_options)?,
+        enable_realtime_monitor,
+    };
+    let paths = path_infos
         .map(|paths| {
             paths
                 .into_iter()
@@ -290,7 +355,7 @@ pub(super) async fn library_options(
                 .collect::<ApiResult<Vec<_>>>()
         })
         .transpose()?;
-    set_options(&state, &scope, &view.id, &metadata, move |roots| {
+    set_options(&state, &scope, &view.id, &options, move |roots| {
         if let Some(paths) = paths {
             *roots = paths;
         }
@@ -302,12 +367,12 @@ fn set_options(
     state: &State,
     scope: &Scope,
     id: &str,
-    metadata: &LibraryMetadata,
+    options: &LibraryOptions,
     edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
 ) -> ApiResult<StatusCode> {
     let paths_changed = {
         let _offers = state.0.playback_access.lock().expect("playback access");
-        state.0.catalog.change_library_options(id, edit, metadata)?
+        state.0.catalog.change_library_options(id, edit, options)?
     };
     if !paths_changed {
         return Ok(StatusCode::NO_CONTENT);
@@ -330,51 +395,103 @@ fn directory(path: &Path) -> ApiResult<PathBuf> {
     path.is_dir().then_some(path).ok_or(NOT_FOUND)
 }
 
-pub(super) async fn default_directory_browser(scope: Scope) -> ApiResult<Json<Value>> {
-    scope.require_admin()?;
-    Ok(Json(json!({})))
-}
-
-pub(super) async fn drives(scope: Scope) -> ApiResult<Json<Vec<Value>>> {
-    scope.require_admin()?;
-    #[cfg(unix)]
-    let drives = vec![json!({"Name": "/", "Path": "/", "Type": "Directory"})];
-    #[cfg(not(unix))]
-    let drives = Vec::new();
-    Ok(Json(drives))
-}
-
-pub(super) async fn directories(scope: Scope) -> ApiResult<Json<Vec<Value>>> {
-    scope.require_admin()?;
-    let path = directory(Path::new(scope.query.get("path").ok_or(BAD_REQUEST)?))?;
-    let entries = std::fs::read_dir(path).map_err(|_| FORBIDDEN)?;
-    let mut paths = Vec::new();
-    for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            paths.push(entry.path());
-        }
+fn scoped_directory(setup: Option<&Setup>, path: &Path) -> ApiResult<PathBuf> {
+    match setup {
+        Some(setup) => setup.directory(path),
+        None => directory(path),
     }
-    paths.sort();
-    Ok(Json(
-        paths
-            .iter()
-            .map(|path| {
-                json!({
-                    "Name": path.file_name().unwrap_or_default().to_string_lossy(),
-                    "Path": path.to_string_lossy(), "Type": "Directory",
-                })
-            })
-            .collect(),
-    ))
 }
 
-pub(super) async fn parent_path(scope: Scope) -> ApiResult<Json<Option<String>>> {
-    scope.require_admin()?;
-    let path = Path::new(scope.query.get("path").ok_or(BAD_REQUEST)?);
-    Ok(Json(
-        path.parent()
-            .map(|parent| parent.to_string_lossy().into_owned()),
-    ))
+pub(super) async fn default_directory_browser(
+    ExtractState(state): ExtractState<State>,
+    access: LibraryAccess,
+) -> ApiResult<(HeaderMap, Json<Value>)> {
+    access.run(&state, |_, setup| {
+        let value = match setup.map(Setup::roots) {
+            Some([root]) => json!({"Path":root}),
+            _ => json!({}),
+        };
+        Ok((no_store(), Json(value)))
+    })
+}
+
+pub(super) async fn drives(
+    ExtractState(state): ExtractState<State>,
+    access: LibraryAccess,
+) -> ApiResult<(HeaderMap, Json<Vec<Value>>)> {
+    access.run(&state, |_, setup| {
+        let drives = if let Some(setup) = setup {
+            setup
+                .roots()
+                .iter()
+                .map(|path| {
+                    let name = path.file_name().unwrap_or(path.as_os_str());
+                    json!({"Name":name, "Path":path, "Type":"Directory"})
+                })
+                .collect()
+        } else {
+            #[cfg(unix)]
+            let drives = vec![json!({"Name":"/", "Path":"/", "Type":"Directory"})];
+            #[cfg(not(unix))]
+            let drives = Vec::new();
+            drives
+        };
+        Ok((no_store(), Json(drives)))
+    })
+}
+
+pub(super) async fn directories(
+    ExtractState(state): ExtractState<State>,
+    access: LibraryAccess,
+) -> ApiResult<(HeaderMap, Json<Vec<Value>>)> {
+    access.run(&state, |query, setup| {
+        let path = scoped_directory(setup, Path::new(query.get("path").ok_or(BAD_REQUEST)?))?;
+        let entries = std::fs::read_dir(path).map_err(|_| FORBIDDEN)?;
+        let mut paths = Vec::new();
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                paths.push(entry.path());
+            }
+        }
+        paths.sort();
+        Ok((
+            no_store(),
+            Json(
+                paths
+                    .iter()
+                    .map(|path| {
+                        json!({
+                            "Name": path.file_name().unwrap_or_default().to_string_lossy(),
+                            "Path": path.to_string_lossy(), "Type": "Directory",
+                        })
+                    })
+                    .collect(),
+            ),
+        ))
+    })
+}
+
+pub(super) async fn parent_path(
+    ExtractState(state): ExtractState<State>,
+    access: LibraryAccess,
+) -> ApiResult<(HeaderMap, Json<Option<String>>)> {
+    access.run(&state, |query, setup| {
+        let path = Path::new(query.get("path").ok_or(BAD_REQUEST)?);
+        let checked;
+        let path = if let Some(setup) = setup {
+            checked = setup.directory(path)?;
+            &checked
+        } else {
+            path
+        };
+        let parent = path.parent().filter(|parent| {
+            setup.is_none_or(|setup| setup.roots().iter().any(|root| parent.starts_with(root)))
+        });
+        Ok((
+            no_store(),
+            Json(parent.map(|parent| parent.to_string_lossy().into_owned())),
+        ))
+    })
 }
 
 #[derive(Deserialize)]
@@ -384,40 +501,54 @@ pub(super) struct ValidatePath {
 }
 
 pub(super) async fn validate_path(
-    scope: Scope,
+    ExtractState(state): ExtractState<State>,
+    access: LibraryAccess,
     Json(body): Json<ValidatePath>,
 ) -> ApiResult<StatusCode> {
-    scope.require_admin()?;
-    directory(&body.path)?;
-    Ok(StatusCode::NO_CONTENT)
+    access.run(&state, |_, setup| {
+        scoped_directory(setup, &body.path)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
 }
 
 pub(super) async fn available_options(
     ExtractState(state): ExtractState<State>,
-    scope: Scope,
-) -> ApiResult<Json<Value>> {
-    scope.require_admin()?;
-    let kinds = match scope.query.get("librarycontenttype") {
-        Some(value) if value.eq_ignore_ascii_case("movies") => {
-            MetadataKind::for_library(Library::Movies)
-        }
-        Some(value) if value.eq_ignore_ascii_case("tvshows") => {
-            MetadataKind::for_library(Library::Shows)
-        }
-        _ => &[],
-    };
-    let options: Vec<_> = kinds.iter().map(|kind| json!({
-        "Type": kind,
-        "MetadataFetchers": kind.providers().iter().copied()
-            .filter(|&provider| state.0.catalog.provider_available(provider))
-            .map(|provider| json!({"Name":provider.name(), "DefaultEnabled":provider == Provider::Tmdb}))
-            .collect::<Vec<_>>(),
-        "ImageFetchers": [],
-        "SimilarItemProviders": [],
-        "SupportedImageTypes": [],
-    })).collect();
-    Ok(Json(json!({
-        "MetadataReaders": [], "MetadataSavers": [], "SubtitleFetchers": [], "LyricFetchers": [],
-        "MediaSegmentProviders": [], "TypeOptions": options
-    })))
+    access: LibraryAccess,
+) -> ApiResult<(HeaderMap, Json<Value>)> {
+    access.run(&state, |query, _| {
+        let kinds = match query.get("librarycontenttype") {
+            Some(value) if value.eq_ignore_ascii_case("movies") => {
+                MetadataKind::for_library(Library::Movies)
+            }
+            Some(value) if value.eq_ignore_ascii_case("tvshows") => {
+                MetadataKind::for_library(Library::Shows)
+            }
+            _ => &[],
+        };
+        let options: Vec<_> = kinds
+            .iter()
+            .map(|kind| {
+                let providers: Vec<_> = kind
+                    .providers()
+                    .iter()
+                    .copied()
+                    .filter(|&provider| state.0.catalog.provider_available(provider))
+                    .map(|provider| {
+                        json!({"Name":provider.name(), "DefaultEnabled":provider == Provider::Tmdb})
+                    })
+                    .collect();
+                json!({
+                    "Type": kind,
+                    "MetadataFetchers": providers,
+                    "ImageFetchers": [],
+                    "SimilarItemProviders": [],
+                    "SupportedImageTypes": [],
+                })
+            })
+            .collect();
+        Ok((no_store(), Json(json!({
+            "MetadataReaders": [], "MetadataSavers": [], "SubtitleFetchers": [], "LyricFetchers": [],
+            "MediaSegmentProviders": [], "TypeOptions": options
+        }))))
+    })
 }

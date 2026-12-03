@@ -42,6 +42,8 @@ The bundled Docker Web build applies the Home card change to the pinned 12.4 ass
 
 The server loads the last committed catalogue from the data directory, validates local configuration and runs bounded FFmpeg capability checks before listening. The database read performs no media probes. HTTP, stock Web, sign-in and administrator routes run while the server reconciles the folders in the background. A fresh database or a missing catalogue record starts with the configured library views and any records that can be restored. Item IDs and account watch state are independent of catalogue checkpoints.
 
+Use unauthenticated `GET` or `POST /System/Ping` for the stock plain-text application name. `GET /health` returns HTTP 200 with `Healthy` when the process can query its initialized SQLite database, or 503 with `Unhealthy`. `GET /health/ready` returns JSON with `Status` and `Indexing`. It returns 200 with `Ready` once the database is usable and has an enabled account, including while a catalogue scan is active. It returns 503 with `SetupRequired` if there are no enabled accounts, `Unavailable` if the database probe fails, or `Stopping` during shutdown while requests are still served. `Indexing` reports activity of the main library scan task. Check the scheduled task for its outcome and per-library progress, especially if media or FFprobe is unavailable.
+
 SQLite schema 7 adds versioned catalogue rows for configured roots and their movies, series, seasons and episodes. Rows include browse metadata, stream descriptors, artwork and external subtitle references. An unchanged Unix source reuses its stored descriptors across restarts. A malformed record is skipped and can be rebuilt. No live source sessions, transcoding offers or SyncPlay rooms are restored. A completed pass commits removals and reconciled metadata atomically. A verified new movie or episode is checkpointed as it appears, and an explicit item refresh checkpoints its result. Interrupted passes retain their already committed additions.
 
 The saved root identity protects against an inaccessible mount or an empty substitute directory. A known unavailable root retains its last browse results, while access to local media and artwork requires that the root still has its saved identity. PlaybackInfo and media requests also check the current source version, so a replaced or missing movie can appear in a warm list until reconciliation without serving the wrong media. When the original root returns, retry the scan. A deliberate managed root replacement can be registered by removing and re-adding it in the dashboard. Removing a managed library purges its catalogue records in the same transaction as its registration. Fresh configuration with an unknown invalid root still fails.
@@ -57,6 +59,82 @@ Run `uv run --offline --script qa/server/scan_schedule.py --evidence .private/se
 Run `uv run --offline --script qa/server/startup_provider_settings.py` with a built server and the pinned Web image available. The stock Web replay holds a warm startup FFprobe, saves changed and unchanged provider settings, exercises scheduled Start and Stop, and checks that one queued pass reads the new options. It verifies retained resume state and reaped probes.
 
 Container logs report when the listener is ready and when the scan starts or finishes. Each library reports media files checked and prepared, elapsed time, and a progress line every ten seconds while waiting on an asynchronous probe. Default scan diagnostics use library names and item IDs. Known media probe failures also report a redacted reason such as invalid media, denied access, or a probe timeout. `JELLYFIN_RS_LOG=debug` includes diagnostic file paths and tool details. [Compose logging](../server/README.md#startup-and-logs)
+
+### Browser first-run setup
+
+For a new data directory, start `serve` with stock Web 12.4 and enable browser setup explicitly.
+
+```sh
+target/debug/jellyfin-server serve --data /path/to/server-data --web /path/to/built/jellyfin-web \
+  --setup --setup-media-root /path/to/media
+```
+
+In a browser on the operator's trusted connection, open `http://127.0.0.1:8096/setup#CAPABILITY` using the value in `setup-capability` in the private data directory. Keep this value private. The server writes the file with owner-only permissions. The entry page exchanges the fragment once for a same-origin, HTTP-only setup cookie, then opens the stock wizard. The capability and the resulting session each expire after 30 minutes. The file is removed when claimed and a fresh process invalidates prior capabilities and cookies. Requests without the setup cookie continue to see normal server discovery and sign-in.
+
+Create the first administrator with a password. The account is saved at the User step and subsequent submissions cannot replace it. Add Movies or Shows libraries using a folder inside the configured scope. The supplied absolute setup root is canonicalized and must be separate from server data, Web assets, and transcodes. When `--setup-media-root` is omitted, the filesystem picker is limited to the exact roots already supplied with `--movies` and `--shows`. Configure an explicit scope when there are no CLI roots. The existing authenticated dashboard handles further library edits and account management.
+
+Finish retires setup, starts indexing the libraries, and returns Web to normal sign-in. If the process restarts after the User step, sign in with the created administrator and finish configuring libraries in the dashboard. Servers with existing accounts and headless `add-user --admin` installations use ordinary sign-in. The wizard exposes the supported English (US) setup defaults. Durable server naming, metadata defaults, and remote access are controlled by the service's CLI, library settings and deployment. Use `--name` for the durable server name.
+
+Run `uv run --offline --script qa/server/browser_setup.py` with the built server, Chromium, FFmpeg and pinned Web image to replay setup through playback with synthetic media. The replay also checks an actively held index, atomic first-user creation, path restrictions, retired credentials, and standalone CLI setup.
+
+### Managed backups and restore
+
+An administrator can open **Dashboard → Backups → Create Backup** in stock Web. Leave **Metadata**, **Subtitles** and **Trickplay** clear. The default workflow creates a backup of the running Rust server, lists it, and shows its creation date, server version and archive path. The stock restore button starts upstream's in-place restart workflow, which Rust leaves unavailable. Use the offline CLI below to recover into a fresh directory. [Pinned backup API](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/BackupController.cs)
+
+Rust serves `GET /Backup`, `POST /Backup/Create`, `GET /Backup/Manifest?path=…` and its own `GET /Backup/Download?path=…` to administrators. The path can be the listed server path or its filename. Download streams an attachment. Stock Web has no download button. `Create` accepts the default database selection and returns HTTP 400 for optional sections or `Database=false`. Only one creation can run at a time. Archives are kept in `backups/` under the data directory. Retention is manual and there is no delete action, scheduled backup, or background job API.
+
+The Rust `.tar.gz` format contains a versioned manifest, an online SQLite snapshot, and the uploaded Primary and Backdrop images and managed subtitles referenced by that snapshot. Capture shares the catalogue's managed file publication lock. Compression runs after capture, and listing sees the archive only after publication. SQLite carries the server and account IDs, password hashes, device and token records, saved watch positions and favorites, library permissions, folders and settings, scan schedules, and catalogue checkpoints. Restore clears bearer tokens and unfinished playback sessions from the recovered database. Treat the archive as private service state.
+
+Stop any existing service before switching its data path. Run the restore separately with an existing parent and a destination that does not exist. It checks the archive format, gzip integrity, permitted entries, supported SQLite schema and integrity, and references to uploaded artwork and managed subtitles before publishing the complete directory. On startup Rust resolves uploads inside the current data directory, including when a container serves the recovered directory at a different mount path. Earlier archives with artwork and no managed subtitles use the same format and remain restorable. The atomic restore command is available on Linux and macOS. Use a Rust build that supports the archive's file types and schema. Upstream Jellyfin archives use a separate format.
+
+```sh
+jellyfin-server restore --archive /srv/exports/jellyfin-rust-backup-ID.tar.gz --data /srv/jellyfin/recovered
+jellyfin-server serve --data /srv/jellyfin/recovered --movies /srv/media/Movies --web /path/to/jellyfin-web
+```
+
+Restore media and media sidecars separately at the original canonical paths using the original filesystem roots. The catalogue keeps each root's saved filesystem identity. A different directory or mount at the same path still triggers the unavailable-root guard. Rebinding moved roots is outside this restore workflow. Reapply the service's CLI roots, listening address, server name, Web and transcode locations, hardware and live-feed flags, environment, and provider credential files separately. Provider artwork and response caches, backoff files, prior backup archives, and transcode scratch are outside the archive. Published provider metadata and selected provider IDs are in SQLite. The rebuilt server requires clients to sign in again. Schema-9 archives are verified against their manifest and migrated in staging before the destination is published. Current archives also include list records, their collaborators, and playlist occurrence IDs in SQLite.
+
+With a built server and FFmpeg, run `uv run --offline --script qa/server/backups.py`. Add `--web` with the pinned Web image and Chromium available to exercise the stock Backups page. The replay restores into a fresh directory and verifies account and catalogue identity, library settings and permissions, favorites, resume position, poster bytes, expired tokens, and rejects invalid archives and destinations.
+
+### Import stock Jellyfin watch state
+
+`jellyfin-server import-stock` reads a standalone SQLite snapshot from the pinned stock Jellyfin **12.4.0** server. It checks the migration marker `20261002210711_MakeOwnerIdIndexesPartial` and SQLite integrity. Use the SQLite provider's `jellyfin.db`, typically `data/jellyfin.db` under the stock data mount. Only the source's registered Movies and Shows folders and watch data for movie and episode files are supported. [Pinned SQLite schema](https://github.com/jellyfin/jellyfin/blob/v12.4/src/Jellyfin.Database/Jellyfin.Database.Providers.Sqlite/Migrations/JellyfinDbModelSnapshot.cs)
+
+Prepare a separate Rust instance with its own data directory, the destination Movies and Shows libraries, and local accounts for the selected users. Mount the media at the destination paths and complete a scan so the files have real Rust catalogue IDs. For a populated Rust target, make a [managed backup](#managed-backups-and-restore) before stopping it. Recover that backup into a fresh directory to roll back an import.
+
+Stop stock when you are ready to freeze its watch history. Use SQLite's backup command to obtain a consistent, private copy. Keep the copy and mapping outside both public Web directories. They contain account or viewing information. The importer opens the copy read-only and requires it to be standalone, without `-wal`, `-shm`, or `-journal` files.
+
+```sh
+umask 077
+sqlite3 -readonly /path/to/stock/data/jellyfin.db ".backup '/private/stock-12.4.sqlite'"
+```
+
+Save a mapping with the exact server-visible paths and account names. Paths are absolute POSIX paths. A stock path inside a container can map to a different Rust mount path. Root mappings must be unique and non-overlapping, with the same library type on both ends. Each account can be mapped once.
+
+```json
+{
+  "roots": [
+    {"stock": "/media/Movies", "rust": "/srv/films"},
+    {"stock": "/media/Shows", "rust": "/srv/series"}
+  ],
+  "users": [{"stock": "Old Viewer", "rust": "Local Viewer"}]
+}
+```
+
+Stop Rust cleanly before preview and apply. Pass the same `--movies` and `--shows` paths used by `serve` for any CLI-configured roots being imported. Dashboard-created libraries are read from the target database. For example, the commands below use a CLI Movies root and a dashboard-created Shows library.
+
+```sh
+jellyfin-server import-stock --source /private/stock-12.4.sqlite --mapping /private/import.json \
+  --data /srv/jellyfin-rust --movies /srv/films
+jellyfin-server import-stock --source /private/stock-12.4.sqlite --mapping /private/import.json \
+  --data /srv/jellyfin-rust --movies /srv/films --apply
+```
+
+The default preview performs no writes or schema initialization. Its JSON lists the mapped library and account IDs, how many rows would be inserted, existing matches, and per-user skip counts with stock IDs and paths. Apply takes the offline lock, recomputes the plan, and inserts new watch rows in one SQLite transaction. The current Rust `serve` holds that lock while running. Stop older builds and any external database writers before using the importer. Restart the target with the same configuration after checking the result.
+
+Matching uses the exact relative media pathname below each mapped root. Rust verifies the registered root identity, the indexed file version, matching stock file size where recorded, and the target account's library access. The report flags missing, inaccessible, stale, or unindexed paths, conflicting aliases and duplicate paths, versioned or multipart media, unsupported items, and resume offsets outside the matching runtime. Identical stock alias rows collapse to one record. Valid watched flags, play counts, resume ticks, favorites, and last played dates are copied without inventing missing dates. Empty stock rows are skipped. An existing Rust watch row wins as a whole, including an explicit clear. This lets a retry fill newly matched rows while preserving newer Rust changes.
+
+The first import covers file-level Movies and Episodes. Series and season favorites, other media types, version-group reconciliation, library creation and settings, accounts, credentials, tokens, and other user settings remain separate. Run `uv run --offline --script qa/server/stock_import.py` with the pinned container image, a built Rust server and FFmpeg. The replay seeds two stock accounts, checks the offline lock and read-only preview, and verifies recovery and a retry through the Rust HTTP API.
 
 ### Named libraries
 
@@ -74,6 +152,16 @@ Run `uv run --offline --script qa/server/named_libraries.py --evidence .private/
 
 Add `--during-scan` and use a fresh evidence directory to hold a Movies probe while adding Shows in Web. The replay checks the original scan completes, one automatic follow-up indexes Shows, and a restart preserves both libraries and watch data.
 
+### Real-time library monitoring
+
+Use **Dashboard → Libraries → Manage library → Enable real time monitoring** to watch local folders for a Movies or Shows library. New libraries created in stock Web have the checkbox selected by default. Existing dashboard-created libraries and API additions that omit `EnableRealtimeMonitor` start with monitoring off. After upgrading, enable it on each existing dashboard-created library you want to watch. Rust enables monitoring by default for the `--movies` and `--shows` roots. The saved setting overrides that default and takes effect when the editor saves it. Partial API updates that omit the field preserve the saved setting.
+
+Additions, removals, renames, replacement media and supported sidecar changes trigger reconciliation of the affected library after 60 seconds without relevant changes. Events across that library's configured folders share the quiet window. Folder edits update which paths are watched. A watcher pass waits for the existing scan and refresh gate and leaves the **Scan Media Library** task state and history untouched. It uses the automatic metadata provider policy described below. Browse results, progress logs, cached probes and library change notifications follow the same rules as a library-card scan. Shutdown cancels pending and active watcher work.
+
+Manual, startup and scheduled scans still reconcile the configured folders. Configure a recurring scan for mounts that cannot be watched or do not reliably deliver events. A watcher registration failure is logged, and the root stays configured for scans. Re-enable monitoring or restart after the filesystem becomes available to retry registration. [Pinned watcher](https://github.com/jellyfin/jellyfin/blob/v12.4/Emby.Server.Implementations/IO/LibraryMonitor.cs) · [Pinned quiet-window default](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Model/Configuration/ServerConfiguration.cs#L172)
+
+Run `cargo test --locked -p jellyfin-server catalog::monitor` with FFmpeg and FFprobe on PATH. The Linux replay uses native filesystem events and the authenticated HTTP routes with a shorter quiet window. It covers continued writes, add, replace, rename, remove, watch settings, folder changes, task overlap, schedule fallback, and shutdown.
+
 ### Library alphabet and sort order
 
 Stock Web sends an exact `NameStartsWith` for a letter and `NameLessThan=A` for `#`. Filtering uses the sortable title. Rust's default sort keys apply the English article, punctuation and numeric rules and fold combining marks. Its scope covers the default library configuration. Local NFO `sorttitle`, release date, community/critic rating and parental rating fields supplement browse data. TMDB supplies release dates and community ratings when available. Parental ranking uses the recognized US ratings.
@@ -81,6 +169,30 @@ Stock Web sends an exact `NameStartsWith` for a letter and `NameLessThan=A` for 
 The item query keeps the order of repeated or comma-separated `SortBy` fields. Community Rating in stock Web sends `CommunityRating` followed by `SortName`. Rust orders items before pagination and keeps ties deterministic using the item ID. Random uses a session-specific shuffle so consecutive pages agree. Per-viewer date played and play count use the signed-in account's history.
 
 Run `uv run --offline --script qa/server/library_browse.py --evidence .private/server-qa/library-browse` and repeat with `--pinned`. The Chromium replay clicks B, `#` and Community Rating and checks the visible movie cards. The HTTP checks cover multi-letter prefix, full release date ordering within one year, and paginated Rust rating and shuffle results. [Pinned sort-name rules](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Controller/Entities/BaseItem.cs#L937-L1024)
+
+### Video search and library filters
+
+`GET /Search/Hints` requires a signed-in account and a nonempty `SearchTerm`. It searches visible movies, shows and episodes by normalized display and sort titles. It supports parent scope, included/excluded types, media type and `IncludeMedia`. The stock `IsSeries` flag describes programs, so use `IncludeItemTypes=Series` to select show folders. Exact titles precede title prefixes, word prefixes and substrings, with item ID breaking ties. `TotalRecordCount` counts all matching authorized items before applying `StartIndex` and `Limit`. Rust bounds a hint page to 100. People, genres, studios, artists and program flags are outside the hint subset. The native result page still uses `/Items` and supports paging with or without hints. [Pinned SearchController](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/SearchController.cs)
+
+For movie and show browse, use genre IDs from `/Items/Filters2`, years from `/Items/Filters` and the `Value` from each `Name`/`Value` language pair in `/Items/Filters2`. `/Items` accepts `GenreIds`, `Years`, `AudioLanguages` and `SubtitleLanguages` together. Selections within a facet are OR conditions. Different facets combine with AND, including watched, favorite and alphabet filters. Sorting and the resulting count apply before paging. Rust accepts known language aliases and represents untagged tracks with `und`. Named studio, music genre, tag and parental rating facets remain open. [Pinned FilterController](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/FilterController.cs)
+
+The selected library and signed-in account scope facet choices and results. Movies use streams from the movie and its available versions. Show and season language filters use their episodes. A show can match audio on one episode and subtitles on another. An episode matches only streams for that episode. Indexed sidecars and managed external subtitles both contribute choices. Adding or removing an upload leaves the other track indices in place.
+
+Run `uv run --offline --script qa/server/search_facets.py` after building the server. Repeat with `--pinned` to compare the same synthetic catalog with stock Jellyfin 12.4. Add `--desktop target/debug/jellyfin-rs` for the Linux native replay with a `flow-qa` build.
+
+### Playlists and collections
+
+Use **Add to playlist** or **Add to collection** on a movie, show or episode in stock Web or the native clients. Playlists also accept seasons. Adding a show or season to a playlist inserts its accessible episodes in season and episode order. Collections keep the selected show or season as one member. The server stores the list and its ordered entries in SQLite. The media roots may stay read-only. Deleting a list removes its record, members and shares from the database. It leaves the media files and their catalogue records intact.
+
+Rust shows the **Playlists** and **Collections** views when the signed-in account can see a record. Library tabs include lists with at least one accessible member belonging to that library. Each list's visible count and members are computed using the viewer's current library grants. A share grants access to playlist metadata and the allowed portion of its membership. It grants no new library or playback access. The server retains references to currently missing media so an indexed item with the same ID can reappear.
+
+Any signed-in viewer can create a private or public playlist. The owner can rename, change visibility, edit membership, reorder and delete. A shared editor can rename, change visibility, edit membership and reorder. Shared viewers and other viewers of a public playlist can browse and play the media their account can access. An administrator can delete a visible playlist. Rust restricts collaborator changes to the owner in both the per-user and bulk `Users` routes. The pinned server also permits some editor share changes. Native owners on Rust invite by exact active username through `POST /Playlists/{id}/Share`. The administrator's `/Users` route remains restricted. The native stock workflow uses the stock account picker and owner update to invite a user without making a private playlist public. The pinned Web editor exposes rename and visibility. Collaborator management also works through the playlist share API. [Pinned playlist controller](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/PlaylistsController.cs)
+
+Playlist entries return a stable `PlaylistItemId` per occurrence. Rust keeps separate IDs for repeated copies of the same video. Move and remove address the occurrence ID. Moves take a zero-based position in the caller's visible order. Native Rust sends the last visible order as a precondition. A changed order, membership or library grant that changes the visible rows returns 409 and prompts a refresh. Legacy stock Web moves the named occurrence in the current visible order. Repeating a remove is safe. Each accepted playlist append adds the requested occurrences, including repeats. Collection membership deduplicates by media ID.
+
+Collection mutations require an administrator or the separate `EnableCollectionManagement` permission, managed under the user's dashboard profile. Rust accepts collection title and metadata-lock updates through `POST /Items/{id}`. It also supports member removal and record deletion. Automatic provider collections, nested lists, media-file playlists, additional metadata editing and non-video list content remain outside this slice. [Pinned collection controller](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/CollectionController.cs)
+
+Run `uv run --offline --script qa/server/playlists_collections.py` after building the server. Add `--predecessor /path/to/schema-9/jellyfin-server` to capture and restore an archive from the preceding build. Add `--desktop target/debug/jellyfin-rs` for a `flow-qa` Linux build, or `--web /path/to/chromium` for the pinned Web replay. The optional `--pinned` mode runs the requested client replay against stock Server 12.4.
 
 ### Online metadata
 
@@ -100,6 +212,16 @@ If those checks leave a dated movie unmatched, Rust makes the vanilla movie sear
 
 An accepted item refresh can wait for an active scan. Requests for the same pending item and mode coalesce. Stock Web disables **Scan All Libraries** while the scan is Running. A scheduled-start API request received during cache-only startup queues one online follow-up.
 
+#### Repair a movie or show
+
+As an administrator, open **More → Identify** in stock Web or the native Desktop or Android client. Search by name with an optional year or use an available provider ID. Inspect the name, year, provider and any preview artwork, select a result and apply the match. The native dialog shows an empty result and a failed request separately. After a successful apply it refreshes the initiating item and invalidates affected browse views. The native flow uses stock Jellyfin's Identify endpoints on both servers. [Pinned Identify controller](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/ItemLookupController.cs)
+
+On Rust, administrators can identify local Movies and Shows using the providers enabled for the item and its library. A successful selection persists the provider ID for that item through startup, manual and watched reconciliation. A missing candidate or rejected provider request leaves the current selection in place. **Replace existing images** controls the provider images. Local artwork and existing uploads keep their priority.
+
+For the displayed title and overview, **a manual edit takes precedence over the local NFO, followed by the selected provider**. Edit either field in **More → Edit metadata**. Rust accepts these fields in `POST /Items/{id}`. Omitting a field preserves its current state. A null or empty `Overview` explicitly clears the overview and suppresses fallback. A title must be nonempty. The stock Web form may echo unchanged fields. Changes to unsupported fields return 501 and the whole edit is rejected. Bulk edits, the metadata manager and other editable fields remain outside the Rust slice. These edits live in the data directory and work on read-only media.
+
+Run `cargo test --locked -p jellyfin-server selected_movie_and_show_survive_local_precedence_scans_and_restart` with FFmpeg and FFprobe on PATH. It uses a local synthetic provider and exercises authorization, provider rejection, no results, watcher and manual reconciliation, restart, and artwork removal. With a `flow-qa` Desktop build, set `JELLYFIN_QA_METADATA_DESKTOP` to that binary. For stock Web against Rust set `JELLYFIN_QA_METADATA_WEB` to the pinned client assets instead. The optional client runs use the dependencies listed in [the replay script](../qa/server/metadata_repair.py). Set `JELLYFIN_QA_METADATA_PYTHON` to the interpreter that provides them.
+
 #### Automatic scan provider policy
 
 A configured timer still reconciles every library from disk. It finds additions, replacement bytes and removals using the existing file identity and descriptor cache. Its online pass targets newly discovered titles, unresolved matches due for retry, and known items with missing provider fields. A healthy saved match makes zero provider requests even after its response cache expires or the media bytes at the same path change. The automatic health check treats backdrops and episode stills as optional artwork. Interactive **Scan All Libraries** and **Start** continue to check metadata when their caches are due. Explicit **Identify** and **Replace** remain available for deliberate corrections.
@@ -109,8 +231,6 @@ Confirmed misses can be retried after one day and incomplete matches after seven
 The counted regression starts a real interval trigger through the task API using aged caches and local HTTP providers. It tests healthy movies and series, a same-path replacement, additions and removal, an incomplete known match, a confirmed miss and later retry, a rate limit and restart, and an explicit metadata replacement.
 
 Startup reads cached results only. Ordinary manual scans reuse matches for up to seven days and unresolved lookups for one day. The current movie lookup ignores negative cache entries made under older naming rules. A positive entry for the same query and year can still be reused. Metadata and artwork stay under `tmdb-v1` in the data directory. Media can remain read-only. Artwork uses the server's library access checks. Each provider request has a four-second deadline and capped response size. A provider request failure stops further requests for that pass. Artwork is cached and served according to its detected JPEG, PNG or WebP format. An image that fails validation or cannot be cached leaves that artwork missing and allows the pass to enrich other items. Cached results and local indexing remain available and a later scan or refresh can retry. Container logs show scan provider mode, item refresh queue and completion, matches, no match, ambiguity and provider errors. `JELLYFIN_RS_LOG=debug` adds cache results and search terms.
-
-Administrators can open **Identify** from an indexed movie or series and search TMDB by name and year or by ID. The result card previews the provider title, year and poster. Applying a result validates its ID with the configured provider and saves the choice in the catalogue. Later refreshes use that ID. The original media, item and watch IDs stay the same, and populated local NFO fields and local images keep precedence. The real stock Web movie flow is covered by the loopback provider replay below.
 
 Run `cargo test --locked -p jellyfin-server catalog::tmdb` with FFmpeg and FFprobe on PATH to exercise the authenticated scan, item refresh and image routes against a loopback HTTP provider. To also replay the stock UI in Chromium, set `JELLYFIN_QA_TMDB_WEB` to the pinned Web directory and `JELLYFIN_QA_TMDB_EVIDENCE` to a private evidence directory. Reopen details after a refresh to read the latest published fields. Live TMDB verification requires an operator token.
 
@@ -198,9 +318,19 @@ Put versions of the same movie in the same folder using names such as `Signal (2
 
 Favorites and resume belong to the listed movie. The catalogue transaction consolidates old per-file rows using the latest dated resume, any saved favorite or played flag, and the highest play count. This supports matching timelines for alternate encodes of the same edit. Use `uv run --offline --script qa/server/movie_versions.py --evidence .private/server-qa/movie-versions` for adding a version and playing it in stock Web. The optional `--legacy-binary` check seeds independent old IDs and watch state before upgrading. Use `--pinned` for reference picker playback.
 
-### Uploaded posters
+### Trickplay scrub thumbnails
 
-Administrators can open **Edit images** on a movie or series and select a PNG, JPEG, or WebP file as its Primary image. Rust validates the bytes and dimensions, stores the original under the data directory, and makes it the current Primary image even when the library has a local poster. Replacing or deleting an uploaded poster cleans up the earlier upload. Deletion makes the indexed local or provider poster available again. The library files stay read-only. Uploads are capped at a 12 MiB base64 request and 16 megapixels. The remote image picker and backdrop uploads are outside this scope.
+Item details advertise stock `Trickplay` layouts keyed by media source and width for indexed local movies and episodes with a known duration of up to 12 hours. The 320 × 180 letterboxed frames are sampled every 10 seconds and stored in 3-column by 2-row JPEG tiles. Clients can read `/Videos/{itemId}/Trickplay/320/{index}.jpg` or the image-only HLS manifest at `/Videos/{itemId}/Trickplay/320/tiles.m3u8`. Both check the current viewer, library, selected version and source identity. Manifest links retain the viewer credential and a source-version tag. Rust native clients also request tiles with that tag. A replaced source is unavailable until indexing verifies it.
+
+FFmpeg generates a tile on its first request. Startup, metadata reads, library scans and stream opening do not generate images. Concurrent requests for the same tile share a result. One tile can generate at a time, with room for two other distinct requests waiting. A changed source cancels obsolete rendering and invalidates its cached images. The server keeps up to 24 completed tiles in memory and clears the cache on restart. Media mounts remain read-only. Timed or bulk pre-generation, durable or media-side tiles, dashboard controls and standalone chapter artwork remain outside this slice.
+
+See the [playback controls](playback-controls.md) for native behavior and the [trickplay replay](../qa/server/trickplay.py) for stock Web pixels, alternate source selection, library permissions, single-flight generation, and source replacement.
+
+### Uploaded artwork
+
+Administrators can open **Edit images** on a movie or series and select a PNG, JPEG, or WebP file for its Primary poster or a single Backdrop override at index zero. Rust validates the bytes and dimensions and stores the original in the data directory. The Backdrop override temporarily covers the indexed backdrop list. Replacing or deleting either upload cleans up the earlier file. Deletion reveals the indexed local or provider artwork, including its backdrop order. Media files remain read-only. Uploads are capped at a 12 MiB base64 request and 16 megapixels.
+
+Rust item details advertise the supported upload types, and image inventory marks uploaded overrides. The native image editor exposes supported operations on Rust and retains the stock controls when the server lacks that capability information. Append, reordering, changes to indexed images, other image types, and remote image selection remain open on Rust.
 
 Run `uv run --offline --script qa/server/artwork_upload.py --evidence .private/server-qa/artwork-upload` for two local file selections in stock Web, exact stored bytes, rendered pixels, restart, fallback and viewer access.
 
@@ -291,6 +421,18 @@ Stock Web uses the account's `RememberSubtitleSelections` setting when it matche
 The explicit item refresh updates a replaced episode sidecar and the scheduled library scan removes a missing sidecar. Rust returns 404 for an obsolete version until refresh and for a removed track after the scan. The pinned fixture served the replacement immediately at the old path and returned 500 for the removed track after dropping it from PlaybackInfo. An existing Movies-only token got 404 from Rust's episode subtitle route and from both servers' PlaybackInfo. Pinned still served the known subtitle URL. On Unix, text-only changes reuse the episode's FFprobe descriptors and preserve its catalogue ID, watch position and Next Up.
 
 The existing Rust Android Media3 APK used the in-player Next control on both servers, requested each episode's own raw SRT, and rendered its later cue after seeking before the cue began. Off cleared Departure's cue and Android saved its stop position. This episode replay used before-cue seeks. The separate movie replay records what this APK does when it seeks into an already active cue.
+
+### Managed subtitle editor
+
+Administrators with access to a local movie or episode can open **More → Edit subtitles** in stock Web or the native clients. Upload a UTF-8 SRT file with its language and optional forced and hearing-impaired flags. A valid file can contain up to 2 MiB and must contain a timed cue. Each item can have up to 64 managed tracks. A successful upload or download publishes the track immediately and preserves it through scans and restart. Choose the track or **Off** with the normal player controls.
+
+Rust stores managed files under the data directory. A managed track has a stable index that is separate from the existing sidecar and embedded indices. The index stays with the track across scans and restarts, and deleting it leaves other tracks at their published indices. An indexed library sidecar remains playable and read-only. Stock Web only offers **Delete** for managed tracks, and the native editor labels the library sidecar as read-only. Embedded tracks remain part of the media file. Removing a managed track removes its service-owned file. Stock Web's adjacent-item automatic subtitle matching uses array positions and may require reselecting a managed track after advancing to another item.
+
+Configure Open Subtitles to enable manual search and download. Searches use the language, media fingerprint when available, and movie or episode identity. Rust returns up to 40 results from the first provider page. The native **Perfect match** option filters to fingerprint matches. Download saves the chosen result with its language and available forced and hearing-impaired flags. Stock Web shows its queued-download message and loads the new track list the next time the editor opens. The native editor reloads immediately. An empty search returns an empty list. An upstream failure returns 502, and a download selection expires after 15 minutes or when its indexed media source changes. Configuration and media searches run only with operator opt-in. [Open Subtitles setup](../server/README.md#open-subtitles) · [Pinned subtitle controller](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/SubtitleController.cs)
+
+The Rust scope covers manual SRT upload and provider download, removal of managed files, and authorized raw SRT, VTT and cue JSON delivery. It leaves other upload formats, providers, source-sidecar deletion, delegated subtitle permission, subtitle editing and timed download tasks open. Removing a media entry or library can leave its unreferenced service-owned files behind. The default database backup includes managed SRT still referenced by the catalogue. The stock backup **Subtitles** checkbox remains unsupported and indexed library sidecars stay with the media.
+
+Run `cargo test --locked -p jellyfin-server managed_srt_routes_preserve_indexes_across_reconciliation_and_restore` with FFmpeg and FFprobe. For optional runtime replay set `JELLYFIN_QA_SUBTITLE_WEB` to the pinned stock Web assets or `JELLYFIN_QA_SUBTITLE_DESKTOP` to a Linux `flow-qa` build. The [replay script](../qa/server/managed_subtitles.py) lists its Python dependencies. Set `JELLYFIN_QA_SUBTITLE_PYTHON` to an interpreter that provides them.
 
 ### External SRT flags and initial selection
 

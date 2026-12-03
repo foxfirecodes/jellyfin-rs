@@ -1,14 +1,22 @@
 mod accounts;
 mod artwork;
+mod backup;
 mod diagnostics;
+mod health;
 mod hls;
 mod identify;
 mod library;
 mod library_admin;
+mod lists;
 mod playback_sessions;
 mod quick_connect;
+mod setup;
+mod subtitle_management;
 mod syncplay;
 mod tasks;
+mod trickplay;
+
+pub(crate) use self::setup::Setup;
 
 use self::library::{
     ancestors, empty_admin_page, empty_item_page, empty_page, episodes, filters, item, items,
@@ -19,7 +27,7 @@ use self::library::{
 use crate::{
     catalog::{
         Artwork, Catalog, CatalogState, EmbeddedSubtitle, FrameSize, H264Input, Item, Kind,
-        Main10Color, SubtitleFormat, Track, Video, cultures,
+        MONITOR_SETTLE, Main10Color, SubtitleFormat, Track, Video,
     },
     files,
     remux::{
@@ -38,7 +46,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
-use jellyfin_protocol::PlaybackReport;
+use jellyfin_protocol::{PlayMethod, PlaybackReport};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Value, json};
 use std::{
@@ -58,12 +66,16 @@ const COMPAT_VERSION: &str = "12.4.0";
 pub struct State(Arc<Server>);
 
 struct Server {
+    open_subtitles: Option<crate::open_subtitles::OpenSubtitles>,
     store: Arc<Store>,
     catalog: Arc<CatalogState>,
     web: Option<PathBuf>,
+    setup: Option<Setup>,
+    trickplay: trickplay::Trickplay,
     name: String,
     password_checks: Arc<Semaphore>,
     artwork_workers: Arc<Semaphore>,
+    backup_worker: Arc<Semaphore>,
     remux: Option<Arc<Remux>>,
     playback_access: Mutex<()>,
     syncplay: syncplay::SyncPlay,
@@ -91,12 +103,16 @@ impl State {
             series_metadata,
         ));
         Self(Arc::new(Server {
+            open_subtitles: None,
             store,
             catalog,
             web,
+            setup: None,
+            trickplay: trickplay::Trickplay::default(),
             name,
             password_checks: Arc::new(Semaphore::new(4)),
             artwork_workers: Arc::new(Semaphore::new(2)),
+            backup_worker: Arc::new(Semaphore::new(1)),
             remux,
             playback_access: Mutex::new(()),
             syncplay: syncplay::SyncPlay::default(),
@@ -107,12 +123,30 @@ impl State {
         }))
     }
 
+    pub(crate) fn with_open_subtitles(
+        mut self,
+        provider: Option<crate::open_subtitles::OpenSubtitles>,
+    ) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure an unshared server")
+            .open_subtitles = provider;
+        self
+    }
+
+    pub(crate) fn with_setup(mut self, setup: Option<Setup>) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure an unshared server")
+            .setup = setup;
+        self
+    }
+
     pub fn stop_catalog(&self) {
+        self.0.trickplay.stop();
         self.0.catalog.stop();
     }
 
     pub fn start_catalog(&self) {
-        tokio::spawn(self.0.catalog.clone().run_schedule());
+        self.0.catalog.start_background_tasks(MONITOR_SETTLE);
         if self.0.catalog.snapshot().libraries().next().is_some() {
             self.0
                 .catalog
@@ -127,7 +161,7 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(crate) fn catalog_for_test(&self) -> &crate::catalog::CatalogState {
+    pub(crate) fn catalog_for_test(&self) -> &Arc<crate::catalog::CatalogState> {
         &self.0.catalog
     }
 }
@@ -172,14 +206,9 @@ pub fn router(state: State) -> Router {
             "/system/configuration/network",
             get(accounts::network_config),
         )
-        .route(
-            "/localization/cultures",
-            get(|_: Scope| async { Json(cultures()) }),
-        )
-        .route(
-            "/localization/countries",
-            get(|_: Scope| async { Json(Vec::<Value>::new()) }),
-        )
+        .route("/localization/cultures", get(setup::cultures))
+        .route("/localization/countries", get(setup::countries))
+        .route("/localization/options", get(setup::localization_options))
         .route("/users/{user}/items", get(library::user_items))
         .route("/users/{user}/items/{id}", get(user_item))
         .route("/users/{user}/items/{id}/intros", get(user_intros))
@@ -188,7 +217,12 @@ pub fn router(state: State) -> Router {
         .route("/items/latest", get(latest))
         .route("/items/filters", get(filters))
         .route("/items/filters2", get(language_filters))
-        .route("/items/{id}", get(item))
+        .route(
+            "/items/{id}",
+            get(item)
+                .post(library::edit_metadata)
+                .delete(lists::delete_list),
+        )
         .route(
             "/userfavoriteitems/{id}",
             post(set_favorite).delete(set_favorite),
@@ -273,7 +307,7 @@ pub fn router(state: State) -> Router {
                 .delete(artwork::delete_uploaded_indexed),
         )
         .route("/items/{id}/ancestors", get(ancestors))
-        .route("/items/{id}/collections", get(empty_item_page))
+        .route("/items/{id}/collections", get(lists::collections_of))
         .route("/items/{id}/similar", get(empty_item_page))
         .route("/items/{id}/specialfeatures", get(no_features))
         .route("/items/{id}/intros", get(empty_item_page))
@@ -303,6 +337,14 @@ pub fn router(state: State) -> Router {
         .route("/videos/{id}/master.m3u8", get(hls::master))
         .route("/videos/{id}/main.m3u8", get(hls::main))
         .route("/videos/{id}/hls1/main/{file}", get(hls::media))
+        .route(
+            "/videos/{id}/trickplay/{width}/tiles.m3u8",
+            get(trickplay::manifest),
+        )
+        .route(
+            "/videos/{id}/trickplay/{width}/{file}",
+            get(trickplay::tile),
+        )
         .route("/videos/activeencodings", delete(hls::stop_encoding))
         .route("/videos/{id}/{file}", get(video))
         .route(
@@ -340,6 +382,70 @@ pub fn router(state: State) -> Router {
             "/users/authenticatewithquickconnect",
             post(quick_connect::authenticate),
         )
+        .route("/backup", get(backup::list))
+        .route("/backup/create", post(backup::create))
+        .route("/backup/manifest", get(backup::manifest))
+        .route("/backup/download", get(backup::download))
+        .route("/items/{id}/metadataeditor", get(library::metadata_editor))
+        .route(
+            "/videos/{id}/subtitles",
+            post(subtitle_management::upload)
+                .layer(DefaultBodyLimit::max(subtitle_management::MAX_UPLOAD_JSON)),
+        )
+        .route(
+            "/videos/{id}/subtitles/{index}",
+            delete(subtitle_management::remove),
+        )
+        .route(
+            "/items/{id}/remotesearch/subtitles/{value}",
+            get(subtitle_management::search).post(subtitle_management::download),
+        )
+        .route("/search/hints", get(library::search_hints))
+        .route("/playlists", post(lists::create_playlist))
+        .route(
+            "/playlists/{id}",
+            get(lists::get_playlist).post(lists::update_playlist),
+        )
+        .route(
+            "/playlists/{id}/items",
+            get(lists::playlist_items)
+                .post(lists::playlist_members)
+                .delete(lists::playlist_members),
+        )
+        .route(
+            "/playlists/{id}/items/{entry}/move/{index}",
+            post(lists::move_entry),
+        )
+        .route("/playlists/{id}/users", get(lists::playlist_users))
+        .route(
+            "/playlists/{id}/users/{user}",
+            get(lists::playlist_user)
+                .post(lists::set_playlist_user)
+                .delete(lists::remove_playlist_user),
+        )
+        .route("/playlists/{id}/share", post(lists::invite))
+        .route("/collections", post(lists::create_collection))
+        .route(
+            "/collections/{id}/items",
+            post(lists::collection_members).delete(lists::collection_members),
+        )
+        .route("/system/ping", get(health::ping).post(health::ping))
+        .route("/health", get(health::health))
+        .route(
+            "/setup",
+            get(setup::entry)
+                .post(setup::claim)
+                .layer(axum::middleware::map_response(setup::entry_response)),
+        )
+        .route(
+            "/startup/configuration",
+            get(setup::configuration).post(setup::configure),
+        )
+        .route("/startup/user", get(setup::user).post(setup::create_user))
+        .route("/startup/firstuser", get(setup::user))
+        .route("/startup/remoteaccess", post(setup::remote_access))
+        .route("/startup/complete", post(setup::complete))
+        .route("/health/ready", get(health::readiness))
         .with_state(state.clone());
     Router::new()
         .route("/", get(web_redirect))
@@ -664,20 +770,32 @@ fn check_user(id: &str, account: &Account) -> ApiResult<()> {
     }
 }
 
+const PRODUCT_NAME: &str = "Jellyfin Server";
+
 fn public_dto(server: &Server) -> Value {
     json!({
         "Id": server.store.server_id, "ServerName": server.name, "Version": COMPAT_VERSION,
-        "ProductName": "Jellyfin Server", "OperatingSystem": std::env::consts::OS,
+        "ProductName": PRODUCT_NAME, "OperatingSystem": std::env::consts::OS,
         "StartupWizardCompleted": true,
     })
 }
 
-async fn public_info(ExtractState(state): ExtractState<State>) -> Json<Value> {
-    Json(public_dto(&state.0))
+async fn public_info(
+    ExtractState(state): ExtractState<State>,
+    headers: HeaderMap,
+) -> (HeaderMap, Json<Value>) {
+    let mut info = public_dto(&state.0);
+    if setup::browser_setup_pending(&state, &headers) {
+        info["StartupWizardCompleted"] = json!(false);
+    }
+    let mut response_headers = setup::no_store();
+    response_headers.insert(header::VARY, "Cookie".parse().expect("valid header"));
+    (response_headers, Json(info))
 }
 
 async fn system_info(ExtractState(state): ExtractState<State>, _: Scope) -> Json<Value> {
     let mut info = public_dto(&state.0);
+    info["SupportsLibraryMonitor"] = json!(true);
     // Stock Playback settings enumerate this array before enabling the form.
     info["CastReceiverApplications"] = json!([]);
     Json(info)
@@ -996,7 +1114,7 @@ async fn video(
 async fn subtitle(
     ExtractState(state): ExtractState<State>,
     scope: Scope,
-    Path((id, source, index, file)): Path<(String, String, usize, String)>,
+    Path((id, source, index, file)): Path<(String, String, i32, String)>,
 ) -> ApiResult<Response> {
     let (item, video) = video_item(&scope, &id)?;
     if !scope.catalog.verify_root(item).await {
@@ -1020,14 +1138,14 @@ async fn subtitle(
     }
     if file.eq_ignore_ascii_case("Stream.ass")
         && let Some((track, _)) = item.embedded_subtitles(&video).find(|(track, codec)| {
-            *codec == EmbeddedSubtitle::Ass && item.wire_stream_index(track.index) as usize == index
+            *codec == EmbeddedSubtitle::Ass && item.wire_stream_index(track.index) == index
         })
     {
         let remux = state.0.remux.as_ref().ok_or(NOT_FOUND)?;
         let bytes = remux.text_asset(input, TextAsset::Ass(track.index)).await?;
         return Ok(subtitle_response("text/x-ssa", bytes));
     }
-    let track = item.subtitles.get(index).ok_or(NOT_FOUND)?.clone();
+    let track = item.external_subtitle(index).ok_or(NOT_FOUND)?.clone();
     let format = file
         .to_ascii_lowercase()
         .strip_prefix("stream.")
@@ -1716,9 +1834,8 @@ async fn get_playback_info(
             .device_profile
             .as_ref()
             .is_some_and(DeviceProfile::accepts_external_ass);
-    let external_sidecar = selected_subtitle
-        .and_then(|index| usize::try_from(index).ok())
-        .is_some_and(|index| index < item.subtitles.len() && external_format.is_some());
+    let external_sidecar = external_format.is_some()
+        && selected_subtitle.is_some_and(|index| item.external_subtitle(index).is_some());
     let embedded = selected_subtitle.and_then(|selected| {
         item.embedded_subtitles(&video)
             .find(|(track, _)| item.wire_stream_index(track.index) == selected)
@@ -1741,10 +1858,15 @@ async fn get_playback_info(
             dto["RunTimeTicks"] = Value::Null;
         }
         if let Some(format) = external_format {
-            for index in 0..item.subtitles.len() {
-                let track = &mut dto["MediaStreams"][index];
-                track["DeliveryMethod"] = json!("External");
-                track["DeliveryUrl"] = json!(subtitle_url(index as i32, format.extension()));
+            for track in dto["MediaStreams"].as_array_mut().expect("media streams") {
+                if let Some(index) = track["Index"]
+                    .as_i64()
+                    .and_then(|index| i32::try_from(index).ok())
+                    && item.external_subtitle(index).is_some()
+                {
+                    track["DeliveryMethod"] = json!("External");
+                    track["DeliveryUrl"] = json!(subtitle_url(index, format.extension()));
+                }
             }
         }
         if request.device_profile.is_some()
@@ -1802,9 +1924,7 @@ async fn get_playback_info(
         let mut dto = media_source(true);
         dto["DefaultAudioStreamIndex"] =
             json!(audio.map(|track| item.wire_stream_index(track.index)));
-        let external_index = subtitle
-            .and_then(|index| usize::try_from(index).ok())
-            .filter(|index| *index < item.subtitles.len());
+        let external_index = subtitle.filter(|&index| item.external_subtitle(index).is_some());
         if external_index.is_some() && request.device_profile.is_some() && external_format.is_none()
         {
             return Ok(no_stream());
@@ -2345,6 +2465,15 @@ fn report(
         .play_session_id
         .as_ref()
         .is_some_and(|id| id.len() > 128)
+        || report.previous_play_session_id.as_ref().is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 128
+                || event == PlaybackEvent::Start
+                || report
+                    .play_session_id
+                    .as_ref()
+                    .is_none_or(|next| next.is_empty() || next == id)
+        })
         || report.position_ticks.is_some_and(|position| position < 0)
     {
         return Err(BAD_REQUEST);
@@ -2374,6 +2503,11 @@ fn report(
         &report,
         event,
         |previous| {
+            if let Some(expected) = &report.previous_play_session_id {
+                // Direct Play has no encoder offer to prove the transition.
+                return previous.strip_prefix("id:") == Some(expected.as_str())
+                    && (initialized || report.play_method == Some(PlayMethod::DirectPlay));
+            }
             // Web changes its HLS session when it changes quality and continues reporting
             // progress without sending another Start. Only an initialized, owned offer can
             // replace the prior session after Web has retired its encoding.

@@ -5,11 +5,13 @@ use crate::platform::StartupCheckpoint;
 use crate::{
     APP_NAME,
     jellyfin::{
-        Client, Item, ItemKind, ItemPage, PlaybackOptions,
+        Client, Item, ItemKind, ItemPage, PlaybackOptions, Quality,
         home::{
             LiveView, NextUpOptions,
             library::{BrowseOptions, LibrarySort, is_video_library},
+            lists::ListKind,
         },
+        search::SearchType,
     },
     job::Job,
     platform::{Host, PlaybackIntent},
@@ -31,13 +33,17 @@ mod episodes;
 mod feedback;
 mod flow_qa;
 mod home;
+mod library_facets;
+mod list_management;
 #[cfg(not(target_os = "android"))]
 mod navigation;
 mod play_queue;
+mod playback_preferences;
 #[cfg(not(target_os = "android"))]
 mod player;
 mod quick_connect;
 mod scroll;
+mod search;
 #[cfg(all(target_os = "linux", feature = "flow-qa"))]
 pub(crate) use scroll::calibration::run as run_scroll_calibration;
 mod syncplay;
@@ -78,6 +84,7 @@ enum SessionAction {
         id: String,
         view: LibraryView,
     },
+    SavePlaybackQuality(Quality),
     #[cfg(not(target_os = "android"))]
     Feedback,
 }
@@ -106,9 +113,11 @@ struct Settings {
     next_up: HashMap<String, NextUpOptions>,
     #[serde(default)]
     library_views: HashMap<String, HashMap<String, LibraryView>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    playback_quality: HashMap<String, u32>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 struct LibraryView {
     browse: BrowseOptions,
@@ -137,11 +146,49 @@ impl Settings {
                 player: PlayerPreferences::default(),
                 next_up: HashMap::new(),
                 library_views: HashMap::new(),
+                playback_quality: HashMap::new(),
             })
     }
 
     fn save(&self, path: &Path) -> Result<()> {
         crate::storage::write_json(path, self)
+    }
+
+    fn playback_quality(&self, account: &str) -> Quality {
+        self.playback_quality
+            .get(account)
+            .copied()
+            .and_then(Quality::from_id)
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod playback_settings_tests {
+    use super::*;
+
+    #[test]
+    fn local_quality_is_scoped_to_both_server_and_viewer_and_defaults_to_auto() {
+        let account = "https://first.example/#alice";
+        let mut settings = Settings::load(None);
+        assert_eq!(settings.playback_quality(account), Quality::Auto);
+        settings
+            .playback_quality
+            .insert(account.into(), Quality::Bitrate(720_000).id());
+        let restored: Settings =
+            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert_eq!(
+            restored.playback_quality(account),
+            Quality::Bitrate(720_000)
+        );
+        assert_eq!(
+            restored.playback_quality("https://first.example/#bob"),
+            Quality::Auto
+        );
+        assert_eq!(
+            restored.playback_quality("https://second.example/#alice"),
+            Quality::Auto
+        );
     }
 }
 
@@ -160,8 +207,12 @@ struct Session {
     changing: Option<Job<(String, Change)>>,
     preparing: Option<Job<(Selection, Play)>>,
     queue: Queue,
+    playback_editor: Option<playback_preferences::Editor>,
     artwork: Artwork,
     search: String,
+    search_draft: search::Draft,
+    #[cfg(target_os = "android")]
+    search_dialog: Option<(String, Option<u32>)>,
     selected: Option<Item>,
     playback: Playback,
     playback_refresh_page: Option<u64>,
@@ -172,12 +223,15 @@ struct Session {
     player_overlay: player::Overlay,
     #[cfg(target_os = "android")]
     player_tracks: (bool, bool),
+    #[cfg(target_os = "android")]
+    player_queue_menu: Option<String>,
     next_page_id: u64,
     drawer_open: bool,
     #[cfg(not(target_os = "android"))]
     navigation: navigation::Navigation,
     recording: Option<(Item, bool)>,
     episode_dialog: Option<episodes::Dialog>,
+    list_management: Option<list_management::Dialog>,
 }
 
 #[derive(Clone)]
@@ -196,7 +250,10 @@ enum Destination {
         series: String,
         season: String,
     },
-    Search(String),
+    Search {
+        term: String,
+        kind: SearchType,
+    },
 }
 
 impl Destination {
@@ -206,7 +263,7 @@ impl Destination {
             Self::HomeList(catalog) => catalog.title(),
             Self::Details(item) | Self::Related(item) | Self::Folder(item) => item.name.clone(),
             Self::Series { name, .. } | Self::Season { name, .. } => name.clone(),
-            Self::Search(_) => "Search results".into(),
+            Self::Search { .. } => "Search results".into(),
         }
     }
 
@@ -222,7 +279,20 @@ impl Destination {
         }
     }
 
-    fn load(&self, client: &Client, start: usize, options: BrowseOptions) -> Result<ItemPage> {
+    fn list_section(&self) -> Option<ListKind> {
+        let section = match self {
+            Self::HomeList(Catalog::Library(_, landing)) => Some(landing.key),
+            Self::Folder(item) => item.collection_type.as_deref(),
+            _ => None,
+        };
+        match section {
+            Some("playlists") => Some(ListKind::Playlist),
+            Some("collections" | "boxsets") => Some(ListKind::Collection),
+            _ => None,
+        }
+    }
+
+    fn load(&self, client: &Client, start: usize, options: &BrowseOptions) -> Result<ItemPage> {
         match self {
             Self::Home => unreachable!("Home loads its own feeds"),
             Self::HomeList(catalog) => catalog.load(client, start, options),
@@ -235,7 +305,7 @@ impl Destination {
                 client.playlist_items(&item.id, start)
             }
             Self::Folder(item) if is_video_library(item) => {
-                client.library_children(&item.id, start, options)
+                client.library_children(item, start, options)
             }
             Self::Folder(item) => client.children(&item.id, start),
             Self::Series { id, .. } if start == 0 => {
@@ -251,7 +321,7 @@ impl Destination {
             }
             Self::Series { id, .. } => client.episodes(id, None, start),
             Self::Season { series, season, .. } => client.episodes(series, Some(season), start),
-            Self::Search(term) => client.search(term, start),
+            Self::Search { term, kind } => client.search(term, *kind, start),
         }
     }
 }
@@ -263,6 +333,7 @@ struct Page {
     episode_rail: Vec<Item>,
     playback_options: PlaybackOptions,
     library_options: BrowseOptions,
+    library_facets: library_facets::Panel,
     request: Option<Job<LoadedPage>>,
     error: Option<String>,
     offset: usize,
@@ -287,6 +358,7 @@ impl Page {
             episode_rail: Vec::new(),
             playback_options: PlaybackOptions::default(),
             library_options: BrowseOptions::default(),
+            library_facets: library_facets::Panel::default(),
             request: None,
             error: None,
             offset: 0,
@@ -486,7 +558,15 @@ impl App {
                         .get(&account)
                         .cloned()
                         .unwrap_or_default();
-                    self.session = Some(Session::new(ctx, client, next_up, library_views, startup));
+                    let quality = self.settings.playback_quality(&account);
+                    self.session = Some(Session::new(
+                        ctx,
+                        client,
+                        next_up,
+                        library_views,
+                        startup,
+                        quality,
+                    ));
                     #[cfg(target_os = "android")]
                     self.host.startup(StartupCheckpoint::SessionReady);
                 }
@@ -547,7 +627,7 @@ impl App {
             None => "login",
             Some(Destination::Home) => "home",
             Some(Destination::Details(_)) => "details",
-            Some(Destination::Search(_)) => "search",
+            Some(Destination::Search { .. }) => "search",
             Some(_) => "browse",
         };
         self.feedback = Some(feedback::Dialog::new(address, screen));
@@ -699,6 +779,7 @@ impl App {
                 }
             }
             if let Ok(Some(action)) = self.host.take_player_sync_action() {
+                let was_in_sync = session.playback.in_sync();
                 session.syncplay.player_menu_action(
                     ctx,
                     &session.client,
@@ -706,6 +787,7 @@ impl App {
                     &self.host,
                     &action,
                 );
+                session.adopt_detached_playback(was_in_sync);
             }
             if let Ok(Some(name)) = self.host.take_sync_group_name() {
                 session.syncplay.create(name);
@@ -714,17 +796,38 @@ impl App {
                 if matches!(intent, PlaybackIntent::Stop) {
                     session.stop_playback();
                 } else if matches!(intent, PlaybackIntent::Next | PlaybackIntent::Previous) {
-                    session.skip_playback(intent);
+                    session.skip_playback(ctx, intent);
                 } else if session.playback.in_sync() {
                     session.syncplay.intent(intent, &mut session.playback);
                 }
             }
-            if let Ok(Some(term)) = self.host.take_search() {
-                session.open_search(ctx, &term);
+            while let Ok(Some([scope, action, id])) = self.host.take_player_queue_action() {
+                match action {
+                    0 => {
+                        session.player_queue_menu = Some(String::new());
+                    }
+                    1 => session.player_queue_menu = None,
+                    _ => {
+                        if let Some(edit) = session.queue.menu_edit(scope, action, id) {
+                            session.edit_queue(ctx, edit);
+                        }
+                    }
+                }
             }
+            if let Some((quality, selection)) = self.host.take_quality_change() {
+                session
+                    .playback
+                    .change_quality(ctx, &session.client, quality, selection);
+            }
+            session.update_search_dialog(ctx, &self.host);
             if self.host.take_back().unwrap_or(false) {
                 if egui::Popup::is_any_open(ctx) {
                     egui::Popup::close_all(ctx);
+                    return;
+                } else if let Some(editor) = &mut session.playback_editor {
+                    if editor.back() {
+                        session.playback_editor = None;
+                    }
                     return;
                 } else if std::mem::take(&mut session.syncplay.menu_open)
                     || session.preparing.take().is_some()
@@ -739,6 +842,11 @@ impl App {
                 } else if let Some(dialog) = &session.episode_dialog {
                     if dialog.dismissible() {
                         session.episode_dialog = None;
+                    }
+                    return;
+                } else if let Some(dialog) = &session.list_management {
+                    if dialog.can_close() {
+                        session.list_management = None;
                     }
                     return;
                 } else if !session.home.close_editor()
@@ -844,7 +952,7 @@ impl eframe::App for App {
                 }
             }
             #[cfg(target_os = "linux")]
-            session.media_keys(&self.host);
+            session.media_keys(ctx, &self.host);
             session
                 .syncplay
                 .tick(ctx, &session.client, &mut session.playback);
@@ -886,9 +994,9 @@ impl eframe::App for App {
                 Some(SessionAction::SaveLibraryView { id, view }) => {
                     self.settings
                         .library_views
-                        .entry(account)
+                        .entry(account.clone())
                         .or_default()
-                        .insert(id.clone(), *view);
+                        .insert(id.clone(), view.clone());
                     true
                 }
                 _ => false,
@@ -924,6 +1032,29 @@ impl eframe::App for App {
                     #[cfg(target_os = "android")]
                     if let Err(error) = self.host.prompt_quick_connect_approval() {
                         self.message = Some(error.to_string());
+                    }
+                }
+                Some(SessionAction::SavePlaybackQuality(quality)) => {
+                    let previous = self
+                        .settings
+                        .playback_quality
+                        .insert(account.clone(), quality.id());
+                    let saved = self
+                        .settings_path
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("App settings storage is unavailable"))
+                        .and_then(|path| self.settings.save(path));
+                    match saved {
+                        Ok(()) => session.queue.default_quality = quality,
+                        Err(error) => {
+                            if let Some(previous) = previous {
+                                self.settings.playback_quality.insert(account, previous);
+                            } else {
+                                self.settings.playback_quality.remove(&account);
+                            }
+                            self.message =
+                                Some(format!("Could not save the default video quality: {error}"));
+                        }
                     }
                 }
                 Some(SessionAction::SaveLibraryView { .. }) | None => {}
@@ -974,7 +1105,7 @@ impl eframe::App for App {
                     let title = if screen == "favorites" {
                         "Favorites".into()
                     } else {
-                        session.destination().title()
+                        session.page_title()
                     };
                     (screen, title, ready)
                 }
@@ -1006,7 +1137,7 @@ impl Session {
             .map(|(title, started)| (title, started && self.player_overlay.has_frame))
             .or_else(|| {
                 self.queue
-                    .pending(&self.playback)
+                    .pending(&self.playback, self.client.episode_autoplay())
                     .map(|(item, _)| (item.playback_title(), false))
             })
     }
@@ -1022,6 +1153,7 @@ impl Session {
         next_up: NextUpOptions,
         library_views: HashMap<String, LibraryView>,
         mut startup: home::Startup,
+        quality: Quality,
     ) -> Self {
         let starting_home = !startup.has_home();
         let artwork = Artwork::new(
@@ -1042,8 +1174,12 @@ impl Session {
             page: Page::new(0),
             changing: None,
             preparing: None,
-            queue: Queue::default(),
+            queue: Queue::with_default_quality(quality),
+            playback_editor: None,
             search: String::new(),
+            search_draft: search::Draft::default(),
+            #[cfg(target_os = "android")]
+            search_dialog: None,
             selected: None,
             playback: Playback::Idle,
             playback_refresh_page: None,
@@ -1054,17 +1190,66 @@ impl Session {
             player_overlay: player::Overlay::default(),
             #[cfg(target_os = "android")]
             player_tracks: (false, false),
+            #[cfg(target_os = "android")]
+            player_queue_menu: None,
             next_page_id: 1,
             drawer_open: false,
             #[cfg(not(target_os = "android"))]
             navigation: navigation::Navigation::default(),
             recording: None,
             episode_dialog: None,
+            list_management: None,
+        }
+    }
+
+    fn draw_list_management(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.list_management else {
+            return;
+        };
+        if dialog.page != self.page.id {
+            self.list_management = None;
+            return;
+        }
+        let (close, event) = dialog.draw(ctx, &self.client);
+        if close {
+            self.list_management = None;
+        }
+        match event {
+            Some(list_management::Event::Loaded(item)) => {
+                if matches!(&self.destination, Destination::Folder(open) if open.id == item.id) {
+                    self.destination = Destination::Folder(item);
+                }
+            }
+            Some(list_management::Event::Changed) => {
+                self.home.reload(ctx, &self.client);
+                self.invalidate_watch_history();
+                self.fetch(ctx, 0);
+            }
+            Some(list_management::Event::Deleted(id)) => {
+                self.home.reload(ctx, &self.client);
+                self.history.retain(|(destination, _)| {
+                    !matches!(destination, Destination::Folder(item) | Destination::Details(item) if item.id == id)
+                });
+                self.invalidate_watch_history();
+                if !self.back(ctx) {
+                    self.navigate(ctx, Destination::Home);
+                }
+            }
+            None => {}
         }
     }
 
     fn destination(&self) -> &Destination {
         &self.destination
+    }
+
+    fn page_title(&self) -> String {
+        let item = match self.destination() {
+            Destination::Details(_) => self.page.contents.items.first(),
+            Destination::Series { .. } | Destination::Season { .. } => self.page.summary.as_ref(),
+            _ => None,
+        };
+        item.map_or_else(|| self.destination().title(), |item| item.name.clone())
     }
 
     fn is_home(&self) -> bool {
@@ -1089,7 +1274,7 @@ impl Session {
                 Destination::HomeList(_)
                     | Destination::Folder(_)
                     | Destination::Related(_)
-                    | Destination::Search(_)
+                    | Destination::Search { .. }
             )
         {
             self.refresh_watch_page(ctx);
@@ -1139,18 +1324,18 @@ impl Session {
         if options != self.page.library_options {
             self.page.contents.items.clear();
             self.page.contents.next = None;
-            self.page.library_options = options;
+            self.page.library_options = options.clone();
         }
         self.page.error = None;
         self.page.offset = offset;
         self.page.request = Some(Job::start(ctx, move || {
-            let mut contents = destination.load(&client, offset, options)?;
+            let mut contents = destination.load(&client, offset, &options)?;
             // A background refresh keeps enough results for the current scroll position.
             let mut loaded_offset = offset;
             while contents.items.len() < minimum_items
                 && let Some(next) = contents.next.filter(|&next| next > loaded_offset)
             {
-                let more = destination.load(&client, next, options)?;
+                let more = destination.load(&client, next, &options)?;
                 contents.items.extend(more.items);
                 contents.next = more.next;
                 loaded_offset = next;
@@ -1191,6 +1376,7 @@ impl Session {
     }
 
     fn navigate(&mut self, ctx: &egui::Context, destination: Destination) {
+        self.close_search();
         let previous = std::mem::replace(&mut self.destination, destination);
         let page = std::mem::replace(&mut self.page, Page::new(self.next_page_id));
         self.next_page_id += 1;
@@ -1199,10 +1385,11 @@ impl Session {
     }
 
     fn library_view(&self, id: &str) -> LibraryView {
-        self.library_views.get(id).copied().unwrap_or_default()
+        self.library_views.get(id).cloned().unwrap_or_default()
     }
 
     fn back(&mut self, ctx: &egui::Context) -> bool {
+        self.close_search();
         if let Some((destination, page)) = self.history.pop() {
             self.destination = destination;
             self.page = page;
@@ -1231,10 +1418,16 @@ impl Session {
             return;
         }
         self.search = term.to_owned();
-        if matches!(self.destination(), Destination::Search(_)) {
+        if matches!(self.destination(), Destination::Search { .. }) {
             self.back(ctx);
         }
-        self.navigate(ctx, Destination::Search(term.to_owned()));
+        self.navigate(
+            ctx,
+            Destination::Search {
+                term: term.to_owned(),
+                kind: SearchType::All,
+            },
+        );
     }
 
     fn open_item(&mut self, ctx: &egui::Context, item: Item) {
@@ -1385,7 +1578,7 @@ impl Session {
 
     fn submit_playback(&mut self, ctx: &egui::Context, selection: Selection, play: Play) {
         if self.syncplay.joined() {
-            self.queue = Queue::default();
+            self.queue.clear();
             self.syncplay.submit(&selection, play);
         } else {
             self.queue
@@ -1401,13 +1594,43 @@ impl Session {
         }
     }
 
-    fn skip_playback(&mut self, intent: PlaybackIntent) {
+    fn skip_playback(&mut self, ctx: &egui::Context, intent: PlaybackIntent) {
         if self.playback.in_sync() {
             self.syncplay.intent(intent, &mut self.playback);
-        } else if matches!(intent, PlaybackIntent::Previous) {
-            self.queue.previous(&mut self.playback);
-        } else if matches!(intent, PlaybackIntent::Next) {
-            self.queue.next(&mut self.playback);
+        } else if !self.syncplay.joined() {
+            self.queue.skip(
+                &mut self.playback,
+                ctx,
+                &self.client,
+                matches!(intent, PlaybackIntent::Next),
+            );
+        }
+    }
+
+    fn local_queue_allowed(&self) -> bool {
+        self.playback.busy() && !self.syncplay.joined() && !self.playback.in_sync()
+    }
+
+    fn draw_syncplay(&mut self, ctx: &egui::Context, host: &Host) {
+        let was_in_sync = self.playback.in_sync();
+        self.syncplay
+            .draw(ctx, &self.client, &mut self.playback, host);
+        self.adopt_detached_playback(was_in_sync);
+    }
+
+    fn adopt_detached_playback(&mut self, was_in_sync: bool) {
+        if was_in_sync
+            && self.local_queue_allowed()
+            && let Some(item) = self.playback.active_item()
+        {
+            self.queue.adopt(item.clone());
+        }
+    }
+
+    fn edit_queue(&mut self, ctx: &egui::Context, action: play_queue::Action) {
+        if self.local_queue_allowed() {
+            self.queue
+                .act(&mut self.playback, ctx, &self.client, action);
         }
     }
 
@@ -1421,12 +1644,14 @@ impl Session {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn desktop_transport(&mut self, intent: PlaybackIntent) {
+    fn desktop_transport(&mut self, ctx: &egui::Context, intent: PlaybackIntent) {
         use crate::platform::PlayerCommand;
 
         let command = match intent {
             PlaybackIntent::Stop => return self.stop_playback(),
-            PlaybackIntent::Next | PlaybackIntent::Previous => return self.skip_playback(intent),
+            PlaybackIntent::Next | PlaybackIntent::Previous => {
+                return self.skip_playback(ctx, intent);
+            }
             PlaybackIntent::Pause(paused) => PlayerCommand::Pause(paused),
             PlaybackIntent::Seek(position) => PlayerCommand::Seek(position),
         };
@@ -1438,7 +1663,7 @@ impl Session {
     }
 
     #[cfg(target_os = "linux")]
-    fn media_keys(&mut self, host: &Host) {
+    fn media_keys(&mut self, ctx: &egui::Context, host: &Host) {
         use crate::platform::mpris::Action;
 
         let Ok(first) = host.media_keys.commands.try_recv() else {
@@ -1463,7 +1688,7 @@ impl Session {
             } else {
                 now = None;
             }
-            self.desktop_transport(intent);
+            self.desktop_transport(ctx, intent);
         }
     }
 
@@ -1477,7 +1702,9 @@ impl Session {
         match action {
             HomeAction::Library(item) => self.open_library(ctx, item),
             HomeAction::Open(item) => {
-                if matches!(item.kind, ItemKind::Series | ItemKind::Season) {
+                if matches!(item.kind, ItemKind::Series | ItemKind::Season)
+                    || ListKind::from_item(&item).is_some()
+                {
                     self.browse_item(ctx, item);
                 } else {
                     self.navigate(ctx, Destination::Details(item));
@@ -1554,9 +1781,23 @@ impl Session {
             self.player_tracks = tracks;
             _host.set_track_availability(tracks.0, tracks.1);
         }
+        #[cfg(target_os = "android")]
+        if self.player_queue_menu.is_some() {
+            let menu = self
+                .local_queue_allowed()
+                .then(|| self.queue.menu_json())
+                .flatten();
+            if menu != self.player_queue_menu {
+                _host.show_player_queue_menu(menu.as_deref().unwrap_or(""));
+                self.player_queue_menu = menu;
+            }
+        }
         #[cfg(not(target_os = "android"))]
         {
-            let pending = self.queue.pending(&self.playback);
+            let local_queue = self.local_queue_allowed().then_some(&self.queue);
+            let pending = self
+                .queue
+                .pending(&self.playback, self.client.episode_autoplay());
             if let Some(mut view) = self.playback.view(pending) {
                 view.buffering |= self.syncplay.local_buffering();
                 let intents = std::cell::RefCell::new(Vec::new());
@@ -1567,13 +1808,14 @@ impl Session {
                     preferences,
                     favorite_enabled,
                     tracks,
+                    local_queue,
                     &|command| intents.borrow_mut().push(command),
                 );
                 for intent in intents.into_inner() {
-                    self.desktop_transport(intent);
+                    self.desktop_transport(ctx, intent);
                 }
                 match action {
-                    Some(player::Action::Stop) => self.desktop_transport(PlaybackIntent::Stop),
+                    Some(player::Action::Stop) => self.desktop_transport(ctx, PlaybackIntent::Stop),
                     Some(player::Action::Favorite) => {
                         if let Some(view) = self.playback.view(None) {
                             let item = view.item.clone();
@@ -1581,12 +1823,15 @@ impl Session {
                             self.home_action(ctx, HomeAction::Change(item, change), message);
                         }
                     }
-                    Some(player::Action::Skip(intent)) => self.desktop_transport(intent),
+                    Some(player::Action::Skip(intent)) => self.desktop_transport(ctx, intent),
                     Some(player::Action::SyncPlay) => self.syncplay.open_menu(ctx, &self.client),
+                    Some(player::Action::Queue(action)) => self.edit_queue(ctx, action),
+                    Some(player::Action::Quality(quality)) => {
+                        self.playback.change_quality(ctx, &self.client, quality);
+                    }
                     None => {}
                 }
-                self.syncplay
-                    .draw(ctx, &self.client, &mut self.playback, _host);
+                self.draw_syncplay(ctx, _host);
                 return None;
             }
             self.player_overlay.close(ctx);
@@ -1737,6 +1982,14 @@ impl Session {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let profile = header_icon(ui, HeaderIcon::Account);
                             egui::Popup::menu(&profile).show(|ui| {
+                                if flow_qa::button(ui, "Playback settings").clicked() {
+                                    self.playback_editor = Some(playback_preferences::Editor::new(
+                                        ctx,
+                                        &self.client,
+                                        self.queue.default_quality,
+                                    ));
+                                    ui.close();
+                                }
                                 if ui
                                     .add_enabled(
                                         self.home.can_edit(),
@@ -1755,7 +2008,7 @@ impl Session {
                                         }
                                         Destination::Home => "home",
                                         Destination::Details(_) => "details",
-                                        Destination::Search(_) => "search",
+                                        Destination::Search { .. } => "search",
                                         _ => "browse",
                                     };
                                     if let Err(error) = _host.show_control(screen) {
@@ -1788,29 +2041,25 @@ impl Session {
                             }
                             let search_button = header_icon(ui, HeaderIcon::Search);
                             #[cfg(not(target_os = "android"))]
-                            egui::Popup::menu(&search_button).show(|ui| {
-                                let field = ui.add(
-                                    egui::TextEdit::singleline(&mut self.search)
-                                        .desired_width(230.0)
-                                        .hint_text("Search library"),
-                                );
-                                if search_button.clicked() {
-                                    field.request_focus();
-                                }
-                                if ui.button("Search").clicked()
-                                    || (field.lost_focus()
-                                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                                {
-                                    self.open_search(ctx, &self.search.clone());
-                                    *message = None;
-                                    ui.close();
-                                }
-                            });
+                            if let Some(action) = self.search_draft.popup(
+                                ui,
+                                &search_button,
+                                &self.client,
+                                &mut self.search,
+                            ) {
+                                self.apply_search(ctx, action);
+                                *message = None;
+                            }
                             #[cfg(target_os = "android")]
-                            if search_button.clicked()
-                                && let Err(error) = _host.show_search(&self.search)
-                            {
-                                *message = Some(error.to_string());
+                            if search_button.clicked() {
+                                let dialog = Uuid::new_v4().to_string();
+                                match _host.show_search(&dialog, &self.search) {
+                                    Ok(()) => {
+                                        self.search_draft.close();
+                                        self.search_dialog = Some((dialog, None));
+                                    }
+                                    Err(error) => *message = Some(error.to_string()),
+                                }
                             }
                             #[cfg(not(target_os = "android"))]
                             if header_icon(
@@ -1987,33 +2236,62 @@ impl Session {
                         && (!matches!(self.destination(), Destination::Details(_))
                             || self.page.contents.items.is_empty()))
                 {
-                    ui.heading(
-                        RichText::new(self.destination().title())
-                            .size(27.0)
-                            .strong(),
-                    );
+                    ui.heading(RichText::new(self.page_title()).size(27.0).strong());
                 }
-                if let Destination::Search(term) = self.destination() {
-                    ui.label(term);
+                if let Destination::Search { term, kind } = &mut self.destination {
+                    ui.label(term.as_str());
+                    if search::types(ui, kind) {
+                        self.page = Page::new(self.next_page_id);
+                        self.next_page_id += 1;
+                        self.fetch(ctx, 0);
+                    }
+                }
+                if let Some(kind) = self.destination().list_section()
+                    && (kind == ListKind::Playlist || self.home.can_manage_collections())
+                    && flow_qa::button(ui, kind.create_label()).clicked()
+                {
+                    self.home.edit_list(ctx, &self.client, kind, Vec::new());
+                }
+                if let Destination::Folder(item) = &self.destination
+                    && let Some(kind) = ListKind::from_item(item)
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        if flow_qa::button(ui, "Play all").clicked() {
+                            action = Some(HomeAction::Play(item.clone(), Play::Beginning));
+                        }
+                        let manageable = item.can_manage_list.unwrap_or(
+                            kind == ListKind::Playlist || self.home.can_manage_collections(),
+                        );
+                        if manageable && flow_qa::button(ui, kind.manage_label()).clicked() {
+                            self.list_management = Some(list_management::Dialog::new(
+                                ctx,
+                                &self.client,
+                                item,
+                                kind,
+                                self.home.can_manage_collections(),
+                                self.page.id,
+                            ));
+                        }
+                    });
                 }
                 let mut layout = LibraryLayout::Grid;
-                if let Some(library) = self.destination().video_library() {
-                    let library = library.id.clone();
-                    let previous = self.library_view(&library);
-                    let mut view = previous;
+                if let Some(library) = self.destination().video_library().cloned() {
+                    let previous = self.library_view(&library.id);
+                    let mut view = previous.clone();
                     let ready = self.page.request.is_none() && !self.page.contents.items.is_empty();
                     let play = library_controls(
                         ui,
                         &mut view,
                         ready,
                         self.page.contents.items.len() > 1 || self.page.contents.next.is_some(),
+                        (&mut self.page.library_facets, &self.client, &library),
                     );
                     layout = view.layout;
                     if view != previous {
-                        self.library_views.insert(library.clone(), view);
+                        self.library_views.insert(library.id.clone(), view.clone());
                         session_action = Some(SessionAction::SaveLibraryView {
-                            id: library.clone(),
-                            view,
+                            id: library.id.clone(),
+                            view: view.clone(),
                         });
                     }
                     if view.browse != previous.browse {
@@ -2023,7 +2301,7 @@ impl Session {
                         let client = self.client.clone();
                         let options = view.browse;
                         self.preparing = Some(Job::start(ctx, move || {
-                            let items = client.library_queue(&library, options)?;
+                            let items = client.library_queue(&library, &options)?;
                             Ok((play.selection(items), play))
                         }));
                     }
@@ -2156,12 +2434,25 @@ impl Session {
             self.home_action(ctx, action, message);
         }
         self.home.draw_editor(ctx, &self.client);
-        if let Some(item) = self.home.draw_list_editor(ctx, &self.client) {
-            self.navigate(ctx, Destination::Details(item));
+        if let Some(editor) = &mut self.playback_editor {
+            match editor.draw(ctx, &self.client) {
+                playback_preferences::Outcome::Open => {}
+                playback_preferences::Outcome::Cancelled => self.playback_editor = None,
+                playback_preferences::Outcome::Saved(viewer, quality) => {
+                    self.client.set_episode_autoplay(&viewer);
+                    self.playback_editor = None;
+                    if self.queue.default_quality != quality {
+                        session_action = Some(SessionAction::SavePlaybackQuality(quality));
+                    }
+                }
+            }
         }
+        if let Some(item) = self.home.draw_list_editor(ctx, &self.client) {
+            self.open_item(ctx, item);
+        }
+        self.draw_list_management(ctx);
         self.resume_dialog(ctx);
-        self.syncplay
-            .draw(ctx, &self.client, &mut self.playback, _host);
+        self.draw_syncplay(ctx, _host);
         if let Some(dialog) = &mut self.episode_dialog {
             let (close, updated) = dialog.draw(ctx, &self.client, _host);
             if let Some(updated) = updated {
@@ -2394,6 +2685,7 @@ fn library_controls(
     view: &mut LibraryView,
     ready: bool,
     can_shuffle: bool,
+    facets: (&mut library_facets::Panel, &Client, &Item),
 ) -> Option<Play> {
     let mut play = None;
     let options = &mut view.browse;
@@ -2436,7 +2728,7 @@ fn library_controls(
                 }
             });
         let filter = flow_qa::button(ui, "Filter");
-        egui::Popup::menu(&filter)
+        let shown = egui::Popup::menu(&filter)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 for (value, label) in [
@@ -2458,7 +2750,12 @@ fn library_controls(
                     "button",
                     "Filter",
                 );
+                ui.separator();
+                facets.0.draw(ui, facets.1, facets.2, &mut options.facets);
             });
+        if shown.is_none() {
+            facets.0.close();
+        }
         let settings = flow_qa::button(ui, "View settings");
         egui::Popup::menu(&settings).show(|ui| {
             for (layout, label) in [

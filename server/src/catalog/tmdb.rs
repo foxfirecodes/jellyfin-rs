@@ -779,9 +779,35 @@ impl Pass<'_> {
         let incoming = if let Some(record) = record {
             self.online(item, record).await
         } else {
+            if item.identified_tmdb == Some(id) && item.online.id == Some(id) {
+                return item.online.clone();
+            }
             Online::default()
         };
         self.reconcile(item, incoming)
+    }
+
+    pub(super) async fn identify(
+        &self,
+        item: &Item,
+        kind: &str,
+        id: u32,
+    ) -> Result<Option<Online>> {
+        let endpoint = format!("{kind}/{id}");
+        let title = self
+            .json::<Title>(&endpoint, &[("language", "en-US")])
+            .await?;
+        let Some(title) = title.filter(|title| title.id == id) else {
+            return Ok(None);
+        };
+        if !self.cancel.is_cancelled() {
+            let key = stable_id("tmdb-details", endpoint.as_bytes());
+            self.write(
+                &self.provider.cache.join(format!("{key}.json")),
+                &serde_json::to_vec(&title)?,
+            )?;
+        }
+        Ok(Some(self.reconcile(item, self.online(item, title).await)))
     }
 
     pub(super) async fn preview(

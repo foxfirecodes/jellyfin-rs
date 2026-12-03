@@ -1,6 +1,7 @@
 package dev.foxfirecodes.jellyfinrs;
 
 import android.content.Context;
+import android.app.AlertDialog;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -23,6 +24,8 @@ import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import java.util.Locale;
+import org.json.JSONObject;
+import org.json.JSONException;
 
 final class VideoControls extends FrameLayout {
     private static final int ACCENT = 0xff00a4dc;
@@ -30,6 +33,7 @@ final class VideoControls extends FrameLayout {
     private final FrameLayout chrome;
     private final View bottomBar;
     private final ImageButton syncPlay;
+    private final ImageButton queue;
     private final ImageButton lock;
     private final ImageButton toggle;
     private final ImageButton previous;
@@ -37,11 +41,16 @@ final class VideoControls extends FrameLayout {
     private final ImageButton fullscreen;
     private final ImageButton subtitles;
     private final ImageButton speed;
-    private final SeekBar timeline;
+    private final ImageButton quality;
+    private final ChapterTimeline timeline;
+    private final ImageButton chapters;
     private final TextView elapsed;
     private final TextView duration;
     private final TextView seekPreview;
+    private final SeekThumbnail seekThumbnail;
     private final Runnable hideSeekPreview;
+    private float previewX;
+    private float previewY;
     private boolean locked;
     private boolean paused;
     private boolean dragging;
@@ -52,12 +61,15 @@ final class VideoControls extends FrameLayout {
         void next();
         void toggle();
         void seek(int position);
+        void chapters(AlertDialog.Builder menu);
         void fullscreen();
         void audio();
         void subtitles();
         void speed();
+        void quality();
         void info();
         void syncPlay();
+        void queue();
         void report();
     }
 
@@ -67,6 +79,7 @@ final class VideoControls extends FrameLayout {
         FrameLayout visibleControls = new FrameLayout(context);
         chrome = visibleControls;
         addView(visibleControls, new LayoutParams(-1, -1));
+        timeline = new ChapterTimeline(context);
         LinearLayout header = row();
         ImageButton back = button("Back", Icon.BACK, 24, actions::stop);
         header.addView(back, new LinearLayout.LayoutParams(dp(56), dp(56)));
@@ -80,6 +93,18 @@ final class VideoControls extends FrameLayout {
         syncPlay = button("SyncPlay", Icon.GROUP, 24, actions::syncPlay);
         if (synced) syncPlay.setColorFilter(ACCENT);
         header.addView(syncPlay, new LinearLayout.LayoutParams(dp(48), dp(56)));
+        queue = button("Play queue", Icon.QUEUE, 24, actions::queue);
+        queue.setVisibility(synced ? GONE : VISIBLE);
+        header.addView(queue, new LinearLayout.LayoutParams(dp(48), dp(56)));
+        chapters = button("Chapters", Icon.CHAPTERS, 24, () -> {
+            if (timeline.isEnabled()) {
+                actions.chapters(timeline.chooser(target -> {
+                    if (timeline.isEnabled()) actions.seek(target);
+                }));
+            }
+        });
+        chapters.setVisibility(GONE);
+        header.addView(chapters, new LinearLayout.LayoutParams(dp(48), dp(56)));
         header.addView(button("Report playback issue", Icon.FLAG, 24, actions::report),
             new LinearLayout.LayoutParams(dp(48), dp(56)));
         visibleControls.addView(header, new LayoutParams(-1, dp(56), Gravity.TOP));
@@ -104,7 +129,6 @@ final class VideoControls extends FrameLayout {
         elapsed = text(14);
         elapsed.setText("00:00");
         progress.addView(elapsed);
-        timeline = new SeekBar(context);
         timeline.setContentDescription("Seek");
         timeline.setPadding(dp(11), 0, dp(11), 0);
         timeline.setProgressTintList(ColorStateList.valueOf(ACCENT));
@@ -135,12 +159,15 @@ final class VideoControls extends FrameLayout {
         tools.addView(audio, square());
         tools.addView(subtitles, square());
         tools.addView(speed, square());
+        quality = button("Quality", Icon.QUALITY, 24, actions::quality);
+        qualityAvailable(false);
+        if (!audioOnly) tools.addView(quality, square());
         tools.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1));
         tools.addView(button("Playback information", Icon.INFO, 24, actions::info), square());
         fullscreen = button("Full screen", Icon.FULLSCREEN, 26, actions::fullscreen);
         if (!audioOnly) {
             LinearLayout.LayoutParams fullscreenLayout = square();
-            fullscreenLayout.leftMargin = dp(20);
+            fullscreenLayout.leftMargin = dp(8);
             tools.addView(fullscreen, fullscreenLayout);
         }
         footer.addView(tools);
@@ -154,7 +181,12 @@ final class VideoControls extends FrameLayout {
         previewBackground.setCornerRadius(dp(4));
         seekPreview.setBackground(previewBackground);
         seekPreview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        hideSeekPreview = () -> seekPreview.setVisibility(INVISIBLE);
+        seekThumbnail = new SeekThumbnail(context, this::layoutSeekPreview);
+        visibleControls.addView(seekThumbnail, new LayoutParams(dp(144), dp(90), Gravity.TOP | Gravity.LEFT));
+        hideSeekPreview = () -> {
+            seekPreview.setVisibility(INVISIBLE);
+            seekThumbnail.clearTarget();
+        };
         hideSeekPreview.run();
         visibleControls.addView(seekPreview, new LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT));
 
@@ -206,15 +238,29 @@ final class VideoControls extends FrameLayout {
         chrome.offsetDescendantRectToMyCoords(timeline, track);
         float fraction = (float) millis / timeline.getMax();
         if (timeline.getLayoutDirection() == LAYOUT_DIRECTION_RTL) fraction = 1f - fraction;
-        float targetX = track.left + timeline.getPaddingLeft() + seekTrackWidth() * fraction;
+        previewX = track.left + timeline.getPaddingLeft() + seekTrackWidth() * fraction;
+        previewY = track.top - dp(4);
         seekPreview.setText(clock(millis));
-        seekPreview.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED);
-        seekPreview.setX(Math.max(0, Math.min(chrome.getWidth() - seekPreview.getMeasuredWidth(),
-            targetX - seekPreview.getMeasuredWidth() / 2f)));
-        seekPreview.setY(track.top - seekPreview.getMeasuredHeight() - dp(4));
         seekPreview.setVisibility(VISIBLE);
+        seekThumbnail.target(millis);
+        layoutSeekPreview();
         removeCallbacks(hideSeekPreview);
         if (linger) postDelayed(hideSeekPreview, 1200);
+    }
+
+    private void layoutSeekPreview() {
+        if (seekPreview.getVisibility() != VISIBLE) return;
+        seekPreview.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.UNSPECIFIED);
+        boolean pictureReady = seekThumbnail.getVisibility() == VISIBLE;
+        float labelWidth = seekPreview.getMeasuredWidth();
+        float width = pictureReady ? Math.max(labelWidth, seekThumbnail.getLayoutParams().width) : labelWidth;
+        float center = Math.max(width / 2f, Math.min(chrome.getWidth() - width / 2f, previewX));
+        seekPreview.setX(center - labelWidth / 2f);
+        seekPreview.setY(previewY - seekPreview.getMeasuredHeight());
+        if (pictureReady) {
+            seekThumbnail.setX(center - seekThumbnail.getLayoutParams().width / 2f);
+            seekThumbnail.setY(seekPreview.getY() - seekThumbnail.getLayoutParams().height - dp(3));
+        }
     }
 
     private void clearSeekPreview() {
@@ -224,7 +270,7 @@ final class VideoControls extends FrameLayout {
 
     @Override protected void onVisibilityChanged(View changedView, int visibility) {
         super.onVisibilityChanged(changedView, visibility);
-        if (changedView == this && visibility != VISIBLE && seekPreview != null) clearSeekPreview();
+        if (changedView == this && visibility != VISIBLE && seekThumbnail != null) clearSeekPreview();
     }
 
     void waitingForMedia() {
@@ -247,7 +293,24 @@ final class VideoControls extends FrameLayout {
     void syncStatus(boolean synced, boolean prepared) {
         if (synced) syncPlay.setColorFilter(ACCENT);
         else syncPlay.clearColorFilter();
+        queue.setVisibility(synced ? GONE : VISIBLE);
         speed.setEnabled(prepared && !synced);
+    }
+
+    void setTimeline(String data) {
+        try {
+            JSONObject details = new JSONObject(data);
+            timeline.setChapters(details.getJSONArray("chapters"));
+            seekThumbnail.setSource(details.optJSONObject("tiles"));
+        } catch (JSONException invalid) {
+            timeline.setChapters(null);
+            seekThumbnail.setSource(null);
+        }
+        chapters.setVisibility(timeline.hasChapters() ? VISIBLE : GONE);
+    }
+
+    void qualityAvailable(boolean available) {
+        quality.setVisibility(available ? VISIBLE : GONE);
     }
 
     void update(int position, boolean playing) {
@@ -328,14 +391,14 @@ final class VideoControls extends FrameLayout {
         return Math.round(units * getResources().getDisplayMetrics().density);
     }
 
-    private static String clock(int millis) {
+    static String clock(int millis) {
         int seconds = Math.max(0, millis / 1000);
         if (seconds >= 3600)
             return String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60);
         return String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
     }
 
-    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, INFO, FLAG, GROUP }
+    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, QUALITY, INFO, FLAG, GROUP, QUEUE, CHAPTERS }
 
     private static final class Glyph extends Drawable {
         private final Icon icon;
@@ -407,6 +470,16 @@ final class VideoControls extends FrameLayout {
                         canvas.drawRoundRect(x - 4, 12, x + 4, 20, 3, 3, paint);
                     }
                     break;
+                case QUEUE:
+                    for (int y : new int[] {6, 12, 18}) {
+                        canvas.drawCircle(4, y, 1.2f, paint);
+                        canvas.drawLine(8, y, 21, y, paint);
+                    }
+                    break;
+                case CHAPTERS:
+                    canvas.drawLine(3, 12, 21, 12, paint);
+                    for (int x : new int[] {5, 12, 19}) canvas.drawLine(x, 8, x, 16, paint);
+                    break;
                 case FLAG:
                     canvas.drawRect(5, 3, 7, 21, paint);
                     Path flag = new Path();
@@ -425,6 +498,11 @@ final class VideoControls extends FrameLayout {
                     canvas.drawLine(6, 14, 10, 14, paint);
                     canvas.drawLine(12, 14, 18, 14, paint);
                     canvas.drawLine(6, 16, 18, 16, paint);
+                    break;
+                case QUALITY:
+                    canvas.drawRect(4, 14, 7, 20, paint);
+                    canvas.drawRect(10.5f, 9, 13.5f, 20, paint);
+                    canvas.drawRect(17, 4, 20, 20, paint);
                     break;
                 case SPEED:
                 case INFO:

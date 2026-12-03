@@ -54,7 +54,7 @@ impl Catalog {
         }
     }
 
-    pub fn load(&self, client: &Client, start: usize, options: BrowseOptions) -> Result<ItemPage> {
+    pub fn load(&self, client: &Client, start: usize, options: &BrowseOptions) -> Result<ItemPage> {
         match self {
             Self::NextUp(options) => client.next_up(*options, start, PAGE_SIZE),
             Self::Latest(view) => Ok(ItemPage {
@@ -394,7 +394,17 @@ impl Home {
             if self.info.as_ref().is_some_and(|info| info.administrator)
                 && (video || matches!(item.kind, ItemKind::Series | ItemKind::Season))
             {
-                if video && action_menu::row(ui, action_menu::Icon::Edit, "Edit metadata") {
+                if matches!(item.kind, ItemKind::Movie | ItemKind::Series)
+                    && action_menu::row(ui, action_menu::Icon::Info, "Identify")
+                {
+                    return Some(Action::EpisodeDialog(
+                        item.clone(),
+                        super::episodes::DialogKind::Identify,
+                    ));
+                }
+                if (video || matches!(item.kind, ItemKind::Series))
+                    && action_menu::row(ui, action_menu::Icon::Edit, "Edit metadata")
+                {
                     return Some(Action::EpisodeDialog(
                         item.clone(),
                         super::episodes::DialogKind::EditMetadata,
@@ -719,6 +729,12 @@ impl Home {
             self.selection.clear();
         }
         action
+    }
+
+    pub fn can_manage_collections(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|info| info.administrator || info.collection_management)
     }
 
     pub fn edit_list(

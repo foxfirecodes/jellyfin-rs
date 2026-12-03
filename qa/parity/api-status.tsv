@@ -1,6 +1,21 @@
 # Rust handler or METHOD /path<TAB>I/P/N/A<TAB>source assessment
-public_info	I	Returns server identity, compatibility version and completed startup state.
-system_info	P	Basic identity only. Upstream installation, restart, update, storage and device state is missing.
+public_info	I	Returns server identity and compatibility version. Startup is pending for a claimed setup browser.
+health::ping	I	Stock application name as plain text.
+health::health	I	SQLite liveness check with stock Healthy/Unhealthy response.
+health::readiness	I	Rust extension. Reports account availability and activity of the main library scan.
+setup::entry	I	Rust extension. No-store bootstrap entry exchanges the fragment via POST.
+setup::claim	I	Rust extension. Validates the one-time private capability and issues the setup cookie.
+setup::configuration	P	Claimed browser reads the wizard configuration with supported locale defaults.
+setup::configure	P	Wizard form saves transient setup choices. Durable naming and defaults remain operator configuration.
+setup::user	I	Claimed browser reads the current first-user name.
+setup::create_user	I	Atomically creates the password-protected first administrator.
+setup::remote_access	P	Completes the wizard step while leaving deployment network policy under operator control.
+setup::complete	I	Retires setup authorization and starts library indexing.
+backup::list	I	Lists administrator-visible Rust backup manifests.
+backup::create	P	Creates a Rust-format online database and uploaded-poster backup. Optional upstream archive sections are unsupported.
+backup::manifest	I	Inspects a managed Rust backup by filename or the listed path.
+backup::download	I	Rust extension. Streams a managed backup attachment for administrators.
+system_info	P	Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing.
 endpoint	P	Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping.
 GET /system/configuration/encoding	P	Fixed fallback-font flag only.
 accounts::public_users	N	Always empty. There is no public user picker data.
@@ -13,36 +28,42 @@ accounts::user	P	Self or administrator lookup with a reduced user DTO.
 accounts::remove	I	Administrator removes the account and revokes access.
 accounts::password	I	Self and administrator password changes with session revocation.
 accounts::save_playback_preferences	P	Supported playback preferences only. Remaining upstream user configuration fields are ignored.
-accounts::save_policy	P	Admin, disabled, library ACL, SyncPlay and transcoding policy. Other policies are absent.
+accounts::save_policy	P	Admin, disabled, library ACL, collection management, SyncPlay and transcoding policy. Other policies are absent.
 accounts::auth_providers	P	Single built-in provider. No authentication provider extensions.
 accounts::password_reset_providers	N	Returns a provider descriptor, while password recovery endpoints are absent.
 accounts::network_config	P	Fixed remote-access field only. No read/write upstream network settings.
-GET /localization/cultures	I	Language culture list used by metadata and subtitle selectors.
-GET /localization/countries	N	Always empty.
+setup::cultures	I	Language culture list used by metadata and subtitle selectors.
+setup::countries	P	United States setup default only. Other callers receive the empty compatibility list.
+setup::localization_options	P	English (United States) startup localization option only.
 library::user_items	P	Viewer-scoped browse of supported catalog types and query options.
 user_item	P	Viewer-scoped detail for supported catalog types.
 user_intros	N	Always empty after scope check.
 views	P	Named authorized libraries. Upstream virtual views, grouping options and types are incomplete.
-items	P	Supported media types with paging, search, filters and sort subset. Full upstream query contract is larger.
+items	P	Supported media types with paging, term, sort, facets and alphabet. Video facets include genre, year, audio and subtitle language. Full upstream query contract is larger.
+library::search_hints	P	Authorized Movie, Series and Episode title hints with type/parent scope and stable paging. Named entities, other media types and program flags are absent.
 latest	P	Latest entries for supported catalog types. Upstream grouping and options have broader coverage.
 filters	P	Genres and years. Tags and official ratings are empty.
-language_filters	P	Audio/subtitle language and genre facets. Tags are empty.
+language_filters	P	Genre IDs and Name/Value audio/subtitle language options. Show and season options include descendant video tracks. Tags are empty.
 item	P	Supported media types and DTO fields only.
+library::edit_metadata	P	Administrator movie and series title/overview updates plus permitted title and metadata lock updates for collections. Unsupported field changes are rejected.
+library::metadata_editor	P	Movie and series editor configuration for the title/overview workflow. Other settings and writable external ID fields are absent.
 set_favorite	I	Persists per-user favorite and broadcasts changes.
 set_played	I	Persists the per-user watched state and broadcasts changes.
 set_favorite_legacy	I	Per-user legacy alias.
 set_played_legacy	I	Per-user legacy alias.
 refresh_item	P	Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete.
+trickplay::tile	P	Generates or serves an authorized 320-wide JPEG tile for the current local video version.
+trickplay::manifest	P	Authorized image-only HLS manifest for the supported local video layout.
 identify::external_ids	P	Movie and series IDs for enabled providers. Other item types lack upstream provider definitions.
 identify::search	P	Searches enabled movie/series providers with supported name and ID inputs.
-identify::apply	P	Applies supported movie/series provider matches. Other media/provider workflows are absent.
+identify::apply	P	Validates and persists supported movie/series provider selections across reconciliation. Other media/provider workflows are absent.
 tasks::start_library_scan	I	Admin requests an asynchronous full-library scan.
-virtual_folders	P	Named folders and supported library options; catalog limited to Movies/Shows.
-library_admin::add	P	Creates Movies/Shows with local roots and supported options.
+virtual_folders	P	Named Movies/Shows folders with supported metadata options and persisted real-time monitoring.
+library_admin::add	P	Creates Movies/Shows with supported options and real-time monitoring. Setup is limited to operator-approved local roots.
 library_admin::remove	I	Removes a configured named library.
 library_admin::add_path	I	Adds a validated local media location to a library.
 library_admin::remove_path	I	Removes a local media location from a library.
-library_admin::library_options	P	Persists the supported metadata settings. General upstream scan, image, subtitle and media options are missing.
+library_admin::library_options	P	Persists supported metadata settings, folder locations and real-time monitoring. Other upstream scan, image, subtitle and media options are missing.
 library_admin::available_options	P	Advertises supported types and providers only.
 library_admin::drives	P	Browseable filesystem roots; narrower platform and drive enumeration.
 library_admin::default_directory_browser	I	Returns default browse path.
@@ -58,14 +79,18 @@ tasks::scheduled_task	P	Only the library scan task is addressable.
 tasks::set_scan_triggers	P	Timer triggers for the library scan. Broader task/trigger support is absent.
 tasks::start_scan_task	P	Starts the library scan task only.
 tasks::stop_scan_task	P	Stops the library scan task only.
-artwork::image_infos	P	Primary, backdrop and thumb records. Other image types are absent.
+artwork::image_infos	P	Primary, backdrop and thumb records with uploaded override information. Other image types are absent.
 artwork::remote_providers	N	Always empty. No manual remote image provider browser.
 image	P	Supported catalog artwork with a subset of scaling and image types.
 indexed_image	P	Supported indexed catalog artwork, primarily backdrops.
-artwork::upload	P	Primary poster PNG/JPEG/WebP only.
-artwork::upload_indexed	P	Primary poster at index zero only.
-artwork::delete_uploaded	P	Removes uploaded Primary override. Other images are read-only.
-artwork::delete_uploaded_indexed	P	Removes uploaded Primary override at index zero only.
+artwork::upload	P	Primary or single Backdrop override for local Movies/Shows. Supports PNG, JPEG and WebP.
+artwork::upload_indexed	P	Primary or Backdrop override at index zero.
+artwork::delete_uploaded	P	Removes the uploaded Primary or Backdrop override and reveals indexed art.
+artwork::delete_uploaded_indexed	P	Removes the uploaded Primary or Backdrop override at index zero.
+subtitle_management::upload	P	Admin uploads validated UTF-8 SRT to an indexed movie or episode. Other formats and delegated permission are absent.
+subtitle_management::remove	P	Admin removes a service-owned subtitle by stream index. Indexed library sidecars remain read-only.
+subtitle_management::search	P	Admin searches opt-in Open Subtitles for movies and episodes with optional fingerprint-match filtering.
+subtitle_management::download	P	Admin saves a recent Open Subtitles result for the same indexed media source as managed SRT.
 ancestors	I	Returns authorized catalog ancestry.
 empty_item_page	N	Empty compatibility response after item authorization.
 no_features	N	Always empty after item authorization.
@@ -75,6 +100,21 @@ next_up	P	Real per-series next episodes with supported options and catalog scope
 seasons	P	Catalog seasons with narrower options and fields.
 episodes	P	Catalog episodes with paging and season selection; narrower options and fields.
 empty_page	N	Always empty compatibility response.
+lists::create_playlist	P	Creates a public or private video playlist with scoped media and optional collaborator roles.
+lists::get_playlist	P	Returns visible playlist metadata and accessible member IDs.
+lists::update_playlist	P	Updates playlist name, visibility and visible member order. Collaborator changes require ownership.
+lists::playlist_items	P	Returns paged authorized members and stable occurrence IDs.
+lists::playlist_members	P	Appends or removes video occurrences by entry ID with playlist write authorization.
+lists::move_entry	P	Moves a named occurrence in visible order with an optional native precondition.
+lists::playlist_users	I	Owner can list collaborators and their roles.
+lists::playlist_user	I	Reads a permitted user's playlist role.
+lists::set_playlist_user	I	Owner can set viewer/editor permission for an active account.
+lists::remove_playlist_user	I	Owner can revoke a collaborator.
+lists::invite	I	Rust extension. Owner can share with an active account by exact username.
+lists::create_collection	P	Creates a managed video collection with the independent collection permission.
+lists::collection_members	P	Permitted collection membership changes, including deduplicated additions.
+lists::delete_list	P	Deletes a permitted playlist or collection record. Media file deletion remains absent.
+lists::collections_of	P	Lists collections containing an accessible item.
 library::persons	P	People derived from supported catalog credits. No full person/provider catalog.
 library::genres	P	Video genre browse. Music genres and upstream name-based detail APIs are absent.
 syncplay::utc_time	I	Returns UTC clock used by SyncPlay.

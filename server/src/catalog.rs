@@ -2,9 +2,11 @@ mod anime_episodes;
 mod changes;
 mod durable;
 mod episode_name;
+mod monitor;
 mod movie_name;
 mod nfo;
 mod series_metadata;
+mod subtitle_management;
 mod subtitles;
 mod tmdb;
 
@@ -37,7 +39,11 @@ use std::{
     sync::{Arc, Mutex, RwLock, RwLockWriteGuard},
     time::{Duration, Instant},
 };
-pub use subtitles::{Subtitle, SubtitleFormat, cultures};
+use subtitles::MANAGED_SUBTITLE_START;
+pub(crate) use subtitles::{
+    MANAGED_SUBTITLE_DIR, MAX_SUBTITLE_BYTES, ManagedSubtitle, language_codes,
+};
+pub use subtitles::{Subtitle, SubtitleFormat, SubtitleUpload, cultures};
 pub use tmdb::Tmdb;
 use tmdb::{Lookup, Online, Pass};
 use tokio_util::sync::CancellationToken;
@@ -45,6 +51,7 @@ use walkdir::WalkDir;
 
 const METADATA_WORKERS: u32 = 4;
 const MAX_PENDING_ITEM_REFRESHES: usize = 128;
+pub const MONITOR_SETTLE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
 pub struct Catalog {
@@ -63,6 +70,7 @@ pub struct CatalogState {
     tmdb: Option<Tmdb>,
     series_metadata: SeriesMetadata,
     scan: tokio::sync::watch::Sender<ScanState>,
+    monitor: monitor::LibraryMonitor,
     shutdown: CancellationToken,
     scan_issues: Mutex<BTreeMap<PathBuf, ScanIssue>>,
 }
@@ -295,6 +303,13 @@ impl ItemRefreshMode {
             Self::Replace { metadata, images } => Lookup::Replace { metadata, images },
         }
     }
+
+    fn library_lookup(self) -> Lookup {
+        match self {
+            Self::Scan => Lookup::Due,
+            other => other.lookup(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -351,6 +366,7 @@ impl CatalogState {
                 last,
                 triggers,
             }),
+            monitor: monitor::LibraryMonitor::default(),
             shutdown: CancellationToken::new(),
             scan_issues: Mutex::default(),
         }
@@ -358,6 +374,13 @@ impl CatalogState {
 
     pub fn snapshot(&self) -> Arc<Catalog> {
         self.current.read().expect("published catalogue").clone()
+    }
+
+    pub(crate) fn stage_backup(&self, database: &Path, staging: &Path) -> Result<()> {
+        // Owned asset changes hold the write lock through publication and cleanup.
+        let _catalogue = self.current.read().expect("published catalogue");
+        self.store.snapshot_database(database)?;
+        crate::backup::stage_managed_files(database, self.store.data_directory(), staging)
     }
 
     pub fn attention(&self, access: &crate::store::LibraryAccess) -> Vec<Value> {
@@ -435,9 +458,10 @@ impl CatalogState {
         self.scan_issues.lock().expect("scan issues").remove(path);
     }
 
-    pub async fn set_uploaded_poster(
+    pub async fn set_uploaded_art(
         &self,
         id: &str,
+        kind: UploadedImageKind,
         upload: Option<(Vec<u8>, &str)>,
     ) -> Result<bool> {
         let _slot = self
@@ -446,13 +470,11 @@ impl CatalogState {
             .await
             .context("artwork service stopped")?;
         let mut current = self.current.write().expect("published catalogue");
-        let Some(previous) = current
-            .items
-            .get(id)
-            .filter(|item| matches!(item.kind, Kind::Movie(_) | Kind::Series))
-        else {
+        ensure!(!self.shutdown.is_cancelled(), "artwork editing stopped");
+        let Some(previous) = current.items.get(id).filter(|item| item.can_identify()) else {
             return Ok(false);
         };
+        current.library_root(previous).verify()?;
         let root = &self.store.artwork;
         if root.exists() {
             ensure!(
@@ -467,7 +489,7 @@ impl CatalogState {
                 "artwork directory points outside the data directory"
             );
             let mut temporary = tempfile::Builder::new()
-                .prefix("poster-")
+                .prefix(kind.filename_prefix())
                 .suffix(ext)
                 .tempfile_in(root)?;
             temporary.write_all(&bytes)?;
@@ -478,15 +500,14 @@ impl CatalogState {
             None
         };
         let old = previous
-            .uploaded_primary
-            .as_ref()
+            .uploaded_art(kind)
             .filter(|art| art.path.parent() == Some(root))
             .map(|art| art.path.clone());
         if staged.is_none() && old.is_none() {
             return Ok(false);
         }
         let mut next = previous.as_ref().clone();
-        next.uploaded_primary = staged.as_ref().map(|(_, art)| art.clone());
+        *next.uploaded_art_slot(kind) = staged.as_ref().map(|(_, art)| art.clone());
         let library = current.library_of(previous);
         let payload = serde_json::to_vec(&next)?;
         if let Some((temporary, _)) = staged {
@@ -513,7 +534,7 @@ impl CatalogState {
             && error.kind() != std::io::ErrorKind::NotFound
         {
             report::warn(
-                format_args!("Could not remove replaced poster item={id}"),
+                format_args!("Could not remove replaced artwork item={id}"),
                 format_args!("{error:#}"),
             );
         }
@@ -850,14 +871,11 @@ impl CatalogState {
             } else {
                 "movie"
             };
-            let fields = provider
+            provider
                 .pass(lookup, &self.shutdown)
-                .by_id(item, kind, identity.id)
-                .await;
-            if fields.id != Some(identity.id) {
-                return Err(IdentifyError::UnknownId);
-            }
-            fields
+                .identify(item, kind, identity.id)
+                .await?
+                .ok_or(IdentifyError::UnknownId)?
         } else {
             if !matches!(item.kind, Kind::Series) {
                 return Err(IdentifyError::Missing);
@@ -886,10 +904,18 @@ impl CatalogState {
         let previous = current.items.get(&updated.id).context("item was removed")?;
         let library = current.library_of(previous).id.clone();
         current.library_root(previous).verify()?;
-        // A concurrent poster edit is independent of a provider lookup.
+        // A concurrent manual edit is independent of a provider lookup.
+        updated.manual_text.clone_from(&previous.manual_text);
         updated
             .uploaded_primary
             .clone_from(&previous.uploaded_primary);
+        updated
+            .uploaded_backdrop
+            .clone_from(&previous.uploaded_backdrop);
+        updated
+            .managed_subtitles
+            .clone_from(&previous.managed_subtitles);
+        updated.next_managed_subtitle = previous.next_managed_subtitle;
         let changed = !previous.same_metadata(&updated);
         let replaced_series = matches!(updated.kind, Kind::Series)
             && previous.online_identity() != updated.online_identity();
@@ -920,6 +946,46 @@ impl CatalogState {
             );
         }
         Ok(changed)
+    }
+
+    pub async fn edit_item_text(
+        &self,
+        id: &str,
+        title: Option<String>,
+        overview: Option<String>,
+    ) -> Result<bool> {
+        let _slot = self
+            .refreshes
+            .acquire()
+            .await
+            .context("metadata editing stopped")?;
+        let mut current = self.current.write().expect("published catalogue");
+        ensure!(!self.shutdown.is_cancelled(), "metadata editing stopped");
+        let Some(previous) = current.items.get(id).filter(|item| item.can_identify()) else {
+            return Ok(false);
+        };
+        current.library_root(previous).verify()?;
+        let mut updated = (**previous).clone();
+        if let Some(title) = title.filter(|title| title != previous.display_name()) {
+            updated.manual_text.title = Some(title);
+        }
+        if let Some(overview) =
+            overview.filter(|text| text.is_empty() || Some(text.as_str()) != previous.overview())
+        {
+            updated.manual_text.overview = Some(overview);
+        }
+        if updated.manual_text != previous.manual_text {
+            let library = current.library_of(previous);
+            self.store
+                .checkpoint_catalogue(&library.id, &[(id, serde_json::to_vec(&updated)?)])?;
+            let updated = Arc::new(updated);
+            Arc::make_mut(&mut current)
+                .items
+                .insert(id.to_owned(), updated.clone());
+            self.changes
+                .record(&current, [Published::Updated(&updated)]);
+        }
+        Ok(true)
     }
 
     fn publish_verified(
@@ -1004,11 +1070,15 @@ impl CatalogState {
     pub fn add_library(
         &self,
         spec: LibrarySpec,
-        metadata: &LibraryMetadata,
+        options: &LibraryOptions,
     ) -> Result<(), LibraryError> {
         let mut current = self.current.write().expect("published catalogue");
-        let view = Arc::new(current.library_view(&spec, &self.store.server_id, true, None)?);
-        self.store.add_library(&spec, Some((&view.id, metadata)))?;
+        let mut view = current.library_view(&spec, &self.store.server_id, true, None)?;
+        view.enable_realtime_monitor = options.enable_realtime_monitor.unwrap_or_default();
+        self.store.add_library(&spec, Some((&view.id, options)))?;
+        self.monitor
+            .set_library(&view.id, view.monitored_locations());
+        let view = Arc::new(view);
         Arc::make_mut(&mut current).insert(view.clone());
         self.changes.record(&current, [Published::Added(&view)]);
         Ok(())
@@ -1018,7 +1088,7 @@ impl CatalogState {
         &self,
         id: &str,
         edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
-        metadata: &LibraryMetadata,
+        options: &LibraryOptions,
     ) -> Result<bool, LibraryError> {
         let mut result = Ok(LibraryEdit::SettingsSaved {
             providers_changed: false,
@@ -1027,7 +1097,7 @@ impl CatalogState {
         // cannot publish after the new policy has been saved.
         self.scan.send_if_modified(|scan| {
             let startup = scan.request.as_ref().is_some_and(|job| job.mode == ScanStart::Startup);
-            result = self.edit_library_options(id, edit, metadata, startup);
+            result = self.edit_library_options(id, edit, options, startup);
             if startup
                 && matches!(result, Ok(LibraryEdit::SettingsSaved { providers_changed: true }))
                 && scan.request_stop(ScanStop::User)
@@ -1044,10 +1114,10 @@ impl CatalogState {
         &self,
         id: &str,
         edit: impl FnOnce(&mut Vec<PathBuf>) -> Result<(), LibraryError>,
-        metadata: &LibraryMetadata,
+        options: &LibraryOptions,
         startup: bool,
     ) -> Result<LibraryEdit, LibraryError> {
-        let current = self.current.write().expect("published catalogue");
+        let mut current = self.current.write().expect("published catalogue");
         let view = current
             .items
             .get(id)
@@ -1060,7 +1130,11 @@ impl CatalogState {
             .collect();
         edit(&mut paths)?;
         let paths_changed = !view.locations().iter().map(|root| &root.path).eq(&paths);
-        let _slots = if !paths_changed && startup {
+        let monitor_enabled = options
+            .enable_realtime_monitor
+            .unwrap_or(view.enable_realtime_monitor);
+        let monitor_changed = monitor_enabled != view.enable_realtime_monitor;
+        let _slots = if !paths_changed && !monitor_changed && startup {
             None
         } else {
             Some(
@@ -1070,6 +1144,7 @@ impl CatalogState {
             )
         };
         if !paths_changed {
+            let metadata = &options.metadata;
             let providers_changed = if startup && !metadata.0.is_empty() {
                 let previous = self.store.library_metadata(id)?;
                 let mut updated = previous.clone();
@@ -1085,7 +1160,15 @@ impl CatalogState {
                 false
             };
             self.store
-                .save_library_options(id, None, &BTreeSet::new(), metadata)?;
+                .save_library_options(id, None, &BTreeSet::new(), options)?;
+            if monitor_changed {
+                let mut updated = (**view).clone();
+                updated.enable_realtime_monitor = monitor_enabled;
+                self.monitor.set_library(id, updated.monitored_locations());
+                Arc::make_mut(&mut current)
+                    .items
+                    .insert(id.to_owned(), Arc::new(updated));
+            }
             return Ok(LibraryEdit::SettingsSaved { providers_changed });
         }
         if paths.is_empty() || paths.len() > 32 {
@@ -1115,8 +1198,10 @@ impl CatalogState {
         };
         let mut updated = view.as_ref().clone();
         updated.library_locations = Some(locations.clone());
+        updated.enable_realtime_monitor = monitor_enabled;
         updated.primary = Artwork::find(&view.id, &locations[0].path, &["folder", "poster"]);
-        next.insert(Arc::new(updated));
+        let updated = Arc::new(updated);
+        next.insert(updated.clone());
         for library in current.libraries().filter(|library| library.id != id) {
             current.copy_subtree(library, &mut next);
         }
@@ -1135,7 +1220,8 @@ impl CatalogState {
             .cloned()
             .collect();
         self.store
-            .save_library_options(id, Some(&locations), &removed, metadata)?;
+            .save_library_options(id, Some(&locations), &removed, options)?;
+        self.monitor.set_library(id, updated.monitored_locations());
         if let Some(remux) = &self.remux {
             remux.stop_items(&removed);
         }
@@ -1163,6 +1249,7 @@ impl CatalogState {
         if !self.store.remove_library(&view.name, &view.id)? {
             return Err(LibraryError::StartupRoot);
         }
+        self.monitor.set_library(&view.id, &[]);
         if let Some(remux) = &self.remux {
             remux.stop_library(&view.id);
         }
@@ -1246,7 +1333,7 @@ impl CatalogState {
                     );
                     let result = if library {
                         owner
-                            .refresh_library(catalog.clone(), &id, mode)
+                            .refresh_library(catalog.clone(), &id, mode.library_lookup())
                             .await
                             .map(|_| "completed")
                     } else if series {
@@ -1342,13 +1429,8 @@ impl CatalogState {
         self: &Arc<Self>,
         previous: Arc<Catalog>,
         id: &str,
-        mode: ItemRefreshMode,
+        lookup: Lookup,
     ) -> Result<()> {
-        let lookup = match mode {
-            ItemRefreshMode::Scan => Lookup::Due,
-            ItemRefreshMode::Missing => Lookup::Missing,
-            ItemRefreshMode::Replace { metadata, images } => Lookup::Replace { metadata, images },
-        };
         let owner = self.clone();
         let target = id.to_owned();
         let runtime = tokio::runtime::Handle::current();
@@ -1545,8 +1627,9 @@ impl CatalogState {
                 Ok(primary) => {
                     // An updated tag for the same local image path is visible
                     // on fresh item reads. Registration changes notify viewers.
-                    notify |= primary.as_ref().map(|artwork| &artwork.path)
-                        != previous.primary.as_ref().map(|artwork| &artwork.path);
+                    notify |= updated.uploaded_primary.is_none()
+                        && primary.as_ref().map(|artwork| &artwork.path)
+                            != previous.primary.as_ref().map(|artwork| &artwork.path);
                     updated.primary = primary;
                 }
                 Err(error) => report::warn(
@@ -1558,9 +1641,10 @@ impl CatalogState {
                 Ok(backdrops) => {
                     // New backdrop paths notify. Retagging and pruning existing
                     // paths change the list returned by fresh item reads.
-                    notify |= backdrops
-                        .iter()
-                        .any(|image| !previous.backdrops.iter().any(|old| old.path == image.path));
+                    notify |= updated.uploaded_backdrop.is_none()
+                        && backdrops.iter().any(|image| {
+                            !previous.backdrops.iter().any(|old| old.path == image.path)
+                        });
                     updated.backdrops = backdrops;
                 }
                 Err(error) => report::warn(
@@ -1570,7 +1654,9 @@ impl CatalogState {
             }
         }
         let changed = !updated.same_metadata(previous);
-        if changed {
+        // Keep indexed artwork current while an upload covers it.
+        if changed || updated.primary != previous.primary || updated.backdrops != previous.backdrops
+        {
             let library = current.library_of(previous);
             durable::checkpoint(&self.store, &library.id, [library, &updated]);
             let updated = Arc::new(updated);
@@ -1609,6 +1695,10 @@ impl CatalogState {
             .send_if_modified(|state| state.request_stop(ScanStop::User))
     }
 
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
     pub fn scan_state(&self) -> ScanState {
         self.scan.borrow().clone()
     }
@@ -1626,7 +1716,7 @@ impl CatalogState {
         result
     }
 
-    pub async fn run_schedule(self: Arc<Self>) {
+    async fn run_schedule(self: Arc<Self>) {
         let mut scan = self.subscribe_scan();
         loop {
             let next = {
@@ -1657,6 +1747,11 @@ impl CatalogState {
         }
     }
 
+    pub fn start_background_tasks(self: &Arc<Self>, settle: Duration) {
+        self.monitor.start(self, settle);
+        tokio::spawn(self.clone().run_schedule());
+    }
+
     pub fn subscribe_scan(&self) -> tokio::sync::watch::Receiver<ScanState> {
         self.scan.subscribe()
     }
@@ -1680,6 +1775,7 @@ impl CatalogState {
             .wait_for(|state| !state.running())
             .await;
         if self.shutdown.is_cancelled() {
+            self.monitor.drain().await;
             let _ = self
                 .item_refreshes
                 .subscribe()
@@ -1696,6 +1792,19 @@ impl CatalogState {
         self.tmdb.as_ref().map_or(0, Tmdb::request_count) + self.series_metadata.request_count()
     }
 
+    fn automatic_lookup(&self) -> Lookup {
+        // Spread retries across several daily runs without moving a configured time.
+        let seed = self
+            .store
+            .server_id
+            .get(..8)
+            .and_then(|id| u64::from_str_radix(id, 16).ok())
+            .unwrap_or_default();
+        Lookup::Automatic {
+            stagger: seed % (3 * 86_400),
+        }
+    }
+
     async fn run_scans(self: Arc<Self>) {
         loop {
             let (mode, cancel) = {
@@ -1704,20 +1813,24 @@ impl CatalogState {
                 (request.mode, request.cancel.clone())
             };
             let initial = mode == ScanStart::Startup;
+            if initial {
+                let owner = self.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let current = owner.current.read().expect("published catalogue");
+                    for view in current.libraries() {
+                        if owner.shutdown.is_cancelled() {
+                            break;
+                        }
+                        owner
+                            .monitor
+                            .set_library(&view.id, view.monitored_locations());
+                    }
+                })
+                .await;
+            }
             let lookup = match mode {
                 ScanStart::Startup => Lookup::Cached,
-                ScanStart::Automatic => {
-                    // Spread retries across several daily runs without moving a configured time.
-                    let seed = self
-                        .store
-                        .server_id
-                        .get(..8)
-                        .and_then(|id| u64::from_str_radix(id, 16).ok())
-                        .unwrap_or_default();
-                    Lookup::Automatic {
-                        stagger: seed % (3 * 86_400),
-                    }
-                }
+                ScanStart::Automatic => self.automatic_lookup(),
                 _ => Lookup::Due,
             };
             let requested = jiff::Timestamp::now();
@@ -1943,7 +2056,7 @@ impl LibraryRoot {
         })
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(crate) fn verify(&self) -> Result<()> {
         ensure!(
             *self == Self::open(self.path.clone())?,
             "library root {} was replaced",
@@ -1966,6 +2079,12 @@ pub struct LibrarySpec {
     pub name: String,
     pub kind: Library,
     pub path: PathBuf,
+}
+
+#[derive(Default)]
+pub struct LibraryOptions {
+    pub metadata: LibraryMetadata,
+    pub enable_realtime_monitor: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -2038,12 +2157,18 @@ pub struct Item {
     year: Option<u16>,
     overview: Option<String>,
     #[serde(default)]
+    manual_text: ManualText,
+    #[serde(default)]
     browse: BrowseMetadata,
     pub added: jiff::Timestamp,
     primary: Option<Artwork>,
     backdrops: Vec<Artwork>,
     pub thumb: Option<Artwork>,
     pub subtitles: Vec<Subtitle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    managed_subtitles: Vec<ManagedSubtitle>,
+    #[serde(default)]
+    next_managed_subtitle: i32,
     local_title: bool,
     online: Online,
     #[serde(default)]
@@ -2056,14 +2181,24 @@ pub struct Item {
     pub episode_end: Option<u16>,
     #[serde(default)]
     uploaded_primary: Option<Artwork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uploaded_backdrop: Option<Artwork>,
     #[serde(default)]
     library_locations: Option<Vec<LibraryRoot>>,
+    #[serde(skip)]
+    pub enable_realtime_monitor: bool,
     #[serde(default)]
     media_root: Option<LibraryRoot>,
     #[serde(default)]
     version_owner: Option<String>,
     #[serde(default)]
     version_label: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ManualText {
+    title: Option<String>,
+    overview: Option<String>,
 }
 
 impl Item {
@@ -2084,8 +2219,18 @@ impl Item {
             .unwrap_or(std::slice::from_ref(original))
     }
 
+    fn monitored_locations(&self) -> &[LibraryRoot] {
+        if self.enable_realtime_monitor {
+            self.locations()
+        } else {
+            &[]
+        }
+    }
+
     pub fn display_name(&self) -> &str {
-        if self.local_title {
+        if let Some(title) = &self.manual_text.title {
+            title
+        } else if self.local_title {
             &self.name
         } else {
             self.online.name.as_deref().unwrap_or(&self.name)
@@ -2130,6 +2275,9 @@ impl Item {
     }
 
     pub fn overview(&self) -> Option<&str> {
+        if let Some(overview) = &self.manual_text.overview {
+            return Some(overview);
+        }
         let local = self.overview.as_deref();
         local
             .filter(|text| !text.trim().is_empty())
@@ -2167,14 +2315,35 @@ impl Item {
     }
 
     pub fn backdrops(&self) -> &[Artwork] {
-        if self.backdrops.is_empty() {
+        if let Some(uploaded) = &self.uploaded_backdrop {
+            std::slice::from_ref(uploaded)
+        } else if self.backdrops.is_empty() {
             &self.online.backdrops
         } else {
             &self.backdrops
         }
     }
 
+    pub fn uploaded_art(&self, kind: UploadedImageKind) -> Option<&Artwork> {
+        match kind {
+            UploadedImageKind::Primary => self.uploaded_primary.as_ref(),
+            UploadedImageKind::Backdrop => self.uploaded_backdrop.as_ref(),
+        }
+    }
+
+    fn uploaded_art_slot(&mut self, kind: UploadedImageKind) -> &mut Option<Artwork> {
+        match kind {
+            UploadedImageKind::Primary => &mut self.uploaded_primary,
+            UploadedImageKind::Backdrop => &mut self.uploaded_backdrop,
+        }
+    }
+
     fn discover_subtitles(&mut self, path: &Path, previous: Option<&Self>) {
+        if let Some(previous) = previous {
+            self.managed_subtitles
+                .clone_from(&previous.managed_subtitles);
+            self.next_managed_subtitle = previous.next_managed_subtitle;
+        }
         self.subtitles = match Subtitle::discover(path) {
             Ok(subtitles) => subtitles,
             Err(error) => {
@@ -2209,6 +2378,7 @@ impl Item {
             && self.backdrops() == other.backdrops()
             && self.thumb == other.thumb
             && self.subtitles == other.subtitles
+            && self.managed_subtitles == other.managed_subtitles
             && self.video() == other.video()
     }
 
@@ -2228,6 +2398,29 @@ impl Item {
         index + self.subtitles.len() as i32
     }
 
+    pub(crate) fn external_subtitles(&self) -> impl Iterator<Item = (i32, &Subtitle)> {
+        self.subtitles
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (index as i32, track))
+            .chain(
+                self.managed_subtitles
+                    .iter()
+                    .map(|managed| (managed.index, &managed.track)),
+            )
+    }
+
+    pub fn external_subtitle(&self, index: i32) -> Option<&Subtitle> {
+        if index >= MANAGED_SUBTITLE_START {
+            self.managed_subtitles
+                .iter()
+                .find(|track| track.index == index)
+                .map(|track| &track.track)
+        } else {
+            self.subtitles.get(usize::try_from(index).ok()?)
+        }
+    }
+
     pub fn embedded_subtitles<'a>(
         &self,
         video: &'a Video,
@@ -2242,9 +2435,7 @@ impl Item {
 
     fn select_subtitle(&self, video: &Video, selection: &subtitles::Selection) -> Option<i32> {
         let tracks: Vec<_> = self
-            .subtitles
-            .iter()
-            .enumerate()
+            .external_subtitles()
             .map(|(index, track)| track.choice(index))
             .chain(
                 self.embedded_subtitles(video)
@@ -2265,6 +2456,7 @@ impl Item {
             .subtitles
             .iter()
             .enumerate()
+            .map(|(index, subtitle)| (index as i32, subtitle))
             .map(|(index, subtitle)| subtitle.dto(index, selection.score(&subtitle.choice(index))))
             .chain(video.tracks.iter().map(|track| {
                 let index = self.wire_stream_index(track.index);
@@ -2278,6 +2470,11 @@ impl Item {
                 dto
             }))
             .collect();
+        // Stock clients also use positions for some track lookups.
+        streams.extend(self.managed_subtitles.iter().map(|managed| {
+            let score = selection.score(&managed.track.choice(managed.index));
+            managed.track.dto(managed.index, score)
+        }));
         let mut subtitle_labels = BTreeMap::new();
         for track in streams.iter().filter(|track| track["Type"] == "Subtitle") {
             if let Some(label) = track["DisplayTitle"].as_str() {
@@ -2292,7 +2489,12 @@ impl Item {
                 && subtitle_labels.get(label).is_some_and(|count| *count > 1)
                 && let Some(index) = track["Index"].as_i64()
             {
-                track["DisplayTitle"] = json!(format!("{label} - Track {}", index + 1));
+                let managed_start = i64::from(MANAGED_SUBTITLE_START);
+                track["DisplayTitle"] = if index >= managed_start {
+                    json!(format!("{label} - Managed {}", index - managed_start + 1))
+                } else {
+                    json!(format!("{label} - Track {}", index + 1))
+                };
             }
         }
         streams
@@ -2352,11 +2554,14 @@ impl Item {
             name: title_from_nfo.unwrap_or_else(|| title.to_owned()),
             year: nfo.year.or(year),
             overview: nfo.plot,
+            manual_text: ManualText::default(),
             browse,
             primary: None,
             backdrops: Vec::new(),
             thumb: None,
             subtitles: Vec::new(),
+            managed_subtitles: Vec::new(),
+            next_managed_subtitle: 0,
             local_title,
             online: Online::default(),
             identified_tmdb: None,
@@ -2364,7 +2569,9 @@ impl Item {
             absolute_episode: false,
             episode_end: None,
             uploaded_primary: None,
+            uploaded_backdrop: None,
             library_locations: None,
+            enable_realtime_monitor: false,
             media_root: None,
             version_owner: None,
             version_label: None,
@@ -2946,17 +3153,50 @@ impl Catalog {
         live_ts: Option<SocketAddr>,
         tmdb: Option<&Tmdb>,
     ) -> Result<Self> {
-        let mut catalog = Self {
-            live_ts,
-            ..Self::default()
-        };
-        let mut saved = durable::load(store).unwrap_or_else(|error| {
+        let saved = durable::load(store).unwrap_or_else(|error| {
             report::warn(
                 format_args!("Could not load durable catalogue; rebuilding from media"),
                 format_args!("{error:#}"),
             );
             Default::default()
         });
+        let (catalog, obsolete) =
+            Self::load_configured(movies, shows, managed, store, live_ts, tmdb, saved)?;
+        if !obsolete.is_empty()
+            && let Err(error) = store.forget_catalogue(&obsolete)
+        {
+            report::warn(
+                format_args!("Could not prune unconfigured catalogue roots"),
+                format_args!("{error:#}"),
+            );
+        }
+        Ok(catalog)
+    }
+
+    pub(crate) fn for_stock_import(
+        movies: Option<&Path>,
+        shows: Option<&Path>,
+        store: &Store,
+    ) -> Result<Self> {
+        let saved = durable::load(store)?;
+        let (catalog, _) =
+            Self::load_configured(movies, shows, store.libraries()?, store, None, None, saved)?;
+        Ok(catalog)
+    }
+
+    fn load_configured(
+        movies: Option<&Path>,
+        shows: Option<&Path>,
+        managed: Vec<LibrarySpec>,
+        store: &Store,
+        live_ts: Option<SocketAddr>,
+        tmdb: Option<&Tmdb>,
+        mut saved: durable::SavedLibraries,
+    ) -> Result<(Self, Vec<String>)> {
+        let mut catalog = Self {
+            live_ts,
+            ..Self::default()
+        };
         let mut restored = 0;
         let cli = [(Library::Movies, movies), (Library::Shows, shows)]
             .into_iter()
@@ -2985,6 +3225,8 @@ impl Catalog {
             };
             let anchor = anchor.path.clone();
             view.library_locations = store.library_locations(&view.id)?;
+            view.enable_realtime_monitor =
+                store.library_monitor_enabled(&view.id)?.unwrap_or(!managed);
             ensure!(
                 !view.locations().is_empty() && view.locations().len() <= 32,
                 "invalid library locations"
@@ -3012,17 +3254,8 @@ impl Catalog {
                 restored += catalog.restore_library(&view, items, tmdb, &store.artwork);
             }
         }
-        let obsolete = saved.into_keys().collect::<Vec<_>>();
-        if !obsolete.is_empty()
-            && let Err(error) = store.forget_catalogue(&obsolete)
-        {
-            report::warn(
-                format_args!("Could not prune unconfigured catalogue roots"),
-                format_args!("{error:#}"),
-            );
-        }
         eprintln!("INFO Loaded durable catalogue items={restored}");
-        Ok(catalog)
+        Ok((catalog, saved.into_keys().collect()))
     }
 
     async fn rescan(
@@ -3502,7 +3735,9 @@ impl Catalog {
                 browse.include(&movie.browse);
                 movie.browse = browse;
                 movie.identified_tmdb = old.identified_tmdb;
+                movie.manual_text.clone_from(&old.manual_text);
                 movie.uploaded_primary = old.uploaded_primary.clone();
+                movie.uploaded_backdrop = old.uploaded_backdrop.clone();
             }
             movie.discover_subtitles(path, previous.items.get(&id).map(Arc::as_ref));
             movie.primary = match Artwork::movie_primary(&id, path) {
@@ -3756,8 +3991,10 @@ impl Catalog {
                 item.thumb = Artwork::find(&series_id, root, &["thumb", "landscape"]);
                 if let Some(old) = old_series {
                     item.identified_tmdb = old.identified_tmdb;
+                    item.manual_text.clone_from(&old.manual_text);
                     item.identified_series = old.identified_series;
                     item.uploaded_primary.clone_from(&old.uploaded_primary);
+                    item.uploaded_backdrop.clone_from(&old.uploaded_backdrop);
                     item.online.clone_from(&old.online);
                 }
                 item.online = owner
@@ -5166,9 +5403,54 @@ fn dedicated_movie_directory(root: &Path, movie: &Path) -> Result<bool> {
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+pub enum UploadedImageKind {
+    Primary,
+    Backdrop,
+}
+
+impl UploadedImageKind {
+    fn filename_prefix(self) -> &'static str {
+        match self {
+            Self::Primary => "poster-",
+            Self::Backdrop => "backdrop-",
+        }
+    }
+}
+
 impl Artwork {
     pub fn storage_root<'a>(&'a self, library: &'a Path) -> &'a Path {
         self.cache_root.as_deref().unwrap_or(library)
+    }
+
+    pub(crate) fn is_uploaded_filename(name: &str) -> bool {
+        name.strip_prefix("poster-")
+            .or_else(|| name.strip_prefix("backdrop-"))
+            .and_then(|name| name.rsplit_once('.'))
+            .is_some_and(|(id, ext)| {
+                id.len() == 6
+                    && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    && matches!(ext, "jpg" | "png" | "webp")
+            })
+    }
+
+    pub(crate) fn uploaded_filename(&self) -> Option<&str> {
+        let root = self.cache_root.as_deref()?;
+        let name = self.path.file_name()?.to_str()?;
+        (root.is_absolute()
+            && root.ends_with("artwork")
+            && self.path.parent() == Some(root)
+            && Self::is_uploaded_filename(name))
+        .then_some(name)
+    }
+
+    fn rebase_uploaded(&mut self, root: &Path) -> bool {
+        let Some(name) = self.uploaded_filename() else {
+            return false;
+        };
+        self.path = root.join(name);
+        self.cache_root = Some(root.to_owned());
+        true
     }
 
     fn read_cached(id: &str, path: &Path, root: &Path) -> Result<Option<Self>> {

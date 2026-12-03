@@ -46,7 +46,7 @@ The reviewed manifest SHA-256 is `c1d1bb0c37d91708ee771176ee7f6151040baac284913f
 | P25 | LrcLib Lyrics | `5.0.0.0` / `12.0.0.0` | I | N | N | Lyric source and lyrics integration (S77). |
 | P26 | NextPVR | `15.0.0.0` / `12.1.0.0` | I | N | N | External tuner, guide and recordings integration (S79–S82). |
 | P27 | OPDS | `8.0.0.0` / `12.0.0.0` | I | N | N | OPDS book catalog feed and access (S45). |
-| P28 | Open Subtitles | `25.0.0.0` / `12.0.0.0` | I | N | N | Server-side provider search, download and credentials. Rust clients can use upstream subtitle search and Rust Server reads local subtitles (S72–S73, C46). |
+| P28 | Open Subtitles | `25.0.0.0` / `12.0.0.0` | I | N | P | Rust includes opt-in manual search and managed SRT download using an operator API key and account. Plugin configuration UI, automated tasks and other formats remain open (S73, C46). |
 | P29 | OpenLibrary | `2.0.0.0` / `12.2.0.0` | I | N | N | Book, series and author metadata (S45). |
 | P30 | Playback Reporting | `19.0.0.0` / `12.0.0.0` | I | N | P | Rust tracks active/recent playback diagnostics and durable watch state. Add historical playback analytics, reports, retention and queries (S20, S31, S33). |
 | P31 | Reports | `20.0.0.0` / `12.2.0.0` | I | N | P | Rust has indexing diagnostics and error reports. Add configurable library reports and exports (S20). |

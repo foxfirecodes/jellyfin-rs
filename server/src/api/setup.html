@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jellyfin server setup</title>
+<h1>Jellyfin server setup</h1>
+<p id="status">Open this address with the capability from the server’s setup file in the URL fragment.</p>
+<script>
+const capability = location.hash.slice(1);
+if (capability) {
+    history.replaceState(null, "", location.pathname);
+    const status = document.querySelector("#status");
+    status.textContent = "Opening setup…";
+    fetch("/setup", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({Capability: capability})
+    }).then(response => {
+        if (!response.ok) throw new Error();
+        location.replace("/web/");
+    }).catch(() => {
+        status.textContent = "This setup capability was rejected or has expired.";
+    });
+}
+</script>
+</html>

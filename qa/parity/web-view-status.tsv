@@ -4,11 +4,11 @@
 /*	AAI	Web fallback handler for unknown hash routes.
 /addserver	PPI	Native combined server/login form. Saved server navigation and address validation UX differ.
 /books	PPN	Native browsing, authors/favorites and audio playback subset. Readers are absent. Rust backend has no books library.
-/boxsets	PPN	Native collections are reached through library tabs and folders. Rust backend has no collection catalog.
+/boxsets	PPP	Managed video collections support browse and authorized list edits. Provider collections and broader editor fields remain open.
 /configurationpage	NNN	Plugin-contributed view; requires plugin runtime and Web config page API.
 /dashboard	NNP	Stock dashboard can show actionable sessions and server basics with gaps in system info and administration.
 /dashboard/activity	NNN	Activity log backend is missing.
-/dashboard/backups	NNN	Managed backup and restore backend is missing.
+/dashboard/backups	NNP	Stock Web creates, lists and inspects default backups on Rust Server. Optional archive sections and server restart restore are unsupported. Rust recovery uses an offline CLI.
 /dashboard/branding	NNN	Compatibility defaults only. Save and splash assets are missing.
 /dashboard/devices	NNP	Signed-in devices and revocation work. Device options and richer info are missing.
 /dashboard/keys	NNN	API-key CRUD is absent.
@@ -26,7 +26,7 @@
 /dashboard/playback/resume	NNN	Server-wide resume thresholds cannot be managed through Web.
 /dashboard/playback/streaming	NNN	Server-wide streaming configuration is missing.
 /dashboard/playback/transcoding	NNN	Built-in transcode policies, but no full dashboard encoding settings read/write.
-/dashboard/playback/trickplay	NNN	Trickplay generation and settings are missing.
+/dashboard/playback/trickplay	NNN	Rust generates requested tiles with fixed settings. The dashboard settings are unsupported.
 /dashboard/plugins	NNN	Plugin catalog and installed plugins backend are missing.
 /dashboard/plugins/:pluginId	NNN	Plugin details/lifecycle backend is missing.
 /dashboard/plugins/catalog	AAN	Web redirects to the unavailable plugin catalog.
@@ -48,7 +48,7 @@
 /lyrics	NNN	No lyrics view on native clients or lyrics backend for hosted Web.
 /metadata	NNN	Full metadata tree/editor requires missing item-update/person endpoints. Limited native item edit is covered under Details.
 /mixed	PPN	Native mixed-media browsing subset. Rust backend has no mixed type.
-/movies	PPP	Native Movies and additional tabs. With Rust backend, main movie browse and genre data work, and collection/studio/playlist tabs lack data.
+/movies	PPP	Movie browse, genres, managed collections and playlists work against Rust. Studios and other tab-specific controls remain open.
 /music	PPN	Native audio catalog and queue subset. Rust server has no music library or audio API.
 /musicvideos	PPN	Native Music Videos tabs share video playback. Rust server has no library type.
 /mypreferencescontrols	NNN	No native remote-control settings screen or Rust remote-session system.
@@ -57,18 +57,18 @@
 /mypreferencesmenu	PPP	Native More menus expose a subset of preferences/actions. Hosted preferences menu can open, with multiple dependent pages incomplete.
 /mypreferencesplayback	PPP	Native playback controls expose some local options. Hosted Web common user playback preferences work, with remaining server/device fields absent.
 /mypreferencessubtitles	PPN	Native track selection and basic playback defaults; no full style settings page. Upstream encoding configuration and full subtitle preferences are absent on Rust.
-/playlists	PPN	Native playlist browsing and creation/add against upstream. No editable Rust playlist backend.
+/playlists	PPP	Managed video playlists support browse, member changes and reorder. Pinned Web exposes name and visibility editing. Broader media types remain open.
 /queue	PPP	Native sequential queue and actions. Full standalone queue editor absent. Hosted queue works for playable items with limited catalog and remote targets.
 /quickconnect	IIP	Native initiation and approval. Rust backend has no enable/disable switch.
 /search	PPP	Native paged term search, hosted Rust uses catalog item queries; hints and broader filters/search domains are missing.
 /selectserver	PPP	Native reconnect or change from a single saved session. Web connection manager exists, but Rust lacks discovery/compatibility probes such as Ping.
 /tv	PPP	Native Shows, series/season/episode and tabs. Rust backend has Seasons/Episodes/Next Up; upcoming and some tab types are absent.
 /userprofile	NNP	No native profile/password/image page. Hosted Web can change supported password fields; profile artwork and other settings are missing.
-/video	PPP	Native player/transport on both. Hosted video playback works for supported video streams; device, playback segments and trickplay remain gaps.
-/wizard	AAN	Upstream server setup. Rust bootstrap uses the CLI.
-/wizard/finish	AAN	No Rust Web wizard finish endpoint.
-/wizard/library	AAN	Rust setup does not offer the upstream first-run library page. Libraries work in the dashboard after bootstrap.
-/wizard/remoteaccess	AAN	No wizard remote-access write endpoint.
-/wizard/settings	AAN	No wizard settings write endpoint.
-/wizard/start	AAN	Startup wizard disabled by fixed completion state.
-/wizard/user	AAN	First local administrator is created through CLI.
+/video	PPP	Native player/transport on both. Hosted video playback includes chapter seeks and trickplay previews for supported movies and episodes. Device and playback segment support remain partial.
+/wizard	AAP	Pinned first-run flow after explicit one-time browser bootstrap.
+/wizard/finish	AAI	Retires the one-time setup session, starts indexing, then returns to sign-in.
+/wizard/library	AAP	Adds Movies and Shows inside the setup scope. Further edits use the dashboard after sign-in.
+/wizard/remoteaccess	AAP	Wizard proceeds. Operator deployment controls remote exposure.
+/wizard/settings	AAP	Metadata step uses English/US setup defaults. Durable metadata policy stays operator-configured.
+/wizard/start	AAP	Starts with the configured server name and the English (US) locale. Change the durable name with CLI.
+/wizard/user	AAI	Creates the first password-protected administrator at the User step.

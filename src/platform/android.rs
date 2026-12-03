@@ -1,6 +1,6 @@
 use super::{PlaybackIntent, PlayerStatus};
 use crate::cache::Cache;
-use crate::jellyfin::{Client, Item, ItemKind, PlaybackPosition, Stream};
+use crate::jellyfin::{Client, Item, ItemKind, PlaybackPosition, Quality, Stream};
 use anyhow::{Context, Result};
 use jni::{
     Env, EnvUnowned, JValue, JavaVM, NativeMethod, errors, jni_sig, jni_str,
@@ -298,14 +298,15 @@ impl Host {
         })
     }
 
-    pub fn show_search(&self, term: &str) -> Result<()> {
+    pub fn show_search(&self, dialog: &str, term: &str) -> Result<()> {
         self.with(|env, activity| {
+            let dialog = env.new_string(dialog)?;
             let term = env.new_string(term)?;
             env.call_method(
                 activity,
                 jni_str!("showSearch"),
-                jni_sig!((JString) -> ()),
-                &[JValue::Object(&term)],
+                jni_sig!((JString, JString) -> ()),
+                &[JValue::Object(&dialog), JValue::Object(&term)],
             )?;
             Ok(())
         })
@@ -319,6 +320,19 @@ impl Host {
                 jni_str!("showControl"),
                 jni_sig!((JString) -> ()),
                 &[JValue::Object(&screen)],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn render_search_hints(&self, hints: &str) -> Result<()> {
+        self.with(|env, activity| {
+            let hints = env.new_string(hints)?;
+            env.call_method(
+                activity,
+                jni_str!("renderSearchHints"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&hints)],
             )?;
             Ok(())
         })
@@ -540,6 +554,32 @@ impl Host {
         })
     }
 
+    pub fn take_quality_change(&self) -> Option<(Quality, (i64, i64, i64))> {
+        self.with(|env, activity| {
+            let value = env
+                .call_method(
+                    activity,
+                    jni_str!("takeQualityChange"),
+                    jni_sig!(() -> [i64]),
+                    &[],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let value = env.cast_local::<JLongArray>(value)?;
+            let mut selection = [0; 4];
+            value.get_region(env, 0, &mut selection)?;
+            let [key, quality, audio, subtitle] = selection;
+            Ok(u32::try_from(quality)
+                .ok()
+                .and_then(Quality::from_id)
+                .map(|quality| (quality, (key, audio, subtitle))))
+        })
+        .ok()
+        .flatten()
+    }
+
     pub fn set_track_availability(&self, previous: bool, next: bool) {
         let _ = self.with(|env, activity| {
             env.call_method(
@@ -547,6 +587,39 @@ impl Host {
                 jni_str!("setTrackAvailability"),
                 jni_sig!((bool, bool) -> ()),
                 &[JValue::Bool(previous), JValue::Bool(next)],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn take_player_queue_action(&self) -> Result<Option<[i64; 3]>> {
+        self.with(|env, activity| {
+            let value = env
+                .call_method(
+                    activity,
+                    jni_str!("takePlayerQueueAction"),
+                    jni_sig!(() -> [i64]),
+                    &[],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let value = env.cast_local::<JLongArray>(value)?;
+            let mut action = [0; 3];
+            value.get_region(env, 0, &mut action)?;
+            Ok(Some(action))
+        })
+    }
+
+    pub fn show_player_queue_menu(&self, payload: &str) {
+        let _ = self.with(|env, activity| {
+            let payload = env.new_string(payload)?;
+            env.call_method(
+                activity,
+                jni_str!("showPlayerQueueMenu"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&payload)],
             )?;
             Ok(())
         });
@@ -621,7 +694,7 @@ extern "system" fn send_feedback<'local>(
     .resolve::<errors::ThrowRuntimeExAndDefault>()
 }
 
-pub struct Player(Host, i64);
+pub struct Player(Host, i64, i64);
 
 fn media_subtitle(item: &Item) -> String {
     let label = match item.kind {
@@ -724,10 +797,23 @@ impl Player {
                 }
             });
         }
-        Ok(Self(host.clone(), key))
+        Ok(Self(host.clone(), key, 0))
+    }
+
+    pub fn host(&self) -> Host {
+        self.0.clone()
     }
 
     pub fn load(&self, stream: &Stream) -> Result<()> {
+        self.load_stream(stream, None)
+    }
+
+    pub fn replace(&mut self, stream: &Stream, position: PlaybackPosition) -> Result<()> {
+        self.2 += 1;
+        self.load_stream(stream, Some(position))
+    }
+
+    fn load_stream(&self, stream: &Stream, position: Option<PlaybackPosition>) -> Result<()> {
         let details = serde_json::to_string(&stream.details)?;
         self.0.with(|env, activity| {
             let url = env.new_string(stream.url.as_str())?;
@@ -741,12 +827,15 @@ impl Player {
             env.call_method(
                 activity,
                 jni_str!("loadPlayer"),
-                jni_sig!((JString, JString, JString, i64) -> ()),
+                jni_sig!((JString, JString, JString, i64, i64, i64, bool) -> ()),
                 &[
                     JValue::Object(&url),
                     JValue::Object(&options),
                     JValue::Object(&details),
                     JValue::Long(self.1),
+                    JValue::Long(self.2),
+                    JValue::Long(position.map_or(-1, |position| position.millis)),
+                    JValue::Bool(position.is_some_and(|position| position.paused)),
                 ],
             )?;
             Ok(())
@@ -757,31 +846,93 @@ impl Player {
         self.1
     }
 
-    pub fn status(&self) -> PlayerStatus {
-        let result = self.0.with(|env, activity| {
+    pub(crate) fn set_timeline(&self, timeline: &crate::jellyfin::timeline::Timeline) {
+        let Ok(data) = serde_json::to_string(&serde_json::json!({
+            "chapters": timeline.chapters,
+            "tiles": timeline.tiles,
+        })) else {
+            return;
+        };
+        let _ = self.0.with(|env, activity| {
+            let data = env.new_string(&data)?;
+            env.call_method(
+                activity,
+                jni_str!("setPlayerTimeline"),
+                jni_sig!((i64, i64, JString) -> ()),
+                &[
+                    JValue::Long(self.1),
+                    JValue::Long(self.2),
+                    JValue::Object(&data),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
+    pub fn set_quality(&self, stream: &Stream, quality: Quality, enabled: bool) {
+        let options = stream
+            .quality_options
+            .iter()
+            .filter(|_| enabled)
+            .map(|quality| (quality.id(), quality.label()))
+            .collect::<Vec<_>>();
+        let Ok(options) = serde_json::to_string(&options) else {
+            return;
+        };
+        let _ = self.0.with(|env, activity| {
+            let options = env.new_string(options)?;
+            env.call_method(
+                activity,
+                jni_str!("setPlayerQuality"),
+                jni_sig!((i64, JString, i32) -> ()),
+                &[
+                    JValue::Long(self.1),
+                    JValue::Object(&options),
+                    JValue::Int(quality.id() as i32),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+
+    fn snapshot(&self) -> Result<[i64; 5]> {
+        self.0.with(|env, activity| {
             let value = env
                 .call_method(
                     activity,
                     jni_str!("playbackStatus"),
-                    jni_sig!((i64) -> [i64]),
-                    &[JValue::Long(self.1)],
+                    jni_sig!((i64, i64) -> [i64]),
+                    &[JValue::Long(self.1), JValue::Long(self.2)],
                 )?
                 .l()?;
             let value = env.cast_local::<JLongArray>(value)?;
-            let mut status = [0; 4];
+            let mut status = [0; 5];
             value.get_region(env, 0, &mut status)?;
             Ok(status)
-        });
-        match result {
+        })
+    }
+
+    pub fn quality_position(&self, fallback: PlaybackPosition) -> PlaybackPosition {
+        match self.snapshot() {
+            Ok([2, millis, _, _, paused]) => PlaybackPosition {
+                millis,
+                paused: paused != 0,
+            },
+            _ => fallback,
+        }
+    }
+
+    pub fn status(&self) -> PlayerStatus {
+        match self.snapshot() {
             Ok([1, ..]) => PlayerStatus::Loading,
-            Ok([2, millis, paused, buffering]) => PlayerStatus::Playing {
+            Ok([2, millis, paused, buffering, _]) => PlayerStatus::Playing {
                 position: PlaybackPosition {
                     millis,
                     paused: paused != 0,
                 },
                 buffering: buffering != 0,
             },
-            Ok([status, millis, paused, code]) => PlayerStatus::Finished {
+            Ok([status, millis, paused, code, _]) => PlayerStatus::Finished {
                 position: PlaybackPosition {
                     millis,
                     paused: paused != 0,

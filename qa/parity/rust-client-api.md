@@ -20,8 +20,11 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | GET | `/UserViews` | Build visible library navigation and Home. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/UserViews/GroupingOptions` | Home settings library grouping. [Library API](../../src/jellyfin/home/library.rs) |
 | GET, POST | `/DisplayPreferences/usersettings` | Load/save stock-compatible Home settings. [Home API](../../src/jellyfin/home.rs) |
-| POST | `/Users/Configuration` | Persist library preferences through user configuration. [Home API](../../src/jellyfin/home.rs) |
+| POST | `/Users/Configuration` | Persist library or playback settings through the authenticated viewer's user configuration. [Home API](../../src/jellyfin/home.rs), [playback preferences API](../../src/jellyfin/playback_preferences.rs) |
+| GET | `/Localization/Cultures` | Load the server's supported languages for preferred audio and subtitles. [Playback preferences API](../../src/jellyfin/playback_preferences.rs) |
 | GET | `/Items` | Children, search, libraries, favorites, related and ID batch queries. [Client API](../../src/jellyfin.rs), [Home API](../../src/jellyfin/home.rs), [Library API](../../src/jellyfin/home/library.rs) |
+| GET | `/Search/Hints` | Movie, show and episode suggestions for the active search. [Search API](../../src/jellyfin/search.rs) |
+| GET | `/Items/Filters2`, `/Items/Filters` | Library genres and language choices, and production years. [Library API](../../src/jellyfin/home/library.rs) |
 | GET | `/Items/{id}` | Details and fresh metadata before mutations. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/Items/Latest` | Latest Media and native library suggestions. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/UserItems/Resume` | Continue Watching. [Home API](../../src/jellyfin/home.rs) |
@@ -35,6 +38,11 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | POST | `/UserItems/{id}/UserData` | Clear resume position. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/Playlists/{id}/Items`, `/Playlists/{id}/Users/{userId}` | List playlist items and test edit permission. [Home API](../../src/jellyfin/home.rs), [list APIs](../../src/jellyfin/home/lists.rs) |
 | POST | `/Playlists`, `/Collections`, `/Playlists/{id}/Items`, `/Collections/{id}/Items` | Create and add items to editable lists. [List APIs](../../src/jellyfin/home/lists.rs) |
+| GET, POST | `/Playlists/{id}` | Playlist visibility, name and stock owner sharing updates. [List management](../../src/jellyfin/home/lists/manage.rs) |
+| GET | `/Playlists/{id}/Users`, `/Users` | Playlist collaborators and stock owner account picker. [List management](../../src/jellyfin/home/lists/manage.rs) |
+| POST, DELETE | `/Playlists/{id}/Users/{userId}` | Set and revoke playlist collaborator permissions. [List management](../../src/jellyfin/home/lists/manage.rs) |
+| POST | `/Playlists/{id}/Share`, `/Playlists/{id}/Items/{entryId}/Move/{index}` | Rust owner invite by name and playlist reorder. [List management](../../src/jellyfin/home/lists/manage.rs) |
+| DELETE | `/Playlists/{id}/Items`, `/Collections/{id}/Items`, `/Items/{id}` | Remove a member or delete a list record. [List management](../../src/jellyfin/home/lists/manage.rs) |
 
 ## Assets and item administration
 
@@ -49,6 +57,8 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | POST | `/Items/{id}/RemoteSearch/Subtitles/{subtitleId}`, `/Videos/{id}/Subtitles` | Download provider subtitle or upload a local file. [Asset APIs](../../src/jellyfin/assets.rs) |
 | DELETE | `/Videos/{id}/Subtitles/{index}` | Remove selected external subtitle. [Home API](../../src/jellyfin/home.rs) |
 | POST | `/Items/{id}`, `/Items/{id}/Refresh` | Edit title/overview, queue metadata refresh. [Home API](../../src/jellyfin/home.rs) |
+| GET | `/Items/{id}/ExternalIdInfos` | Discover the provider ID fields for Identify. [Identify API](../../src/jellyfin/identify.rs) |
+| POST | `/Items/RemoteSearch/Movie`, `/Items/RemoteSearch/Series`, `/Items/RemoteSearch/Apply/{id}` | Search for and apply a movie or series match. [Identify API](../../src/jellyfin/identify.rs) |
 | DELETE | `/Items/{id}` | Delete authorized item. [Home API](../../src/jellyfin/home.rs) |
 | GET | `/Items/{id}/Download` | Desktop save, Android media export, URL copied from item menu. [Home API](../../src/jellyfin/home.rs), [Android export](../../android/src/main/java/dev/foxfirecodes/jellyfinrs/MediaExports.java) |
 
@@ -57,9 +67,11 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | Method | Path | Used by |
 | --- | --- | --- |
 | POST | `/Items/{id}/PlaybackInfo` | Negotiate client profile, source, stream indexes, direct/transcode and live stream. [Playback API](../../src/jellyfin.rs) |
+| GET | `/System/Endpoint`, `/Playback/BitrateTest` | Classify the connection and measure remote throughput for native Auto video quality. [Quality negotiation](../../src/jellyfin/quality.rs) |
 | GET | `/Videos/{id}/stream`, `/Audio/{id}/stream` | Native direct video/audio. [Playback API](../../src/jellyfin.rs) |
 | GET | Server-supplied `TranscodingUrl` and its playlist, segments or initialization assets | Native engines follow the negotiated URL and manifest. [Playback API](../../src/jellyfin.rs), [Rust HLS handlers](../../server/src/api/hls.rs) |
 | GET | `/Videos/{id}/{source}/Subtitles/{index}/Stream.{format}` | Supported external subtitle and renderer paths. [Playback API](../../src/jellyfin.rs) |
+| DELETE | `/Videos/ActiveEncodings` | Close superseded or abandoned encoding offers by play session ID. [Playback API](../../src/jellyfin.rs) |
 | POST | `/Sessions/Playing`, `/Sessions/Playing/Progress`, `/Sessions/Playing/Stopped` | Start, progress/seek and terminal reporting, including journal recovery. [Playback API](../../src/jellyfin.rs), [playback journal](../../src/playback/journal.rs) |
 | GET | `/GetUtcTime`, `/SyncPlay/List` | Measure group clock and list visible groups. [SyncPlay API](../../src/jellyfin/syncplay.rs) |
 | WS | `/socket` | Authenticated SyncPlay notifications and keepalive. [SyncPlay API](../../src/jellyfin/syncplay.rs) |

@@ -136,6 +136,8 @@ def matching_rust(upstream, direct):
         return direct[method, '/videos/{}/{}'], 'Static source with a matching extension.'
     if method == 'GET' and shape == '/videos/{}/hls1/{}/{}.{}':
         return direct[method, '/videos/{}/hls1/main/{}'], 'Only its own generated main playlist paths.'
+    if method == 'GET' and shape == '/videos/{}/trickplay/{}/{}.jpg':
+        return direct[method, '/videos/{}/trickplay/{}/{}'], 'The handler accepts numeric JPEG tile filenames.'
     if method == 'GET' and shape == '/videos/{}/{}/subtitles/{}/stream.{}':
         return direct[method, '/videos/{}/{}/subtitles/{}/{}'], ''
     if method == 'GET' and shape == '/videos/{}/{}/subtitles/{}/{}/stream.{}':

@@ -59,9 +59,12 @@ def check_response(browser, path, previous):
          if row["path"].lower() == path.lower() and row.get("status") == 204), None))
 
 
-def add_from_web(browser, folder, *, name="Anime", kind="tvshows"):
+def add_from_web(browser, folder, *, name="Anime", kind="tvshows", selector=None):
     previous = len(browser.network)
-    control(browser, "Add Media Library")
+    if selector:
+        browser.click(selector)
+    else:
+        control(browser, "Add Media Library")
     browser.click("select")
     browser.js(f"""(() => {{
         const kind = {json.dumps(kind)};
@@ -78,7 +81,9 @@ def add_from_web(browser, folder, *, name="Anime", kind="tvshows"):
     browser.select("""[...document.querySelectorAll('button')].find(e=>e.checkVisibility() &&
         (e.classList.contains('btnAddFolder') || e.title === 'Add Folder'
          || e.getAttribute('aria-label') === 'Add Folder'))""")
-    browser.insert("#txtDirectoryPickerPath", str(folder))
+    browser.click("#txtDirectoryPickerPath")
+    browser.js("document.querySelector('#txtDirectoryPickerPath').select()")
+    browser.invoke("Input.insertText", text=str(folder))
     browser.click("form:has(#txtDirectoryPickerPath) button[type=submit]", text="OK")
     browser.click("button.btnSubmit[type=submit]", text="OK")
     check_response(browser, "/Library/VirtualFolders", previous)

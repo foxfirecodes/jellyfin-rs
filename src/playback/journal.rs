@@ -210,6 +210,7 @@ mod tests {
                 play_session_id: "session".into(),
                 method: PlayMethod::DirectPlay,
                 live_stream_id: None,
+                previous_play_session_id: None,
             },
             millis: 120_000,
             server_millis: "2026-01-01T00:01:00Z"

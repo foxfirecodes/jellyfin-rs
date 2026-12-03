@@ -1,9 +1,12 @@
 mod api;
+mod backup;
 mod catalog;
 mod files;
+mod open_subtitles;
 mod process;
 mod remux;
 mod report;
+mod stock_import;
 mod store;
 
 use anyhow::{Context, Result, ensure};
@@ -35,6 +38,32 @@ enum Action {
         admin: bool,
         username: String,
     },
+    /// Restore a Rust backup into a new data directory.
+    Restore {
+        #[arg(long)]
+        archive: PathBuf,
+        /// Output directory. Its parent must exist and the directory must be new.
+        #[arg(long)]
+        data: PathBuf,
+    },
+    /// Preview or apply user data from a standalone stock Jellyfin 12.4 SQLite snapshot.
+    ImportStock {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        mapping: PathBuf,
+        /// Same Movies root used by serve, when configured through the CLI.
+        #[arg(long)]
+        movies: Option<PathBuf>,
+        /// Same Shows root used by serve, when configured through the CLI.
+        #[arg(long)]
+        shows: Option<PathBuf>,
+        /// Insert absent watch rows into a stopped Rust server. Defaults to a read-only preview.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Index movie and show libraries and serve them.
     Serve {
         #[arg(long, env = "JELLYFIN_RS_DATA_DIR")]
@@ -46,6 +75,12 @@ enum Action {
         /// Directory containing an already built Jellyfin Web distribution.
         #[arg(long, env = "JELLYFIN_RS_WEB_DIR")]
         web: Option<PathBuf>,
+        /// Enable browser bootstrap for an empty account database.
+        #[arg(long, requires = "web")]
+        setup: bool,
+        /// Directory available to the wizard. Defaults to the supplied Movies and Shows roots.
+        #[arg(long, requires = "setup")]
+        setup_media_root: Option<PathBuf>,
         /// Existing writable directory for temporary transcodes. Defaults to the data directory.
         #[arg(long, env = "JELLYFIN_RS_TRANSCODE_DIR")]
         transcode_dir: Option<PathBuf>,
@@ -81,11 +116,34 @@ fn main() -> Result<()> {
             store::Store::open(&data)?.add_user(&username, &password, admin)?;
             println!("Created account {username}");
         }
+        Action::Restore { archive, data } => {
+            backup::restore(&archive, &data)?;
+            println!("Restored data directory {}", data.display());
+        }
+        Action::ImportStock {
+            source,
+            data,
+            mapping,
+            movies,
+            shows,
+            apply,
+        } => {
+            stock_import::run(
+                &source,
+                &data,
+                &mapping,
+                movies.as_deref(),
+                shows.as_deref(),
+                apply,
+            )?;
+        }
         Action::Serve {
             data,
             movies,
             shows,
             web,
+            setup,
+            setup_media_root,
             transcode_dir,
             vaapi_device,
             allow_av1_encoding,
@@ -99,6 +157,7 @@ fn main() -> Result<()> {
                 live_ts.is_none_or(|address| address.ip().is_loopback() && address.port() != 0),
                 "--live-ts requires a loopback IP and nonzero port"
             );
+            let _service_lock = store::lock_service(&data)?;
             let store = Arc::new(store::Store::open(&data)?);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -131,6 +190,16 @@ fn main() -> Result<()> {
                     "data, transcode and library directories must be outside the public Web directory"
                 );
             }
+            let bootstrap = api::Setup::configure(
+                &store,
+                &data,
+                setup,
+                setup_media_root
+                    .map(|root| vec![root])
+                    .unwrap_or_else(|| [movies, shows].into_iter().flatten().collect()),
+                web.as_deref(),
+                &transcode_dir,
+            )?;
             let libraries = catalog.libraries().count();
             eprintln!(
                 "INFO Configuration loaded libraries={libraries} web={} tmdb={} series_providers={}; checking playback tools",
@@ -154,6 +223,7 @@ fn main() -> Result<()> {
             if remux.is_none() {
                 eprintln!("WARN FFmpeg unavailable; playback transcoding is disabled");
             }
+            let open_subtitles = open_subtitles::OpenSubtitles::configured()?;
             let state = api::State::new(
                 store,
                 catalog,
@@ -162,7 +232,9 @@ fn main() -> Result<()> {
                 remux.clone(),
                 tmdb,
                 series_metadata,
-            );
+            )
+            .with_open_subtitles(open_subtitles)
+            .with_setup(bootstrap);
             let app = api::router(state.clone());
             runtime.block_on(async {
                 let listener = TcpListener::bind(listen)

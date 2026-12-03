@@ -1,6 +1,6 @@
 # Run Jellyfin Rust in Docker
 
-The Linux amd64 image listens on port 8096. It includes stock Jellyfin Web 12.4 and Jellyfin FFmpeg and FFprobe 8.1.3 from the pinned reference image. It runs as UID/GID 1000 by default and uses software transcoding. The image sets `JELLYFIN_RS_DATA_DIR=/data` for both commands, and `JELLYFIN_RS_WEB_DIR=/usr/share/jellyfin/web` and `JELLYFIN_RS_TRANSCODE_DIR=/transcodes` for `serve`. Set the environment variables to override the image defaults. CLI flags take precedence over the environment.
+The Linux amd64 image listens on port 8096. It includes stock Jellyfin Web 12.4 and Jellyfin FFmpeg and FFprobe 8.1.3 from the pinned reference image. It runs as UID/GID 1000 by default and uses software transcoding. The image sets `JELLYFIN_RS_DATA_DIR=/data` for `serve` and `add-user`, and `JELLYFIN_RS_WEB_DIR=/usr/share/jellyfin/web` and `JELLYFIN_RS_TRANSCODE_DIR=/transcodes` for `serve`. Set the environment variables to override the image defaults. CLI flags take precedence over the environment.
 
 ## Build and tag
 
@@ -31,7 +31,7 @@ JELLYFIN_DATA=/srv/jellyfin-rs/config
 JELLYFIN_TRANSCODES=/srv/jellyfin-rs/cache
 ```
 
-Create the data and cache directories before starting Compose and give the selected UID/GID read and write access. Give it read and traverse access to the media tree. The container mounts the media read-only. Back up `/data` for the SQLite database, accounts, library configuration and watch state. `/transcodes` is disk-backed job scratch and can be cleared while the server is stopped. Bare-metal `serve` can use `--transcode-dir` to separate this scratch as well.
+Create the data and cache directories before starting Compose and give the selected UID/GID read and write access. Give it read and traverse access to the media tree. The container mounts the media read-only. Use the managed backup workflow to capture the running service's accounts, library configuration and watch state from `/data`. `/transcodes` is disk-backed job scratch and can be cleared while the server is stopped. Bare-metal `serve` can use `--transcode-dir` to separate this scratch as well.
 
 Create the first admin and start the service from the deployment directory.
 
@@ -48,15 +48,54 @@ Sign in at `https://jellyfin-rs.example.test/web/`. In **Dashboard → Libraries
 
 Use **Dashboard → Users → Add User** to create additional accounts and select their libraries. The same dashboard manages their passwords, administrator role, disabled status and SyncPlay access. [Account behavior](../specs/media-server.md#account-management)
 
+### Browser bootstrap
+
+As an alternative to `add-user --admin`, use a one-off container with a fresh data directory and a loopback-published port. Run as the same UID/GID and use the same media mounts you intend to use in Compose.
+
+```sh
+docker run --rm --user 1000:1000 -p 127.0.0.1:8096:8096 \
+  --mount type=bind,source=/srv/jellyfin-rs/config,target=/data \
+  --mount type=bind,source=/srv/jellyfin-rs/cache,target=/transcodes \
+  --mount type=bind,source=/srv/media,target=/media,readonly \
+  "$image" serve --listen 0.0.0.0:8096 --setup --setup-media-root /media
+```
+
+Read `setup-capability` from the host data mount and open `http://127.0.0.1:8096/setup#CAPABILITY` privately in your browser. Add the first administrator and libraries, finish the wizard, then stop the one-off container and start the regular service with the same data and media binds. Keep bootstrap on a trusted operator connection. If an administrator uses an HTTPS reverse proxy for setup, keep Web and the setup endpoints on the same origin and preserve the original `Host` header. Forwarded headers confer no setup authorization. The wizard's remote-access step leaves network exposure under operator control. [Setup and interrupted recovery](../specs/media-server.md#browser-first-run-setup)
+
 ## Startup and logs
 
 HTTP and sign-in become available while configured libraries reconcile. The server restores its saved browse data from `/data/server.db`. New media appears as it is verified, including episodes in Shows or Anime. Open **Dashboard → Scheduled Tasks → Scan Media Library** to check progress. A fresh library may be temporarily empty. A replaced file may be visible before its new media version is ready to play.
+
+Use `GET /health` for the HTTP and database liveness check and `GET /health/ready` to check that accounts can sign in. A ready server can report `Indexing: true` while media is being loaded. [Probe responses](../specs/media-server.md#startup-and-readiness)
 
 ```sh
 docker compose logs --timestamps --tail=100 --follow jellyfin-rs
 ```
 
 Use your Compose service name in the command. The supplied example uses `jellyfin`. The logs include listener readiness, library scan counts and durations, and the shutdown signal and completion. To include filenames and media tool errors for a troubleshooting run, add `JELLYFIN_RS_LOG: debug` to the service's `environment` and recreate it. Treat debug logs as private.
+
+## Backup and recovery
+
+Use **Dashboard → Backups → Create Backup** with the default options to capture the running service. The archive appears under `backups/` in the data bind. Copy it to private storage outside that bind. An administrator can also download it over the API using the backup filename displayed in Web.
+
+```sh
+umask 077
+curl --fail --get 'https://jellyfin-rs.example.test/Backup/Download' \
+  --header "X-Emby-Token: $jellyfin_admin_token" \
+  --data-urlencode 'path=jellyfin-rust-backup-ID.tar.gz' \
+  --output jellyfin-rust-backup-ID.tar.gz
+```
+
+For container recovery, bind the archive read-only and bind the **parent** of the new data directory. Use the original service UID/GID, and ensure that account can write to the parent. Use a pinned Rust server image that supports the archive's schema. The directory named `recovered` must not exist.
+
+```sh
+docker run --rm --user 1000:1000 \
+  --mount type=bind,source=/srv/backups/jellyfin-rust-backup-ID.tar.gz,target=/backup.tar.gz,readonly \
+  --mount type=bind,source=/srv/jellyfin-rs,target=/restore \
+  "$image" restore --archive /backup.tar.gz --data /restore/recovered
+```
+
+For cutover, stop the old instance, set `JELLYFIN_DATA` to `/srv/jellyfin-rs/recovered`, and start Compose with the original media mounts and service configuration. Remount the original media roots at their original container paths to satisfy the saved root identity. Back up the Compose configuration, secrets and media separately. Accounts keep their passwords and must sign in again. [Archive contents and recovery behavior](../specs/media-server.md#managed-backups-and-restore)
 
 ## Linux hardware transcoding
 
@@ -101,6 +140,12 @@ An AniList series keeps its title, overview and artwork from AniList. TheTVDB su
 Recurring library scans are opt-in under **Dashboard → Scheduled Tasks → Scan Media Library**. Timer runs reconcile the files and look up eligible metadata gaps. A healthy saved item makes no provider requests. Use **Replace all metadata** when you want to renew a saved match. [Automatic scan behavior](../specs/media-server.md#automatic-scan-provider-policy)
 
 AniList uses public GraphQL with no credentials. TheTVDB uses the Jellyfin Rust v4 project key included in the server. End users enable it in their library without applying for a key. If the project's access model requires a subscriber PIN, mount the subscriber's private PIN as a readable secret and set `JELLYFIN_RS_TVDB_PIN_FILE` to its container path. A project-licensed key uses no PIN. Maintainers can override the project key privately with `JELLYFIN_RS_TVDB_KEY_FILE` for development and project builds. [TheTVDB project authentication](https://support.thetvdb.com/kb/faq.php?id=81) · [AniList API terms](https://docs.anilist.co/guide/terms-of-use)
+
+## Open Subtitles
+
+The server can search and download SRT subtitles on demand through Open Subtitles for local movies and episodes. Set `JELLYFIN_RS_OPENSUBTITLES_API_KEY`, `JELLYFIN_RS_OPENSUBTITLES_USERNAME` and `JELLYFIN_RS_OPENSUBTITLES_PASSWORD` in the service environment. Each also accepts a `_FILE` suffix that points to a readable secret file and takes precedence over the direct setting. Use an OpenSubtitles.com API key and account. Without a key, the provider is disabled and local uploads still work.
+
+The provider receives the search language and relevant media identifiers, including the media fingerprint when available. The server downloads the selected SRT into its data directory without writing to the library mount. Search and download run only when an authorized administrator requests them. [Managed subtitle editor](../specs/media-server.md#managed-subtitle-editor) · [OpenSubtitles.com API implementation in Jellyfin's plugin](https://github.com/jellyfin/jellyfin-plugin-opensubtitles/blob/v25/Jellyfin.Plugin.OpenSubtitles/OpenSubtitlesHandler/OpenSubtitlesApi.cs)
 
 ## Smoke test a local image
 

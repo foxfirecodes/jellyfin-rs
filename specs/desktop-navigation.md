@@ -8,4 +8,10 @@ Library grid cards and list thumbnails use the signed-in account's watch state. 
 
 Individual episode cards on Home use the episode's artwork by default. If it has none, they use the series thumbnail, backdrop or poster. **Use episode images on Home** can be turned off for the account to show series artwork or a placeholder.
 
+In Desktop and Android, **Search** offers suggestions for movies, shows and episodes as you type. Select a suggestion to open the item, or submit the term and choose **All**, **Movies**, **Shows** or **Episodes**. Term search remains usable when the server lacks suggestions. Hints follow the current query and session. Android keeps the native search dialog and keyboard.
+
+In a movie or show library, **Filter** offers Genre, Year, Audio language and Subtitle language alongside watched and favorite options. Native clients show the server's language labels when available and also read older lists of language codes. Selections persist with sort, alphabet and layout for the account and library on this client. **Clear facets** clears the four added facets together. Filtered playback and shuffle use the same matching item list. See the [server query and replay spec](media-server.md#video-search-and-library-filters).
+
+Playlists and collections open as browsable lists in Desktop and Android. Use **Manage playlist** or **Manage collection** for edits allowed by the current account. Playlists provide move and remove controls for individual occurrences. On stock 12.4, repeated copies can share a single entry ID. The native manager disables reorder for that list and removes only rows with unique entry IDs. Use the existing movie and show menus to add media, or create a list from the corresponding library tab. [Server list and permissions spec](media-server.md#playlists-and-collections)
+
 Use the wide `home-favorites-signal` or compact `desktop-sidebar` flow in the [visual QA runbook](../qa/visual/README.md) to check the affected layout.

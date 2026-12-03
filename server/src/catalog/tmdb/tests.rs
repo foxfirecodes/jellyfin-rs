@@ -20,6 +20,8 @@ use std::{
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
+mod repair;
+
 #[derive(Default)]
 struct Fixture {
     revision: AtomicUsize,
@@ -123,6 +125,22 @@ async fn provider(
             "release_date":"1956-01-01", "overview":"Repaired missing plot", "poster_path":"/man.png"}),
         ("/3/movie/16001", None) => json!({"id":16001, "title":"Lantern at Noon",
             "release_date":"1956-09-03", "overview":"Selected provider plot", "poster_path":"/lantern-noon.png"}),
+        ("/3/search/movie", Some("Lantern at Noon")) => json!({"results":[
+            {"id":16001, "title":"Lantern at Noon", "release_date":"1956-09-03",
+             "overview":"Selected provider plot", "poster_path":"/lantern-noon.png"}
+        ]}),
+        ("/3/tv/16000", None) => json!({"id":16000, "name":"Wrong Harbor",
+            "first_air_date":"2020-01-02", "overview":"Wrong show plot"}),
+        ("/3/tv/16002", None) => json!({"id":16002, "name":"Restored Harbor",
+            "first_air_date":"2021-01-02", "overview":"Selected show plot", "poster_path":"/restored.png"}),
+        ("/3/tv/16002/season/1", None) => json!({"id":16003, "episodes":[
+            {"id":16004, "episode_number":1, "name":"Harbor pilot", "overview":"First episode"}
+        ]}),
+        ("/3/search/tv", Some("Restored Harbor")) => json!({"results":[
+            {"id":16002, "name":"Restored Harbor", "first_air_date":"2021-01-02",
+             "overview":"Selected show plot", "poster_path":"/restored.png"}
+        ]}),
+        ("/3/movie/16500", None) => return StatusCode::NOT_FOUND.into_response(),
         ("/3/search/movie", Some("Timer Harbor")) => json!({"results":[
             {"id":450, "title":"Timer Harbor",
              "overview":if revision > 1 {"Explicitly replaced synopsis"} else {"Healthy synopsis"},

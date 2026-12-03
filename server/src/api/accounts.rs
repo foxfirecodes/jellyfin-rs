@@ -35,7 +35,8 @@ fn user_dto(server: &Server, user: &Account) -> Value {
             "EnableLiveTvAccess": false, "EnableAudioPlaybackTranscoding": user.transcode.audio(),
             "EnableVideoPlaybackTranscoding": user.transcode.video(),
             "EnablePlaybackRemuxing": user.transcode.remux(),
-            "EnableContentDownloading": false, "EnableContentDeletion": false, "SyncPlayAccess": user.sync_play
+            "EnableContentDownloading": false, "EnableContentDeletion": false, "SyncPlayAccess": user.sync_play,
+            "EnableCollectionManagement": user.collection_management
         },
         "Configuration": {
             "PlayDefaultAudioTrack": user.playback.play_default_audio_track,
@@ -366,6 +367,7 @@ fn target_user(scope: &Scope, path: Option<Path<String>>) -> ApiResult<String> {
 #[serde(rename_all = "PascalCase")]
 pub(super) struct Policy {
     enable_all_folders: Option<bool>,
+    enable_collection_management: Option<bool>,
     sync_play_access: Option<SyncPlayAccess>,
     is_administrator: Option<bool>,
     is_disabled: Option<bool>,
@@ -408,6 +410,7 @@ pub(super) async fn save_policy(
         administrator: policy.is_administrator,
         disabled: policy.is_disabled,
         transcode: policy.transcode,
+        collection_management: policy.enable_collection_management,
     };
     let revoked = state
         .0

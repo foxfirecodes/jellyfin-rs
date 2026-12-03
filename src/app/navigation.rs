@@ -229,7 +229,7 @@ pub(super) fn library_id<'a>(
     std::iter::once(destination)
         .chain(history.iter().rev().map(|(destination, _)| destination))
         .take_while(|destination| {
-            !matches!(destination, Destination::Home | Destination::Search(_))
+            !matches!(destination, Destination::Home | Destination::Search { .. })
         })
         .find_map(|destination| match destination {
             Destination::Folder(view)

@@ -5,6 +5,11 @@ pub enum Icon {
     Back,
     Group,
     Info,
+    Queue,
+    Chapters,
+    MoveUp,
+    MoveDown,
+    Remove,
     Play,
     Pause,
     Rewind,
@@ -60,6 +65,31 @@ impl Icon {
                 painter.circle_stroke(center, 8.0, stroke);
                 painter.circle_filled(point((0.0, -3.8)), 1.0, color);
                 line(&[(0.0, -0.7), (0.0, 4.2)]);
+            }
+            Self::Queue => {
+                for y in [-6.0, 0.0, 6.0] {
+                    painter.circle_filled(point((-7.5, y)), 1.1, color);
+                    line(&[(-3.5, y), (8.0, y)]);
+                }
+            }
+            Self::Chapters => {
+                line(&[(-9.0, 0.0), (9.0, 0.0)]);
+                for x in [-7.0, 0.0, 7.0] {
+                    line(&[(x, -4.0), (x, 4.0)]);
+                }
+            }
+            Self::MoveUp | Self::MoveDown => {
+                let direction = if matches!(self, Self::MoveUp) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                line(&[(0.0, -6.0 * direction), (0.0, 6.0 * direction)]);
+                line(&[(-4.0, direction), (0.0, 6.0 * direction), (4.0, direction)]);
+            }
+            Self::Remove => {
+                line(&[(-4.0, -4.0), (4.0, 4.0)]);
+                line(&[(-4.0, 4.0), (4.0, -4.0)]);
             }
             Self::Play => polygon(&[(-5.0, -8.0), (8.0, 0.0), (-5.0, 8.0)]),
             Self::Pause => {

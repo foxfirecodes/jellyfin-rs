@@ -110,7 +110,7 @@ pub(super) async fn search(
     };
     let item = if let Some(id) = body
         .item_id
-        .filter(|id| key(id).is_some_and(|key| !key.chars().all(|c| c == '0')))
+        .filter(|id| !key(id).is_some_and(|key| key.chars().all(|c| c == '0')))
     {
         let item = scope.item(&id)?;
         if !item.can_identify() || matches!(item.kind, Kind::Series) != (library == Library::Shows)
