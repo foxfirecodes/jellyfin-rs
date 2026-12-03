@@ -578,6 +578,39 @@ impl Host {
         });
     }
 
+    pub fn take_player_queue_action(&self) -> Result<Option<[i64; 3]>> {
+        self.with(|env, activity| {
+            let value = env
+                .call_method(
+                    activity,
+                    jni_str!("takePlayerQueueAction"),
+                    jni_sig!(() -> [i64]),
+                    &[],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let value = env.cast_local::<JLongArray>(value)?;
+            let mut action = [0; 3];
+            value.get_region(env, 0, &mut action)?;
+            Ok(Some(action))
+        })
+    }
+
+    pub fn show_player_queue_menu(&self, payload: &str) {
+        let _ = self.with(|env, activity| {
+            let payload = env.new_string(payload)?;
+            env.call_method(
+                activity,
+                jni_str!("showPlayerQueueMenu"),
+                jni_sig!((JString) -> ()),
+                &[JValue::Object(&payload)],
+            )?;
+            Ok(())
+        });
+    }
+
     pub fn finish(&self) {
         let _ = self.with(|env, activity| {
             env.call_method(activity, jni_str!("finishHost"), jni_sig!(() -> ()), &[])?;

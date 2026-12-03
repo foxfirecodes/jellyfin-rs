@@ -30,3 +30,21 @@ The client serializes progress reports and resumes reporting with the replacemen
 Run `uv run --offline --script qa/server/native_quality.py --failures` with a Linux `flow-qa` build of the client and a current Rust Server build. Add `--pinned` for Jellyfin 12.4 and `--apk PATH` to use Media3 on the Android emulator. The replay covers a two-audio-track video with a text sidecar, a paused seek, Direct Play to capped HLS and back, play count, and the persisted stop position. The failure replay rejects a PlaybackInfo request and a replacement's HLS manifest independently.
 
 The Android replay checks a caption before the handoff and a distinct cue that starts during the replacement stream. On the Android 37 emulator, the already active cue was also visible immediately after the paused handoff on both servers. See the [Media3 seek behavior](media-server.md#external-movie-srt) for the existing seek-into-cue limitation. The [adaptive HLS replay](media-server.md#adaptive-hls-for-bundled-web) covers bundled Web changing renditions within a running stream.
+
+## Native play queue
+
+Open **Play queue** in the Rust Desktop or Android player header. The list opens at the current entry and shows the playback order, including earlier entries. Select another entry to play it from the beginning after saving the outgoing playhead. Use its arrows to move it one place, or remove it. Each occurrence has its own row and actions, even when the same Jellyfin item is queued more than once. Edits keep the active occurrence, playhead, and play or pause intent. The current occurrence has no Remove action. If a selection is loading, its row also stays in the queue until the handoff completes.
+
+| Mode | Expected behavior |
+| --- | --- |
+| **Repeat: Off** | Next and natural completion advance in order. At the end, Next is unavailable and natural completion closes playback. |
+| **Repeat: One** | Next and natural completion restart the current occurrence. Selecting another row plays that occurrence. |
+| **Repeat: All** | Next and natural completion wrap from the end to the first occurrence. |
+| **Shuffle: On** | Place the current occurrence first and shuffle every other row, including earlier entries. Playback continues from the current position. |
+| **Shuffle: Off** | Restore the order saved when shuffle was enabled, keeping the current occurrence and the rows added or removed since then. Moves made while shuffled apply to the shuffled order. |
+
+Previous follows the displayed order and stops at its first row in every mode. **Play next** inserts after the current entry, or after the selected destination during an explicit handoff. **Add to play queue** appends. While shuffled, those additions also go after the current entry or at the end of the saved order, respectively. A new queue starts with Repeat and Shuffle off. **Shuffle All** still randomizes the initial selection. [Pinned Web queue manager](https://github.com/jellyfin/jellyfin-web/blob/0a580ce8df89282dfd120b6d5efb8e106da23bd5/src/components/playback/playqueuemanager.js)
+
+An explicit selection uses the same stop-and-open path as Next and Previous. Extra skips during the outgoing stop report are ignored. When the queue is open during the wait, a different row selection can replace the pending destination. Back cancels a pending handoff. The local queue belongs to the player and the signed-in account. While in SyncPlay, use the separate [group queue](syncplay.md#edit-the-group-queue). Leaving a group with playback still running starts a local queue with that occurrence.
+
+Run `uv run --offline --script qa/server/native_queue.py` with a Linux `flow-qa` client and Rust Server. Add `--pinned` for Jellyfin 12.4 and `--apk PATH` for the Android x86_64 emulator. The replay edits a paused queue, checks shuffle restoration and repeat, holds a stop report, verifies the outgoing resume position, and plays through the end of the edited queue. Android also checks the player window through a fullscreen selection.
