@@ -125,6 +125,12 @@ Recurring library scans are opt-in under **Dashboard → Scheduled Tasks → Sca
 
 AniList uses public GraphQL with no credentials. TheTVDB uses the Jellyfin Rust v4 project key included in the server. End users enable it in their library without applying for a key. If the project's access model requires a subscriber PIN, mount the subscriber's private PIN as a readable secret and set `JELLYFIN_RS_TVDB_PIN_FILE` to its container path. A project-licensed key uses no PIN. Maintainers can override the project key privately with `JELLYFIN_RS_TVDB_KEY_FILE` for development and project builds. [TheTVDB project authentication](https://support.thetvdb.com/kb/faq.php?id=81) · [AniList API terms](https://docs.anilist.co/guide/terms-of-use)
 
+## Open Subtitles
+
+The server can search and download SRT subtitles on demand through Open Subtitles for local movies and episodes. Set `JELLYFIN_RS_OPENSUBTITLES_API_KEY`, `JELLYFIN_RS_OPENSUBTITLES_USERNAME` and `JELLYFIN_RS_OPENSUBTITLES_PASSWORD` in the service environment. Each also accepts a `_FILE` suffix that points to a readable secret file and takes precedence over the direct setting. Use an OpenSubtitles.com API key and account. Without a key, the provider is disabled and local uploads still work.
+
+The provider receives the search language and relevant media identifiers, including the media fingerprint when available. The server downloads the selected SRT into its data directory without writing to the library mount. Search and download run only when an authorized administrator requests them. [Managed subtitle editor](../specs/media-server.md#managed-subtitle-editor) · [OpenSubtitles.com API implementation in Jellyfin's plugin](https://github.com/jellyfin/jellyfin-plugin-opensubtitles/blob/v25/Jellyfin.Plugin.OpenSubtitles/OpenSubtitlesHandler/OpenSubtitlesApi.cs)
+
 ## Smoke test a local image
 
 With FFmpeg, Chromium, Docker Compose and `traefik:v3.7.12` available locally, run from the repository root.

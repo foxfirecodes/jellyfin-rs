@@ -1,7 +1,9 @@
 use crate::{
     jellyfin::{
         Client, MediaStream,
-        assets::{Culture, IMAGE_TYPES, ImageProvider, RemoteImage, RemoteSubtitle},
+        assets::{
+            Culture, IMAGE_TYPES, ImageProvider, RemoteImage, RemoteSubtitle, SubtitleManagement,
+        },
         home::ItemImage,
     },
     job::Job,
@@ -54,7 +56,8 @@ impl Kind {
                 },
             ),
             Self::Subtitles => {
-                let tracks = client.item_details(id)?.media_streams.unwrap_or_default();
+                let item = client.item_details(id)?;
+                let tracks = item.media_streams.unwrap_or_default();
                 let languages = client.subtitle_languages()?;
                 let language = languages
                     .iter()
@@ -69,6 +72,7 @@ impl Kind {
                         .map(Asset::Subtitle)
                         .collect(),
                     Filters::Subtitles {
+                        management: item.subtitle_management,
                         languages,
                         language,
                         filter: String::new(),
@@ -283,6 +287,7 @@ enum Filters {
         all_languages: bool,
     },
     Subtitles {
+        management: Option<SubtitleManagement>,
         languages: Vec<Culture>,
         language: String,
         filter: String,
@@ -293,11 +298,32 @@ enum Filters {
 
 impl Filters {
     fn can_search(&self) -> bool {
-        !matches!(self, Self::Images { upload_types: Some(_), providers, .. } if providers.is_empty())
+        match self {
+            Self::Images {
+                upload_types: Some(_),
+                providers,
+                ..
+            } => !providers.is_empty(),
+            Self::Subtitles {
+                management: Some(management),
+                ..
+            } => management.can_search,
+            _ => true,
+        }
     }
 
     fn can_upload(&self) -> bool {
-        !matches!(self, Self::Images { upload_types: Some(types), .. } if types.is_empty())
+        match self {
+            Self::Images {
+                upload_types: Some(types),
+                ..
+            } => !types.is_empty(),
+            Self::Subtitles {
+                management: Some(management),
+                ..
+            } => !management.upload_formats.is_empty(),
+            _ => true,
+        }
     }
 
     fn search(&self, ctx: &egui::Context, client: &Client, id: &str, offset: usize) -> View {
@@ -398,6 +424,7 @@ impl Filters {
                 filter,
                 choosing_language,
                 perfect,
+                ..
             } => {
                 let label = languages
                     .iter()
@@ -538,7 +565,36 @@ impl Inventory {
                     ui.checkbox(forced, "Forced");
                     ui.checkbox(hearing_impaired, "Hearing impaired");
                 }
-                if button(ui, "Upload").clicked()
+                let enabled = if let Filters::Subtitles {
+                    management: Some(management),
+                    ..
+                } = &self.filters
+                {
+                    let format = Path::new(&file.name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .unwrap_or_default();
+                    let supported = management
+                        .upload_formats
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(format));
+                    if !supported {
+                        ui.label(format!(
+                            "Select a {} subtitle",
+                            management.upload_formats.join(", ").to_uppercase()
+                        ));
+                    }
+                    supported
+                } else {
+                    true
+                };
+                if control(
+                    ui.add_enabled(enabled, egui::Button::new("Upload")),
+                    "Upload",
+                    "button",
+                    "",
+                )
+                .clicked()
                     && let View::Upload {
                         file,
                         forced,
@@ -629,6 +685,12 @@ impl Inventory {
                             if subtitle.is_hash_match == Some(true) {
                                 ui.weak("Perfect match");
                             }
+                            if subtitle.forced == Some(true) {
+                                ui.weak("Forced");
+                            }
+                            if subtitle.hearing_impaired == Some(true) {
+                                ui.weak("Hearing impaired");
+                            }
                             control(
                                 ui.button("Download"),
                                 &format!("Download {}", subtitle.name),
@@ -682,6 +744,10 @@ impl Inventory {
                     ui.label(&title);
                     if matches!(asset, Asset::Subtitle(track) if track.is_external != Some(true)) {
                         ui.weak("Embedded");
+                        return None;
+                    }
+                    if matches!(asset, Asset::Subtitle(track) if track.can_remove_subtitle == Some(false)) {
+                        ui.weak("Read-only library sidecar");
                         return None;
                     }
                     if !matches!(asset, Asset::Image(image) if image.is_uploaded_override == Some(false))

@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{cmp::Reverse, fmt::Write as _, fs, io::Read, path::Path};
 
-const MAX_SUBTITLE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_SUBTITLE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MANAGED_SUBTITLE_START: i32 = 1_000_000;
+pub const MANAGED_SUBTITLE_DIR: &str = "subtitles";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subtitle {
@@ -17,6 +19,95 @@ pub struct Subtitle {
     language_name: String,
     default: bool,
     forced: bool,
+    #[serde(default)]
+    hearing_impaired: bool,
+}
+
+pub struct SubtitleUpload {
+    pub(crate) bytes: Vec<u8>,
+    language: Option<(&'static str, &'static str)>,
+    forced: bool,
+    hearing_impaired: bool,
+}
+
+impl SubtitleUpload {
+    pub fn new(bytes: Vec<u8>, code: &str, forced: bool, hearing_impaired: bool) -> Result<Self> {
+        ensure!(
+            bytes.len() as u64 <= MAX_SUBTITLE_BYTES,
+            "subtitle exceeds 2 MiB"
+        );
+        ensure!(!bytes.contains(&0), "subtitle contains a NUL byte");
+        let text = srt_text(&bytes)?;
+        ensure!(!srt_cues(&text)?.is_empty(), "subtitle has no cues");
+        let code = code.trim();
+        let language = if code.is_empty() || code.eq_ignore_ascii_case("und") {
+            None
+        } else {
+            Some(language(code).context("unsupported subtitle language")?)
+        };
+        Ok(Self {
+            bytes,
+            language,
+            forced,
+            hearing_impaired,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ManagedSubtitle {
+    pub(super) index: i32,
+    pub(super) track: Subtitle,
+}
+
+impl ManagedSubtitle {
+    pub(super) fn open(index: i32, path: &Path, upload: &SubtitleUpload) -> Result<Self> {
+        let (language, name) = upload
+            .language
+            .map_or((None, "Undefined"), |(code, name)| (Some(code), name));
+        Ok(Self {
+            index,
+            track: Subtitle {
+                source: Source::open(path)?,
+                language: language.map(str::to_owned),
+                language_name: name.to_owned(),
+                default: false,
+                forced: upload.forced,
+                hearing_impaired: upload.hearing_impaired,
+            },
+        })
+    }
+
+    pub(crate) fn valid_filename(name: &str) -> bool {
+        name.strip_prefix("subtitle-")
+            .and_then(|name| name.strip_suffix(".srt"))
+            .is_some_and(|id| id.len() == 6 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    }
+
+    pub(crate) fn filename(&self) -> Option<&str> {
+        let source = &self.track.source;
+        let name = source.path.file_name()?.to_str()?;
+        (self.index >= MANAGED_SUBTITLE_START
+            && source.size() <= MAX_SUBTITLE_BYTES
+            && source.path.is_absolute()
+            && source.path.parent()?.ends_with(MANAGED_SUBTITLE_DIR)
+            && Self::valid_filename(name))
+        .then_some(name)
+    }
+
+    pub(super) fn rebase(&mut self, directory: &Path) -> bool {
+        let Some(source) = self
+            .filename()
+            .and_then(|name| Source::open(&directory.join(name)).ok())
+        else {
+            return false;
+        };
+        if source.size() > MAX_SUBTITLE_BYTES {
+            return false;
+        }
+        self.track.source = source;
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -165,9 +256,9 @@ impl Subtitle {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("srt"))
             && self.source.size() <= MAX_SUBTITLE_BYTES
     }
-    pub(super) fn choice(&self, index: usize) -> Choice<'_> {
+    pub(super) fn choice(&self, index: i32) -> Choice<'_> {
         Choice {
-            index: index as i32,
+            index,
             language: self.language.as_deref(),
             default: self.default,
             forced: self.forced,
@@ -217,6 +308,7 @@ impl Subtitle {
                     language_name: language_name.to_owned(),
                     default,
                     forced,
+                    hearing_impaired: false,
                 });
             }
         }
@@ -224,17 +316,25 @@ impl Subtitle {
         Ok(tracks)
     }
 
-    pub fn dto(&self, index: usize, score: Option<u32>) -> Value {
+    pub fn dto(&self, index: i32, score: Option<u32>) -> Value {
         let default = if self.default { " - Default" } else { "" };
         let forced = if self.forced { " - Forced" } else { "" };
+        let hearing = if self.hearing_impaired {
+            " - Hearing Impaired"
+        } else {
+            ""
+        };
+        let managed = index >= MANAGED_SUBTITLE_START;
         json!({
             "Index": index, "Type": "Subtitle", "Codec": "subrip", "TimeBase": "1/1000",
             "Language": self.language, "LocalizedLanguage": self.language_name,
             "LocalizedDefault": "Default", "LocalizedForced": "Forced",
             "LocalizedExternal": "External", "IsExternal": true, "Score": score,
             "IsTextSubtitleStream": true, "SupportsExternalStream": true,
-            "IsDefault": self.default, "IsForced": self.forced, "IsHearingImpaired": false,
-            "DisplayTitle": format!("{}{default}{forced} - SUBRIP - External", self.language_name)
+            "IsDefault": self.default, "IsForced": self.forced, "IsHearingImpaired": self.hearing_impaired,
+            "DisplayTitle": format!("{}{default}{forced}{hearing} - SUBRIP - External", self.language_name),
+            "JellyfinRustCanRemoveSubtitle": managed,
+            "Path": managed.then(|| format!("Managed subtitle {}.srt", index - MANAGED_SUBTITLE_START + 1)),
         })
     }
 
@@ -253,37 +353,8 @@ impl Subtitle {
         if matches!(format, SubtitleFormat::Srt) {
             return Ok(Some(bytes));
         }
-        let text = std::str::from_utf8(&bytes)?
-            .trim_start_matches('\u{feff}')
-            .replace("\r\n", "\n");
-        let mut lines = text.lines().peekable();
-        let mut cues = Vec::new();
-        while let Some(id) = lines.next() {
-            if id.trim().is_empty() {
-                continue;
-            }
-            let (start, end) = lines
-                .next()
-                .and_then(|line| line.split_once("-->"))
-                .context("SRT cue has no time range")?;
-            let mut text = String::new();
-            while lines.peek().is_some_and(|line| !line.trim().is_empty()) {
-                let line = lines.next().expect("peeked cue text");
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(line);
-            }
-            let start = timestamp(start.trim())?;
-            let end = timestamp(end.trim())?;
-            ensure!(end > start, "SRT cue ends before it starts");
-            cues.push(Cue {
-                id: id.trim(),
-                text,
-                start,
-                end,
-            });
-        }
+        let text = srt_text(&bytes)?;
+        let cues = srt_cues(&text)?;
         let encoded = match format {
             SubtitleFormat::Json => serde_json::to_vec(&CueTrack { track_events: cues })?,
             SubtitleFormat::Vtt => {
@@ -303,6 +374,44 @@ impl Subtitle {
         };
         Ok(Some(encoded))
     }
+}
+
+fn srt_text(bytes: &[u8]) -> Result<String> {
+    Ok(std::str::from_utf8(bytes)?
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n"))
+}
+
+fn srt_cues(text: &str) -> Result<Vec<Cue<'_>>> {
+    let mut lines = text.lines().peekable();
+    let mut cues = Vec::new();
+    while let Some(id) = lines.next() {
+        if id.trim().is_empty() {
+            continue;
+        }
+        let (start, end) = lines
+            .next()
+            .and_then(|line| line.split_once("-->"))
+            .context("SRT cue has no time range")?;
+        let mut text = String::new();
+        while lines.peek().is_some_and(|line| !line.trim().is_empty()) {
+            let line = lines.next().expect("peeked cue text");
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
+        let start = timestamp(start.trim())?;
+        let end = timestamp(end.trim())?;
+        ensure!(end > start, "SRT cue ends before it starts");
+        cues.push(Cue {
+            id: id.trim(),
+            text,
+            start,
+            end,
+        });
+    }
+    Ok(cues)
 }
 
 #[derive(Serialize)]
@@ -397,11 +506,20 @@ fn languages() -> impl Iterator<Item = (&'static str, &'static str, &'static str
 }
 
 pub(super) fn language(suffix: &str) -> Option<(&'static str, &'static str)> {
-    languages().find_map(|(short, code, alternate, name)| {
+    language_record(suffix).map(|(_, code, _, name)| (code, name))
+}
+
+pub(crate) fn language_codes(suffix: &str) -> Option<(&'static str, &'static str)> {
+    language_record(suffix).map(|(short, code, _, _)| (code, short))
+}
+
+fn language_record(
+    suffix: &str,
+) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    languages().find(|(short, code, alternate, _)| {
         [short, code, alternate]
             .iter()
             .any(|tag| tag.eq_ignore_ascii_case(suffix))
-            .then_some((code, name))
     })
 }
 

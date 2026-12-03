@@ -72,6 +72,10 @@ artwork::upload	P	Primary or single Backdrop override for local Movies/Shows. Su
 artwork::upload_indexed	P	Primary or Backdrop override at index zero.
 artwork::delete_uploaded	P	Removes the uploaded Primary or Backdrop override and reveals indexed art.
 artwork::delete_uploaded_indexed	P	Removes the uploaded Primary or Backdrop override at index zero.
+subtitle_management::upload	P	Admin uploads validated UTF-8 SRT to an indexed movie or episode. Other formats and delegated permission are absent.
+subtitle_management::remove	P	Admin removes a service-owned subtitle by stream index. Indexed library sidecars remain read-only.
+subtitle_management::search	P	Admin searches opt-in Open Subtitles for movies and episodes with optional fingerprint-match filtering.
+subtitle_management::download	P	Admin saves a recent Open Subtitles result for the same indexed media source as managed SRT.
 ancestors	I	Returns authorized catalog ancestry.
 empty_item_page	N	Empty compatibility response after item authorization.
 no_features	N	Always empty after item authorization.

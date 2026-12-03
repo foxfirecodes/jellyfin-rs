@@ -74,6 +74,12 @@ impl Catalog {
                     .take_if(|art| !art.rebase_uploaded(uploaded_art));
                 item.uploaded_backdrop
                     .take_if(|art| !art.rebase_uploaded(uploaded_art));
+                let subtitle_directory = uploaded_art
+                    .parent()
+                    .expect("data directory")
+                    .join(super::MANAGED_SUBTITLE_DIR);
+                item.managed_subtitles
+                    .retain_mut(|track| track.rebase(&subtitle_directory));
                 if let Some(video) = item.video()
                     && let Some(file) = video.source.file()
                 {

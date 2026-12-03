@@ -1,5 +1,5 @@
 use crate::{
-    catalog::{Artwork, CatalogState},
+    catalog::{Artwork, CatalogState, MANAGED_SUBTITLE_DIR, MAX_SUBTITLE_BYTES, ManagedSubtitle},
     files::Source,
     store::SCHEMA_VERSION,
 };
@@ -107,9 +107,8 @@ pub(crate) fn create(catalog: &CatalogState, data: &Path, version: &str) -> Resu
     let directory = self::directory(data)?;
     let staging = TempDir::new_in(&directory)?;
     let database = staging.path().join(DATABASE);
-    let artwork = staging.path().join(ARTWORK);
     let date_created = jiff::Timestamp::now();
-    catalog.stage_backup(&database, &artwork)?;
+    catalog.stage_backup(&database, staging.path())?;
     let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let database_schema = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
@@ -144,15 +143,17 @@ pub(crate) fn create(catalog: &CatalogState, data: &Path, version: &str) -> Resu
         snapshot.metadata()?.len(),
         snapshot,
     )?;
-    for entry in fs::read_dir(&artwork)? {
-        let entry = entry?;
-        let poster = File::open(entry.path())?;
-        append(
-            &mut archive,
-            &Path::new(ARTWORK).join(entry.file_name()),
-            poster.metadata()?.len(),
-            poster,
-        )?;
+    for directory in [ARTWORK, MANAGED_SUBTITLE_DIR] {
+        for entry in fs::read_dir(staging.path().join(directory))? {
+            let entry = entry?;
+            let asset = File::open(entry.path())?;
+            append(
+                &mut archive,
+                &Path::new(directory).join(entry.file_name()),
+                asset.metadata()?.len(),
+                asset,
+            )?;
+        }
     }
     archive.into_inner()?.finish()?.sync_all()?;
     let path = directory.join(format!("{PREFIX}{}{SUFFIX}", Uuid::new_v4().simple()));
@@ -281,12 +282,38 @@ fn uploaded_filenames(connection: &Connection) -> Result<BTreeSet<String>> {
     Ok(filenames)
 }
 
-pub(crate) fn stage_artwork(database: &Path, source: &Path, target: &Path) -> Result<()> {
-    fs::create_dir(target)?;
+fn subtitle_filenames(connection: &Connection) -> Result<BTreeSet<String>> {
+    let mut query = connection.prepare(
+        "SELECT value FROM catalogue_v1, json_each(
+             CASE WHEN json_valid(CAST(payload AS TEXT)) THEN CAST(payload AS TEXT) END,
+             '$.managed_subtitles')",
+    )?;
+    let mut rows = query.query([])?;
+    let mut filenames = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let subtitle: ManagedSubtitle = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        filenames.insert(
+            subtitle
+                .filename()
+                .context("invalid managed subtitle reference")?
+                .to_owned(),
+        );
+    }
+    Ok(filenames)
+}
+
+pub(crate) fn stage_managed_files(database: &Path, source: &Path, target: &Path) -> Result<()> {
     let snapshot = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    for filename in uploaded_filenames(&snapshot)? {
-        let mut source = Source::open(&source.join(&filename))?.open_file()?;
-        io::copy(&mut source, &mut private_file(&target.join(filename))?)?;
+    for (directory, files) in [
+        (ARTWORK, uploaded_filenames(&snapshot)?),
+        (MANAGED_SUBTITLE_DIR, subtitle_filenames(&snapshot)?),
+    ] {
+        let destination = target.join(directory);
+        fs::create_dir(&destination)?;
+        for filename in files {
+            let mut input = Source::open(&source.join(directory).join(&filename))?.open_file()?;
+            io::copy(&mut input, &mut private_file(&destination.join(filename))?)?;
+        }
     }
     Ok(())
 }
@@ -328,11 +355,14 @@ pub(crate) fn restore(input: &Path, data: &Path) -> Result<()> {
     let staging = TempDir::new_in(&parent)?;
     let artwork = staging.path().join(ARTWORK);
     fs::create_dir(&artwork)?;
+    let subtitle_directory = staging.path().join(MANAGED_SUBTITLE_DIR);
+    fs::create_dir(&subtitle_directory)?;
     let mut archive = archive(File::open(input)?);
     let mut entries = archive.entries()?.raw(true);
     read_manifest(&mut entries)?;
     let mut has_database = false;
     let mut posters = BTreeSet::new();
+    let mut subtitles = BTreeSet::new();
     for entry in entries {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -348,16 +378,25 @@ pub(crate) fn restore(input: &Path, data: &Path) -> Result<()> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .context("invalid backup entry")?;
-            ensure!(
+            let in_directory = |directory: &str| {
                 path.components().eq([
-                    Component::Normal(ARTWORK.as_ref()),
-                    Component::Normal(name.as_ref())
-                ]) && Artwork::is_uploaded_filename(name),
-                "unexpected backup entry"
-            );
+                    Component::Normal(directory.as_ref()),
+                    Component::Normal(name.as_ref()),
+                ])
+            };
+            let extracted = if in_directory(ARTWORK) && Artwork::is_uploaded_filename(name) {
+                &mut posters
+            } else if in_directory(MANAGED_SUBTITLE_DIR)
+                && ManagedSubtitle::valid_filename(name)
+                && entry.size() <= MAX_SUBTITLE_BYTES
+            {
+                &mut subtitles
+            } else {
+                anyhow::bail!("unexpected backup entry");
+            };
             ensure!(
-                posters.insert(name.to_owned()),
-                "duplicate poster in backup"
+                extracted.insert(name.to_owned()),
+                "duplicate managed file in backup"
             );
         }
         let mut output = private_file(&staging.path().join(&path))?;
@@ -377,8 +416,9 @@ pub(crate) fn restore(input: &Path, data: &Path) -> Result<()> {
             && decoder.into_inner().fill_buf()?.is_empty(),
         "unexpected data at end of backup"
     );
-    restore_database(&staging.path().join(DATABASE), &posters)?;
+    restore_database(&staging.path().join(DATABASE), &posters, &subtitles)?;
     sync_directory(&artwork)?;
+    sync_directory(&subtitle_directory)?;
     sync_directory(staging.path())?;
     renameat_with(
         CWD,
@@ -399,7 +439,11 @@ pub(crate) fn restore(_input: &Path, _data: &Path) -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn restore_database(database: &Path, extracted: &BTreeSet<String>) -> Result<()> {
+fn restore_database(
+    database: &Path,
+    artwork: &BTreeSet<String>,
+    subtitles: &BTreeSet<String>,
+) -> Result<()> {
     let mut connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     connection.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA foreign_keys = ON;")?;
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -426,8 +470,9 @@ fn restore_database(database: &Path, extracted: &BTreeSet<String>) -> Result<()>
         "backup database has unexpected schema objects"
     );
     ensure!(
-        uploaded_filenames(&connection)? == *extracted,
-        "backup poster files do not match database references"
+        uploaded_filenames(&connection)? == *artwork
+            && subtitle_filenames(&connection)? == *subtitles,
+        "backup managed files do not match database references"
     );
     let write = connection.transaction()?;
     write.execute_batch(

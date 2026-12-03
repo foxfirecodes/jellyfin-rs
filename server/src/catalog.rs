@@ -6,6 +6,7 @@ mod monitor;
 mod movie_name;
 mod nfo;
 mod series_metadata;
+mod subtitle_management;
 mod subtitles;
 mod tmdb;
 
@@ -38,7 +39,11 @@ use std::{
     sync::{Arc, Mutex, RwLock, RwLockWriteGuard},
     time::{Duration, Instant},
 };
-pub use subtitles::{Subtitle, SubtitleFormat, cultures};
+use subtitles::MANAGED_SUBTITLE_START;
+pub(crate) use subtitles::{
+    MANAGED_SUBTITLE_DIR, MAX_SUBTITLE_BYTES, ManagedSubtitle, language_codes,
+};
+pub use subtitles::{Subtitle, SubtitleFormat, SubtitleUpload, cultures};
 pub use tmdb::Tmdb;
 use tmdb::{Lookup, Online, Pass};
 use tokio_util::sync::CancellationToken;
@@ -371,12 +376,11 @@ impl CatalogState {
         self.current.read().expect("published catalogue").clone()
     }
 
-    pub(crate) fn stage_backup(&self, database: &Path, artwork: &Path) -> Result<()> {
-        // Poster uploads hold the write lock from staging the image through
-        // committing its catalogue row and unlinking the previous image.
+    pub(crate) fn stage_backup(&self, database: &Path, staging: &Path) -> Result<()> {
+        // Owned asset changes hold the write lock through publication and cleanup.
         let _catalogue = self.current.read().expect("published catalogue");
         self.store.snapshot_database(database)?;
-        crate::backup::stage_artwork(database, &self.store.artwork, artwork)
+        crate::backup::stage_managed_files(database, self.store.data_directory(), staging)
     }
 
     pub fn attention(&self, access: &crate::store::LibraryAccess) -> Vec<Value> {
@@ -908,6 +912,10 @@ impl CatalogState {
         updated
             .uploaded_backdrop
             .clone_from(&previous.uploaded_backdrop);
+        updated
+            .managed_subtitles
+            .clone_from(&previous.managed_subtitles);
+        updated.next_managed_subtitle = previous.next_managed_subtitle;
         let changed = !previous.same_metadata(&updated);
         let replaced_series = matches!(updated.kind, Kind::Series)
             && previous.online_identity() != updated.online_identity();
@@ -2153,6 +2161,10 @@ pub struct Item {
     backdrops: Vec<Artwork>,
     pub thumb: Option<Artwork>,
     pub subtitles: Vec<Subtitle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    managed_subtitles: Vec<ManagedSubtitle>,
+    #[serde(default)]
+    next_managed_subtitle: i32,
     local_title: bool,
     online: Online,
     #[serde(default)]
@@ -2323,6 +2335,11 @@ impl Item {
     }
 
     fn discover_subtitles(&mut self, path: &Path, previous: Option<&Self>) {
+        if let Some(previous) = previous {
+            self.managed_subtitles
+                .clone_from(&previous.managed_subtitles);
+            self.next_managed_subtitle = previous.next_managed_subtitle;
+        }
         self.subtitles = match Subtitle::discover(path) {
             Ok(subtitles) => subtitles,
             Err(error) => {
@@ -2357,6 +2374,7 @@ impl Item {
             && self.backdrops() == other.backdrops()
             && self.thumb == other.thumb
             && self.subtitles == other.subtitles
+            && self.managed_subtitles == other.managed_subtitles
             && self.video() == other.video()
     }
 
@@ -2376,6 +2394,29 @@ impl Item {
         index + self.subtitles.len() as i32
     }
 
+    fn external_subtitles(&self) -> impl Iterator<Item = (i32, &Subtitle)> {
+        self.subtitles
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (index as i32, track))
+            .chain(
+                self.managed_subtitles
+                    .iter()
+                    .map(|managed| (managed.index, &managed.track)),
+            )
+    }
+
+    pub fn external_subtitle(&self, index: i32) -> Option<&Subtitle> {
+        if index >= MANAGED_SUBTITLE_START {
+            self.managed_subtitles
+                .iter()
+                .find(|track| track.index == index)
+                .map(|track| &track.track)
+        } else {
+            self.subtitles.get(usize::try_from(index).ok()?)
+        }
+    }
+
     pub fn embedded_subtitles<'a>(
         &self,
         video: &'a Video,
@@ -2390,9 +2431,7 @@ impl Item {
 
     fn select_subtitle(&self, video: &Video, selection: &subtitles::Selection) -> Option<i32> {
         let tracks: Vec<_> = self
-            .subtitles
-            .iter()
-            .enumerate()
+            .external_subtitles()
             .map(|(index, track)| track.choice(index))
             .chain(
                 self.embedded_subtitles(video)
@@ -2413,6 +2452,7 @@ impl Item {
             .subtitles
             .iter()
             .enumerate()
+            .map(|(index, subtitle)| (index as i32, subtitle))
             .map(|(index, subtitle)| subtitle.dto(index, selection.score(&subtitle.choice(index))))
             .chain(video.tracks.iter().map(|track| {
                 let index = self.wire_stream_index(track.index);
@@ -2426,6 +2466,11 @@ impl Item {
                 dto
             }))
             .collect();
+        // Stock clients also use positions for some track lookups.
+        streams.extend(self.managed_subtitles.iter().map(|managed| {
+            let score = selection.score(&managed.track.choice(managed.index));
+            managed.track.dto(managed.index, score)
+        }));
         let mut subtitle_labels = BTreeMap::new();
         for track in streams.iter().filter(|track| track["Type"] == "Subtitle") {
             if let Some(label) = track["DisplayTitle"].as_str() {
@@ -2440,7 +2485,12 @@ impl Item {
                 && subtitle_labels.get(label).is_some_and(|count| *count > 1)
                 && let Some(index) = track["Index"].as_i64()
             {
-                track["DisplayTitle"] = json!(format!("{label} - Track {}", index + 1));
+                let managed_start = i64::from(MANAGED_SUBTITLE_START);
+                track["DisplayTitle"] = if index >= managed_start {
+                    json!(format!("{label} - Managed {}", index - managed_start + 1))
+                } else {
+                    json!(format!("{label} - Track {}", index + 1))
+                };
             }
         }
         streams
@@ -2506,6 +2556,8 @@ impl Item {
             backdrops: Vec::new(),
             thumb: None,
             subtitles: Vec::new(),
+            managed_subtitles: Vec::new(),
+            next_managed_subtitle: 0,
             local_title,
             online: Online::default(),
             identified_tmdb: None,
