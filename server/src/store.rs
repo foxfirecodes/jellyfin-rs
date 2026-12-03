@@ -1,3 +1,6 @@
+mod lists;
+pub(crate) use lists::{Entry, ListKind, ListRole, ListWrite, MediaList};
+
 use crate::catalog::{
     LibraryMetadata, LibraryOptions, LibraryRoot, LibrarySpec, ScanExecution, ScanTrigger,
 };
@@ -27,7 +30,11 @@ pub struct Store {
     pub artwork: PathBuf,
 }
 
-pub(crate) const SCHEMA_VERSION: u32 = 9;
+pub(crate) const SCHEMA_VERSION: u32 = 10;
+pub(crate) const LAST_BACKUP_SCHEMA: u32 = 9;
+pub(crate) fn migrate_lists(db: &Connection) -> Result<()> {
+    lists::migrate_v10(db)
+}
 const SERVICE_LOCK: &str = ".server.lock";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -66,6 +73,7 @@ pub struct Account {
     pub playback: PlaybackPreferences,
     pub sync_play: SyncPlayAccess,
     pub transcode: TranscodePolicy,
+    pub collection_management: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -194,9 +202,10 @@ pub struct UserPolicyUpdate {
     pub administrator: Option<bool>,
     pub disabled: Option<bool>,
     pub transcode: TranscodePolicy,
+    pub collection_management: Option<bool>,
 }
 
-const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> '', transcode_policy";
+const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> '', transcode_policy, collection_management";
 
 #[derive(Default, PartialEq, Eq)]
 pub struct Watch {
@@ -387,6 +396,9 @@ impl Store {
                  CREATE INDEX tokens_device ON tokens(device_key);
                  PRAGMA user_version = 9;",
             )?;
+        }
+        if version < 10 {
+            migrate_lists(&schema)?;
         }
         schema.commit()?;
         db.execute("INSERT OR IGNORE INTO server VALUES (1, ?)", [new_id()])?;
@@ -1047,7 +1059,8 @@ impl Store {
         write.execute(
             "UPDATE users SET library_folders = CASE WHEN ? THEN ? ELSE library_folders END,
                 sync_play = COALESCE(?, sync_play), administrator = ?, disabled = ?,
-                transcode_policy = json_patch(transcode_policy, ?) WHERE id = ?",
+                transcode_policy = json_patch(transcode_policy, ?),
+                collection_management = COALESCE(?, collection_management) WHERE id = ?",
             params![
                 policy.libraries.is_some(),
                 folders,
@@ -1055,6 +1068,7 @@ impl Store {
                 administrator,
                 disabled,
                 serde_json::to_string(&policy.transcode)?,
+                policy.collection_management,
                 id
             ],
         )?;
@@ -1122,6 +1136,7 @@ impl Store {
         let revoked = revoke_tokens(&write, id, None)?;
         write.execute("DELETE FROM watch WHERE user_id = ?", [id])?;
         write.execute("DELETE FROM preferences WHERE user_id = ?", [id])?;
+        lists::remove_user_lists(&write, id)?;
         write.execute("DELETE FROM users WHERE id = ?", [id])?;
         write.commit()?;
         Ok(revoked)
@@ -1451,6 +1466,7 @@ fn read_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
             rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(error))
         })?,
         administrator: row.get(2)?,
+        collection_management: row.get(9)?,
         disabled: row.get(6)?,
         has_password: row.get(7)?,
         libraries,

@@ -6,6 +6,7 @@ mod hls;
 mod identify;
 mod library;
 mod library_admin;
+mod lists;
 mod playback_sessions;
 mod quick_connect;
 mod subtitle_management;
@@ -204,7 +205,12 @@ pub fn router(state: State) -> Router {
         .route("/items/latest", get(latest))
         .route("/items/filters", get(filters))
         .route("/items/filters2", get(language_filters))
-        .route("/items/{id}", get(item).post(library::edit_metadata))
+        .route(
+            "/items/{id}",
+            get(item)
+                .post(library::edit_metadata)
+                .delete(lists::delete_list),
+        )
         .route(
             "/userfavoriteitems/{id}",
             post(set_favorite).delete(set_favorite),
@@ -289,7 +295,7 @@ pub fn router(state: State) -> Router {
                 .delete(artwork::delete_uploaded_indexed),
         )
         .route("/items/{id}/ancestors", get(ancestors))
-        .route("/items/{id}/collections", get(empty_item_page))
+        .route("/items/{id}/collections", get(lists::collections_of))
         .route("/items/{id}/similar", get(empty_item_page))
         .route("/items/{id}/specialfeatures", get(no_features))
         .route("/items/{id}/intros", get(empty_item_page))
@@ -375,6 +381,34 @@ pub fn router(state: State) -> Router {
             get(subtitle_management::search).post(subtitle_management::download),
         )
         .route("/search/hints", get(library::search_hints))
+        .route("/playlists", post(lists::create_playlist))
+        .route(
+            "/playlists/{id}",
+            get(lists::get_playlist).post(lists::update_playlist),
+        )
+        .route(
+            "/playlists/{id}/items",
+            get(lists::playlist_items)
+                .post(lists::playlist_members)
+                .delete(lists::playlist_members),
+        )
+        .route(
+            "/playlists/{id}/items/{entry}/move/{index}",
+            post(lists::move_entry),
+        )
+        .route("/playlists/{id}/users", get(lists::playlist_users))
+        .route(
+            "/playlists/{id}/users/{user}",
+            get(lists::playlist_user)
+                .post(lists::set_playlist_user)
+                .delete(lists::remove_playlist_user),
+        )
+        .route("/playlists/{id}/share", post(lists::invite))
+        .route("/collections", post(lists::create_collection))
+        .route(
+            "/collections/{id}/items",
+            post(lists::collection_members).delete(lists::collection_members),
+        )
         .with_state(state.clone());
     Router::new()
         .route("/", get(web_redirect))

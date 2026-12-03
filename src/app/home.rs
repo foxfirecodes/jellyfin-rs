@@ -731,6 +731,12 @@ impl Home {
         action
     }
 
+    pub fn can_manage_collections(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|info| info.administrator || info.collection_management)
+    }
+
     pub fn edit_list(
         &mut self,
         ctx: &egui::Context,
