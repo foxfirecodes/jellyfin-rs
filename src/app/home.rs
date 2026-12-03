@@ -71,6 +71,10 @@ impl Catalog {
 pub enum Action {
     Library(Item),
     Open(Item),
+    OpenPerson {
+        id: String,
+        name: String,
+    },
     OpenSeries {
         id: String,
         name: String,

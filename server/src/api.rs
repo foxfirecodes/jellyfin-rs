@@ -2,6 +2,7 @@ mod accounts;
 mod artwork;
 mod backup;
 mod diagnostics;
+mod extras;
 mod health;
 mod hls;
 mod identify;
@@ -20,9 +21,9 @@ pub(crate) use self::setup::Setup;
 
 use self::library::{
     ancestors, empty_admin_page, empty_item_page, empty_page, episodes, filters, item, items,
-    language_filters, latest, media_folders, next_up, no_features, refresh_item, resume, seasons,
-    set_favorite, set_favorite_legacy, set_played, set_played_legacy, theme_media, user_intros,
-    user_item, views, virtual_folders,
+    language_filters, latest, media_folders, next_up, refresh_item, resume, seasons, set_favorite,
+    set_favorite_legacy, set_played, set_played_legacy, theme_media, user_intros, user_item, views,
+    virtual_folders,
 };
 use crate::{
     catalog::{
@@ -309,8 +310,19 @@ pub fn router(state: State) -> Router {
         )
         .route("/items/{id}/ancestors", get(ancestors))
         .route("/items/{id}/collections", get(lists::collections_of))
-        .route("/items/{id}/similar", get(empty_item_page))
-        .route("/items/{id}/specialfeatures", get(no_features))
+        .route("/items/{id}/similar", get(library::similar))
+        .route("/movies/{id}/similar", get(library::similar))
+        .route("/shows/{id}/similar", get(library::similar))
+        .route("/items/{id}/localtrailers", get(extras::local_trailers))
+        .route("/items/{id}/specialfeatures", get(extras::special_features))
+        .route(
+            "/users/{user}/items/{id}/localtrailers",
+            get(extras::user_local_trailers),
+        )
+        .route(
+            "/users/{user}/items/{id}/specialfeatures",
+            get(extras::user_special_features),
+        )
         .route("/items/{id}/intros", get(empty_item_page))
         .route("/items/{id}/thememedia", get(theme_media))
         .route("/useritems/resume", get(resume))
@@ -627,6 +639,9 @@ impl Scope {
     }
 
     fn visible(&self, item: &Item) -> bool {
+        if matches!(item.kind, Kind::Extra(..)) && self.catalog.parent(item).is_none() {
+            return false;
+        }
         self.session
             .account
             .libraries
@@ -653,11 +668,9 @@ impl Scope {
     }
 
     fn visible_items(&self) -> impl Iterator<Item = &Item> {
-        self.catalog
-            .items
-            .values()
-            .map(Arc::as_ref)
-            .filter(|item| self.visible(item) && !item.alternate_version())
+        self.catalog.items.values().map(Arc::as_ref).filter(|item| {
+            !matches!(item.kind, Kind::Extra(..)) && self.visible(item) && !item.alternate_version()
+        })
     }
 
     fn artwork_cookie(&self) -> HeaderMap {
@@ -1102,9 +1115,10 @@ async fn video(
 }
 
 fn downloadable(item: &Item) -> bool {
-    item.video().is_some_and(|video| {
-        video.source.file().is_some() && !video.discontinuous() && !video.growing()
-    })
+    !matches!(item.kind, Kind::Extra(..))
+        && item.video().is_some_and(|video| {
+            video.source.file().is_some() && !video.discontinuous() && !video.growing()
+        })
 }
 
 async fn finished_file(scope: &Scope, item: &Item) -> ApiResult<Arc<Video>> {
@@ -1136,6 +1150,9 @@ async fn download(
     let item = scope.item(&id)?;
     if !scope.session.account.download {
         return Err(FORBIDDEN);
+    }
+    if !downloadable(item) {
+        return Err(NOT_FOUND);
     }
     let video = finished_file(&scope, item).await?;
     let source = video.source.file().ok_or(NOT_FOUND)?;

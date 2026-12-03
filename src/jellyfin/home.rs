@@ -345,8 +345,8 @@ impl Client {
         format!("{}#{}", self.base, self.user_id)
     }
 
-    pub fn related(&self, item: &Item, start: usize) -> Result<ItemPage> {
-        let filter = match item.kind {
+    pub fn related(&self, kind: ItemKind, id: &str, start: usize) -> Result<ItemPage> {
+        let filter = match kind {
             ItemKind::Person => "personIds",
             ItemKind::Studio => "studioIds",
             ItemKind::MusicArtist => "artistIds",
@@ -354,11 +354,15 @@ impl Client {
         };
         self.items(
             self.get(&["Items"]).query(&[
-                (filter, item.id.as_str()),
+                (filter, id),
                 ("recursive", "true"),
                 (
                     "includeItemTypes",
-                    "Movie,Series,Video,MusicVideo,MusicAlbum,Book,AudioBook",
+                    if kind == ItemKind::Person {
+                        "Movie,Series,Episode,Video,MusicVideo,MusicAlbum,Book,AudioBook"
+                    } else {
+                        "Movie,Series,Video,MusicVideo,MusicAlbum,Book,AudioBook"
+                    },
                 ),
                 ("sortBy", "SortName"),
             ]),
@@ -662,7 +666,10 @@ impl Client {
     pub fn item_details(&self, item_id: &str) -> Result<Item> {
         read(self.get(&["Items", item_id]).query(&[
             ("userId", self.user_id.as_str()),
-            ("fields", "CanDelete,CanDownload,MediaSources,MediaStreams"),
+            (
+                "fields",
+                "CanDelete,CanDownload,MediaSources,MediaStreams,People,ExternalUrls",
+            ),
         ]))
     }
 

@@ -53,6 +53,7 @@ set_played	I	Persists the per-user watched state and broadcasts changes.
 set_favorite_legacy	I	Per-user legacy alias.
 set_played_legacy	I	Per-user legacy alias.
 refresh_item	P	Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete.
+library::similar	P	Authorized same-type Movies/Shows matches using local genres and movie cast/director evidence. Online providers and other item kinds are outside this slice.
 trickplay::tile	P	Generates or serves an authorized 320-wide JPEG tile for the current local video version.
 trickplay::manifest	P	Authorized image-only HLS manifest for the supported local video layout.
 identify::external_ids	P	Movie and series IDs for enabled providers. Other item types lack upstream provider definitions.
@@ -94,7 +95,10 @@ subtitle_management::search	P	Admin searches opt-in Open Subtitles for movies an
 subtitle_management::download	P	Admin saves a recent Open Subtitles result for the same indexed media source as managed SRT.
 ancestors	I	Returns authorized catalog ancestry.
 empty_item_page	N	Empty compatibility response after item authorization.
-no_features	N	Always empty after item authorization.
+extras::local_trailers	P	Authorized local trailers from movie and series folders with the supported names.
+extras::special_features	P	Authorized local special features from movie and series folders with the supported names.
+extras::user_local_trailers	P	Legacy user-scoped alias for the supported local trailers.
+extras::user_special_features	P	Legacy user-scoped alias for the supported local special features.
 theme_media	N	Always empty theme song, video and soundtrack results.
 resume	P	Real resume data for supported video types with narrower filters.
 next_up	P	Real per-series next episodes with supported options and catalog scope.

@@ -14,4 +14,6 @@ In a movie or show library, **Filter** offers Genre, Year, Audio language and Su
 
 Playlists and collections open as browsable lists in Desktop and Android. Use **Manage playlist** or **Manage collection** for edits allowed by the current account. Playlists provide move and remove controls for individual occurrences. On stock 12.4, repeated copies can share a single entry ID. The native manager disables reorder for that list and removes only rows with unique entry IDs. Use the existing movie and show menus to add media, or create a list from the corresponding library tab. [Server list and permissions spec](media-server.md#playlists-and-collections)
 
+Movie and show details show available cast and crew, provider links and similar titles. Open a named credit to browse that person's filmography. Credits without a person ID appear as text. The available titles depend on the account's library access. [Details and similarity behavior](media-server.md#credits-filmographies-and-genres)
+
 Use the wide `home-favorites-signal` or compact `desktop-sidebar` flow in the [visual QA runbook](../qa/visual/README.md) to check the affected layout.
