@@ -18,6 +18,8 @@ pub struct PlaybackReport<Text = String> {
     pub item_id: Text,
     pub media_source_id: Option<Text>,
     pub play_session_id: Option<Text>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_play_session_id: Option<Text>,
     pub live_stream_id: Option<Text>,
     pub position_ticks: Option<i64>,
     pub is_paused: Option<bool>,

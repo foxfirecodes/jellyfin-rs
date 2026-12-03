@@ -83,7 +83,7 @@ Upstream [Web playback plugins](../../original/jellyfin-web/src/plugins), [legac
 | C57 | In-player audio and subtitle selection | I | I | I | P | P | Menus and supported embedded/external tracks. Full track switching across transcoded streams and all backend/codec combinations still needs coverage. |
 | C58 | Subtitle delivery, styling and offsets | I | I | I | P | P | External text/styled ASS and supported embedded/image subtitles vary by backend. Add full style, font fallback and offset controls. |
 | C59 | Playback info and diagnostic details | I | I | I | I | I | Overlay/panel shows source, tracks, codec, color and playback method as available. |
-| C60 | Playback quality/bitrate picker and live quality changes | I | I | I | N | N | Client negotiates profiles and may retry transcoding. Add user quality menu, change/restart handling and preserved selection. |
+| C60 | Playback quality/bitrate picker and live quality changes | I | I | I | I | I | Native video Auto, Original and bitrate cap. Preserves position, play intent and compatible tracks across a stream change. SyncPlay uses the existing group transport. See [quality spec and replay](../../specs/playback-controls.md#native-video-quality). |
 | C61 | Chapters, markers, seek thumbnails and trickplay | I | I | I | N | N | Rust server exposes chapter timestamps. Native players need chapter UI, jumps and trickplay thumbnails. |
 | C62 | Intro/recap/outro/commercial skip controls | I | I | I | N | N | Add MediaSegments consumption, per-segment preferences, prompt and skip behavior. |
 | C63 | Playback reporting and recovery | I | I | I | I | I | Start/progress/stop reporting and playback journal for interruptions. See [playback journal](../../src/playback/journal.rs). |

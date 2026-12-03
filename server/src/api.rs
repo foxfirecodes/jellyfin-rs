@@ -39,7 +39,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
-use jellyfin_protocol::PlaybackReport;
+use jellyfin_protocol::{PlayMethod, PlaybackReport};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Value, json};
 use std::{
@@ -2353,6 +2353,15 @@ fn report(
         .play_session_id
         .as_ref()
         .is_some_and(|id| id.len() > 128)
+        || report.previous_play_session_id.as_ref().is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 128
+                || event == PlaybackEvent::Start
+                || report
+                    .play_session_id
+                    .as_ref()
+                    .is_none_or(|next| next.is_empty() || next == id)
+        })
         || report.position_ticks.is_some_and(|position| position < 0)
     {
         return Err(BAD_REQUEST);
@@ -2382,6 +2391,11 @@ fn report(
         &report,
         event,
         |previous| {
+            if let Some(expected) = &report.previous_play_session_id {
+                // Direct Play has no encoder offer to prove the transition.
+                return previous.strip_prefix("id:") == Some(expected.as_str())
+                    && (initialized || report.play_method == Some(PlayMethod::DirectPlay));
+            }
             // Web changes its HLS session when it changes quality and continues reporting
             // progress without sending another Start. Only an initialized, owned offer can
             // replace the prior session after Web has retired its encoding.

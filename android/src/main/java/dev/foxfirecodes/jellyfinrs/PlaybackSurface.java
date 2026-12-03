@@ -56,8 +56,9 @@ final class PlaybackSurface extends FrameLayout {
     void captionText(CharSequence text) { captions.setText(text); }
 
     void bitmapCaptions(BitmapCaptions bitmaps) {
-        if (bitmaps == null) return;
+        if (bitmapCaptions != null) removeView(bitmapCaptions);
         bitmapCaptions = bitmaps;
+        if (bitmaps == null) return;
         bitmaps.bottomInset(-captions.getTranslationY());
         addView(bitmaps, indexOfChild(captions), new LayoutParams(-1, -1));
     }

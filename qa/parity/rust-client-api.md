@@ -57,9 +57,11 @@ Desktop and Android share the Jellyfin HTTP client in `src/jellyfin*`. They cons
 | Method | Path | Used by |
 | --- | --- | --- |
 | POST | `/Items/{id}/PlaybackInfo` | Negotiate client profile, source, stream indexes, direct/transcode and live stream. [Playback API](../../src/jellyfin.rs) |
+| GET | `/System/Endpoint`, `/Playback/BitrateTest` | Classify the connection and measure remote throughput for native Auto video quality. [Quality negotiation](../../src/jellyfin/quality.rs) |
 | GET | `/Videos/{id}/stream`, `/Audio/{id}/stream` | Native direct video/audio. [Playback API](../../src/jellyfin.rs) |
 | GET | Server-supplied `TranscodingUrl` and its playlist, segments or initialization assets | Native engines follow the negotiated URL and manifest. [Playback API](../../src/jellyfin.rs), [Rust HLS handlers](../../server/src/api/hls.rs) |
 | GET | `/Videos/{id}/{source}/Subtitles/{index}/Stream.{format}` | Supported external subtitle and renderer paths. [Playback API](../../src/jellyfin.rs) |
+| DELETE | `/Videos/ActiveEncodings` | Close superseded or abandoned encoding offers by play session ID. [Playback API](../../src/jellyfin.rs) |
 | POST | `/Sessions/Playing`, `/Sessions/Playing/Progress`, `/Sessions/Playing/Stopped` | Start, progress/seek and terminal reporting, including journal recovery. [Playback API](../../src/jellyfin.rs), [playback journal](../../src/playback/journal.rs) |
 | GET | `/GetUtcTime`, `/SyncPlay/List` | Measure group clock and list visible groups. [SyncPlay API](../../src/jellyfin/syncplay.rs) |
 | WS | `/socket` | Authenticated SyncPlay notifications and keepalive. [SyncPlay API](../../src/jellyfin/syncplay.rs) |

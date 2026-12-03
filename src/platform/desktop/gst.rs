@@ -17,6 +17,7 @@ pub(super) struct Output {
     pub target: Option<Arc<Target>>,
     pub size: [usize; 2],
     pub subtitles: Option<crate::jellyfin::WaylandSubtitles>,
+    pub audio: Option<usize>,
 }
 
 fn initialize() -> Result<()> {
@@ -81,6 +82,7 @@ pub(super) fn play(
     let start = *position;
     let mut started = false;
     let mut start_seek = false;
+    let mut initial_audio = output.audio;
     let mut ended = false;
     let mut last_update = Instant::now();
     let mut last_details = None;
@@ -179,9 +181,16 @@ pub(super) fn play(
             position.paused = engine.paused();
             controls.duration_ms = engine.duration();
             if let Some(info) = engine.info() {
+                let audio = info.audio_streams();
+                if !audio.is_empty()
+                    && let Some(ordinal) = initial_audio.take()
+                {
+                    if let Some(track) = audio.get(ordinal) {
+                        engine.audio(track.index());
+                    }
+                }
                 controls.seekable = info.is_seekable();
-                controls.audio = info
-                    .audio_streams()
+                controls.audio = audio
                     .into_iter()
                     .map(|track| Track {
                         id: i64::from(track.index()),
