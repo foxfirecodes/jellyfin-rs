@@ -8,12 +8,14 @@ use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Type};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, types::Type,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs,
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -26,6 +28,7 @@ pub struct Store {
 }
 
 pub(crate) const SCHEMA_VERSION: u32 = 9;
+const SERVICE_LOCK: &str = ".server.lock";
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct ClientDevice {
@@ -195,7 +198,7 @@ pub struct UserPolicyUpdate {
 
 const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> '', transcode_policy";
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct Watch {
     pub ticks: i64,
     pub played: bool,
@@ -211,16 +214,75 @@ pub enum PlaybackEvent {
     Stop,
 }
 
+fn create_data_directory(directory: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory)?;
+    Ok(())
+}
+
+pub(crate) fn lock_service(directory: &Path) -> Result<File> {
+    create_data_directory(directory)?;
+    let lock = open_service_lock(directory, true)?;
+    lock.try_lock_shared()
+        .context("data directory is locked for offline import")?;
+    Ok(lock)
+}
+
+pub(crate) fn lock_import(directory: &Path, apply: bool) -> Result<Option<File>> {
+    let lock = match open_service_lock(directory, apply) {
+        Ok(lock) => lock,
+        Err(error) if !apply && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    lock.try_lock()
+        .context("data directory is in use; stop the Rust server before importing")?;
+    Ok(Some(lock))
+}
+
+fn open_service_lock(directory: &Path, create: bool) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false)
+        .open(directory.join(SERVICE_LOCK))
+}
+
+pub(crate) fn read_snapshot(path: &Path) -> Result<Connection> {
+    let path = path.canonicalize().context("open SQLite snapshot")?;
+    ensure!(
+        fs::metadata(&path)?.is_file(),
+        "SQLite snapshot must be a regular file"
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        ensure!(
+            !Path::new(&sidecar).try_exists()?,
+            "{} has an SQLite sidecar; use a standalone snapshot or stop the target cleanly",
+            path.display()
+        );
+    }
+    let mut url =
+        url::Url::from_file_path(&path).map_err(|_| anyhow!("invalid SQLite snapshot path"))?;
+    url.query_pairs_mut().append_pair("immutable", "1");
+    let db = Connection::open_with_flags(
+        url.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema = OFF;")?;
+    Ok(db)
+}
+
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(directory)?;
+        create_data_directory(directory)?;
         let mut db = Connection::open(directory.join("server.db"))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -349,6 +411,57 @@ impl Store {
 
     pub(crate) fn data_directory(&self) -> &Path {
         self.artwork.parent().expect("data directory")
+    }
+
+    pub(crate) fn import_target(directory: &Path) -> Result<Self> {
+        let database = directory.join("server.db");
+        ensure!(
+            database.symlink_metadata()?.is_file(),
+            "target server.db must be a regular file"
+        );
+        let db = read_snapshot(&database)?;
+        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(
+            version == SCHEMA_VERSION,
+            "unsupported Rust database schema {version}; start the current Rust server and scan before importing"
+        );
+        let server_id =
+            db.query_row("SELECT id FROM server WHERE slot = 1", [], |row| row.get(0))?;
+        Ok(Self {
+            db: Mutex::new(db),
+            server_id,
+            artwork: directory.join("artwork"),
+        })
+    }
+
+    pub(crate) fn insert_imported_watch<'a>(
+        self,
+        rows: impl IntoIterator<Item = (&'a str, &'a str, &'a Watch)>,
+    ) -> Result<usize> {
+        let path = self.data_directory().join("server.db");
+        drop(self);
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")?;
+        let write = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = {
+            let mut insert = write.prepare("INSERT INTO watch(user_id, item_id, ticks, played, play_count, last_played_ms, favorite)
+                VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, item_id) DO NOTHING")?;
+            let mut inserted = 0;
+            for (user, item, row) in rows {
+                inserted += insert.execute(params![
+                    user,
+                    item,
+                    row.ticks,
+                    row.played,
+                    row.play_count,
+                    row.last_played_ms,
+                    row.favorite
+                ])?;
+            }
+            inserted
+        };
+        write.commit()?;
+        Ok(inserted)
     }
 
     pub fn libraries(&self) -> Result<Vec<LibrarySpec>> {

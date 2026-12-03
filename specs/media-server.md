@@ -77,6 +77,46 @@ Restore media and media sidecars separately at the original canonical paths usin
 
 With a built server and FFmpeg, run `uv run --offline --script qa/server/backups.py`. Add `--web` with the pinned Web image and Chromium available to exercise the stock Backups page. The replay restores into a fresh directory and verifies account and catalogue identity, library settings and permissions, favorites, resume position, poster bytes, expired tokens, and rejects invalid archives and destinations.
 
+### Import stock Jellyfin watch state
+
+`jellyfin-server import-stock` reads a standalone SQLite snapshot from the pinned stock Jellyfin **12.4.0** server. It checks the migration marker `20261002210711_MakeOwnerIdIndexesPartial` and SQLite integrity. Use the SQLite provider's `jellyfin.db`, typically `data/jellyfin.db` under the stock data mount. Only the source's registered Movies and Shows folders and watch data for movie and episode files are supported. [Pinned SQLite schema](https://github.com/jellyfin/jellyfin/blob/v12.4/src/Jellyfin.Database/Jellyfin.Database.Providers.Sqlite/Migrations/JellyfinDbModelSnapshot.cs)
+
+Prepare a separate Rust instance with its own data directory, the destination Movies and Shows libraries, and local accounts for the selected users. Mount the media at the destination paths and complete a scan so the files have real Rust catalogue IDs. For a populated Rust target, make a [managed backup](#managed-backups-and-restore) before stopping it. Recover that backup into a fresh directory to roll back an import.
+
+Stop stock when you are ready to freeze its watch history. Use SQLite's backup command to obtain a consistent, private copy. Keep the copy and mapping outside both public Web directories. They contain account or viewing information. The importer opens the copy read-only and requires it to be standalone, without `-wal`, `-shm`, or `-journal` files.
+
+```sh
+umask 077
+sqlite3 -readonly /path/to/stock/data/jellyfin.db ".backup '/private/stock-12.4.sqlite'"
+```
+
+Save a mapping with the exact server-visible paths and account names. Paths are absolute POSIX paths. A stock path inside a container can map to a different Rust mount path. Root mappings must be unique and non-overlapping, with the same library type on both ends. Each account can be mapped once.
+
+```json
+{
+  "roots": [
+    {"stock": "/media/Movies", "rust": "/srv/films"},
+    {"stock": "/media/Shows", "rust": "/srv/series"}
+  ],
+  "users": [{"stock": "Old Viewer", "rust": "Local Viewer"}]
+}
+```
+
+Stop Rust cleanly before preview and apply. Pass the same `--movies` and `--shows` paths used by `serve` for any CLI-configured roots being imported. Dashboard-created libraries are read from the target database. For example, the commands below use a CLI Movies root and a dashboard-created Shows library.
+
+```sh
+jellyfin-server import-stock --source /private/stock-12.4.sqlite --mapping /private/import.json \
+  --data /srv/jellyfin-rust --movies /srv/films
+jellyfin-server import-stock --source /private/stock-12.4.sqlite --mapping /private/import.json \
+  --data /srv/jellyfin-rust --movies /srv/films --apply
+```
+
+The default preview performs no writes or schema initialization. Its JSON lists the mapped library and account IDs, how many rows would be inserted, existing matches, and per-user skip counts with stock IDs and paths. Apply takes the offline lock, recomputes the plan, and inserts new watch rows in one SQLite transaction. The current Rust `serve` holds that lock while running. Stop older builds and any external database writers before using the importer. Restart the target with the same configuration after checking the result.
+
+Matching uses the exact relative media pathname below each mapped root. Rust verifies the registered root identity, the indexed file version, matching stock file size where recorded, and the target account's library access. The report flags missing, inaccessible, stale, or unindexed paths, conflicting aliases and duplicate paths, versioned or multipart media, unsupported items, and resume offsets outside the matching runtime. Identical stock alias rows collapse to one record. Valid watched flags, play counts, resume ticks, favorites, and last played dates are copied without inventing missing dates. Empty stock rows are skipped. An existing Rust watch row wins as a whole, including an explicit clear. This lets a retry fill newly matched rows while preserving newer Rust changes.
+
+The first import covers file-level Movies and Episodes. Series and season favorites, other media types, version-group reconciliation, library creation and settings, accounts, credentials, tokens, and other user settings remain separate. Run `uv run --offline --script qa/server/stock_import.py` with the pinned container image, a built Rust server and FFmpeg. The replay seeds two stock accounts, checks the offline lock and read-only preview, and verifies recovery and a retry through the Rust HTTP API.
+
 ### Named libraries
 
 An administrator can use **Dashboard → Libraries → Add Media Library** and choose **Movies** or **Shows**, enter a display name and select one separate local folder. For example, a library named Anime with content type Shows indexes series and episodes using the same rules as Shows. Each named library has its own stable ID and can be assigned independently on a user's Access tab. Dashboard-created libraries are stored in the server database and loaded at startup alongside any `--movies` and `--shows` roots.

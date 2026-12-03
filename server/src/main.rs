@@ -5,6 +5,7 @@ mod files;
 mod process;
 mod remux;
 mod report;
+mod stock_import;
 mod store;
 
 use anyhow::{Context, Result, ensure};
@@ -43,6 +44,24 @@ enum Action {
         /// Output directory. Its parent must exist and the directory must be new.
         #[arg(long)]
         data: PathBuf,
+    },
+    /// Preview or apply user data from a standalone stock Jellyfin 12.4 SQLite snapshot.
+    ImportStock {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(long)]
+        mapping: PathBuf,
+        /// Same Movies root used by serve, when configured through the CLI.
+        #[arg(long)]
+        movies: Option<PathBuf>,
+        /// Same Shows root used by serve, when configured through the CLI.
+        #[arg(long)]
+        shows: Option<PathBuf>,
+        /// Insert absent watch rows into a stopped Rust server. Defaults to a read-only preview.
+        #[arg(long)]
+        apply: bool,
     },
     /// Index movie and show libraries and serve them.
     Serve {
@@ -94,6 +113,23 @@ fn main() -> Result<()> {
             backup::restore(&archive, &data)?;
             println!("Restored data directory {}", data.display());
         }
+        Action::ImportStock {
+            source,
+            data,
+            mapping,
+            movies,
+            shows,
+            apply,
+        } => {
+            stock_import::run(
+                &source,
+                &data,
+                &mapping,
+                movies.as_deref(),
+                shows.as_deref(),
+                apply,
+            )?;
+        }
         Action::Serve {
             data,
             movies,
@@ -112,6 +148,7 @@ fn main() -> Result<()> {
                 live_ts.is_none_or(|address| address.ip().is_loopback() && address.port() != 0),
                 "--live-ts requires a loopback IP and nonzero port"
             );
+            let _service_lock = store::lock_service(&data)?;
             let store = Arc::new(store::Store::open(&data)?);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

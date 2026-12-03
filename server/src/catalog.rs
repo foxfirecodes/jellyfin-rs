@@ -2001,7 +2001,7 @@ impl LibraryRoot {
         })
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(crate) fn verify(&self) -> Result<()> {
         ensure!(
             *self == Self::open(self.path.clone())?,
             "library root {} was replaced",
@@ -3021,17 +3021,50 @@ impl Catalog {
         live_ts: Option<SocketAddr>,
         tmdb: Option<&Tmdb>,
     ) -> Result<Self> {
-        let mut catalog = Self {
-            live_ts,
-            ..Self::default()
-        };
-        let mut saved = durable::load(store).unwrap_or_else(|error| {
+        let saved = durable::load(store).unwrap_or_else(|error| {
             report::warn(
                 format_args!("Could not load durable catalogue; rebuilding from media"),
                 format_args!("{error:#}"),
             );
             Default::default()
         });
+        let (catalog, obsolete) =
+            Self::load_configured(movies, shows, managed, store, live_ts, tmdb, saved)?;
+        if !obsolete.is_empty()
+            && let Err(error) = store.forget_catalogue(&obsolete)
+        {
+            report::warn(
+                format_args!("Could not prune unconfigured catalogue roots"),
+                format_args!("{error:#}"),
+            );
+        }
+        Ok(catalog)
+    }
+
+    pub(crate) fn for_stock_import(
+        movies: Option<&Path>,
+        shows: Option<&Path>,
+        store: &Store,
+    ) -> Result<Self> {
+        let saved = durable::load(store)?;
+        let (catalog, _) =
+            Self::load_configured(movies, shows, store.libraries()?, store, None, None, saved)?;
+        Ok(catalog)
+    }
+
+    fn load_configured(
+        movies: Option<&Path>,
+        shows: Option<&Path>,
+        managed: Vec<LibrarySpec>,
+        store: &Store,
+        live_ts: Option<SocketAddr>,
+        tmdb: Option<&Tmdb>,
+        mut saved: durable::SavedLibraries,
+    ) -> Result<(Self, Vec<String>)> {
+        let mut catalog = Self {
+            live_ts,
+            ..Self::default()
+        };
         let mut restored = 0;
         let cli = [(Library::Movies, movies), (Library::Shows, shows)]
             .into_iter()
@@ -3089,17 +3122,8 @@ impl Catalog {
                 restored += catalog.restore_library(&view, items, tmdb, &store.artwork);
             }
         }
-        let obsolete = saved.into_keys().collect::<Vec<_>>();
-        if !obsolete.is_empty()
-            && let Err(error) = store.forget_catalogue(&obsolete)
-        {
-            report::warn(
-                format_args!("Could not prune unconfigured catalogue roots"),
-                format_args!("{error:#}"),
-            );
-        }
         eprintln!("INFO Loaded durable catalogue items={restored}");
-        Ok(catalog)
+        Ok((catalog, saved.into_keys().collect()))
     }
 
     async fn rescan(
