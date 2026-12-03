@@ -198,6 +198,12 @@ For external SRT, Default gives priority to a marked default track. In the repla
 
 On both servers, stock Web selected the recommended marked track in the tested Default, Only Forced and matching-audio Smart cases. In None mode, the independent PlaybackInfo recommendation was empty and Web explicitly requested `-1`. The existing Rust Android APK started Only Forced without requesting a subtitle index, received the forced recommendation and rendered it. Both clients could turn it off and explicitly display the unmarked track while staying on Direct Play.
 
+### Subtitle track labels
+
+Item details and PlaybackInfo label embedded subtitle tracks with the title, tagged language, available default, forced and hearing-impaired flags, and codec. Unknown language stays unspecified. Distinct titles such as Simplified and Traditional keep their language label. When two labels would be identical, Rust adds their stream numbers so Web presents distinct choices. This is a presentation change. The MediaStream index and subtitle delivery rules remain the same.
+
+Run `uv run --offline --script qa/server/subtitle_selection.py --labels --browser chromium --evidence .private/server-qa/subtitle-labels` to check the stock Web player menu on Rust and pinned 12.4 with English, Chinese and unspecified embedded SubRip tracks. Pinned Web showed the same label for both unmarked English tracks. Rust disambiguated the two. [Pinned label composition](https://github.com/jellyfin/jellyfin/blob/v12.4/MediaBrowser.Model/Entities/MediaStream.cs#L344-L394)
+
 External SRT uses the same authorized, zero-offset whole-track URL during Direct Play and HLS when the client accepts an external format. The selected sidecar stays separate from the encoded picture and audio. Stock Chromium Web with a WAVPack track requiring HLS selected SRT, rendered its second cue after seeking to 151 s, and cleared the overlay on Off against both servers. The remember setting supports matching a track at the stock Web queue handoff. Per-item persistence, other filename flags, character encoding conversion and nonzero subtitle clipping remain deferred.
 
 ### Embedded PGS movie burn-in

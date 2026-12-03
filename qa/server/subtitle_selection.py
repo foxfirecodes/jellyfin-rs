@@ -18,6 +18,7 @@ from library_changed import sign_in_client
 from library_scan import stop
 from movie_srt import (
     WebTrace, android_session, caption_at, image_text, read, sources, subtitle_route, tracks, web_select,
+    web_visible,
 )
 from smoke import (
     OBSERVER, OBSERVER_PASSWORD, ROOT, WORK, chromium, cleanup_on_signal, create_accounts,
@@ -30,6 +31,15 @@ SCENES = {
     ".en.srt": ("COPPER SIGNAL", "eng", False, False),
 }
 EPISODE = (".en.forced.default.srt", ("PAPER FALCON", "eng", True, True))
+LABEL_TRACKS = (
+    ("eng", "Signs", "default+forced"),
+    ("eng", "SDH", "hearing_impaired"),
+    ("zho", "Simplified", "0"),
+    ("zho", "Traditional", "0"),
+    ("eng", "", "0"),
+    ("eng", "", "0"),
+    ("und", "", "0"),
+)
 DEVICE_PROFILE = {
     "DirectPlayProfiles": [{"Type": "Video", "Container": "mp4", "VideoCodec": "h264", "AudioCodec": "aac"}],
     "SubtitleProfiles": [{"Format": "vtt", "Method": "External"}],
@@ -63,6 +73,54 @@ RECOMMENDED = {
 
 def captions(cue):
     return f"1\n00:00:01,000 --> 00:00:40,000\n{cue}\n".encode()
+
+
+def prepare_labels(media, work):
+    fixture.make_assets(media)
+    video = next((media / "Movies").rglob("Signal*.mp4"))
+    movie = video.parents[1] / "Caption Lab (2024)" / "Caption Lab (2024).mkv"
+    movie.parent.mkdir()
+    (movie.parent / "movie.nfo").write_text("<movie><title>Caption Lab</title><year>2024</year></movie>")
+    text = work / "caption.srt"
+    text.write_bytes(captions("TRACK LABEL CONTROL"))
+    maps = [value for _ in LABEL_TRACKS for value in ("-map", "1:s:0")]
+    options = []
+    for i, (language, title, flags) in enumerate(LABEL_TRACKS):
+        options.extend((f"-metadata:s:s:{i}", f"language={language}",
+                        f"-metadata:s:s:{i}", f"title={title}", f"-disposition:s:{i}", flags))
+    fixture.render("-stream_loop", "-1", "-i", str(video), "-i", str(text), "-t", "45",
+                   "-map", "0:v", "-map", "0:a?", *maps, "-c", "copy", *options,
+                   str(movie))
+
+
+def label_flow(executable, scratch, evidence, server, item, *, pinned):
+    preferences(server, SubtitleMode="None")
+    item_streams = tracks(sources(detail(server, item)))
+    offered = tracks(sources(server.call(f"/Items/{item}/PlaybackInfo")))
+    assert len(offered) == len(item_streams) == len(LABEL_TRACKS)
+    expected = [("English", "Signs", "Default", "Forced"), ("English", "SDH"),
+                ("Chinese", "Simplified"), ("Chinese", "Traditional"),
+                ("English", "SUBRIP"), ("English", "SUBRIP"), ("Und", "SUBRIP")]
+    labels = [row["DisplayTitle"] for row in offered]
+    assert [row["DisplayTitle"] for row in item_streams] == labels
+    for label, words in zip(labels, expected):
+        assert all(word.casefold() in label.casefold() for word in words), (label, words)
+    if not pinned:
+        assert len(set(labels)) == len(labels), labels
+        assert offered[1]["IsHearingImpaired"]
+    with chromium(executable, scratch, evidence, server.origin, browser_type=WebTrace) as browser:
+        web_login(browser, server)
+        browser.open_movie(item, "Caption Lab")
+        browser.click(".btnPlayOrResume, .btnPlay[data-action=resume]")
+        until("No playable video", lambda: (state := web_visible(browser)) and state["seconds"] > .5)
+        browser.invoke("Input.dispatchMouseEvent", type="mouseMoved", x=440, y=740)
+        browser.invoke("Input.dispatchMouseEvent", type="mouseMoved", x=600, y=803)
+        browser.click(".btnSubtitles")
+        shown = until("Subtitles menu did not open", lambda: browser.js(
+            "[...document.querySelectorAll('.actionSheetMenuItem')].map(e=>e.textContent.trim())"))
+        assert all(any(label in visible for visible in shown) for label in labels), (labels, shown)
+        browser.snap(evidence / "labels.png")
+    return {"wire": labels, "web": shown}
 
 
 def prepare(media):
@@ -260,19 +318,27 @@ def main():
     parser.add_argument("--browser")
     parser.add_argument("--apk", type=Path)
     parser.add_argument("--server", type=Path, default=ROOT / "target/debug/jellyfin-server")
+    parser.add_argument("--labels", action="store_true", help="Check the rendered embedded-track menu")
+    parser.add_argument("--evidence", type=Path)
     pair = parser.add_mutually_exclusive_group()
     pair.add_argument("--upstream-only", action="store_true")
     pair.add_argument("--rust-only", action="store_true")
     args = parser.parse_args()
+    if args.labels and (not args.browser or args.apk):
+        parser.error("--labels requires --browser and does not use Android")
     WORK.mkdir(parents=True, exist_ok=True)
-    evidence = Path(tempfile.mkdtemp(prefix="subtitle-selection-", dir=WORK))
+    evidence = args.evidence.resolve() if args.evidence else Path(tempfile.mkdtemp(prefix="subtitle-selection-", dir=WORK))
+    evidence.mkdir(parents=True, exist_ok=True)
     print(f"Evidence: {evidence}", flush=True)
     result = {}
     try:
         with cleanup_on_signal(), tempfile.TemporaryDirectory(prefix="scratch-", dir=WORK) as directory, ExitStack() as stack:
             scratch = Path(directory)
             media = scratch / "media"
-            prepare(media)
+            if args.labels:
+                prepare_labels(media, scratch)
+            else:
+                prepare(media)
             pairs = {}
             web = None
             if not args.rust_only or args.browser:
@@ -289,6 +355,14 @@ def main():
                 pairs["rust"] = candidate
             for name, server in pairs.items():
                 item = signal_item(server)["Id"]
+                if args.labels:
+                    item = until("Caption Lab movie was not indexed", lambda: next((row["Id"] for row in server.call(
+                        "/Items?Recursive=true&IncludeItemTypes=Movie")["Items"] if row["Name"] == "Caption Lab"), None))
+                    path = evidence / name
+                    path.mkdir()
+                    result[name] = label_flow(args.browser, scratch, path, server, item, pinned=name == "upstream")
+                    print(f"Stock Web embedded subtitle labels → {name} passed", flush=True)
+                    continue
                 episode = tree(server)["Departure"]
                 table = inspect_tracks(server, item, SCENES.values())
                 episode_tracks = inspect_tracks(server, episode, [EPISODE[1]])
@@ -313,6 +387,8 @@ def main():
                         print(f"Stock Web {case} → {name} passed", flush=True)
                 if name == "rust":
                     result[name]["access"] = account_scope(server)
+            if args.labels:
+                return
             if len(pairs) == 2:
                 for field in ("movie", "episode", "matrix", "episode_matrix"):
                     assert result["rust"][field] == result["upstream"][field], field

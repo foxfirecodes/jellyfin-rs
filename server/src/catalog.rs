@@ -1139,24 +1139,41 @@ impl Item {
     }
 
     fn media_streams(&self, video: &Video, selection: &subtitles::Selection) -> Vec<Value> {
-        self.subtitles
+        let mut streams: Vec<_> = self
+            .subtitles
             .iter()
             .enumerate()
             .map(|(index, subtitle)| subtitle.dto(index, selection.score(&subtitle.choice(index))))
             .chain(video.tracks.iter().map(|track| {
                 let index = self.wire_stream_index(track.index);
-                let mut dto = track.dto(index);
-                if matches!(self.kind, Kind::Movie(_))
-                    && let Some(codec) = track.embedded_subtitle()
-                {
-                    let choice = track.subtitle_choice(index);
-                    dto["Codec"] = json!(codec.wire_name());
-                    dto["DisplayTitle"] = json!(track.subtitle_display_title(&choice, codec));
-                    dto["Score"] = json!(selection.score(&choice));
+                let codec = matches!(self.kind, Kind::Movie(_))
+                    .then(|| track.embedded_subtitle())
+                    .flatten();
+                let mut dto = track.dto(index, codec);
+                if codec.is_some() {
+                    dto["Score"] = json!(selection.score(&track.subtitle_choice(index)));
                 }
                 dto
             }))
-            .collect()
+            .collect();
+        let mut subtitle_labels = BTreeMap::new();
+        for track in streams.iter().filter(|track| track["Type"] == "Subtitle") {
+            if let Some(label) = track["DisplayTitle"].as_str() {
+                *subtitle_labels.entry(label.to_owned()).or_insert(0) += 1;
+            }
+        }
+        for track in streams
+            .iter_mut()
+            .filter(|track| track["Type"] == "Subtitle")
+        {
+            if let Some(label) = track["DisplayTitle"].as_str()
+                && subtitle_labels.get(label).is_some_and(|count| *count > 1)
+                && let Some(index) = track["Index"].as_i64()
+            {
+                track["DisplayTitle"] = json!(format!("{label} - Track {}", index + 1));
+            }
+        }
+        streams
     }
 
     pub fn media_source(&self, video: &Video, direct: bool, prefs: &PlaybackPreferences) -> Value {
@@ -1443,6 +1460,8 @@ struct Disposition {
     default: u8,
     #[serde(default)]
     forced: u8,
+    #[serde(default)]
+    hearing_impaired: u8,
     #[serde(default)]
     attached_pic: u8,
 }
@@ -2596,30 +2615,36 @@ impl Track {
         }
     }
 
-    fn subtitle_display_title(
-        &self,
-        choice: &subtitles::Choice,
-        codec: EmbeddedSubtitle,
-    ) -> String {
-        let mut parts = Vec::with_capacity(5);
-        if let Some(title) = self.tags.get("title").filter(|title| !title.is_empty()) {
-            parts.push(title.as_str());
+    fn subtitle_language(&self) -> &str {
+        let Some(code) = self.language().filter(|code| !code.trim().is_empty()) else {
+            return "Undefined";
+        };
+        subtitles::language(code).map_or(code, |(_, name)| name)
+    }
+
+    fn subtitle_display_title(&self, codec: Option<&str>) -> String {
+        let mut parts = vec![self.subtitle_language()];
+        if self.disposition.hearing_impaired != 0 {
+            parts.push("Hearing Impaired");
         }
-        let language = choice
-            .language
-            .and_then(subtitles::language)
-            .map_or("Undefined", |(_, name)| name);
-        parts.push(language);
-        if choice.default {
+        if self.disposition.default != 0 {
             parts.push("Default");
         }
-        if choice.forced {
+        if self.disposition.forced != 0 {
             parts.push("Forced");
         }
-        parts.push(match codec {
-            EmbeddedSubtitle::Pgs => "PGSSUB",
-            EmbeddedSubtitle::Ass => "ASS",
-        });
+        let codec = codec.map(str::to_ascii_uppercase);
+        parts.extend(codec.as_deref());
+        if let Some(title) = self
+            .tags
+            .get("title")
+            .map(|title| title.trim())
+            .filter(|title| !title.is_empty())
+        {
+            let folded = title.to_lowercase();
+            parts.retain(|label| !folded.contains(&label.to_lowercase()));
+            parts.insert(0, title);
+        }
         parts.join(" - ")
     }
 
@@ -2957,13 +2982,25 @@ impl Track {
             .filter(|value| *value != "und")
     }
 
-    fn dto(&self, index: i32) -> Value {
+    fn dto(&self, index: i32, embedded: Option<EmbeddedSubtitle>) -> Value {
         let frame_rate = self.frame_rate();
+        let subtitle = self.codec_type == "subtitle";
+        let codec = embedded
+            .map(EmbeddedSubtitle::wire_name)
+            .or(self.codec_name.as_deref());
+        let display_title = if subtitle {
+            Some(Cow::Owned(self.subtitle_display_title(codec)))
+        } else {
+            self.tags
+                .get("title")
+                .or(self.codec_name.as_ref())
+                .map(|title| Cow::Borrowed(title.as_str()))
+        };
         json!({
             "Index": index, "Type": match self.codec_type.as_str() {
                 "audio" => "Audio", "video" => "Video", _ => "Subtitle",
             },
-            "Codec": self.codec_name, "CodecTag": self.codec_tag_string, "Profile": self.profile,
+            "Codec": codec, "CodecTag": self.codec_tag_string, "Profile": self.profile,
             "Width": self.width, "Height": self.height, "Channels": self.channels, "Level": self.level,
             "BitRate": self.bitrate(), "BitDepth": self.bit_depth(),
             "SampleRate": self.sample_rate.as_deref().and_then(|value| value.parse::<u32>().ok()),
@@ -2972,8 +3009,10 @@ impl Track {
             "VideoRangeType": self.video_range_type(),
             "IsInterlaced": self.is_interlaced(),
             "Language": self.tags.get("language"), "Title": self.tags.get("title"),
-            "DisplayTitle": self.tags.get("title").or(self.codec_name.as_ref()),
+            "DisplayTitle": display_title,
+            "LocalizedLanguage": subtitle.then(|| self.subtitle_language()),
             "IsDefault": self.disposition.default != 0, "IsForced": self.disposition.forced != 0,
+            "IsHearingImpaired": self.disposition.hearing_impaired != 0,
             "IsExternal": false, "SupportsExternalStream": false,
             "IsTextSubtitleStream": self.codec_name.as_deref().is_some_and(|codec| matches!(codec, "ass" | "subrip" | "mov_text" | "webvtt"))
         })
