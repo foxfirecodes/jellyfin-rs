@@ -58,7 +58,7 @@ def capture(server, data, schema):
 def restore(binary, archive, destination):
     subprocess.run([binary, "restore", "--archive", archive, "--data", destination], check=True)
     with sqlite3.connect(f"file:{destination/'server.db'}?mode=ro", uri=True) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (10,)
+        assert db.execute("PRAGMA user_version").fetchone() == (11,)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         assert db.execute("SELECT count(*) FROM tokens").fetchone() == (0,)
 
@@ -429,7 +429,7 @@ def main():
                 desktop(args.desktop, server, work)
             if args.web:
                 web(args.web, server, work)
-            archive = capture(server, data, 10)
+            archive = capture(server, data, 11)
         with serve(args.binary, data) as restarted:
             persisted(restarted, expected)
         recovered = work / "recovered"

@@ -8,7 +8,8 @@ use crate::platform::mpris;
 use crate::{
     jellyfin::{
         Client, Encoding, Item, NoCompatibleStream, PlayMethod, PlaybackPosition, PlaybackSource,
-        Quality, ReportKind, Stream, StreamRequest, timeline::Timeline,
+        Quality, ReportKind, Stream, StreamRequest, segments::Preferences as SegmentPreferences,
+        timeline::Timeline,
     },
     job::Job,
     platform::{Player, PlayerStatus},
@@ -25,9 +26,11 @@ use std::sync::Weak;
 #[cfg(any(target_os = "android", test))]
 mod journal;
 mod quality;
+mod segments;
 #[cfg(target_os = "android")]
 pub use journal::Journal;
 use quality::QualityChange;
+use segments::PlaybackSegments;
 
 pub enum Playback {
     Idle,
@@ -86,6 +89,7 @@ pub struct Active {
     stream: Stream,
     timeline_request: Option<Job<Timeline>>,
     timeline: Timeline,
+    segments: PlaybackSegments,
     quality: Quality,
     change: Option<QualityChange>,
     stop_position: Option<PlaybackPosition>,
@@ -113,6 +117,7 @@ pub struct PlayerView<'a> {
     pub quality_pending: bool,
     pub quality_notice: Option<&'a str>,
     pub timeline: Option<&'a Timeline>,
+    pub segment_prompt: Option<crate::jellyfin::segments::Segment>,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -133,12 +138,15 @@ impl<'a> PlayerView<'a> {
             quality_pending: false,
             quality_notice: None,
             timeline: None,
+            segment_prompt: None,
         }
     }
 }
 
 pub enum Update {
     None,
+    #[cfg(not(target_os = "android"))]
+    SeekSegment(i64),
     Ended(Ended),
 }
 
@@ -245,6 +253,17 @@ impl Playback {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn remote_transport(&self, intent: crate::platform::PlaybackIntent) {
+        if let Self::Active(active) = self
+            && active.started
+            && !active.sync
+            && active.change.is_none()
+        {
+            active.player.remote_transport(intent);
+        }
+    }
+
     fn open(
         ctx: &egui::Context,
         client: &Client,
@@ -346,6 +365,7 @@ impl Playback {
             }
             Self::Active(active) => {
                 active.can_retry = false;
+                active.segments = PlaybackSegments::default();
                 if let Some(position) = active
                     .change
                     .take()
@@ -420,6 +440,7 @@ impl Playback {
                     .filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
                     .map(|(_, message)| message.as_str()),
                 timeline: Some(&active.timeline),
+                segment_prompt: active.segments.prompt(),
             }),
             Self::Saving {
                 retry: Some(retry), ..
@@ -468,6 +489,7 @@ impl Playback {
         ctx: &egui::Context,
         client: &Client,
         host: &Host,
+        segment_preferences: SegmentPreferences,
         #[cfg(target_os = "android")] cache: Option<&Arc<Cache>>,
         #[cfg(not(target_os = "android"))] preferences: PlayerPreferences,
     ) -> Update {
@@ -555,6 +577,8 @@ impl Playback {
                             let client = client.clone();
                             Job::start(ctx, move || client.timeline(&source))
                         });
+                        let segments =
+                            PlaybackSegments::new(ctx, client, &stream, segment_preferences);
                         let quality = opening.quality.unwrap_or_default();
                         #[cfg(target_os = "android")]
                         player.set_quality(&stream, quality, opening.quality.is_some());
@@ -576,6 +600,7 @@ impl Playback {
                             stream,
                             timeline_request,
                             timeline: Timeline::default(),
+                            segments,
                             quality,
                             change: None,
                             stop_position: None,
@@ -654,6 +679,20 @@ impl Playback {
                             active.last_progress = Instant::now();
                         }
                         active.position = position;
+                        if !buffering {
+                            let change =
+                                active.segments.update(position.millis, segment_preferences);
+                            #[cfg(target_os = "android")]
+                            if change.prompt_changed || change.automatic.is_some() {
+                                active
+                                    .player
+                                    .set_segment(active.segments.prompt(), change.automatic);
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            if let Some(segment) = change.automatic {
+                                return Update::SeekSegment(segment.end);
+                            }
+                        }
                     }
                     PlayerStatus::Finished {
                         mut position,

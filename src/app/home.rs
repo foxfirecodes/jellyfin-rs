@@ -71,6 +71,10 @@ impl Catalog {
 pub enum Action {
     Library(Item),
     Open(Item),
+    OpenPerson {
+        id: String,
+        name: String,
+    },
     OpenSeries {
         id: String,
         name: String,
@@ -88,6 +92,8 @@ pub enum Action {
     EditList(ListKind, Vec<Item>),
     ConfirmRecording(Item, bool),
     EpisodeDialog(Item, super::episodes::DialogKind),
+    #[cfg(target_os = "android")]
+    DownloadOffline(Item),
 }
 
 #[derive(Clone, Copy)]
@@ -363,6 +369,16 @@ impl Home {
                 ItemKind::Episode | ItemKind::Movie | ItemKind::Video
             );
             if video && item.can_download == Some(true) {
+                #[cfg(target_os = "android")]
+                if crate::jellyfin::downloads::supported(item)
+                    && action_menu::row(
+                        ui,
+                        action_menu::Icon::Download,
+                        "Download for offline playback",
+                    )
+                {
+                    return Some(Action::DownloadOffline(item.clone()));
+                }
                 if action_menu::row(ui, action_menu::Icon::Download, "Download") {
                     return Some(Action::EpisodeDialog(
                         item.clone(),

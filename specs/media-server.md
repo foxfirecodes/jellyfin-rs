@@ -77,13 +77,32 @@ Finish retires setup, starts indexing the libraries, and returns Web to normal s
 
 Run `uv run --offline --script qa/server/browser_setup.py` with the built server, Chromium, FFmpeg and pinned Web image to replay setup through playback with synthetic media. The replay also checks an actively held index, atomic first-user creation, path restrictions, retired credentials, and standalone CLI setup.
 
+### API keys
+
+On a Unix server, sign in as an administrator and open **Dashboard → API Keys**. **New API Key** creates a key with an app label. Refreshing the list displays existing keys, and **Revoke** immediately invalidates the selected key. Labels accept up to 64 UTF-16 code units. The management routes also accept administrator user sessions over HTTP. Their responses use `Cache-Control: no-store`.
+
+Send a service key using `Authorization: MediaBrowser Token="<key>"` or the `X-Emby-Token` header. Service keys support these maintenance operations.
+
+| Method and path | Operation |
+| --- | --- |
+| `GET /System/Info` | Read server identity. |
+| `POST /Library/Refresh` | Queue a library scan. |
+| `GET /ScheduledTasks` | Read the supported library scan task and its status. |
+| `GET /ScheduledTasks/{taskId}` | Read the task by ID. |
+
+Use a signed-in user session for other endpoints. This includes key management, task trigger edits, browsing, playback, devices and SyncPlay. Service keys have no user identity and cannot authenticate from a query string.
+
+The stock dashboard displays the full key and sends it in the path when revoking it. Rust keeps recoverable keys under `api-keys/` in the service data directory with owner-only directory and SQLite file permissions. Redact the key segment of `DELETE /Auth/Keys/{key}` in reverse-proxy access logs. Keys survive ordinary restarts and stay outside managed backup archives. Issue fresh service keys after a managed restore.
+
+Run `uv run --offline --script qa/server/api_keys.py` with a built Rust server, Chromium and the pinned Jellyfin image. The replay exercises the dashboard, a key-driven scan, account-route denial, private storage, revocation after restart and a fresh restore.
+
 ### Managed backups and restore
 
 An administrator can open **Dashboard → Backups → Create Backup** in stock Web. Leave **Metadata**, **Subtitles** and **Trickplay** clear. The default workflow creates a backup of the running Rust server, lists it, and shows its creation date, server version and archive path. The stock restore button starts upstream's in-place restart workflow, which Rust leaves unavailable. Use the offline CLI below to recover into a fresh directory. [Pinned backup API](https://github.com/jellyfin/jellyfin/blob/v12.4/Jellyfin.Api/Controllers/BackupController.cs)
 
 Rust serves `GET /Backup`, `POST /Backup/Create`, `GET /Backup/Manifest?path=…` and its own `GET /Backup/Download?path=…` to administrators. The path can be the listed server path or its filename. Download streams an attachment. Stock Web has no download button. `Create` accepts the default database selection and returns HTTP 400 for optional sections or `Database=false`. Only one creation can run at a time. Archives are kept in `backups/` under the data directory. Retention is manual and there is no delete action, scheduled backup, or background job API.
 
-The Rust `.tar.gz` format contains a versioned manifest, an online SQLite snapshot, and the uploaded Primary and Backdrop images and managed subtitles referenced by that snapshot. Capture shares the catalogue's managed file publication lock. Compression runs after capture, and listing sees the archive only after publication. SQLite carries the server and account IDs, password hashes, device and token records, saved watch positions and favorites, library permissions, folders and settings, scan schedules, and catalogue checkpoints. Restore clears bearer tokens and unfinished playback sessions from the recovered database. Treat the archive as private service state.
+The Rust `.tar.gz` format contains a versioned manifest, an online SQLite snapshot, and the uploaded Primary and Backdrop images and managed subtitles referenced by that snapshot. Capture shares the catalogue's managed file publication lock. Compression runs after capture, and listing sees the archive only after publication. SQLite carries the server and account IDs, password hashes, device and token records, saved watch positions and favorites, library permissions, folders and settings, scan schedules, and catalogue checkpoints. Restore clears bearer tokens and unfinished playback sessions from the recovered database. Reissue [service API keys](#api-keys) after recovery. Treat the archive as private service state.
 
 Stop any existing service before switching its data path. Run the restore separately with an existing parent and a destination that does not exist. It checks the archive format, gzip integrity, permitted entries, supported SQLite schema and integrity, and references to uploaded artwork and managed subtitles before publishing the complete directory. On startup Rust resolves uploads inside the current data directory, including when a container serves the recovered directory at a different mount path. Earlier archives with artwork and no managed subtitles use the same format and remain restorable. The atomic restore command is available on Linux and macOS. Use a Rust build that supports the archive's file types and schema. Upstream Jellyfin archives use a separate format.
 
@@ -284,6 +303,14 @@ The current policy applies to existing tokens, including requests from a browser
 
 Saving a restriction cancels that account's HLS plans for the denied roots. An older offer stays invalid when access is restored. Other viewers' offers remain usable. A request already authorized and streaming bytes can finish. A fresh stock Web session reads the new library list. A browser may retain cards or bytes it already received. The policy never clears watch history, so a restored library exposes the earlier saved position.
 
+### File downloads
+
+`GET /Items/{id}/Download` and HEAD serve the original indexed file as an attachment, with byte ranges and the same source checks as static streaming. The viewer needs current access to the item's library and the **Allow media downloads** permission. Administrators use the same permission check. New local accounts start with downloads allowed. Accounts migrated from earlier Rust schemas keep their previous disabled setting. Backup restores accept schemas 9 and 10 and migrate those accounts with downloads disabled.
+
+Downloads cover completed file media. The server reads the original source from the library mount without creating files there. `CanDownload` reflects the viewer's permission and item eligibility. Setting the permission through `POST /Users/{id}/Policy` preserves other settings omitted from the request, including collection management.
+
+Run `uv run --offline --script qa/server/native_offline_download.py --evidence PATH` for policy defaults, partial policy writes, denied requests, attachment and range checks, and older archive restores. See [Android downloaded videos](android-playback.md#downloaded-videos) for the native replay.
+
 ### Per-viewer transcoding permissions
 
 In **Dashboard → Users → Profile**, administrators can independently allow audio encoding, video encoding, and conversion without re-encoding. A combined encode requires both encoding permissions. A copy-only HLS remux requires the remux permission. An audio-only encode can copy video with the audio permission. Direct Play remains available for compatible media. Existing accounts retain all three permissions until an administrator changes them.
@@ -308,15 +335,46 @@ Run `uv run --offline --script qa/server/user_data.py --evidence .private/server
 
 ### Credits, filmographies and genres
 
-Local NFO `actor`, `director`, `writer` and `genre` entries populate the details page. Stock Web opens a credited person's filmography and genre listings from the same controls as pinned Jellyfin. Filmography counts, filtered movies and series, and names exposed by genre and person queries come from libraries the current viewer can access. This slice uses local NFO names and roles. It does not fetch person biographies, headshots or credits absent from the NFO.
+Local NFO `actor`, `director`, `writer` and `genre` entries populate the details page. Stock Web opens a credited person's filmography and genre listings. Native clients open a credited person's movies, shows and episodes from **Cast & crew**. Filmography and similarity queries filter results by the viewer's library access. The server uses local NFO names and roles. External person biographies, headshots and credits remain outside this slice.
+
+Movie and show details link to IMDb, TMDB and TVDB when the item has a supported ID. Local NFO `uniqueid` and provider-specific tags supply validated links. TMDB and TVDB use the effective provider selection when one is published. Title and overview overrides follow the existing metadata policy. Native clients open HTTP and HTTPS links returned by the server.
+
+**More like this** uses the stock Similar route for movies and shows. Rust ranks matches among accessible indexed titles of the same kind using shared genres. Movie similarity also weights shared directors and actors. Titles without matching local evidence get an empty result. Provider recommendations, studio and tag matching, and personalization remain outside this slice.
 
 Run `uv run --offline --script qa/server/credits_genres.py --evidence .private/server-qa/credits-genres` and repeat with `--pinned` to open a cast member and genre from a movie in real Chromium. The synthetic viewer can see credit shared with a restricted show without being able to discover the show or its exclusive credits and genre on Rust.
+
+Run `uv run --offline --script qa/server/item_details.py --desktop target/debug/jellyfin-rs` for provider links, similar movies, and cast navigation in stock Web and Linux Desktop. Repeat with `--pinned` for stock Server. The HTTP cases check incomplete metadata and a restricted viewer.
+
+### Local trailers and special features
+
+Add playable files in recognized extras folders such as `trailers`, `featurettes`, `behind the scenes`, `deleted scenes`, or `extras` directly inside a dedicated movie folder or a series folder. The server also recognizes named extras such as `Signal (2024)-trailer.mp4` next to the movie. It uses the movie group or series as the owner. Ambiguous movie folders and flat library roots leave extras unattached. Nested extras, season- and episode-owned extras, remote trailers, and themes are outside this slice.
+
+Stock Web and native clients use the owner's trailer and special-feature lists and open an extra using ordinary authorized playback. Each extra inherits the owner's library permissions and has a stable ID for its path within that library location, including across scans and restart. Extras stay out of Home, general browse and search, and Next Up. Authorized direct or explicit ID lookups still resolve them for playback. Media paths remain read-only.
+
+Run `uv run --offline --script qa/server/local_extras.py --desktop target/debug/jellyfin-rs` for stock Web and Linux Desktop playing trailers and features, a restricted viewer, and a warm restart followed by removal and reconciliation. Repeat with `--pinned` for stock Server.
 
 ### Movie versions
 
 Put versions of the same movie in the same folder using names such as `Signal (2024)/Signal (2024).mp4` and `Signal (2024)/Signal (2024) - 360p.mp4`. A scan groups matching sibling files into one movie card. Stock Web's version picker still negotiates and streams the selected file, with that file's streams and chapters. The server keeps the prior movie ID when its primary file survives and still accepts authorized lookups of the individual version IDs. Versions in other folders or libraries are separate.
 
 Favorites and resume belong to the listed movie. The catalogue transaction consolidates old per-file rows using the latest dated resume, any saved favorite or played flag, and the highest play count. This supports matching timelines for alternate encodes of the same edit. Use `uv run --offline --script qa/server/movie_versions.py --evidence .private/server-qa/movie-versions` for adding a version and playing it in stock Web. The optional `--legacy-binary` check seeds independent old IDs and watch state before upgrading. Use `--pinned` for reference picker playback.
+
+### Media segments
+
+Local, completed Movies and Episodes can opt in with a regular sibling file named after the full video filename. This example shows the contents of `Example.mp4.segments.json` for `Example.mp4`.
+
+```json
+[
+  {"Type":"Intro", "StartTicks":0, "EndTicks":160000000},
+  {"Type":"Outro", "StartTicks":380000000, "EndTicks":510000000}
+]
+```
+
+Types are `Intro`, `Outro`, `Recap`, `Preview` and `Commercial`. Bounds use integer 100 ns ticks relative to the actual media source, with inclusive starts and exclusive ends. The array is limited to 128 entries and 32 KiB. The catalogue sorts ranges by start and requires positive lengths, no overlaps, and endpoints within the video runtime. An invalid or missing sidecar provides no ranges. Media mounts can stay read-only to the server.
+
+Normal reconciliation, item refresh and enabled real-time library monitoring pick up sidecar changes. Each indexed source has its own ranges. Playback offers advertise `HasSegments` and clients read the stock `GET /MediaSegments/{itemId}` query result using the source ID. The query accepts `includeSegmentTypes`. It requires the same viewer and library access as the video. An unavailable root or a replaced source provides no old ranges while it waits for reconciliation.
+
+Keep sidecars with the source when moving or recovering the media library. Automatic detection, chapter-derived segments, provider or scheduled generation, and downloaded segment data are outside this slice. [Native playback behavior](playback-controls.md#media-segments)
 
 ### Trickplay scrub thumbnails
 

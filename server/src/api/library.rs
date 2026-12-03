@@ -21,8 +21,10 @@ use std::{
 
 type WatchHistory = HashMap<String, Watch>;
 
+mod details;
 mod facets;
 mod hints;
+pub(super) use details::similar;
 pub(super) use hints::search_hints;
 
 fn person_id(name: &str) -> String {
@@ -226,7 +228,7 @@ pub(super) async fn set_played(
     let item = scope.item(item.watch_id())?;
     let catalog = &scope.catalog;
     let targets: Vec<_> = match item.kind {
-        Kind::Movie(_) | Kind::Episode(..) => vec![&item.id],
+        Kind::Movie(_) | Kind::Episode(..) | Kind::Extra(..) => vec![&item.id],
         Kind::Series => catalog.episodes(item).map(|episode| &episode.id).collect(),
         Kind::Season(_) => catalog
             .children(&item.id)
@@ -280,6 +282,7 @@ pub(super) fn dto(
     item: &Item,
     history: &WatchHistory,
     prefs: Option<&PlaybackPreferences>,
+    download: bool,
 ) -> Value {
     let video = item.video();
     let mut data = json!({
@@ -290,7 +293,8 @@ pub(super) fn dto(
         "LocationType": "FileSystem", "ProductionYear": item.production_year(), "Overview": item.overview(),
         "PremiereDate": item.premiere_date().map(|date| format!("{date}T00:00:00Z")),
         "CommunityRating": item.community_rating(), "CriticRating": item.critic_rating(), "OfficialRating": item.official_rating(),
-        "DateCreated": item.added.to_string(), "PlayAccess": "Full", "CanDelete": false, "CanDownload": false,
+        "DateCreated": item.added.to_string(), "PlayAccess": "Full", "CanDelete": false,
+        "CanDownload": download && super::downloadable(item),
         "SpecialFeatureCount": 0, "LocalTrailerCount": 0, "EnableMediaSourceDisplay": true,
         "ImageTags": {}, "BackdropImageTags": [], "ProviderIds": {},
         "People": item.credits().iter().map(credit_dto).collect::<Vec<_>>(),
@@ -304,12 +308,9 @@ pub(super) fn dto(
     }
     if let Some(identity) = item.additional_provider_id() {
         data["ProviderIds"][identity.provider.key()] = json!(identity.id.to_string());
-        if identity.provider == crate::catalog::Provider::Tvdb {
-            data["ExternalUrls"] = json!([
-                {"Name": "Metadata provided by TheTVDB", "Url": "https://thetvdb.com/"}
-            ]);
-        }
     }
+    details::provider_links(item, &mut data);
+    super::extras::metadata(catalog, item, &mut data);
     if let Some(art) = item.primary() {
         data["ImageTags"]["Primary"] = json!(art.tag);
         data["PrimaryImageAspectRatio"] = json!(art.aspect_ratio);
@@ -424,6 +425,7 @@ fn item_page(
                 item,
                 history,
                 detailed.then_some(&scope.session.account.playback),
+                scope.session.account.download,
             );
             if trickplay {
                 data["Trickplay"] = super::trickplay::layout(scope, item);
@@ -461,6 +463,7 @@ fn view_page(server: &super::Server, scope: &Scope) -> ApiResult<Json<Value>> {
             item,
             &history,
             None,
+            scope.session.account.download,
         )
     }));
     rows.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
@@ -534,6 +537,7 @@ pub(super) async fn item(
         item,
         &history,
         Some(&scope.session.account.playback),
+        scope.session.account.download,
     );
     if state.0.remux.is_some() {
         data["Trickplay"] = super::trickplay::layout(&scope, item);
@@ -622,6 +626,7 @@ pub(super) async fn edit_metadata(
             item,
             &history,
             Some(&scope.session.account.playback),
+            scope.session.account.download,
         );
         for (field, value) in fields {
             if !unchanged_editor_field(&value, &current[&field]) {
@@ -968,8 +973,17 @@ fn matching<'a>(
             None
         }
     });
+    // Known IDs can resolve side media for direct playback and group state.
+    // Ordinary browse and search iterators leave it out.
+    let requested_extras = ids.iter().flatten().filter_map(|id| {
+        scope
+            .item(id)
+            .ok()
+            .filter(|item| matches!(item.kind, Kind::Extra(..)))
+    });
     Ok(scope
         .visible_items()
+        .chain(requested_extras)
         .filter(|item| {
             let watch = history.get(&item.id);
             parent.is_none_or(|parent| related(catalog, parent, item, recursive))
@@ -1169,7 +1183,16 @@ pub(super) async fn items(
     Ok(page(
         items
             .into_iter()
-            .map(|item| dto(catalog, &server.store.server_id, item, &watch, None))
+            .map(|item| {
+                dto(
+                    catalog,
+                    &server.store.server_id,
+                    item,
+                    &watch,
+                    None,
+                    scope.session.account.download,
+                )
+            })
             .chain(lists)
             .skip(start)
             .take(limit),
@@ -1253,7 +1276,16 @@ pub(super) async fn latest(
             seen.insert(&item.id).then_some(item)
         })
         .take(scope.query.number("limit").unwrap_or(20))
-        .map(|item| dto(catalog, &server.store.server_id, item, &watch, None))
+        .map(|item| {
+            dto(
+                catalog,
+                &server.store.server_id,
+                item,
+                &watch,
+                None,
+                scope.session.account.download,
+            )
+        })
         .collect();
     Ok(Json(latest))
 }
@@ -1373,11 +1405,6 @@ pub(super) async fn empty_item_page(
     Ok(empty_page(scope).await)
 }
 
-pub(super) async fn no_features(scope: Scope, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    scope.item(&id)?;
-    Ok(Json(json!([])))
-}
-
 pub(super) async fn user_intros(
     scope: Scope,
     Path((user, id)): Path<(String, String)>,
@@ -1402,7 +1429,8 @@ pub(super) async fn ancestors(
                 &state.0.store.server_id,
                 parent,
                 &watch,
-                None
+                None,
+                scope.session.account.download,
             ))
             .collect::<Vec<_>>()
     )))

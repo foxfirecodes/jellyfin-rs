@@ -2,14 +2,18 @@ mod accounts;
 mod artwork;
 mod backup;
 mod diagnostics;
+mod extras;
 mod health;
 mod hls;
 mod identify;
 mod library;
 mod library_admin;
 mod lists;
+mod media_segments;
 mod playback_sessions;
 mod quick_connect;
+mod remote;
+mod service_keys;
 mod setup;
 mod subtitle_management;
 mod syncplay;
@@ -20,9 +24,9 @@ pub(crate) use self::setup::Setup;
 
 use self::library::{
     ancestors, empty_admin_page, empty_item_page, empty_page, episodes, filters, item, items,
-    language_filters, latest, media_folders, next_up, no_features, refresh_item, resume, seasons,
-    set_favorite, set_favorite_legacy, set_played, set_played_legacy, theme_media, user_intros,
-    user_item, views, virtual_folders,
+    language_filters, latest, media_folders, next_up, refresh_item, resume, seasons, set_favorite,
+    set_favorite_legacy, set_played, set_played_legacy, theme_media, user_intros, user_item, views,
+    virtual_folders,
 };
 use crate::{
     catalog::{
@@ -83,6 +87,7 @@ struct Server {
     watch_changes: tokio::sync::broadcast::Sender<Arc<library::WatchChange>>,
     sessions_revoked: tokio::sync::watch::Sender<()>,
     playback_sessions: playback_sessions::PlaybackSessions,
+    receivers: remote::Receivers,
 }
 
 impl State {
@@ -120,6 +125,7 @@ impl State {
             watch_changes: tokio::sync::broadcast::channel(128).0,
             sessions_revoked: tokio::sync::watch::channel(()).0,
             playback_sessions: playback_sessions::PlaybackSessions::default(),
+            receivers: remote::Receivers::default(),
         }))
     }
 
@@ -199,6 +205,17 @@ pub fn router(state: State) -> Router {
         .route("/users/{user}/policy", post(accounts::save_policy))
         .route("/auth/providers", get(accounts::auth_providers))
         .route(
+            "/auth/keys",
+            get(service_keys::list)
+                .post(service_keys::create)
+                .layer(axum::middleware::map_response(setup::no_store_response)),
+        )
+        .route(
+            "/auth/keys/{key}",
+            delete(service_keys::revoke)
+                .layer(axum::middleware::map_response(setup::no_store_response)),
+        )
+        .route(
             "/auth/passwordresetproviders",
             get(accounts::password_reset_providers),
         )
@@ -223,6 +240,7 @@ pub fn router(state: State) -> Router {
                 .post(library::edit_metadata)
                 .delete(lists::delete_list),
         )
+        .route("/items/{id}/download", get(download))
         .route(
             "/userfavoriteitems/{id}",
             post(set_favorite).delete(set_favorite),
@@ -308,8 +326,20 @@ pub fn router(state: State) -> Router {
         )
         .route("/items/{id}/ancestors", get(ancestors))
         .route("/items/{id}/collections", get(lists::collections_of))
-        .route("/items/{id}/similar", get(empty_item_page))
-        .route("/items/{id}/specialfeatures", get(no_features))
+        .route("/items/{id}/similar", get(library::similar))
+        .route("/mediasegments/{id}", get(media_segments::get))
+        .route("/movies/{id}/similar", get(library::similar))
+        .route("/shows/{id}/similar", get(library::similar))
+        .route("/items/{id}/localtrailers", get(extras::local_trailers))
+        .route("/items/{id}/specialfeatures", get(extras::special_features))
+        .route(
+            "/users/{user}/items/{id}/localtrailers",
+            get(extras::user_local_trailers),
+        )
+        .route(
+            "/users/{user}/items/{id}/specialfeatures",
+            get(extras::user_special_features),
+        )
         .route("/items/{id}/intros", get(empty_item_page))
         .route("/items/{id}/thememedia", get(theme_media))
         .route("/useritems/resume", get(resume))
@@ -365,8 +395,13 @@ pub fn router(state: State) -> Router {
         .route("/serverdiagnostics", get(diagnostics::report))
         .route("/sessions/playing/progress", post(progress))
         .route("/sessions/playing/stopped", post(stopped))
-        .route("/sessions/capabilities", post(capabilities))
-        .route("/sessions/capabilities/full", post(capabilities))
+        .route("/sessions/capabilities", post(remote::capabilities))
+        .route(
+            "/sessions/capabilities/full",
+            post(remote::full_capabilities),
+        )
+        .route("/sessions/{id}/playing", post(remote::play))
+        .route("/sessions/{id}/playing/{command}", post(remote::transport))
         .route("/sessions/logout", post(accounts::logout))
         .route("/socket", get(tasks::socket))
         .route("/branding/configuration", get(branding))
@@ -435,7 +470,7 @@ pub fn router(state: State) -> Router {
             "/setup",
             get(setup::entry)
                 .post(setup::claim)
-                .layer(axum::middleware::map_response(setup::entry_response)),
+                .layer(axum::middleware::map_response(setup::no_store_response)),
         )
         .route(
             "/startup/configuration",
@@ -626,6 +661,9 @@ impl Scope {
     }
 
     fn visible(&self, item: &Item) -> bool {
+        if matches!(item.kind, Kind::Extra(..)) && self.catalog.parent(item).is_none() {
+            return false;
+        }
         self.session
             .account
             .libraries
@@ -652,11 +690,9 @@ impl Scope {
     }
 
     fn visible_items(&self) -> impl Iterator<Item = &Item> {
-        self.catalog
-            .items
-            .values()
-            .map(Arc::as_ref)
-            .filter(|item| self.visible(item) && !item.alternate_version())
+        self.catalog.items.values().map(Arc::as_ref).filter(|item| {
+            !matches!(item.kind, Kind::Extra(..)) && self.visible(item) && !item.alternate_version()
+        })
     }
 
     fn artwork_cookie(&self) -> HeaderMap {
@@ -793,7 +829,10 @@ async fn public_info(
     (response_headers, Json(info))
 }
 
-async fn system_info(ExtractState(state): ExtractState<State>, _: Scope) -> Json<Value> {
+async fn system_info(
+    ExtractState(state): ExtractState<State>,
+    _: service_keys::MaintenanceAccess,
+) -> Json<Value> {
     let mut info = public_dto(&state.0);
     info["SupportsLibraryMonitor"] = json!(true);
     // Stock Playback settings enumerate this array before enabling the form.
@@ -863,10 +902,6 @@ async fn bitrate_test(scope: Scope) -> impl IntoResponse {
 
 async fn branding() -> Json<Value> {
     Json(json!({ "LoginDisclaimer": "", "CustomCss": "", "SplashscreenEnabled": false }))
-}
-
-async fn capabilities(_: Scope) -> StatusCode {
-    StatusCode::NO_CONTENT
 }
 
 fn default_preference(id: &str, client: &str) -> Value {
@@ -1087,6 +1122,27 @@ async fn video(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let item = scope.media_variant(scope.item(&id)?, scope.query.get("mediasourceid"))?;
+    let video = finished_file(&scope, item).await?;
+    let source = video.source.file().ok_or(NOT_FOUND)?;
+    if scope.query.flag("static") != Some(true)
+        || !(file.eq_ignore_ascii_case("stream")
+            || file.split_once('.').is_some_and(|(name, ext)| {
+                name.eq_ignore_ascii_case("stream") && ext.eq_ignore_ascii_case(&video.container)
+            }))
+    {
+        return Err(NOT_FOUND);
+    }
+    Ok(source.serve(method, headers).await)
+}
+
+fn downloadable(item: &Item) -> bool {
+    !matches!(item.kind, Kind::Extra(..))
+        && item.video().is_some_and(|video| {
+            video.source.file().is_some() && !video.discontinuous() && !video.growing()
+        })
+}
+
+async fn finished_file(scope: &Scope, item: &Item) -> ApiResult<Arc<Video>> {
     let video = item.video().ok_or(NOT_FOUND)?;
     if !scope.catalog.verify_root(item).await {
         return Err(ApiError(StatusCode::CONFLICT));
@@ -1100,15 +1156,45 @@ async fn video(
                 .recording_marker()
                 .await
                 .map_err(anyhow::Error::from)?)
-        || scope.query.flag("static") != Some(true)
-        || !(file.eq_ignore_ascii_case("stream")
-            || file.split_once('.').is_some_and(|(name, ext)| {
-                name.eq_ignore_ascii_case("stream") && ext.eq_ignore_ascii_case(&video.container)
-            }))
     {
         return Err(NOT_FOUND);
     }
-    Ok(source.serve(method, headers).await)
+    Ok(video)
+}
+
+async fn download(
+    scope: Scope,
+    Path(id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let item = scope.item(&id)?;
+    if !scope.session.account.download {
+        return Err(FORBIDDEN);
+    }
+    if !downloadable(item) {
+        return Err(NOT_FOUND);
+    }
+    let video = finished_file(&scope, item).await?;
+    let source = video.source.file().ok_or(NOT_FOUND)?;
+    let mut response = source.serve(method, headers).await;
+    if response.status().is_success() {
+        let filename = source
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("video");
+        let encoded: String = url::form_urlencoded::byte_serialize(filename.as_bytes()).collect();
+        let disposition = format!(
+            "attachment; filename*=UTF-8''{}",
+            encoded.replace('+', "%20").replace('*', "%2A")
+        );
+        response.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            header::HeaderValue::from_str(&disposition).map_err(|_| BAD_REQUEST)?,
+        );
+    }
+    Ok(response)
 }
 
 async fn subtitle(

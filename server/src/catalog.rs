@@ -1,10 +1,13 @@
 mod anime_episodes;
 mod changes;
 mod durable;
+mod extras;
+pub use extras::ExtraType;
 mod episode_name;
 mod monitor;
 mod movie_name;
 mod nfo;
+mod segments;
 mod series_metadata;
 mod subtitle_management;
 mod subtitles;
@@ -1569,6 +1572,7 @@ impl CatalogState {
             _ => unreachable!("refresh an indexed video"),
         };
 
+        let media_segments = segments::read(&video, &item.id);
         let mut current = self.current.write().expect("published catalogue");
         // A scan waits for this refresh. Other refreshes can finish first, so
         // recheck the inputs and apply the patch to the latest published item.
@@ -1585,6 +1589,7 @@ impl CatalogState {
             Kind::Movie(current) | Kind::Episode(_, current) => *current = video.clone(),
             _ => unreachable!("refresh an indexed video"),
         }
+        updated.segments = media_segments;
         if let Some(error) = sidecar
             .as_ref()
             .and_then(|sidecar| sidecar.verify(root, path).err())
@@ -2126,6 +2131,7 @@ pub enum Kind {
     Series,
     Season(u16),
     Episode(Option<u16>, Arc<Video>),
+    Extra(ExtraType, Arc<Video>),
 }
 
 impl Kind {
@@ -2136,6 +2142,8 @@ impl Kind {
             Self::Series => "Series",
             Self::Season(_) => "Season",
             Self::Episode(..) => "Episode",
+            Self::Extra(ExtraType::Trailer, _) => "Trailer",
+            Self::Extra(..) => "Video",
         }
     }
 
@@ -2193,6 +2201,8 @@ pub struct Item {
     version_owner: Option<String>,
     #[serde(default)]
     version_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<segments::Segment>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2293,6 +2303,10 @@ impl Item {
         self.online.external
     }
 
+    pub fn local_provider_links(&self) -> &ProviderLinks {
+        &self.browse.provider_links
+    }
+
     fn online_identity(&self) -> Option<ProviderId> {
         self.online.external.or_else(|| {
             self.online.id.map(|id| ProviderId {
@@ -2379,6 +2393,7 @@ impl Item {
             && self.thumb == other.thumb
             && self.subtitles == other.subtitles
             && self.managed_subtitles == other.managed_subtitles
+            && self.segments == other.segments
             && self.video() == other.video()
     }
 
@@ -2388,7 +2403,9 @@ impl Item {
 
     pub fn video(&self) -> Option<Arc<Video>> {
         match &self.kind {
-            Kind::Movie(video) | Kind::Episode(_, video) => Some(video.clone()),
+            Kind::Movie(video) | Kind::Episode(_, video) | Kind::Extra(_, video) => {
+                Some(video.clone())
+            }
             _ => None,
         }
     }
@@ -2517,6 +2534,7 @@ impl Item {
             "RunTimeTicks": video.duration_ticks(), "Bitrate": video.bitrate,
             "SupportsDirectPlay": direct && file.is_some(), "SupportsDirectStream": false, "SupportsTranscoding": false,
             "IsInfiniteStream": file.is_none(),
+            "HasSegments": !self.segments.is_empty(),
             "SupportsProbing": true, "RequiresOpening": false, "RequiresClosing": false, "IsRemote": false,
             "VideoType": "VideoFile", "MediaStreams": self.media_streams(video, &selection),
             "DefaultAudioStreamIndex": audio.map(|track| self.wire_stream_index(track.index)),
@@ -2539,6 +2557,10 @@ impl Item {
             title_from_filename(name)
         };
         let browse = nfo.browse();
+        let segments = match &kind {
+            Kind::Movie(video) | Kind::Episode(_, video) => segments::read(video, &id),
+            _ => Vec::new(),
+        };
         let title_from_nfo = nfo.title.filter(|title| !title.trim().is_empty());
         let local_title = title_from_nfo.is_some();
         let added = fs::metadata(path)
@@ -2575,6 +2597,7 @@ impl Item {
             media_root: None,
             version_owner: None,
             version_label: None,
+            segments,
         }
     }
 }
@@ -2834,6 +2857,11 @@ struct Nfo {
     rating: Option<String>,
     criticrating: Option<String>,
     mpaa: Option<String>,
+    imdbid: Option<String>,
+    tmdbid: Option<String>,
+    tvdbid: Option<String>,
+    #[serde(default, rename = "uniqueid")]
+    provider_ids: Vec<NfoProviderId>,
     #[serde(default, rename = "genre")]
     genres: Vec<String>,
     #[serde(default, rename = "actor")]
@@ -2848,6 +2876,21 @@ struct Nfo {
 struct NfoActor {
     name: Option<String>,
     role: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NfoProviderId {
+    #[serde(rename = "@type")]
+    kind: Option<String>,
+    #[serde(rename = "$text")]
+    value: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLinks {
+    pub imdb: Option<String>,
+    pub tmdb: Option<u32>,
+    pub tvdb: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2865,6 +2908,29 @@ pub enum CreditKind {
 }
 
 impl Nfo {
+    fn provider_links(&self) -> ProviderLinks {
+        let ids = |provider: &'static str| {
+            self.provider_ids.iter().filter_map(move |id| {
+                id.kind
+                    .as_deref()
+                    .filter(|kind| kind.eq_ignore_ascii_case(provider))
+                    .and(id.value.as_deref())
+            })
+        };
+        let numeric = |value: &str| value.trim().parse::<u32>().ok().filter(|id| *id != 0);
+        let imdb = ids("imdb").chain(self.imdbid.as_deref()).find_map(|value| {
+            let value = value.trim();
+            let digits = value.strip_prefix("tt")?;
+            ((7..=12).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| value.to_owned())
+        });
+        ProviderLinks {
+            imdb,
+            tmdb: ids("tmdb").chain(self.tmdbid.as_deref()).find_map(numeric),
+            tvdb: ids("tvdb").chain(self.tvdbid.as_deref()).find_map(numeric),
+        }
+    }
+
     fn browse(&self) -> BrowseMetadata {
         let text = |value: Option<&str>| {
             value
@@ -2924,6 +2990,7 @@ impl Nfo {
             official_rating: text(self.mpaa.as_deref()),
             genres,
             credits,
+            provider_links: self.provider_links(),
         }
     }
 
@@ -2953,6 +3020,8 @@ struct BrowseMetadata {
     genres: Vec<String>,
     #[serde(default)]
     credits: Vec<Credit>,
+    #[serde(default)]
+    provider_links: ProviderLinks,
 }
 
 impl BrowseMetadata {
@@ -2971,6 +3040,7 @@ impl BrowseMetadata {
         if !incoming.credits.is_empty() {
             self.credits.clone_from(&incoming.credits);
         }
+        self.provider_links.clone_from(&incoming.provider_links);
     }
 }
 
@@ -3574,6 +3644,16 @@ impl Catalog {
     }
 
     pub fn children(&self, id: &str) -> impl Iterator<Item = &Item> {
+        self.direct_children(id)
+            .filter(|item| !matches!(item.kind, Kind::Extra(..)))
+    }
+
+    pub fn extras(&self, item: &Item) -> impl Iterator<Item = &Item> {
+        self.direct_children(item.watch_id())
+            .filter(|item| matches!(item.kind, Kind::Extra(..)))
+    }
+
+    fn direct_children(&self, id: &str) -> impl Iterator<Item = &Item> {
         self.children
             .get(id)
             .into_iter()
@@ -3687,6 +3767,12 @@ impl Catalog {
             .follow_links(false)
             .follow_root_links(false)
             .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !entry.file_type().is_dir()
+                    || !extras::reserved_directory(entry.path())
+            })
         {
             ensure!(!cancel.is_cancelled(), "library scan cancelled");
             let entry = entry?;
@@ -3694,7 +3780,7 @@ impl Catalog {
                 continue;
             }
             let path = entry.path();
-            if container(path).is_none() {
+            if container(path).is_none() || extras::named(path).is_some() {
                 continue;
             }
             progress.checked.set(progress.checked.get() + 1);
@@ -3841,6 +3927,31 @@ impl Catalog {
                 self.insert(Arc::new(item));
             }
         }
+        let folders: Vec<_> = self
+            .children(library)
+            .filter(|item| !item.alternate_version())
+            .filter_map(|item| {
+                let video = item.video()?;
+                let file = video.source.file()?;
+                if !dedicated_movie_directory(&root.path, &file.path).unwrap_or(false) {
+                    return None;
+                }
+                Some((item.id.clone(), file.path.parent()?.to_owned()))
+            })
+            .collect();
+        let extras = extras::Scan {
+            previous,
+            root,
+            library,
+            namespace,
+            cancel,
+            owner,
+            remux,
+            progress,
+        };
+        for (parent, folder) in folders {
+            extras.add(self, &parent, &folder).await?;
+        }
         Ok(())
     }
 
@@ -3917,10 +4028,17 @@ impl Catalog {
             .follow_links(false)
             .follow_root_links(false)
             .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| {
+                !entry.file_type().is_dir() || !extras::reserved_directory(entry.path())
+            })
         {
             ensure!(!cancel.is_cancelled(), "library scan cancelled");
             let entry = entry?;
-            if !entry.file_type().is_file() || container(entry.path()).is_none() {
+            if !entry.file_type().is_file()
+                || container(entry.path()).is_none()
+                || extras::named(entry.path()).is_some()
+            {
                 continue;
             }
             let path = entry.path();
@@ -4107,6 +4225,20 @@ impl Catalog {
                 }
             }
             progress.ready.set(progress.ready.get() + 1);
+        }
+        if let Some(series) = series {
+            extras::Scan {
+                previous,
+                root: library_root,
+                library,
+                namespace,
+                cancel,
+                owner,
+                remux,
+                progress,
+            }
+            .add(self, &series.id, root)
+            .await?;
         }
         Ok(())
     }
@@ -5393,6 +5525,7 @@ fn dedicated_movie_directory(root: &Path, movie: &Path) -> Result<bool> {
         let path = entry.path();
         if path != movie
             && container(&path).is_some()
+            && extras::named(&path).is_none()
             && entry.file_type()?.is_file()
             && (movie_version_label(root, movie).is_none()
                 || movie_version_label(root, &path).is_none())

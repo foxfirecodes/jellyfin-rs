@@ -8,12 +8,17 @@ use std::{collections::HashMap, io::Read, time::Duration};
 use uuid::Uuid;
 
 pub mod assets;
+pub(crate) mod details;
+#[cfg(target_os = "android")]
+pub(crate) mod downloads;
 pub mod home;
 pub mod identify;
 mod playback_preferences;
 mod quality;
 pub mod quick_connect;
+pub(crate) mod remote;
 pub mod search;
+pub(crate) mod segments;
 pub mod syncplay;
 pub(crate) mod timeline;
 
@@ -30,6 +35,7 @@ pub struct Client {
     device_id: Uuid,
     token: String,
     user_id: String,
+    server_id: Option<String>,
     episode_autoplay: bool,
 }
 
@@ -56,6 +62,14 @@ pub struct Item {
     pub image_tags: Option<HashMap<String, String>>,
     pub user_data: Option<UserData>,
     pub overview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) people: Option<Vec<details::Credit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) external_urls: Option<Vec<details::ExternalLink>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) local_trailer_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) special_feature_count: Option<u32>,
     pub media_streams: Option<Vec<MediaStream>>,
     #[serde(rename = "JellyfinRustSubtitleManagement", skip_serializing)]
     pub subtitle_management: Option<assets::SubtitleManagement>,
@@ -113,8 +127,13 @@ pub struct MediaStream {
 pub struct ItemMediaSource {
     pub id: String,
     pub name: Option<String>,
-    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", feature = "gstreamer-player")
+    ))]
     pub default_subtitle_stream_index: Option<i32>,
+    #[cfg(target_os = "android")]
+    pub default_audio_stream_index: Option<i32>,
     #[serde(default)]
     pub media_streams: Vec<MediaStream>,
 }
@@ -129,6 +148,7 @@ pub struct PlaybackOptions {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub enum ItemKind {
     Movie,
+    Trailer,
     Series,
     Season,
     Episode,
@@ -166,6 +186,7 @@ impl ItemKind {
         matches!(
             self,
             Self::Movie
+                | Self::Trailer
                 | Self::Episode
                 | Self::Video
                 | Self::MusicVideo
@@ -489,6 +510,7 @@ struct User {
     #[serde(default)]
     name: String,
     configuration: Option<serde_json::Map<String, Value>>,
+    server_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -540,6 +562,7 @@ impl std::error::Error for NoCompatibleStream {}
 #[serde(rename_all = "PascalCase")]
 struct MediaSource {
     id: String,
+    has_segments: Option<bool>,
     container: Option<String>,
     bitrate: Option<u64>,
     transcode_reasons: Option<Vec<String>>,
@@ -580,6 +603,7 @@ pub struct Stream {
     pub quality_options: Vec<Quality>,
     pub tracks: StreamTracks,
     pub encoding: Option<Encoding>,
+    pub(crate) has_segments: bool,
     #[cfg(not(target_os = "android"))]
     pub initial_audio: Option<usize>,
     #[cfg(not(target_os = "android"))]
@@ -920,18 +944,32 @@ impl Client {
             device_id,
             token: String::new(),
             user_id: String::new(),
+            server_id: None,
             episode_autoplay: true,
         })
     }
 
-    pub fn sign_in(server: &str, username: &str, password: &str, device_id: Uuid) -> Result<Self> {
+    pub fn sign_in(
+        server: &str,
+        username: &str,
+        password: &str,
+        device_id: Uuid,
+    ) -> Result<(Self, String)> {
         let client = Self::new(server, device_id)?;
         let response = client.post(
             &["Users", "AuthenticateByName"],
             &json!({"Username": username, "Pw": password}),
         );
         let auth: Authentication = read(response).context("Sign-in failed")?;
-        client.authenticated(auth).map(|(client, _)| client)
+        let (client, name) = client.authenticated(auth)?;
+        Ok((
+            client,
+            if name.is_empty() {
+                username.to_owned()
+            } else {
+                name
+            },
+        ))
     }
 
     fn authenticated(mut self, auth: Authentication) -> Result<(Self, String)> {
@@ -941,14 +979,14 @@ impl Client {
         Ok((self, auth.user.name))
     }
 
-    pub fn restore(server: &str, token: String, device_id: Uuid) -> Result<Option<Self>> {
+    pub fn restore(server: &str, token: String, device_id: Uuid) -> Result<Option<(Self, String)>> {
         let mut client = Self::new(server, device_id)?;
         client.set_token(token)?;
         match read::<User>(client.get(&["Users", "Me"])) {
             Ok(user) => {
                 client.load_viewer_preferences(&user);
                 client.user_id = user.id;
-                Ok(Some(client))
+                Ok(Some((client, user.name)))
             }
             Err(error) if error.is::<Unauthorized>() => Ok(None),
             Err(error) => Err(error).context("Could not restore your Jellyfin session"),
@@ -956,6 +994,7 @@ impl Client {
     }
 
     fn load_viewer_preferences(&mut self, user: &User) {
+        self.server_id.clone_from(&user.server_id);
         if let Some(configuration) = &user.configuration {
             self.set_episode_autoplay(&ViewerPlayback::from_configuration(configuration));
         }
@@ -980,6 +1019,14 @@ impl Client {
         &self.base
     }
 
+    pub(crate) fn server_id(&self) -> Option<&str> {
+        self.server_id.as_deref()
+    }
+
+    pub(crate) fn user_id(&self) -> &str {
+        &self.user_id
+    }
+
     pub fn children(&self, parent: &str, start: usize) -> Result<ItemPage> {
         self.items(
             self.get(&["Items"])
@@ -999,7 +1046,7 @@ impl Client {
     pub fn episodes(&self, series: &str, season: Option<&str>, start: usize) -> Result<ItemPage> {
         let mut request = self
             .episode_request(series)
-            .query(&[("fields", "Overview,CanDelete")]);
+            .query(&[("fields", "Overview,CanDelete,CanDownload")]);
         if let Some(season) = season {
             request = request.query(&[("seasonId", season)]);
         }
@@ -1260,6 +1307,7 @@ impl Client {
         let mut stream = Stream {
             details,
             url,
+            has_segments: source.has_segments.unwrap_or(false),
             source: PlaybackSource {
                 media_source_id: source.id.clone(),
                 play_session_id: play_session_id.clone(),
@@ -1486,15 +1534,7 @@ impl Client {
                         || (!direct && stream.supports_external_stream == Some(true)))
             })
             .filter_map(|stream| {
-                let (extension, mime) = match stream.codec.as_deref()?.to_ascii_lowercase().as_str()
-                {
-                    "srt" | "subrip" => ("srt", "application/x-subrip"),
-                    "vtt" | "webvtt" => ("vtt", "text/vtt"),
-                    "ttml" => ("ttml", "application/ttml+xml"),
-                    "ass" => ("ass", "text/x-ssa"),
-                    "ssa" => ("ssa", "text/x-ssa"),
-                    _ => return None,
-                };
+                let (extension, mime) = media3_subtitle_format(stream.codec.as_deref()?)?;
                 let id = format!("jellyfin-subtitle-{}", stream.index);
                 if Some(stream.index) == subtitle_index {
                     selected_sidecar = id.clone();
@@ -1576,6 +1616,14 @@ impl Client {
         );
     }
 
+    pub(crate) fn revoke_saved(server: &str, token: String, device_id: Uuid) {
+        if let Ok(mut client) = Self::new(server, device_id)
+            && client.set_token(token).is_ok()
+        {
+            client.sign_out();
+        }
+    }
+
     fn url(&self, path: &[&str]) -> Url {
         let mut url = self.base.clone();
         url.path_segments_mut()
@@ -1619,7 +1667,7 @@ pub(crate) fn wayland_subtitle_extension(stream: &MediaStream) -> Option<&'stati
     }
 }
 
-fn server_url(server: &str) -> Result<Url> {
+pub(crate) fn server_url(server: &str) -> Result<Url> {
     let server = server.trim();
     ensure!(!server.is_empty(), "Enter the Jellyfin server address");
     let url = if server.contains("://") {
@@ -1680,6 +1728,18 @@ fn has_server_subtitle(url: &Url) -> bool {
             None
         };
         index.is_some_and(|index| index.parse::<i32>().is_ok_and(|index| index >= 0))
+    })
+}
+
+#[cfg(target_os = "android")]
+fn media3_subtitle_format(codec: &str) -> Option<(&'static str, &'static str)> {
+    Some(match codec.to_ascii_lowercase().as_str() {
+        "srt" | "subrip" => ("srt", "application/x-subrip"),
+        "vtt" | "webvtt" => ("vtt", "text/vtt"),
+        "ttml" => ("ttml", "application/ttml+xml"),
+        "ass" => ("ass", "text/x-ssa"),
+        "ssa" => ("ssa", "text/x-ssa"),
+        _ => return None,
     })
 }
 

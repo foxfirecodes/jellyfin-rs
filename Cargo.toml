@@ -50,6 +50,7 @@ wayland-client = { version = "0.31", optional = true, features = ["system"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.4"
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
 winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
 
 [profile.release]

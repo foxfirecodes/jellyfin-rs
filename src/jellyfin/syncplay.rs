@@ -92,6 +92,10 @@ pub enum Transport {
 pub enum Event {
     SyncPlayGroupUpdate(GroupUpdate),
     SyncPlayCommand(Command),
+    #[serde(rename = "Play")]
+    RemotePlay(super::remote::Play),
+    #[serde(rename = "Playstate")]
+    RemotePlaystate(super::remote::Playstate),
     #[serde(other)]
     Other,
 }

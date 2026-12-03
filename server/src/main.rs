@@ -6,6 +6,7 @@ mod open_subtitles;
 mod process;
 mod remux;
 mod report;
+mod service_keys;
 mod stock_import;
 mod store;
 

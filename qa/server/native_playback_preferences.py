@@ -266,8 +266,8 @@ class Android:
     def save(self):
         def button():
             image = self.image()
-            if (field := self.text_point(QUALITY, image=image)) is not None:
-                y = field[1] + 232
+            if (cancel := self.text_point("Cancel", image=image)) is not None:
+                y = cancel[1]
                 if crop_text(image, (45, y - 45, 185, y + 45)) == "save":
                     return (115, y)
 

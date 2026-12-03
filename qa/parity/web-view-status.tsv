@@ -11,7 +11,7 @@
 /dashboard/backups	NNP	Stock Web creates, lists and inspects default backups on Rust Server. Optional archive sections and server restart restore are unsupported. Rust recovery uses an offline CLI.
 /dashboard/branding	NNN	Compatibility defaults only. Save and splash assets are missing.
 /dashboard/devices	NNP	Signed-in devices and revocation work. Device options and richer info are missing.
-/dashboard/keys	NNN	API-key CRUD is absent.
+/dashboard/keys	NNI	Stock Web lists, creates and revokes maintenance API keys with a signed-in administrator on Unix.
 /dashboard/libraries	NNP	Library add, remove, settings, paths and refresh for Movies/Shows. Rename and other media types are missing.
 /dashboard/libraries/display	NNN	Global display configuration APIs are missing.
 /dashboard/libraries/metadata	NNN	Global metadata configuration is missing. Per-library provider setup lives on the Libraries page.
@@ -37,7 +37,7 @@
 /dashboard/users	NNP	Local account list/delete works; some user policy and filter fields differ.
 /dashboard/users/:userId/:tab	NNP	Supported local admin, password, library and SyncPlay/transcode policy. Images, detailed parental, schedule and other tabs are incomplete.
 /dashboard/users/add	NNI	Create a local user and assign libraries.
-/details	PPP	Native video/episode details and media-specific branches. Rich metadata, relationships and server catalog scope differ.
+/details	PPP	Native movie/show cast links, filmography, provider links, similar titles and local extras. Hosted Web uses the corresponding scoped Rust routes. Person biographies, remote trailers and wider catalog relationships remain partial.
 /forgotpassword	NNN	Password recovery client and server flow are missing.
 /forgotpasswordpin	NNN	Password reset PIN client and server flow are missing.
 /home	PPP	Native Home rails and Favorites. Some upstream sections and several data types depend on missing Rust server features.

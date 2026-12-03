@@ -280,7 +280,7 @@ pub(super) fn no_store() -> HeaderMap {
     headers
 }
 
-pub(super) async fn entry_response(mut response: Response) -> Response {
+pub(super) async fn no_store_response(mut response: Response) -> Response {
     response.headers_mut().extend(no_store());
     response
 }

@@ -18,6 +18,16 @@ Rust Server provides [on-demand trickplay tiles](media-server.md#trickplay-scrub
 
 Run `uv run --offline --script qa/server/trickplay.py --desktop target/debug/jellyfin-rs` for stock Web's first scrub against Rust and Linux Desktop paused chapter jumps with two distinct preview colors. Repeat with `--pinned` for the Linux Desktop replay using stock-generated tiles. Run `uv run --offline --script qa/server/chapters.py --evidence .private/server-qa/chapters` for stock Web's next-chapter controls.
 
+## Media segments
+
+In native **Playback settings**, set each segment type to **None**, **Ask to skip**, or **Skip**. Intro and Outro start at **Ask to skip**. Recap, Preview and Commercial start at **None**. Preferences are saved on the device for the signed-in account and server.
+
+Online playback reads [media segments](media-server.md#media-segments) for the negotiated source if its playback offer advertises them. **Ask to skip** shows a skip action inside segments at least three seconds long, while there is more than one second left. The action is available with the transport controls hidden. Native keeps the prompt available for that window. Stock Web initially applies its own eight-second display timeout when the transport controls are hidden. **Skip** seeks automatically on first entry into a segment at least one second long. Rewinding into a segment after passing its start leaves the playhead where the viewer sought.
+
+Both actions seek to the supplied segment end through normal playback transport, keeping the current play or pause intent. In SyncPlay, the seek applies to the group. A quality switch using the same source retains its segments. Missing segment support, a failed lookup, or a downloaded Android video leaves normal playback usable. Downloaded playback uses no remote segment requests.
+
+Run `uv run --offline --script qa/server/media_segments.py` with a Linux `flow-qa` client, pinned Web and a built Rust Server. The replay uses local movies and episodes, tests skip on stock Web and Desktop, checks the paused Desktop-to-Web group seek, and verifies independent settings when switching saved viewers. Add `--apk PATH` to check the paused skip with Android Media3 on an isolated x86_64 emulator.
+
 ## Native video quality
 
 Rust Desktop exposes **Quality** in the player settings. Rust Android exposes it in the player controls. The menu applies to the current on-demand video outside SyncPlay.

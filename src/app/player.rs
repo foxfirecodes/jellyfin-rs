@@ -73,6 +73,14 @@ impl Overlay {
         };
         self.queue_open &= local_queue.is_some();
         let queue_was_open = self.queue_open;
+        let segment = view.segment_prompt.filter(|_| {
+            view.started
+                && !view.buffering
+                && view
+                    .player
+                    .as_ref()
+                    .is_some_and(|player| player.controls().seekable)
+        });
         let action = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(background))
             .show(ctx, |ui| {
@@ -87,6 +95,21 @@ impl Overlay {
                 )
             })
             .inner;
+        if let Some(segment) = segment
+            && self.has_frame
+            && !self.queue_open
+            && !self.menu_open
+            && !self.info_open
+        {
+            egui::Area::new(Id::new("skip-segment"))
+                .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0, -120.0))
+                .show(ctx, |ui| {
+                    let label = segment.kind.skip_label();
+                    if flow_qa::control(ui.button(label), label, "button", "Playback").clicked() {
+                        transport(PlaybackIntent::Seek(segment.end));
+                    }
+                });
+        }
         if self.queue_open
             && let Some(queue) = local_queue
         {

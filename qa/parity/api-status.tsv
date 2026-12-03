@@ -15,7 +15,8 @@ backup::list	I	Lists administrator-visible Rust backup manifests.
 backup::create	P	Creates a Rust-format online database and uploaded-poster backup. Optional upstream archive sections are unsupported.
 backup::manifest	I	Inspects a managed Rust backup by filename or the listed path.
 backup::download	I	Rust extension. Streams a managed backup attachment for administrators.
-system_info	P	Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing.
+download	I	Serves completed file media as an attachment with byte ranges after current library and download permission checks.
+system_info	P	Basic identity and library monitoring capability for user sessions or a maintenance API key. Upstream installation, restart, update, storage and device state is missing.
 endpoint	P	Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping.
 GET /system/configuration/encoding	P	Fixed fallback-font flag only.
 accounts::public_users	N	Always empty. There is no public user picker data.
@@ -28,9 +29,12 @@ accounts::user	P	Self or administrator lookup with a reduced user DTO.
 accounts::remove	I	Administrator removes the account and revokes access.
 accounts::password	I	Self and administrator password changes with session revocation.
 accounts::save_playback_preferences	P	Supported playback preferences only. Remaining upstream user configuration fields are ignored.
-accounts::save_policy	P	Admin, disabled, library ACL, collection management, SyncPlay and transcoding policy. Other policies are absent.
+accounts::save_policy	P	Admin, disabled, library ACL, downloads, collection management, SyncPlay and transcoding policy. Other policies are absent.
 accounts::auth_providers	P	Single built-in provider. No authentication provider extensions.
 accounts::password_reset_providers	N	Returns a provider descriptor, while password recovery endpoints are absent.
+service_keys::list	P	Signed-in administrator lists recoverable service keys on Unix. A service key cannot manage keys.
+service_keys::create	P	Signed-in administrator issues a scoped maintenance key on Unix.
+service_keys::revoke	P	Signed-in administrator revokes the named key on Unix. Revocation is idempotent.
 accounts::network_config	P	Fixed remote-access field only. No read/write upstream network settings.
 setup::cultures	I	Language culture list used by metadata and subtitle selectors.
 setup::countries	P	United States setup default only. Other callers receive the empty compatibility list.
@@ -52,12 +56,14 @@ set_played	I	Persists the per-user watched state and broadcasts changes.
 set_favorite_legacy	I	Per-user legacy alias.
 set_played_legacy	I	Per-user legacy alias.
 refresh_item	P	Supported file/catalog/provider refresh. Trickplay and upstream refresh modes are incomplete.
+library::similar	P	Authorized same-type Movies/Shows matches using local genres and movie cast/director evidence. Online providers and other item kinds are outside this slice.
+media_segments::get	P	Authorized segment queries with type filters for indexed local movie and episode sidecars. Providers and detection tasks are absent.
 trickplay::tile	P	Generates or serves an authorized 320-wide JPEG tile for the current local video version.
 trickplay::manifest	P	Authorized image-only HLS manifest for the supported local video layout.
 identify::external_ids	P	Movie and series IDs for enabled providers. Other item types lack upstream provider definitions.
 identify::search	P	Searches enabled movie/series providers with supported name and ID inputs.
 identify::apply	P	Validates and persists supported movie/series provider selections across reconciliation. Other media/provider workflows are absent.
-tasks::start_library_scan	I	Admin requests an asynchronous full-library scan.
+tasks::start_library_scan	I	An administrator or a maintenance API key requests an asynchronous full-library scan.
 virtual_folders	P	Named Movies/Shows folders with supported metadata options and persisted real-time monitoring.
 library_admin::add	P	Creates Movies/Shows with supported options and real-time monitoring. Setup is limited to operator-approved local roots.
 library_admin::remove	I	Removes a configured named library.
@@ -74,8 +80,8 @@ media_folders	P	Catalog media folders and permissions for supported types.
 empty_admin_page	N	Empty compatibility response. No channel system.
 accounts::devices	P	Signed-in devices and user attachment. No device profiles/options/info APIs.
 accounts::revoke_devices	I	Revokes the selected signed-in devices and their tokens.
-tasks::scheduled_tasks	P	Library scan only. Other upstream tasks are absent.
-tasks::scheduled_task	P	Only the library scan task is addressable.
+tasks::scheduled_tasks	P	Administrators and maintenance API keys can read the library scan task. Other upstream tasks are absent.
+tasks::scheduled_task	P	Administrators and maintenance API keys can read the library scan task by ID.
 tasks::set_scan_triggers	P	Timer triggers for the library scan. Broader task/trigger support is absent.
 tasks::start_scan_task	P	Starts the library scan task only.
 tasks::stop_scan_task	P	Stops the library scan task only.
@@ -93,7 +99,10 @@ subtitle_management::search	P	Admin searches opt-in Open Subtitles for movies an
 subtitle_management::download	P	Admin saves a recent Open Subtitles result for the same indexed media source as managed SRT.
 ancestors	I	Returns authorized catalog ancestry.
 empty_item_page	N	Empty compatibility response after item authorization.
-no_features	N	Always empty after item authorization.
+extras::local_trailers	P	Authorized local trailers from movie and series folders with the supported names.
+extras::special_features	P	Authorized local special features from movie and series folders with the supported names.
+extras::user_local_trailers	P	Legacy user-scoped alias for the supported local trailers.
+extras::user_special_features	P	Legacy user-scoped alias for the supported local special features.
 theme_media	N	Always empty theme song, video and soundtrack results.
 resume	P	Real resume data for supported video types with narrower filters.
 next_up	P	Real per-series next episodes with supported options and catalog scope.
@@ -134,13 +143,16 @@ subtitle	P	External text plus supported embedded ASS and text delivery. No arbit
 font_attachment	P	Recognized subtitle font attachments only.
 bitrate_test	I	Returns bounded probe bytes for client bitrate estimation.
 started	P	Tracks self playback for supported media. No remote targets or richer session behavior.
-playback_sessions::sessions	P	Active local playback/dashboard subset. No remote control or capability discovery.
+playback_sessions::sessions	P	Active playback and dashboard rows, and same-account advertised live receiver discovery.
 diagnostics::report	I	Admin report for active playback, recent errors and library indexing.
 progress	P	Updates progress and resume with supported playback event fields.
 stopped	P	Updates watch state and resume, and ends supported playback sessions.
-capabilities	N	Acknowledges authentication without registering capabilities.
+remote::capabilities	P	Advertises supported video playback and media control for the caller's session.
+remote::full_capabilities	P	Stores the caller's video receiver capabilities.
+remote::play	P	Sends one authorized movie or episode to a live same-account receiver with Play Now.
+remote::transport	P	Sends Pause, Unpause, Stop or Seek to an eligible receiver.
 accounts::logout	I	Revokes the session and cleans up live state.
-tasks::socket	P	Keepalive, scan/task, catalog, user-data and SyncPlay messages. Other subscriptions and remote commands are absent.
+tasks::socket	P	Keepalive, scan/task, catalog, user-data, SyncPlay and authenticated Play To commands.
 branding	N	Fixed blank branding with disabled splash screen.
 GET /branding/css	N	Always empty CSS.
 GET /quickconnect/enabled	P	Quick Connect is always enabled. No administrator switch.

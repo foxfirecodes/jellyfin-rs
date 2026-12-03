@@ -1,6 +1,6 @@
 use super::{error_label, flow_qa, primary_button, scroll};
 use crate::{
-    jellyfin::{Client, Language, Quality, ViewerPlayback},
+    jellyfin::{Client, Language, Quality, ViewerPlayback, segments},
     job::Job,
 };
 use eframe::egui::{self, Id, Ui};
@@ -20,6 +20,7 @@ enum Picker {
     Subtitles,
     SubtitleMode,
     Quality,
+    Segment(segments::Kind),
 }
 
 impl Picker {
@@ -29,6 +30,7 @@ impl Picker {
             Self::Subtitles => "Preferred subtitle language",
             Self::SubtitleMode => "Subtitle mode",
             Self::Quality => "Default video quality on this device",
+            Self::Segment(kind) => kind.label(),
         }
     }
 }
@@ -36,7 +38,7 @@ impl Picker {
 pub enum Outcome {
     Open,
     Cancelled,
-    Saved(ViewerPlayback, Quality),
+    Saved(ViewerPlayback, Quality, segments::Preferences),
 }
 
 struct Form {
@@ -49,17 +51,24 @@ pub struct Editor {
     loading: Option<Job<Form>>,
     form: Option<Form>,
     quality: Quality,
+    segments: segments::Preferences,
     picker: Option<Picker>,
     saving: Option<Job<ViewerPlayback>>,
     error: Option<String>,
 }
 
 impl Editor {
-    pub fn new(ctx: &egui::Context, client: &Client, quality: Quality) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        client: &Client,
+        quality: Quality,
+        segments: segments::Preferences,
+    ) -> Self {
         Self {
             loading: Some(Self::load(ctx, client)),
             form: None,
             quality,
+            segments,
             picker: None,
             saving: None,
             error: None,
@@ -84,7 +93,7 @@ impl Editor {
             return Outcome::Open;
         };
         if form.original == form.edited {
-            return Outcome::Saved(form.edited.clone(), self.quality);
+            return Outcome::Saved(form.edited.clone(), self.quality, self.segments);
         }
         let original = form.original.clone();
         let edited = form.edited.clone();
@@ -135,6 +144,16 @@ impl Editor {
                         self.quality = value;
                         true
                     }),
+                Picker::Segment(kind) => {
+                    let action = self.segments.action_mut(kind);
+                    segments::Action::ALL
+                        .into_iter()
+                        .find(|&value| option(ui, picker, value.label(), value == *action))
+                        .is_some_and(|value| {
+                            *action = value;
+                            true
+                        })
+                }
             },
         );
         ui.separator();
@@ -148,7 +167,7 @@ impl Editor {
         if let Some(result) = self.saving.as_ref().and_then(Job::take) {
             self.saving = None;
             match result {
-                Ok(viewer) => return Outcome::Saved(viewer, self.quality),
+                Ok(viewer) => return Outcome::Saved(viewer, self.quality, self.segments),
                 Err(error) => {
                     self.error = Some(format!("Could not save playback settings: {error:#}"))
                 }
@@ -232,6 +251,14 @@ impl Editor {
                             );
                             if setting(ui, Picker::Quality, &self.quality.label()) {
                                 self.picker = Some(Picker::Quality);
+                            }
+                            ui.separator();
+                            ui.strong("Media segments");
+                            for kind in segments::Kind::ALL {
+                                let picker = Picker::Segment(kind);
+                                if setting(ui, picker, self.segments.action(kind).label()) {
+                                    self.picker = Some(picker);
+                                }
                             }
                         },
                     );
