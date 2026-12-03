@@ -30,10 +30,17 @@ pub struct Store {
     pub artwork: PathBuf,
 }
 
-pub(crate) const SCHEMA_VERSION: u32 = 10;
+pub(crate) const SCHEMA_VERSION: u32 = 11;
 pub(crate) const LAST_BACKUP_SCHEMA: u32 = 9;
 pub(crate) fn migrate_lists(db: &Connection) -> Result<()> {
     lists::migrate_v10(db)
+}
+pub(crate) fn migrate_download_policy(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "ALTER TABLE users ADD COLUMN download INTEGER NOT NULL DEFAULT 0;
+         PRAGMA user_version = 11;",
+    )?;
+    Ok(())
 }
 const SERVICE_LOCK: &str = ".server.lock";
 
@@ -74,6 +81,7 @@ pub struct Account {
     pub sync_play: SyncPlayAccess,
     pub transcode: TranscodePolicy,
     pub collection_management: bool,
+    pub download: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -203,9 +211,10 @@ pub struct UserPolicyUpdate {
     pub disabled: Option<bool>,
     pub transcode: TranscodePolicy,
     pub collection_management: Option<bool>,
+    pub download: Option<bool>,
 }
 
-const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> '', transcode_policy, collection_management";
+const ACCOUNT_FIELDS: &str = "id, name, administrator, library_folders, playback_preferences, sync_play, disabled, password <> '', transcode_policy, collection_management, download";
 
 #[derive(Default, PartialEq, Eq)]
 pub struct Watch {
@@ -399,6 +408,9 @@ impl Store {
         }
         if version < 10 {
             migrate_lists(&schema)?;
+        }
+        if version < 11 {
+            migrate_download_policy(&schema)?;
         }
         schema.commit()?;
         db.execute("INSERT OR IGNORE INTO server VALUES (1, ?)", [new_id()])?;
@@ -874,7 +886,7 @@ impl Store {
     ) -> Result<Account> {
         let id = new_id();
         db.execute(
-            "INSERT INTO users (id, name, password, administrator) VALUES (?, ?, ?, ?)",
+            "INSERT INTO users (id, name, password, administrator, download) VALUES (?, ?, ?, ?, 1)",
             params![id, name, password, administrator],
         )
         .map_err(user_write_error)?;
@@ -1101,7 +1113,8 @@ impl Store {
             "UPDATE users SET library_folders = CASE WHEN ? THEN ? ELSE library_folders END,
                 sync_play = COALESCE(?, sync_play), administrator = ?, disabled = ?,
                 transcode_policy = json_patch(transcode_policy, ?),
-                collection_management = COALESCE(?, collection_management) WHERE id = ?",
+                collection_management = COALESCE(?, collection_management),
+                download = COALESCE(?, download) WHERE id = ?",
             params![
                 policy.libraries.is_some(),
                 folders,
@@ -1110,6 +1123,7 @@ impl Store {
                 disabled,
                 serde_json::to_string(&policy.transcode)?,
                 policy.collection_management,
+                policy.download,
                 id
             ],
         )?;
@@ -1508,6 +1522,7 @@ fn read_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         })?,
         administrator: row.get(2)?,
         collection_management: row.get(9)?,
+        download: row.get(10)?,
         disabled: row.get(6)?,
         has_password: row.get(7)?,
         libraries,

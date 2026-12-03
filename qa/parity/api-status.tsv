@@ -15,6 +15,7 @@ backup::list	I	Lists administrator-visible Rust backup manifests.
 backup::create	P	Creates a Rust-format online database and uploaded-poster backup. Optional upstream archive sections are unsupported.
 backup::manifest	I	Inspects a managed Rust backup by filename or the listed path.
 backup::download	I	Rust extension. Streams a managed backup attachment for administrators.
+download	I	Serves completed file media as an attachment with byte ranges after current library and download permission checks.
 system_info	P	Basic identity and library monitoring capability. Upstream installation, restart, update, storage and device state is missing.
 endpoint	P	Peer-based local/LAN estimate. No configurable subnets or trusted proxy mapping.
 GET /system/configuration/encoding	P	Fixed fallback-font flag only.
@@ -28,7 +29,7 @@ accounts::user	P	Self or administrator lookup with a reduced user DTO.
 accounts::remove	I	Administrator removes the account and revokes access.
 accounts::password	I	Self and administrator password changes with session revocation.
 accounts::save_playback_preferences	P	Supported playback preferences only. Remaining upstream user configuration fields are ignored.
-accounts::save_policy	P	Admin, disabled, library ACL, collection management, SyncPlay and transcoding policy. Other policies are absent.
+accounts::save_policy	P	Admin, disabled, library ACL, downloads, collection management, SyncPlay and transcoding policy. Other policies are absent.
 accounts::auth_providers	P	Single built-in provider. No authentication provider extensions.
 accounts::password_reset_providers	N	Returns a provider descriptor, while password recovery endpoints are absent.
 accounts::network_config	P	Fixed remote-access field only. No read/write upstream network settings.

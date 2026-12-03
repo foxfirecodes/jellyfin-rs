@@ -37,6 +37,8 @@ mod library_facets;
 mod list_management;
 #[cfg(not(target_os = "android"))]
 mod navigation;
+#[cfg(target_os = "android")]
+pub(crate) mod offline;
 mod play_queue;
 mod playback_preferences;
 #[cfg(not(target_os = "android"))]
@@ -62,6 +64,8 @@ pub struct App {
     feedback: Option<feedback::Dialog>,
     #[cfg(target_os = "android")]
     first_update: bool,
+    #[cfg(target_os = "android")]
+    downloads: offline::Downloads,
     sign_in: Option<Job<Option<SignIn>>>,
     quick_connect: Option<quick_connect::SignIn>,
     show_credentials: bool,
@@ -85,6 +89,8 @@ enum SessionAction {
         view: LibraryView,
     },
     SavePlaybackQuality(Quality),
+    #[cfg(target_os = "android")]
+    Downloads,
     #[cfg(not(target_os = "android"))]
     Feedback,
 }
@@ -103,6 +109,9 @@ struct Settings {
     username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     access_token: Option<String>,
+    #[cfg(target_os = "android")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    download_owner: Option<String>,
     #[cfg(not(target_os = "android"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     control_server: Option<String>,
@@ -140,6 +149,8 @@ impl Settings {
                 server: String::new(),
                 username: String::new(),
                 access_token: None,
+                #[cfg(target_os = "android")]
+                download_owner: None,
                 #[cfg(not(target_os = "android"))]
                 control_server: None,
                 #[cfg(not(target_os = "android"))]
@@ -207,6 +218,8 @@ struct Session {
     changing: Option<Job<(String, Change)>>,
     preparing: Option<Job<(Selection, Play)>>,
     queue: Queue,
+    #[cfg(target_os = "android")]
+    offline_add: Option<Item>,
     playback_editor: Option<playback_preferences::Editor>,
     artwork: Artwork,
     search: String,
@@ -397,6 +410,8 @@ impl App {
         host.startup(StartupCheckpoint::SettingsReading);
         let settings = Settings::load(settings_path.as_deref());
         #[cfg(target_os = "android")]
+        let downloads = offline::Downloads::new(settings_path.as_deref());
+        #[cfg(target_os = "android")]
         host.startup(StartupCheckpoint::SettingsRead);
         let mut app = Self {
             host,
@@ -412,6 +427,8 @@ impl App {
             feedback: None,
             #[cfg(target_os = "android")]
             first_update: true,
+            #[cfg(target_os = "android")]
+            downloads,
             sign_in: None,
             quick_connect: None,
             show_credentials: false,
@@ -530,11 +547,16 @@ impl App {
                     username,
                     startup,
                 })) => {
+                    self.show_credentials = false;
                     #[cfg(target_os = "android")]
                     self.host.startup(StartupCheckpoint::SessionCreating);
                     self.settings.server = client.server().as_str().to_owned();
                     self.settings.username = username;
                     self.settings.access_token = Some(client.access_token().to_owned());
+                    #[cfg(target_os = "android")]
+                    {
+                        self.settings.download_owner = Some(client.download_owner());
+                    }
                     #[cfg(not(target_os = "android"))]
                     {
                         self.login.server.clone_from(&self.settings.server);
@@ -572,6 +594,10 @@ impl App {
                 }
                 Ok(None) => {
                     self.settings.access_token = None;
+                    #[cfg(target_os = "android")]
+                    {
+                        self.settings.download_owner = None;
+                    }
                     let _ = self.save_settings();
                     self.message = Some("Your Jellyfin session expired. Sign in again.".into());
                 }
@@ -593,6 +619,13 @@ impl App {
                     ui.heading(APP_NAME);
                     if let Some(message) = &self.message {
                         error_label(ui, message);
+                    }
+                    #[cfg(target_os = "android")]
+                    if let Some(owner) = self.settings.download_owner.as_deref()
+                        && flow_qa::button(ui, "Downloads").clicked()
+                        && let Err(error) = self.downloads.open(owner)
+                    {
+                        self.message = Some(format!("{error:#}"));
                     }
                     if primary_button(ui, "Retry saved session").clicked() {
                         self.restore(ctx);
@@ -761,6 +794,9 @@ impl App {
     #[cfg(target_os = "android")]
     fn android_input(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        if self.downloads.input(&self.host) {
+            return;
+        }
         let refresh_page = self.host.take_page_refresh().unwrap_or(false);
         if let Some(session) = &mut self.session {
             session.refresh_on_return |= refresh_page;
@@ -922,6 +958,19 @@ impl eframe::App for App {
         let safe = self.host.safe_area(ctx);
         self.poll_quick_connect(ctx);
         self.poll_sign_in(ctx);
+        #[cfg(target_os = "android")]
+        {
+            let owner = if self.settings.access_token.is_some() && !self.show_credentials {
+                self.settings.download_owner.as_deref()
+            } else {
+                None
+            };
+            self.downloads.retain_owner(owner);
+            let client = self.session.as_ref().map(|session| &session.client);
+            if self.downloads.update(ctx, &self.host, safe, client) {
+                return;
+            }
+        }
         if let Some(session) = &mut self.session {
             if let Update::Ended(ended) = session.playback.poll(
                 ctx,
@@ -966,6 +1015,12 @@ impl eframe::App for App {
                 #[cfg(not(target_os = "android"))]
                 &mut self.settings.player,
             );
+            #[cfg(target_os = "android")]
+            if let Some(item) = session.offline_add.take()
+                && let Err(error) = self.downloads.add(&session.client, &item)
+            {
+                self.message = Some(format!("{error:#}"));
+            }
             #[cfg(not(target_os = "android"))]
             let player_changed = self.settings.player != previous_player;
             #[cfg(target_os = "android")]
@@ -1020,7 +1075,15 @@ impl eframe::App for App {
                     }
                     std::thread::spawn(move || client.sign_out());
                     self.session = None;
+                    #[cfg(target_os = "android")]
+                    self.downloads.retain_owner(None);
                     self.message = None;
+                }
+                #[cfg(target_os = "android")]
+                Some(SessionAction::Downloads) => {
+                    if let Err(error) = self.downloads.open(&session.client.download_owner()) {
+                        self.message = Some(format!("{error:#}"));
+                    }
                 }
                 #[cfg(not(target_os = "android"))]
                 Some(SessionAction::Feedback) => self.open_feedback(),
@@ -1175,6 +1238,8 @@ impl Session {
             changing: None,
             preparing: None,
             queue: Queue::with_default_quality(quality),
+            #[cfg(target_os = "android")]
+            offline_add: None,
             playback_editor: None,
             search: String::new(),
             search_draft: search::Draft::default(),
@@ -1735,6 +1800,14 @@ impl Session {
             HomeAction::EpisodeDialog(item, kind) => {
                 self.episode_dialog = Some(episodes::Dialog::new(ctx, &self.client, item, kind));
             }
+            #[cfg(target_os = "android")]
+            HomeAction::DownloadOffline(item) => {
+                if !self.syncplay.joined() {
+                    self.offline_add = Some(item);
+                } else {
+                    *message = Some("Leave SyncPlay to open Downloads".into());
+                }
+            }
             HomeAction::Change(item, change) if self.changing.is_none() => {
                 let client = self.client.clone();
                 self.changing = Some(Job::start(ctx, move || {
@@ -1982,6 +2055,17 @@ impl Session {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let profile = header_icon(ui, HeaderIcon::Account);
                             egui::Popup::menu(&profile).show(|ui| {
+                                #[cfg(target_os = "android")]
+                                if ui
+                                    .add_enabled(
+                                        !self.syncplay.joined(),
+                                        egui::Button::new("Downloads"),
+                                    )
+                                    .clicked()
+                                {
+                                    session_action = Some(SessionAction::Downloads);
+                                    ui.close();
+                                }
                                 if flow_qa::button(ui, "Playback settings").clicked() {
                                     self.playback_editor = Some(playback_preferences::Editor::new(
                                         ctx,

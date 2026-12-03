@@ -640,7 +640,9 @@ extern "system" fn checkpoint_playback(
     position: i64,
     paused: jni::sys::jboolean,
 ) {
-    crate::playback::checkpoint(key, position, paused);
+    if !crate::app::offline::record_position(key, position, true) {
+        crate::playback::checkpoint(key, position, paused);
+    }
 }
 
 extern "system" fn control_origin<'local>(
@@ -740,30 +742,9 @@ impl Player {
         start_ms: i64,
         sync: bool,
     ) -> Result<Self> {
-        use std::sync::atomic::{AtomicI64, Ordering};
-        static NEXT_KEY: AtomicI64 = AtomicI64::new(1);
-        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        let player = Self::open(host, item, start_ms, sync, false)?;
+        let key = player.1;
         let audio_only = item.kind.audio();
-        host.with(|env, activity| {
-            let title = env.new_string(item.playback_title())?;
-            let card_title = env.new_string(item.title())?;
-            let subtitle = env.new_string(media_subtitle(item))?;
-            env.call_method(
-                activity,
-                jni_str!("openPlayer"),
-                jni_sig!((JString, JString, JString, i64, bool, i64, bool) -> ()),
-                &[
-                    JValue::Object(&title),
-                    JValue::Object(&card_title),
-                    JValue::Object(&subtitle),
-                    JValue::Long(start_ms),
-                    JValue::Bool(audio_only),
-                    JValue::Long(key),
-                    JValue::Bool(sync),
-                ],
-            )?;
-            Ok(())
-        })?;
         if let Some(image) = item.image(!audio_only, false) {
             let (host, client) = (host.clone(), client.clone());
             let cache = cache.cloned();
@@ -784,20 +765,73 @@ impl Player {
                     Some(bytes)
                 });
                 if let Some(bytes) = bytes {
-                    let _ = host.with(|env, activity| {
-                        let art = env.byte_array_from_slice(&bytes)?;
-                        env.call_method(
-                            activity,
-                            jni_str!("setPlayerArtwork"),
-                            jni_sig!((i64, [i8]) -> ()),
-                            &[JValue::Long(key), JValue::Object(&art)],
-                        )?;
-                        Ok(())
-                    });
+                    Self::set_artwork(&host, key, &bytes);
                 }
             });
         }
+        Ok(player)
+    }
+
+    fn open(host: &Host, item: &Item, start_ms: i64, sync: bool, local: bool) -> Result<Self> {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static NEXT_KEY: AtomicI64 = AtomicI64::new(1);
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        host.with(|env, activity| {
+            let title = env.new_string(item.playback_title())?;
+            let card_title = env.new_string(item.title())?;
+            let subtitle = env.new_string(media_subtitle(item))?;
+            env.call_method(
+                activity,
+                jni_str!("openPlayer"),
+                jni_sig!((JString, JString, JString, i64, bool, i64, bool, bool) -> ()),
+                &[
+                    JValue::Object(&title),
+                    JValue::Object(&card_title),
+                    JValue::Object(&subtitle),
+                    JValue::Long(start_ms),
+                    JValue::Bool(item.kind.audio()),
+                    JValue::Long(key),
+                    JValue::Bool(sync),
+                    JValue::Bool(local),
+                ],
+            )?;
+            Ok(())
+        })?;
         Ok(Self(host.clone(), key, 0))
+    }
+
+    pub(crate) fn show_download(
+        host: &Host,
+        item: &Item,
+        url: &str,
+        options: &str,
+        artwork: Option<&[u8]>,
+        start_ms: i64,
+    ) -> Result<Self> {
+        let player = Self::open(host, item, start_ms, false, true)?;
+        if let Some(artwork) = artwork {
+            Self::set_artwork(host, player.1, artwork);
+        }
+        if let Err(error) =
+            player.load_media(url, options, r#"[["Playback","Downloaded video"]]"#, None)
+        {
+            player.stop();
+            return Err(error);
+        }
+        Ok(player)
+    }
+
+    fn set_artwork(host: &Host, key: i64, bytes: &[u8]) {
+        let _ = host.with(|env, activity| {
+            let art = env.byte_array_from_slice(bytes)?;
+            env.call_method(
+                activity,
+                jni_str!("setPlayerArtwork"),
+                jni_sig!((i64, [i8]) -> ()),
+                &[JValue::Long(key), JValue::Object(&art)],
+            )?;
+            Ok(())
+        });
     }
 
     pub fn host(&self) -> Host {
@@ -815,15 +849,25 @@ impl Player {
 
     fn load_stream(&self, stream: &Stream, position: Option<PlaybackPosition>) -> Result<()> {
         let details = serde_json::to_string(&stream.details)?;
+        let options = stream
+            .media3_options
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        self.load_media(stream.url.as_str(), &options, &details, position)
+    }
+
+    fn load_media(
+        &self,
+        url: &str,
+        options: &str,
+        details: &str,
+        position: Option<PlaybackPosition>,
+    ) -> Result<()> {
         self.0.with(|env, activity| {
-            let url = env.new_string(stream.url.as_str())?;
-            let options = stream
-                .media3_options
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+            let url = env.new_string(url)?;
             let options = env.new_string(options)?;
-            let details = env.new_string(&details)?;
+            let details = env.new_string(details)?;
             env.call_method(
                 activity,
                 jni_str!("loadPlayer"),

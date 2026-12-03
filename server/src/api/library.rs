@@ -280,6 +280,7 @@ pub(super) fn dto(
     item: &Item,
     history: &WatchHistory,
     prefs: Option<&PlaybackPreferences>,
+    download: bool,
 ) -> Value {
     let video = item.video();
     let mut data = json!({
@@ -290,7 +291,8 @@ pub(super) fn dto(
         "LocationType": "FileSystem", "ProductionYear": item.production_year(), "Overview": item.overview(),
         "PremiereDate": item.premiere_date().map(|date| format!("{date}T00:00:00Z")),
         "CommunityRating": item.community_rating(), "CriticRating": item.critic_rating(), "OfficialRating": item.official_rating(),
-        "DateCreated": item.added.to_string(), "PlayAccess": "Full", "CanDelete": false, "CanDownload": false,
+        "DateCreated": item.added.to_string(), "PlayAccess": "Full", "CanDelete": false,
+        "CanDownload": download && super::downloadable(item),
         "SpecialFeatureCount": 0, "LocalTrailerCount": 0, "EnableMediaSourceDisplay": true,
         "ImageTags": {}, "BackdropImageTags": [], "ProviderIds": {},
         "People": item.credits().iter().map(credit_dto).collect::<Vec<_>>(),
@@ -420,6 +422,7 @@ fn item_page(
                 item,
                 history,
                 detailed.then_some(&scope.session.account.playback),
+                scope.session.account.download,
             )
         }),
         items.len(),
@@ -453,6 +456,7 @@ fn view_page(server: &super::Server, scope: &Scope) -> ApiResult<Json<Value>> {
             item,
             &history,
             None,
+            scope.session.account.download,
         )
     }));
     rows.sort_by(|a, b| a["Name"].as_str().cmp(&b["Name"].as_str()));
@@ -526,6 +530,7 @@ pub(super) async fn item(
         item,
         &history,
         Some(&scope.session.account.playback),
+        scope.session.account.download,
     );
     if state.0.remux.is_some() {
         data["Trickplay"] = super::trickplay::layout(&scope, item);
@@ -614,6 +619,7 @@ pub(super) async fn edit_metadata(
             item,
             &history,
             Some(&scope.session.account.playback),
+            scope.session.account.download,
         );
         for (field, value) in fields {
             if !unchanged_editor_field(&value, &current[&field]) {
@@ -1161,7 +1167,16 @@ pub(super) async fn items(
     Ok(page(
         items
             .into_iter()
-            .map(|item| dto(catalog, &server.store.server_id, item, &watch, None))
+            .map(|item| {
+                dto(
+                    catalog,
+                    &server.store.server_id,
+                    item,
+                    &watch,
+                    None,
+                    scope.session.account.download,
+                )
+            })
             .chain(lists)
             .skip(start)
             .take(limit),
@@ -1255,7 +1270,16 @@ pub(super) async fn latest(
             seen.insert(&item.id).then_some(item)
         })
         .take(scope.query.number("limit").unwrap_or(20))
-        .map(|item| dto(catalog, &server.store.server_id, item, &watch, None))
+        .map(|item| {
+            dto(
+                catalog,
+                &server.store.server_id,
+                item,
+                &watch,
+                None,
+                scope.session.account.download,
+            )
+        })
         .collect();
     Ok(Json(latest))
 }
@@ -1404,7 +1428,8 @@ pub(super) async fn ancestors(
                 &state.0.store.server_id,
                 parent,
                 &watch,
-                None
+                None,
+                scope.session.account.download,
             ))
             .collect::<Vec<_>>()
     )))

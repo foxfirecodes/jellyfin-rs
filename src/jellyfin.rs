@@ -8,6 +8,8 @@ use std::{collections::HashMap, io::Read, time::Duration};
 use uuid::Uuid;
 
 pub mod assets;
+#[cfg(target_os = "android")]
+pub(crate) mod downloads;
 pub mod home;
 pub mod identify;
 mod playback_preferences;
@@ -30,6 +32,8 @@ pub struct Client {
     device_id: Uuid,
     token: String,
     user_id: String,
+    #[cfg(target_os = "android")]
+    server_id: Option<String>,
     episode_autoplay: bool,
 }
 
@@ -113,8 +117,13 @@ pub struct MediaStream {
 pub struct ItemMediaSource {
     pub id: String,
     pub name: Option<String>,
-    #[cfg(all(target_os = "linux", feature = "gstreamer-player"))]
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", feature = "gstreamer-player")
+    ))]
     pub default_subtitle_stream_index: Option<i32>,
+    #[cfg(target_os = "android")]
+    pub default_audio_stream_index: Option<i32>,
     #[serde(default)]
     pub media_streams: Vec<MediaStream>,
 }
@@ -489,6 +498,8 @@ struct User {
     #[serde(default)]
     name: String,
     configuration: Option<serde_json::Map<String, Value>>,
+    #[cfg(target_os = "android")]
+    server_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -920,6 +931,8 @@ impl Client {
             device_id,
             token: String::new(),
             user_id: String::new(),
+            #[cfg(target_os = "android")]
+            server_id: None,
             episode_autoplay: true,
         })
     }
@@ -956,6 +969,8 @@ impl Client {
     }
 
     fn load_viewer_preferences(&mut self, user: &User) {
+        #[cfg(target_os = "android")]
+        self.server_id.clone_from(&user.server_id);
         if let Some(configuration) = &user.configuration {
             self.set_episode_autoplay(&ViewerPlayback::from_configuration(configuration));
         }
@@ -999,7 +1014,7 @@ impl Client {
     pub fn episodes(&self, series: &str, season: Option<&str>, start: usize) -> Result<ItemPage> {
         let mut request = self
             .episode_request(series)
-            .query(&[("fields", "Overview,CanDelete")]);
+            .query(&[("fields", "Overview,CanDelete,CanDownload")]);
         if let Some(season) = season {
             request = request.query(&[("seasonId", season)]);
         }
@@ -1486,15 +1501,7 @@ impl Client {
                         || (!direct && stream.supports_external_stream == Some(true)))
             })
             .filter_map(|stream| {
-                let (extension, mime) = match stream.codec.as_deref()?.to_ascii_lowercase().as_str()
-                {
-                    "srt" | "subrip" => ("srt", "application/x-subrip"),
-                    "vtt" | "webvtt" => ("vtt", "text/vtt"),
-                    "ttml" => ("ttml", "application/ttml+xml"),
-                    "ass" => ("ass", "text/x-ssa"),
-                    "ssa" => ("ssa", "text/x-ssa"),
-                    _ => return None,
-                };
+                let (extension, mime) = media3_subtitle_format(stream.codec.as_deref()?)?;
                 let id = format!("jellyfin-subtitle-{}", stream.index);
                 if Some(stream.index) == subtitle_index {
                     selected_sidecar = id.clone();
@@ -1680,6 +1687,18 @@ fn has_server_subtitle(url: &Url) -> bool {
             None
         };
         index.is_some_and(|index| index.parse::<i32>().is_ok_and(|index| index >= 0))
+    })
+}
+
+#[cfg(target_os = "android")]
+fn media3_subtitle_format(codec: &str) -> Option<(&'static str, &'static str)> {
+    Some(match codec.to_ascii_lowercase().as_str() {
+        "srt" | "subrip" => ("srt", "application/x-subrip"),
+        "vtt" | "webvtt" => ("vtt", "text/vtt"),
+        "ttml" => ("ttml", "application/ttml+xml"),
+        "ass" => ("ass", "text/x-ssa"),
+        "ssa" => ("ssa", "text/x-ssa"),
+        _ => return None,
     })
 }
 

@@ -457,7 +457,7 @@ pub(super) fn cached(cache: &Cache, image: &ImageRef) -> Option<image::RgbaImage
     decode(&cache.load_artwork(image)?)
 }
 
-fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
+pub(super) fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;

@@ -112,6 +112,7 @@ EOF
 
 media3_jars=()
 resource_flags=(--auto-add-overlay --extra-packages androidx.media3.exoplayer --java "$stage/resource-java")
+if [[ ${JELLYFIN_QA_DEBUGGABLE:-0} == 1 ]]; then resource_flags+=(--debug-mode); fi
 classpath="$platform/android.jar"
 gradle --no-daemon --gradle-user-home "$build/media3-gradle" \
     --project-cache-dir "$build/media3-project-cache" --project-dir android/media3 \

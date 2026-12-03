@@ -20,8 +20,7 @@ pub(crate) struct Cache {
 
 impl Cache {
     pub fn new(root: &Path, account: &str) -> Self {
-        let key = digest::digest(&SHA256, account.as_bytes());
-        let root = root.join("startup-v1").join(hex(key));
+        let root = root.join("startup-v1").join(account_directory(account));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -99,6 +98,10 @@ impl Cache {
             }
         }
     }
+}
+
+pub(crate) fn account_directory(account: &str) -> String {
+    hex(digest::digest(&SHA256, account.as_bytes()))
 }
 
 fn hex(digest: digest::Digest) -> String {

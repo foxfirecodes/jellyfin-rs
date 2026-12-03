@@ -18,13 +18,25 @@ Media3 advertises MPEG-TS first and fragmented MP4 second for HLS video transcod
 
 Changing [video quality](playback-controls.md#native-video-quality) replaces the Media3 stream within the same player window. A paused replacement draws the frame at the requested position and keeps the Play control available.
 
-Open **Chapters** in the video header to jump within the active media version. The timeline marks chapter starts and shows available trickplay thumbnails over the target timestamp while scrubbing. Chapter jumps follow the same solo or SyncPlay seek path as the timeline. [Playback controls](playback-controls.md)
+During server playback, open **Chapters** in the video header to jump within the active media version. The timeline marks chapter starts and shows available trickplay thumbnails over the target timestamp while scrubbing. Chapter jumps follow the same solo or SyncPlay seek path as the timeline. [Playback controls](playback-controls.md)
 
 Open [Play queue](playback-controls.md#native-play-queue) from the player header. Back first dismisses the queue dialog. Jumping to another row uses the same player window and orientation as an episode handoff. The queue dialog closes when entering PiP. The system Previous and Next actions follow the active local queue order and repeat mode.
 
 Open [Playback settings](playback-controls.md#native-playback-defaults) from the account menu while browsing. A new player window uses the saved default quality and Jellyfin's offered track indices. The viewer's autoplay setting controls automatic video continuation in the same window.
 
 On Android 13 or newer, the app queries the media playback route for 48 kHz PCM. It requests up to six HLS audio channels when the routed devices advertise a compatible surround mask. Stereo is the default when that route information is unavailable or any selected device lacks surround support. Encoded passthrough capabilities are tracked separately. The Google TV Streamer replay used six-channel AAC-LC and advanced six-channel PCM through a seek on pinned 12.4 and Rust. [Android media routing API](https://developer.android.com/reference/android/media/AudioManager#getAudioDevicesForAttributes(android.media.AudioAttributes))
+
+## Downloaded videos
+
+Choose **Download for offline playback** from **More** on an eligible movie or episode. The app fetches current item and source metadata and saves the original file in app-private storage. It also tries to save available artwork and supported external text subtitles. Copies from alternate versions and converted offline formats are outside this workflow. The separate **Download** action exports a file through Android storage.
+
+Open **Downloads** from the account menu. The shelf queues one transfer at a time. Cancel discards incomplete files, Retry starts the transfer from the beginning, and Delete removes the local copy. Interrupted transfers show their status on return. The app process owns the transfers.
+
+If the saved session cannot reach Jellyfin, **Downloads** is available from the saved-session screen. Only the most recently authenticated server and viewer can use their shelf. Signing out hides the shelf and retains its files for that account. A rejected saved session requires signing in again.
+
+Play and Resume use the local Media3 player, downloaded sidecars, and the device's decoder support for the original file. Progress is saved locally for that download, survives restart, and resets when the video finishes. Reconnect through **Retry saved session**. Local playback leaves Jellyfin watch state alone and has independent transport from the server queue and SyncPlay.
+
+For the paired offline replay, build an emulator APK with `JELLYFIN_QA_DEBUGGABLE=1 mise run android:build -- x86_64` so the fixture can verify its private partial files. Run `uv run --offline --script qa/server/native_offline_download.py --apk PATH --evidence PATH` and add `--pinned` for Jellyfin 12.4. Use an unused emulator port pair with `--emulator-port PORT`.
 
 ## Verification
 

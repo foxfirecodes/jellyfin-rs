@@ -662,7 +662,7 @@ impl Client {
     pub fn item_details(&self, item_id: &str) -> Result<Item> {
         read(self.get(&["Items", item_id]).query(&[
             ("userId", self.user_id.as_str()),
-            ("fields", "CanDelete,MediaSources,MediaStreams"),
+            ("fields", "CanDelete,CanDownload,MediaSources,MediaStreams"),
         ]))
     }
 

@@ -108,7 +108,7 @@ Upstream [media encoding](../../original/jellyfin/MediaBrowser.MediaEncoding), [
 | S75 | Trickplay tiles and scrub thumbnail manifests | I | P | Stock-compatible per-source metadata, authorized on-demand JPEG tiles and an image-only HLS manifest for local movies and episodes. Bulk and scheduled generation, durable tiles and dashboard options remain open. See [trickplay QA](../server/trickplay.py). |
 | S76 | Media segments (intro, outro, recap, preview, commercial) | I | N | Add provider, storage, extraction/task and segment API. |
 | S77 | Lyrics fetch, search and timed lyrics | I | N | Add local/remote lyrics provider, time data and management endpoints. |
-| S78 | File download and playlist export | I | N | Add `/Items/{id}/Download` and appropriate authorization. Static video streaming is available separately. |
+| S78 | File download and playlist export | I | P | Authorized `/Items/{id}/Download` supports GET, HEAD and byte ranges for completed file media. Playlist export remains open. See [file downloads](../../specs/media-server.md#file-downloads). |
 | S79 | Live TV tuners and channel lineup | I | N | Add HDHomeRun/M3U tuner management, lineups, mapping and tuner allocation. |
 | S80 | EPG sources, programs, guide, search and recommendations | I | N | Add XMLTV and Schedules Direct integration, refresh, mapping, program query and guide data. |
 | S81 | DVR, recordings, timers and series rules | I | N | Add scheduling, recording storage/retention, padding, series recording, conflict handling and status events. |

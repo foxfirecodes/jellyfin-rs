@@ -173,6 +173,14 @@ def web_setup(args, work, media, web):
                 web_login(browser, server, ADMIN, PASSWORD)
                 server.sign_in(ADMIN, PASSWORD)
                 movie = signal_item(server)["Id"]
+                assert server.call("/Users/Me")["Policy"]["EnableContentDownloading"] is True
+                assert server.call(f"/Items/{movie}")["CanDownload"] is True
+                _, attachment = request(server, f"/Items/{movie}/Download", 200, method="HEAD",
+                                        headers={"Authorization": server.auth})
+                original = media / "Movies/Signal (2024)/Signal (2024).mp4"
+                assert attachment.get_content_disposition() == "attachment"
+                assert attachment.get_filename() == original.name
+                assert int(attachment["Content-Length"]) == original.stat().st_size
                 browser.open_movie(movie, SIGNAL)
                 browser.click(".btnPlayOrResume, .btnPlay[data-action=resume]")
                 until("Newly indexed movie did not play in Web", lambda: (browser.time() or 0) > 1)
@@ -189,6 +197,7 @@ def web_setup(args, work, media, web):
         assert {row["Name"] for row in server.call("/Library/VirtualFolders")} == {"Movies", "Shows"}
     print("Pinned Web 12.4 completed setup, indexed Movies and Shows, played a movie and kept IDs on restart",
           flush=True)
+    print("The wizard-created admin received download permission and the movie attachment headers.", flush=True)
 
 
 def interrupted_setup(args, work, media, web):

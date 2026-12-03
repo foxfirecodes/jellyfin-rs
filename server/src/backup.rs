@@ -1,7 +1,7 @@
 use crate::{
     catalog::{Artwork, CatalogState, MANAGED_SUBTITLE_DIR, MAX_SUBTITLE_BYTES, ManagedSubtitle},
     files::Source,
-    store::{LAST_BACKUP_SCHEMA, SCHEMA_VERSION, migrate_lists},
+    store::{LAST_BACKUP_SCHEMA, SCHEMA_VERSION, migrate_download_policy, migrate_lists},
 };
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
@@ -252,10 +252,7 @@ fn read_manifest<R: Read>(entries: &mut tar::Entries<'_, R>) -> Result<Manifest>
     ensure!(
         manifest.format == FORMAT
             && manifest.backup_engine_version == ENGINE_VERSION
-            && matches!(
-                manifest.database_schema,
-                LAST_BACKUP_SCHEMA | SCHEMA_VERSION
-            )
+            && (LAST_BACKUP_SCHEMA..=SCHEMA_VERSION).contains(&manifest.database_schema)
             && manifest.options.supported(),
         "incompatible Jellyfin Rust backup"
     );
@@ -491,6 +488,9 @@ fn restore_database(
     )?;
     if version == LAST_BACKUP_SCHEMA {
         migrate_lists(&write)?;
+    }
+    if version < SCHEMA_VERSION {
+        migrate_download_policy(&write)?;
     }
     write.commit()?;
     connection.pragma_update(None, "journal_mode", "DELETE")?;
