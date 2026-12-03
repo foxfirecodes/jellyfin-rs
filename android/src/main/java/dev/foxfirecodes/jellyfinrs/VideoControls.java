@@ -30,6 +30,7 @@ final class VideoControls extends FrameLayout {
     private final FrameLayout chrome;
     private final View bottomBar;
     private final ImageButton syncPlay;
+    private final ImageButton queue;
     private final ImageButton lock;
     private final ImageButton toggle;
     private final ImageButton previous;
@@ -60,6 +61,7 @@ final class VideoControls extends FrameLayout {
         void quality();
         void info();
         void syncPlay();
+        void queue();
         void report();
     }
 
@@ -82,6 +84,9 @@ final class VideoControls extends FrameLayout {
         syncPlay = button("SyncPlay", Icon.GROUP, 24, actions::syncPlay);
         if (synced) syncPlay.setColorFilter(ACCENT);
         header.addView(syncPlay, new LinearLayout.LayoutParams(dp(48), dp(56)));
+        queue = button("Play queue", Icon.QUEUE, 24, actions::queue);
+        queue.setVisibility(synced ? GONE : VISIBLE);
+        header.addView(queue, new LinearLayout.LayoutParams(dp(48), dp(56)));
         header.addView(button("Report playback issue", Icon.FLAG, 24, actions::report),
             new LinearLayout.LayoutParams(dp(48), dp(56)));
         visibleControls.addView(header, new LayoutParams(-1, dp(56), Gravity.TOP));
@@ -252,6 +257,7 @@ final class VideoControls extends FrameLayout {
     void syncStatus(boolean synced, boolean prepared) {
         if (synced) syncPlay.setColorFilter(ACCENT);
         else syncPlay.clearColorFilter();
+        queue.setVisibility(synced ? GONE : VISIBLE);
         speed.setEnabled(prepared && !synced);
     }
 
@@ -344,7 +350,7 @@ final class VideoControls extends FrameLayout {
         return String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
     }
 
-    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, QUALITY, INFO, FLAG, GROUP }
+    private enum Icon { BACK, PLAY, PAUSE, PREVIOUS, NEXT, FULLSCREEN, EXIT_FULLSCREEN, LOCK, UNLOCK, AUDIO, SUBTITLES, SPEED, QUALITY, INFO, FLAG, GROUP, QUEUE }
 
     private static final class Glyph extends Drawable {
         private final Icon icon;
@@ -414,6 +420,12 @@ final class VideoControls extends FrameLayout {
                     for (int x : new int[] {7, 17}) {
                         canvas.drawCircle(x, 7, 3.5f, paint);
                         canvas.drawRoundRect(x - 4, 12, x + 4, 20, 3, 3, paint);
+                    }
+                    break;
+                case QUEUE:
+                    for (int y : new int[] {6, 12, 18}) {
+                        canvas.drawCircle(4, y, 1.2f, paint);
+                        canvas.drawLine(8, y, 21, y, paint);
                     }
                     break;
                 case FLAG:

@@ -274,6 +274,13 @@ impl Playback {
         !matches!(self, Self::Idle)
     }
 
+    pub fn active_item(&self) -> Option<&Item> {
+        match self {
+            Self::Active(active) => Some(&active.item),
+            _ => None,
+        }
+    }
+
     pub fn saving_item(&self) -> Option<&str> {
         match self {
             Self::Saving { ended, .. } => Some(&ended.item_id),
@@ -299,7 +306,7 @@ impl Playback {
             Self::Opening(_opening) => {
                 #[cfg(target_os = "android")]
                 if let Some(player) = &_opening.player {
-                    player.stop();
+                    player.stop_with_transition(_transition);
                 }
                 *self = Self::Idle;
             }

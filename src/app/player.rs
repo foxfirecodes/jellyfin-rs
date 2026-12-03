@@ -1,4 +1,4 @@
-use super::{flow_qa, timestamp};
+use super::{flow_qa, play_queue, timestamp};
 use crate::{
     jellyfin::Quality,
     platform::{
@@ -12,6 +12,7 @@ use eframe::egui::{
 use std::time::Duration;
 
 mod icons;
+mod queue;
 use icons::Icon;
 
 const BLUE: Color32 = Color32::from_rgb(0, 164, 220);
@@ -24,6 +25,7 @@ pub enum Action {
     Favorite,
     Skip(PlaybackIntent),
     SyncPlay,
+    Queue(play_queue::Action),
     Quality(Quality),
 }
 
@@ -35,6 +37,7 @@ pub struct Overlay {
     fullscreen: bool,
     menu_open: bool,
     info_open: bool,
+    queue_open: bool,
     pub has_frame: bool,
 }
 
@@ -53,6 +56,7 @@ impl Overlay {
         preferences: &mut PlayerPreferences,
         favorite_enabled: bool,
         tracks: (bool, bool),
+        local_queue: Option<&play_queue::Queue>,
         transport: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let native_video = view
@@ -64,12 +68,35 @@ impl Overlay {
         } else {
             Color32::BLACK
         };
-        egui::CentralPanel::default()
+        self.queue_open &= local_queue.is_some();
+        let queue_was_open = self.queue_open;
+        let action = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(background))
             .show(ctx, |ui| {
-                self.draw_video(ui, view, preferences, favorite_enabled, tracks, transport)
+                self.draw_video(
+                    ui,
+                    view,
+                    preferences,
+                    favorite_enabled,
+                    tracks,
+                    local_queue.is_some(),
+                    transport,
+                )
             })
-            .inner
+            .inner;
+        if self.queue_open
+            && let Some(queue) = local_queue
+        {
+            let (close, edit) = queue::show(ctx, queue, !queue_was_open);
+            if close {
+                self.queue_open = false;
+                self.last_activity = ctx.input(|input| input.time);
+            }
+            if let Some(edit) = edit {
+                return Some(Action::Queue(edit));
+            }
+        }
+        action
     }
 
     fn draw_video(
@@ -79,6 +106,7 @@ impl Overlay {
         preferences: &mut PlayerPreferences,
         favorite_enabled: bool,
         tracks: (bool, bool),
+        local_queue: bool,
         transport: &dyn Fn(PlaybackIntent),
     ) -> Option<Action> {
         let rect = ui.max_rect();
@@ -110,7 +138,7 @@ impl Overlay {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
         };
         let key = |key| ctx.input(|input| input.key_pressed(key));
-        if key(Key::Escape) && !self.menu_open {
+        if key(Key::Escape) && !self.menu_open && !self.queue_open {
             self.pending_click = None;
             if self.info_open {
                 self.info_open = false;
@@ -175,6 +203,7 @@ impl Overlay {
         let visible = !view.started
             || view.audio_only
             || self.menu_open
+            || self.queue_open
             || now - self.last_activity < HIDE_AFTER;
         let over_controls =
             pointer.is_some_and(|p| p.y < rect.top() + 48.0 || p.y > rect.bottom() - 106.0);
@@ -196,10 +225,10 @@ impl Overlay {
             surface.max.y -= 106.0;
         }
         let surface = ui.interact(surface, Id::new("video-surface"), Sense::click());
-        if view.started && (surface.double_clicked() || key(Key::F)) {
+        if view.started && !self.queue_open && (surface.double_clicked() || key(Key::F)) {
             self.pending_click = None;
             toggle_fullscreen(self);
-        } else if view.started && surface.clicked() {
+        } else if view.started && !self.queue_open && surface.clicked() {
             self.pending_click = Some(now + 0.30);
             ctx.request_repaint_after(Duration::from_millis(300));
         }
@@ -263,7 +292,7 @@ impl Overlay {
                 ));
             }
         };
-        if view.started && !self.menu_open {
+        if view.started && !self.menu_open && !self.queue_open {
             let focused = ctx.memory(|memory| memory.focused());
             let slider_focused = ["Seek", "Volume"]
                 .into_iter()
@@ -301,13 +330,21 @@ impl Overlay {
             true,
             false,
         );
-        text(
-            ui,
-            pos2(rect.left() + 62.0, rect.top() + 25.0),
-            Align2::LEFT_CENTER,
-            view.item.playback_title(),
-            15.0,
-        );
+        ui.painter()
+            .with_clip_rect(Rect::from_min_max(
+                rect.min,
+                pos2(
+                    rect.right() - if local_queue { 153.0 } else { 107.0 },
+                    rect.top() + 48.0,
+                ),
+            ))
+            .text(
+                pos2(rect.left() + 62.0, rect.top() + 25.0),
+                Align2::LEFT_CENTER,
+                view.item.playback_title(),
+                FontId::proportional(15.0),
+                Color32::WHITE,
+            );
         if back.clicked() {
             return Some(Action::Stop);
         }
@@ -339,6 +376,23 @@ impl Overlay {
         {
             self.info_open = !self.info_open;
             ctx.request_repaint();
+        }
+        if local_queue
+            && icon(
+                ui,
+                pos2(rect.right() - 130.0, rect.top() + 24.0),
+                46.0,
+                Icon::Queue,
+                "Play queue",
+                "header",
+                true,
+                self.queue_open,
+            )
+            .clicked()
+        {
+            self.info_open = false;
+            self.pending_click = None;
+            self.queue_open = true;
         }
 
         gradient(
@@ -644,7 +698,7 @@ fn icon(
         ui.painter()
             .circle_filled(center, size * 0.5, Color32::from_white_alpha(35));
     }
-    let color = if selected && matches!(glyph, Icon::Group | Icon::Info) {
+    let color = if selected && matches!(glyph, Icon::Group | Icon::Info | Icon::Queue) {
         BLUE
     } else if selected {
         Color32::from_rgb(212, 78, 78)

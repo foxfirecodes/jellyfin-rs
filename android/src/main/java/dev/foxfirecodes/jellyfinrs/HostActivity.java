@@ -88,6 +88,9 @@ public final class HostActivity extends NativeActivity {
     private Dialog playerDialog;
     private AlertDialog playerMenu;
     private PlayerSyncMenu playerSyncMenu;
+    private final java.util.concurrent.ArrayBlockingQueue<long[]> queueActions =
+        new java.util.concurrent.ArrayBlockingQueue<>(32);
+    private PlayerQueueMenu playerQueueMenu;
     private VideoControls controls;
     private PlaybackInfoPanel playerInfo;
     private PlaybackSurface video;
@@ -363,6 +366,42 @@ public final class HostActivity extends NativeActivity {
         playerSyncMenu = null;
         keepControlsVisible();
     }
+
+    public long[] takePlayerQueueAction() { return queueActions.poll(); }
+
+    private void openPlayerQueueMenu() {
+        if (playerQueueMenu != null || syncPlaying || pip) return;
+        if (!queueActions.offer(new long[] {0, PlayerQueueMenu.OPEN, 0})) return;
+        PlayerQueueMenu menu = new PlayerQueueMenu(this, action -> {
+            if (queueActions.offer(action) && action[1] == PlayerQueueMenu.PLAY) closePlayerQueueMenu();
+        });
+        menu.onDismiss(() -> {
+            if (playerQueueMenu == menu) closePlayerQueueMenu();
+        });
+        playerQueueMenu = menu;
+        handler.removeCallbacks(hideControls);
+    }
+
+    public void showPlayerQueueMenu(String data) {
+        runOnUiThread(() -> {
+            if (data.isEmpty()) {
+                closePlayerQueueMenu();
+                return;
+            }
+            if (playerQueueMenu == null || video == null || pip || syncPlaying) return;
+            playerQueueMenu.update(data);
+            applyPlayerInsets(playerQueueMenu.window());
+        });
+    }
+
+    private void closePlayerQueueMenu() {
+        PlayerQueueMenu menu = playerQueueMenu;
+        if (menu == null) return;
+        playerQueueMenu = null;
+        menu.dismiss();
+        queueActions.offer(new long[] {0, PlayerQueueMenu.CLOSE, 0});
+        if (video != null) keepControlsVisible();
+    }
     public boolean takeBack() { return back.getAndSet(false); }
     public boolean takePageRefresh() { return refreshPage.getAndSet(false); }
     public void setTrackAvailability(boolean hasPrevious, boolean hasNext) {
@@ -569,6 +608,7 @@ public final class HostActivity extends NativeActivity {
     private void showPlayer(String title, int start, boolean audioOnly, long key, boolean sync) {
         if (waitingForReplacement() && this.audioOnly != audioOnly) finishPlayer(STOPPED, 0);
         boolean continuing = waitingForReplacement();
+        closePlayerQueueMenu();
         trace.opening();
         position = start;
         playbackFailure = null;
@@ -644,6 +684,7 @@ public final class HostActivity extends NativeActivity {
             @Override public void subtitles() { chooseTrack(PlaybackEngine.SUBTITLE, "Subtitles"); }
             @Override public void info() { showPlaybackInfo(); }
             @Override public void syncPlay() { syncMenuAction.set("open"); }
+            @Override public void queue() { openPlayerQueueMenu(); }
             @Override public void report() {
                 if (playerDialog != null) {
                     org.json.JSONObject recent = playbackTrace();
@@ -1047,6 +1088,7 @@ public final class HostActivity extends NativeActivity {
     private void applyPlayerInsets() {
         applyPlayerInsets(playerDialog.getWindow());
         if (playerMenu != null) applyPlayerInsets(playerMenu.getWindow());
+        if (playerQueueMenu != null) applyPlayerInsets(playerQueueMenu.window());
         if (playerSyncMenu != null) applyPlayerInsets(playerSyncMenu.window());
     }
 
@@ -1353,6 +1395,7 @@ public final class HostActivity extends NativeActivity {
         mainSurface = null;
         displayedSurface = null;
         closePlayerSyncMenu();
+        closePlayerQueueMenu();
         if (playerMenu != null) playerMenu.dismiss();
         playerInfo.setVisibility(View.GONE);
         if (mediaPlayer != null) mediaPlayer.release();
@@ -1405,6 +1448,7 @@ public final class HostActivity extends NativeActivity {
         if (video == null) return;
         if (inPip) {
             closePlayerSyncMenu();
+            closePlayerQueueMenu();
             if (playerMenu != null) playerMenu.dismiss();
             hideControlsForPip();
         }

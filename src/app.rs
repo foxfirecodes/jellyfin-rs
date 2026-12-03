@@ -172,6 +172,8 @@ struct Session {
     player_overlay: player::Overlay,
     #[cfg(target_os = "android")]
     player_tracks: (bool, bool),
+    #[cfg(target_os = "android")]
+    player_queue_menu: Option<String>,
     next_page_id: u64,
     drawer_open: bool,
     #[cfg(not(target_os = "android"))]
@@ -699,6 +701,7 @@ impl App {
                 }
             }
             if let Ok(Some(action)) = self.host.take_player_sync_action() {
+                let was_in_sync = session.playback.in_sync();
                 session.syncplay.player_menu_action(
                     ctx,
                     &session.client,
@@ -706,6 +709,7 @@ impl App {
                     &self.host,
                     &action,
                 );
+                session.adopt_detached_playback(was_in_sync);
             }
             if let Ok(Some(name)) = self.host.take_sync_group_name() {
                 session.syncplay.create(name);
@@ -714,9 +718,22 @@ impl App {
                 if matches!(intent, PlaybackIntent::Stop) {
                     session.stop_playback();
                 } else if matches!(intent, PlaybackIntent::Next | PlaybackIntent::Previous) {
-                    session.skip_playback(intent);
+                    session.skip_playback(ctx, intent);
                 } else if session.playback.in_sync() {
                     session.syncplay.intent(intent, &mut session.playback);
+                }
+            }
+            while let Ok(Some([scope, action, id])) = self.host.take_player_queue_action() {
+                match action {
+                    0 => {
+                        session.player_queue_menu = Some(String::new());
+                    }
+                    1 => session.player_queue_menu = None,
+                    _ => {
+                        if let Some(edit) = session.queue.menu_edit(scope, action, id) {
+                            session.edit_queue(ctx, edit);
+                        }
+                    }
                 }
             }
             if let Some((quality, selection)) = self.host.take_quality_change() {
@@ -849,7 +866,7 @@ impl eframe::App for App {
                 }
             }
             #[cfg(target_os = "linux")]
-            session.media_keys(&self.host);
+            session.media_keys(ctx, &self.host);
             session
                 .syncplay
                 .tick(ctx, &session.client, &mut session.playback);
@@ -1059,6 +1076,8 @@ impl Session {
             player_overlay: player::Overlay::default(),
             #[cfg(target_os = "android")]
             player_tracks: (false, false),
+            #[cfg(target_os = "android")]
+            player_queue_menu: None,
             next_page_id: 1,
             drawer_open: false,
             #[cfg(not(target_os = "android"))]
@@ -1390,7 +1409,7 @@ impl Session {
 
     fn submit_playback(&mut self, ctx: &egui::Context, selection: Selection, play: Play) {
         if self.syncplay.joined() {
-            self.queue = Queue::default();
+            self.queue.clear();
             self.syncplay.submit(&selection, play);
         } else {
             self.queue
@@ -1406,13 +1425,43 @@ impl Session {
         }
     }
 
-    fn skip_playback(&mut self, intent: PlaybackIntent) {
+    fn skip_playback(&mut self, ctx: &egui::Context, intent: PlaybackIntent) {
         if self.playback.in_sync() {
             self.syncplay.intent(intent, &mut self.playback);
-        } else if matches!(intent, PlaybackIntent::Previous) {
-            self.queue.previous(&mut self.playback);
-        } else if matches!(intent, PlaybackIntent::Next) {
-            self.queue.next(&mut self.playback);
+        } else if !self.syncplay.joined() {
+            self.queue.skip(
+                &mut self.playback,
+                ctx,
+                &self.client,
+                matches!(intent, PlaybackIntent::Next),
+            );
+        }
+    }
+
+    fn local_queue_allowed(&self) -> bool {
+        self.playback.busy() && !self.syncplay.joined() && !self.playback.in_sync()
+    }
+
+    fn draw_syncplay(&mut self, ctx: &egui::Context, host: &Host) {
+        let was_in_sync = self.playback.in_sync();
+        self.syncplay
+            .draw(ctx, &self.client, &mut self.playback, host);
+        self.adopt_detached_playback(was_in_sync);
+    }
+
+    fn adopt_detached_playback(&mut self, was_in_sync: bool) {
+        if was_in_sync
+            && self.local_queue_allowed()
+            && let Some(item) = self.playback.active_item()
+        {
+            self.queue.adopt(item.clone());
+        }
+    }
+
+    fn edit_queue(&mut self, ctx: &egui::Context, action: play_queue::Action) {
+        if self.local_queue_allowed() {
+            self.queue
+                .act(&mut self.playback, ctx, &self.client, action);
         }
     }
 
@@ -1426,12 +1475,14 @@ impl Session {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn desktop_transport(&mut self, intent: PlaybackIntent) {
+    fn desktop_transport(&mut self, ctx: &egui::Context, intent: PlaybackIntent) {
         use crate::platform::PlayerCommand;
 
         let command = match intent {
             PlaybackIntent::Stop => return self.stop_playback(),
-            PlaybackIntent::Next | PlaybackIntent::Previous => return self.skip_playback(intent),
+            PlaybackIntent::Next | PlaybackIntent::Previous => {
+                return self.skip_playback(ctx, intent);
+            }
             PlaybackIntent::Pause(paused) => PlayerCommand::Pause(paused),
             PlaybackIntent::Seek(position) => PlayerCommand::Seek(position),
         };
@@ -1443,7 +1494,7 @@ impl Session {
     }
 
     #[cfg(target_os = "linux")]
-    fn media_keys(&mut self, host: &Host) {
+    fn media_keys(&mut self, ctx: &egui::Context, host: &Host) {
         use crate::platform::mpris::Action;
 
         let Ok(first) = host.media_keys.commands.try_recv() else {
@@ -1468,7 +1519,7 @@ impl Session {
             } else {
                 now = None;
             }
-            self.desktop_transport(intent);
+            self.desktop_transport(ctx, intent);
         }
     }
 
@@ -1559,8 +1610,20 @@ impl Session {
             self.player_tracks = tracks;
             _host.set_track_availability(tracks.0, tracks.1);
         }
+        #[cfg(target_os = "android")]
+        if self.player_queue_menu.is_some() {
+            let menu = self
+                .local_queue_allowed()
+                .then(|| self.queue.menu_json())
+                .flatten();
+            if menu != self.player_queue_menu {
+                _host.show_player_queue_menu(menu.as_deref().unwrap_or(""));
+                self.player_queue_menu = menu;
+            }
+        }
         #[cfg(not(target_os = "android"))]
         {
+            let local_queue = self.local_queue_allowed().then_some(&self.queue);
             let pending = self.queue.pending(&self.playback);
             if let Some(mut view) = self.playback.view(pending) {
                 view.buffering |= self.syncplay.local_buffering();
@@ -1572,13 +1635,14 @@ impl Session {
                     preferences,
                     favorite_enabled,
                     tracks,
+                    local_queue,
                     &|command| intents.borrow_mut().push(command),
                 );
                 for intent in intents.into_inner() {
-                    self.desktop_transport(intent);
+                    self.desktop_transport(ctx, intent);
                 }
                 match action {
-                    Some(player::Action::Stop) => self.desktop_transport(PlaybackIntent::Stop),
+                    Some(player::Action::Stop) => self.desktop_transport(ctx, PlaybackIntent::Stop),
                     Some(player::Action::Favorite) => {
                         if let Some(view) = self.playback.view(None) {
                             let item = view.item.clone();
@@ -1586,15 +1650,15 @@ impl Session {
                             self.home_action(ctx, HomeAction::Change(item, change), message);
                         }
                     }
-                    Some(player::Action::Skip(intent)) => self.desktop_transport(intent),
+                    Some(player::Action::Skip(intent)) => self.desktop_transport(ctx, intent),
                     Some(player::Action::SyncPlay) => self.syncplay.open_menu(ctx, &self.client),
+                    Some(player::Action::Queue(action)) => self.edit_queue(ctx, action),
                     Some(player::Action::Quality(quality)) => {
                         self.playback.change_quality(ctx, &self.client, quality);
                     }
                     None => {}
                 }
-                self.syncplay
-                    .draw(ctx, &self.client, &mut self.playback, _host);
+                self.draw_syncplay(ctx, _host);
                 return None;
             }
             self.player_overlay.close(ctx);
@@ -2168,8 +2232,7 @@ impl Session {
             self.navigate(ctx, Destination::Details(item));
         }
         self.resume_dialog(ctx);
-        self.syncplay
-            .draw(ctx, &self.client, &mut self.playback, _host);
+        self.draw_syncplay(ctx, _host);
         if let Some(dialog) = &mut self.episode_dialog {
             let (close, updated) = dialog.draw(ctx, &self.client, _host);
             if let Some(updated) = updated {
