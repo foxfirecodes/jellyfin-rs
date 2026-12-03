@@ -783,7 +783,7 @@ impl Store {
         report: &PlaybackReport,
         event: PlaybackEvent,
         continues: impl FnOnce(&str) -> bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let user = &session.account.id;
@@ -802,7 +802,7 @@ impl Store {
             .optional()?;
         if let Some((Some(previous), stopped, owner)) = &previous {
             if previous == &key && *stopped {
-                return Ok(());
+                return Ok(false);
             }
             if previous != &key
                 && event != PlaybackEvent::Start
@@ -810,7 +810,7 @@ impl Store {
                     || owner.as_deref() != Some(&session.token_hash)
                     || !continues(previous))
             {
-                return Ok(());
+                return Ok(false);
             }
         }
         let new_playback = previous
@@ -871,7 +871,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn preference(&self, user: &str, id: &str, client: &str) -> Result<Option<Value>> {

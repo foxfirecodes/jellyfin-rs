@@ -120,12 +120,14 @@ pub(super) async fn socket(
         enum Change {
             Task,
             Library(std::sync::Arc<crate::catalog::LibraryBatch>),
+            Watch(std::sync::Arc<super::library::WatchChange>),
             SyncPlay(std::sync::Arc<super::syncplay::Event>),
             KeepAlive,
         }
 
         let mut updates = state.0.catalog.subscribe_scan();
         let mut library = state.0.catalog.subscribe_library();
+        let mut watch = state.0.watch_changes.subscribe();
         let mut syncplay = state
             .0
             .syncplay
@@ -167,6 +169,11 @@ pub(super) async fn socket(
                     Err(RecvError::Lagged(_)) => continue,
                     Err(RecvError::Closed) => break,
                 },
+                changed = watch.recv() => match changed {
+                    Ok(change) => Change::Watch(change),
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                },
                 changed = syncplay.recv() => match changed {
                     Ok(change) => Change::SyncPlay(change),
                     Err(RecvError::Lagged(_)) => break,
@@ -178,6 +185,10 @@ pub(super) async fn socket(
                 break;
             };
             let message = match change {
+                Change::Watch(event) => match event.message(&state.0, &current_session.account) {
+                    Ok(Some(message)) => message,
+                    _ => continue,
+                },
                 Change::SyncPlay(event) => {
                     if !event.visible_to(&current_session.token_hash, &current_session.account) {
                         continue;

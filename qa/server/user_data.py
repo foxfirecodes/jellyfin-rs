@@ -5,6 +5,7 @@
 """Replay stock Web user-data actions and check the saved queues after restart."""
 
 import argparse
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import subprocess
@@ -106,6 +107,51 @@ def toggle(browser, item, kind, enabled):
     return result
 
 
+def passive_flow(executable, work, evidence, admin, viewer, user, ids):
+    movie = ids[SIGNAL]
+    outputs = [evidence / name for name in ("active", "passive", "other")]
+    for output in outputs:
+        output.mkdir()
+    changes = []
+    with ExitStack() as stack:
+        active, passive, other = [stack.enter_context(chromium(
+            executable, work, output, viewer.origin, browser_type=UserDataTrace)) for output in outputs]
+        for browser in (active, passive, other):
+            if browser is other:
+                web_login(other, admin)
+            else:
+                web_login(browser, viewer, OBSERVER, OBSERVER_PASSWORD)
+            browser.open_movie(movie, SIGNAL)
+        unrelated = flags(admin, movie)
+        for kind, field, enabled in (
+            ("favorite", "IsFavorite", True), ("favorite", "IsFavorite", False),
+            ("played", "Played", True), ("played", "Played", False),
+        ):
+            button = "ratingbutton" if kind == "favorite" else "playstatebutton"
+            attribute = "data-isfavorite" if kind == "favorite" else "data-played"
+            selector = f'button[is="emby-{button}"][data-id="{movie}"]'
+            before = len(passive.updates)
+            toggle(active, movie, kind, enabled)
+
+            def seen():
+                passive.js("true")
+                other.js("true")
+                return next((row for event in passive.updates[before:] if event["UserId"] == user
+                             for row in event["UserDataList"]
+                             if row["ItemId"] == movie and row[field] is enabled), None)
+
+            seen_row = until("Passive Web did not receive the saved user data", seen, timeout=25)
+            until("Passive Web did not update the open detail control", lambda: passive.js(
+                f"[...document.querySelectorAll({json.dumps(selector)})].some(b => b.checkVisibility() && "
+                f"b.getAttribute('{attribute}') === '{str(enabled).lower()}')"))
+            assert not other.updates
+            assert flags(admin, movie) == unrelated
+            changes.append({"field": field, "value": enabled, "row": watch(seen_row), "visible": True})
+        passive.snap(outputs[1] / "details.png")
+        assert all(event["UserId"] == user for event in passive.updates)
+    return changes
+
+
 def web_flow(executable, work, evidence, viewer, ids):
     movie, episode, series = (ids[key] for key in (SIGNAL, "Departure", "series"))
     result = {"before": queues(viewer, series)}
@@ -177,6 +223,10 @@ def exercise(args, work, evidence, admin, *, pinned):
     evidence.mkdir(parents=True, exist_ok=True)
     admin.sign_in()
     viewer, user_id, ids = prepare_accounts(admin, pinned=pinned)
+    if args.passive_only:
+        result = {"passive": passive_flow(args.chromium, work, evidence, admin, viewer, user_id, ids)}
+        result["after"] = state(viewer, ids)
+        return result, viewer, ids
     before = state(admin, ids)
     result = {"web": web_flow(args.chromium, work, evidence, viewer, ids)}
     result["after"] = focused(admin, viewer, user_id, ids)
@@ -192,6 +242,7 @@ def main():
     pairing = parser.add_mutually_exclusive_group()
     pairing.add_argument("--reference-only", action="store_true")
     pairing.add_argument("--rust-only", action="store_true")
+    parser.add_argument("--passive-only", action="store_true")
     args = parser.parse_args()
     evidence = args.evidence.resolve()
     WORK.mkdir(parents=True, exist_ok=True)

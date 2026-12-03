@@ -1,9 +1,10 @@
 use super::{
-    ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, State, UNAUTHORIZED, check_user, key,
+    ApiError, ApiResult, BAD_REQUEST, NOT_FOUND, Scope, Server, State, UNAUTHORIZED, check_user,
+    key,
 };
 use crate::{
     catalog::{Catalog, Item, ItemRefreshMode, Kind, RefreshError, Track},
-    store::{PlaybackPreferences, Watch},
+    store::{Account, PlaybackPreferences, Watch},
 };
 use axum::{
     Json,
@@ -19,6 +20,79 @@ use std::{
 };
 
 type WatchHistory = HashMap<String, Watch>;
+
+pub(super) struct WatchChange {
+    user_id: String,
+    item_ids: BTreeSet<String>,
+}
+
+impl WatchChange {
+    pub(super) fn message(
+        &self,
+        server: &Server,
+        account: &Account,
+    ) -> anyhow::Result<Option<Value>> {
+        if self.user_id != account.id {
+            return Ok(None);
+        }
+        let catalog = server.catalog.snapshot();
+        let visible: Vec<_> = self
+            .item_ids
+            .iter()
+            .filter_map(|id| catalog.items.get(id))
+            .filter(|item| account.libraries.allows(&catalog.library_of(item).id))
+            .collect();
+        if visible.is_empty() {
+            return Ok(None);
+        }
+        let history = server.store.watch(&account.id)?;
+        let updates: Vec<_> = visible
+            .into_iter()
+            .map(|item| {
+                watch_dto(
+                    &catalog,
+                    item,
+                    &history,
+                    item.video().and_then(|video| video.duration_ticks()),
+                )
+            })
+            .collect();
+        Ok(Some(json!({
+            "MessageType": "UserDataChanged", "MessageId": super::new_id(),
+            "Data": { "UserId": account.id, "UserDataList": updates },
+        })))
+    }
+}
+
+pub(super) fn notify_watch<'a>(
+    server: &Server,
+    scope: &Scope,
+    items: impl IntoIterator<Item = &'a String>,
+    ancestors: bool,
+) {
+    if server.watch_changes.receiver_count() == 0 {
+        return;
+    }
+    let mut item_ids = BTreeSet::new();
+    for id in items {
+        item_ids.insert(id.clone());
+        if ancestors && let Ok(item) = scope.catalog.item(id) {
+            let mut parent = scope.catalog.parent(item);
+            while let Some(item) =
+                parent.filter(|item| matches!(item.kind, Kind::Season(_) | Kind::Series))
+            {
+                item_ids.insert(item.id.clone());
+                parent = scope.catalog.parent(item);
+            }
+        }
+    }
+    if !item_ids.is_empty() {
+        let _ = server.watch_changes.send(Arc::new(WatchChange {
+            user_id: scope.session.account.id.clone(),
+            item_ids,
+        }));
+    }
+}
 
 impl Catalog {
     pub(super) fn item(&self, id: &str) -> ApiResult<&Item> {
@@ -121,6 +195,7 @@ pub(super) async fn set_favorite(
         .0
         .store
         .set_favorite(&scope.session.account.id, &item.id, method == Method::POST)?;
+    notify_watch(&state.0, &scope, [&item.id], false);
     updated_watch(&state, &scope, item)
 }
 
@@ -133,14 +208,11 @@ pub(super) async fn set_played(
     let item = scope.item(&id)?;
     let catalog = &scope.catalog;
     let targets: Vec<_> = match item.kind {
-        Kind::Movie(_) | Kind::Episode(..) => vec![item.id.as_str()],
-        Kind::Series => catalog
-            .episodes(item)
-            .map(|episode| episode.id.as_str())
-            .collect(),
+        Kind::Movie(_) | Kind::Episode(..) => vec![&item.id],
+        Kind::Series => catalog.episodes(item).map(|episode| &episode.id).collect(),
         Kind::Season(_) => catalog
             .children(&item.id)
-            .map(|episode| episode.id.as_str())
+            .map(|episode| &episode.id)
             .collect(),
         Kind::Library(..) => return Err(NOT_FOUND),
     };
@@ -154,10 +226,13 @@ pub(super) async fn set_played(
     } else {
         None
     };
-    state
-        .0
-        .store
-        .set_played(&scope.session.account.id, targets, played, date_played)?;
+    state.0.store.set_played(
+        &scope.session.account.id,
+        targets.iter().map(|id| id.as_str()),
+        played,
+        date_played,
+    )?;
+    notify_watch(&state.0, &scope, targets, true);
     updated_watch(&state, &scope, item)
 }
 

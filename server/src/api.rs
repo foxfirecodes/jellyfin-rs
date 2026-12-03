@@ -65,6 +65,7 @@ struct Server {
     playback_access: Mutex<()>,
     syncplay: syncplay::SyncPlay,
     quick_connect: quick_connect::QuickConnect,
+    watch_changes: tokio::sync::broadcast::Sender<Arc<library::WatchChange>>,
 }
 
 impl State {
@@ -93,6 +94,7 @@ impl State {
             playback_access: Mutex::new(()),
             syncplay: syncplay::SyncPlay::default(),
             quick_connect: quick_connect::QuickConnect::default(),
+            watch_changes: tokio::sync::broadcast::channel(128).0,
         }))
     }
 
@@ -2265,7 +2267,8 @@ fn report(
     {
         remux.stop(&scope.session.token_hash, Some(play), Some(&item.id));
     }
-    server.store.playback(
+    let stopping = event == PlaybackEvent::Stop;
+    let saved = server.store.playback(
         &scope.session,
         &item.id,
         duration,
@@ -2285,6 +2288,9 @@ fn report(
                 })
         },
     )?;
+    if stopping && saved {
+        library::notify_watch(server, &scope, [&item.id], true);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
