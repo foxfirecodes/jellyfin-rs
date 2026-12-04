@@ -4,6 +4,8 @@
 
 **I** implemented, **P** partially implemented, **N** not implemented, **—** not applicable. Web, Desktop and Android under **stock** are the pinned upstream sources. Both stock native clients inherit Web functionality where their bridges, server and role allow it. Rust clients are assessed against a full upstream server unless a row says otherwise. [Stock Web on the Rust backend](web-views.md) has its own assessments. Platform parity and runtime evidence are tracked separately in the [visual QA inventory](../visual/app-parity-inventory.md).
 
+Rust Android also ships a Leanback interface. Its account, search, library, video details and player actions use the shared Android behavior through their TV controls. See [Android TV behavior and replay coverage](../../specs/android-tv.md).
+
 ## Connection, settings and navigation
 
 Upstream [Web public and user routes](../../original/jellyfin-web/src/apps/legacy/routes), [connection manager](../../original/jellyfin-web/src/lib/jellyfin-apiclient), [Desktop server finder](../../original/jellyfin-desktop/native/find-webclient.js), [Android setup](../../original/jellyfin-android/app/src/main/java/org/jellyfin/mobile/setup), and [Android app storage](../../original/jellyfin-android/app/src/main/java/org/jellyfin/mobile/data). Rust [app shell, session and destinations](../../src/app.rs), [desktop navigation](../../src/app/navigation.rs), [Quick Connect](../../src/app/quick_connect.rs), [home settings](../../src/app/home/settings.rs), [Android host](../../android/src/main/java/dev/foxfirecodes/jellyfinrs/HostActivity.java), and [settings persistence](../../src/storage.rs).

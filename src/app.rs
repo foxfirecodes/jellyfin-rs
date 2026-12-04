@@ -256,6 +256,8 @@ struct Session {
     playback_refresh_page: Option<u64>,
     #[cfg(target_os = "android")]
     refresh_on_return: bool,
+    #[cfg(target_os = "android")]
+    tv_sheet: Option<tv::Sheet>,
     syncplay: syncplay::SyncPlay,
     remote: remote::Remote,
     #[cfg(not(target_os = "android"))]
@@ -447,6 +449,10 @@ impl App {
                 .text_styles
                 .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
         });
+        #[cfg(target_os = "android")]
+        if host.is_television() {
+            tv::enable_shared_focus(&cc.egui_ctx);
+        }
         #[cfg(target_os = "android")]
         host.startup(StartupCheckpoint::SettingsReading);
         let settings = Settings::load(settings_path.as_deref());
@@ -813,6 +819,8 @@ impl App {
                 } else if egui::Popup::is_any_open(ctx) {
                     egui::Popup::close_all(ctx);
                     return;
+                } else if session.tv_sheet.take().is_some() {
+                    return;
                 } else if let Some(editor) = &mut session.playback_editor {
                     if editor.back() {
                         session.playback_editor = None;
@@ -964,6 +972,8 @@ impl eframe::App for App {
                     &self.host,
                     safe,
                     &mut self.message,
+                    #[cfg(target_os = "android")]
+                    self.show_accounts,
                     #[cfg(not(target_os = "android"))]
                     &mut self.settings.player,
                 )
@@ -1089,10 +1099,8 @@ impl eframe::App for App {
                 Some(SessionAction::SaveLibraryView { .. }) | None => {}
             }
             if self.show_credentials && self.handoff.is_none() {
-                self.login_screen(ctx, safe);
+                self.draw_sign_in(ctx, safe);
             }
-        } else if self.has_saved_session() && !self.show_credentials {
-            self.saved_session_screen(ctx, safe);
         } else {
             self.draw_sign_in(ctx, safe);
         }
@@ -1239,6 +1247,8 @@ impl Session {
             playback_refresh_page: None,
             #[cfg(target_os = "android")]
             refresh_on_return: false,
+            #[cfg(target_os = "android")]
+            tv_sheet: None,
             syncplay: syncplay::SyncPlay::default(),
             remote: remote::Remote::default(),
             #[cfg(not(target_os = "android"))]
@@ -1849,6 +1859,7 @@ impl Session {
         _host: &Host,
         safe: egui::Margin,
         message: &mut Option<String>,
+        #[cfg(target_os = "android")] accounts_open: bool,
         #[cfg(not(target_os = "android"))] preferences: &mut PlayerPreferences,
     ) -> Option<SessionAction> {
         self.poll_page();
@@ -1939,7 +1950,8 @@ impl Session {
         self.artwork.receive(ctx);
         #[cfg(target_os = "android")]
         if _host.is_television() {
-            return self.draw_tv(ctx, _host, safe, message);
+            let action = self.draw_tv(ctx, _host, safe, message, accounts_open);
+            return self.draw_dialogs(ctx, _host, message).or(action);
         }
         let mut session_action = None;
         let mut picked_library = None;
@@ -2078,73 +2090,11 @@ impl Session {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let profile = header_icon(ui, HeaderIcon::Account);
                             egui::Popup::menu(&profile).show(|ui| {
-                                if flow_qa::button(ui, "Play To").clicked() {
-                                    self.remote.open();
+                                let (close, action) = self.account_menu(ctx, ui, _host, message);
+                                if close {
                                     ui.close();
                                 }
-                                #[cfg(target_os = "android")]
-                                if ui
-                                    .add_enabled(
-                                        !self.syncplay.joined(),
-                                        egui::Button::new("Downloads"),
-                                    )
-                                    .clicked()
-                                {
-                                    session_action = Some(SessionAction::Downloads);
-                                    ui.close();
-                                }
-                                if flow_qa::button(ui, "Playback settings").clicked() {
-                                    self.playback_editor = Some(playback_preferences::Editor::new(
-                                        ctx,
-                                        &self.client,
-                                        self.queue.default_quality,
-                                        self.segment_preferences,
-                                    ));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.home.can_edit(),
-                                        egui::Button::new("Home Settings"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.home.edit(ctx, &self.client);
-                                    ui.close();
-                                }
-                                #[cfg(target_os = "android")]
-                                if flow_qa::button(ui, "Updates & feedback").clicked() {
-                                    let screen = match self.destination() {
-                                        Destination::Home if self.home.is_favorites() => {
-                                            "favorites"
-                                        }
-                                        Destination::Home => "home",
-                                        Destination::Details(_) => "details",
-                                        Destination::Search { .. } => "search",
-                                        _ => "browse",
-                                    };
-                                    if let Err(error) = _host.show_control(screen) {
-                                        *message = Some(error.to_string());
-                                    }
-                                    ui.close();
-                                }
-                                #[cfg(not(target_os = "android"))]
-                                if flow_qa::button(ui, "Feedback").clicked() {
-                                    session_action = Some(SessionAction::Feedback);
-                                    ui.close();
-                                }
-                                if flow_qa::button(ui, "Quick Connect").clicked() {
-                                    session_action = Some(SessionAction::QuickConnect);
-                                    ui.close();
-                                }
-                                if flow_qa::button(ui, "Saved servers").clicked() {
-                                    session_action = Some(SessionAction::Accounts);
-                                    ui.close();
-                                }
-                                if flow_qa::button(ui, "Sign out").clicked() {
-                                    session_action = Some(SessionAction::SignOut);
-                                    ui.close();
-                                }
+                                session_action = action.or(session_action.take());
                             });
                             #[cfg(target_os = "android")]
                             if header_icon(
@@ -2168,13 +2118,8 @@ impl Session {
                             }
                             #[cfg(target_os = "android")]
                             if search_button.clicked() {
-                                let dialog = Uuid::new_v4().to_string();
-                                match _host.show_search(&dialog, &self.search) {
-                                    Ok(()) => {
-                                        self.search_draft.close();
-                                        self.search_dialog = Some((dialog, None));
-                                    }
-                                    Err(error) => *message = Some(error.to_string()),
+                                if let Err(error) = self.open_android_search(_host) {
+                                    *message = Some(error.to_string());
                                 }
                             }
                             #[cfg(not(target_os = "android"))]
@@ -2359,66 +2304,9 @@ impl Session {
                         self.fetch(ctx, 0);
                     }
                 }
-                if let Some(kind) = self.destination().list_section()
-                    && (kind == ListKind::Playlist || self.home.can_manage_collections())
-                    && flow_qa::button(ui, kind.create_label()).clicked()
-                {
-                    self.home.edit_list(ctx, &self.client, kind, Vec::new());
-                }
-                if let Destination::Folder(item) = &self.destination
-                    && let Some(kind) = ListKind::from_item(item)
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        if flow_qa::button(ui, "Play all").clicked() {
-                            action = Some(HomeAction::Play(item.clone(), Play::Beginning));
-                        }
-                        let manageable = item.can_manage_list.unwrap_or(
-                            kind == ListKind::Playlist || self.home.can_manage_collections(),
-                        );
-                        if manageable && flow_qa::button(ui, kind.manage_label()).clicked() {
-                            self.list_management = Some(list_management::Dialog::new(
-                                ctx,
-                                &self.client,
-                                item,
-                                kind,
-                                self.home.can_manage_collections(),
-                                self.page.id,
-                            ));
-                        }
-                    });
-                }
-                let mut layout = LibraryLayout::Grid;
-                if let Some(library) = self.destination().video_library().cloned() {
-                    let previous = self.library_view(&library.id);
-                    let mut view = previous.clone();
-                    let ready = self.page.request.is_none() && !self.page.contents.items.is_empty();
-                    let play = library_controls(
-                        ui,
-                        &mut view,
-                        ready,
-                        self.page.contents.items.len() > 1 || self.page.contents.next.is_some(),
-                        (&mut self.page.library_facets, &self.client, &library),
-                    );
-                    layout = view.layout;
-                    if view != previous {
-                        self.library_views.insert(library.id.clone(), view.clone());
-                        session_action = Some(SessionAction::SaveLibraryView {
-                            id: library.id.clone(),
-                            view: view.clone(),
-                        });
-                    }
-                    if view.browse != previous.browse {
-                        self.fetch(ctx, 0);
-                    }
-                    if let Some(play) = play {
-                        let client = self.client.clone();
-                        let options = view.browse;
-                        self.preparing = Some(Job::start(ctx, move || {
-                            let items = client.library_queue(&library, &options)?;
-                            Ok((play.selection(items), play))
-                        }));
-                    }
-                }
+                action = self.list_controls(ctx, ui);
+                let (layout, settings_action) = self.library_browse_controls(ctx, ui);
+                session_action = settings_action.or(session_action.take());
                 ui.add_space(6.0);
                 let (_, refresh) =
                     scroll::vertical(ui, self.page.id, self.page.request.is_some(), |ui| {
@@ -2564,6 +2452,161 @@ impl Session {
         if let Some(action) = action {
             self.home_action(ctx, action, message);
         }
+        self.draw_dialogs(ctx, _host, message).or(session_action)
+    }
+
+    fn account_menu(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        _host: &Host,
+        _message: &mut Option<String>,
+    ) -> (bool, Option<SessionAction>) {
+        let mut close = false;
+        let mut session_action = None;
+        if flow_qa::button(ui, "Play To").clicked() {
+            self.remote.open();
+            close = true;
+        }
+        #[cfg(target_os = "android")]
+        if ui
+            .add_enabled(!self.syncplay.joined(), egui::Button::new("Downloads"))
+            .clicked()
+        {
+            session_action = Some(SessionAction::Downloads);
+            close = true;
+        }
+        if flow_qa::button(ui, "Playback settings").clicked() {
+            self.playback_editor = Some(playback_preferences::Editor::new(
+                ctx,
+                &self.client,
+                self.queue.default_quality,
+                self.segment_preferences,
+            ));
+            close = true;
+        }
+        if ui
+            .add_enabled(self.home.can_edit(), egui::Button::new("Home Settings"))
+            .clicked()
+        {
+            self.home.edit(ctx, &self.client);
+            close = true;
+        }
+        #[cfg(target_os = "android")]
+        if flow_qa::button(ui, "Updates & feedback").clicked() {
+            let screen = match self.destination() {
+                Destination::Home if self.home.is_favorites() => "favorites",
+                Destination::Home => "home",
+                Destination::Details(_) => "details",
+                Destination::Search { .. } => "search",
+                _ => "browse",
+            };
+            if let Err(error) = _host.show_control(screen) {
+                *_message = Some(error.to_string());
+            }
+            close = true;
+        }
+        #[cfg(not(target_os = "android"))]
+        if flow_qa::button(ui, "Feedback").clicked() {
+            session_action = Some(SessionAction::Feedback);
+            close = true;
+        }
+        if flow_qa::button(ui, "Quick Connect").clicked() {
+            session_action = Some(SessionAction::QuickConnect);
+            close = true;
+        }
+        if flow_qa::button(ui, "Saved servers").clicked() {
+            session_action = Some(SessionAction::Accounts);
+            close = true;
+        }
+        if flow_qa::button(ui, "Sign out").clicked() {
+            session_action = Some(SessionAction::SignOut);
+            close = true;
+        }
+        (close, session_action)
+    }
+
+    fn list_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> Option<HomeAction> {
+        let mut action = None;
+        if let Some(kind) = self.destination().list_section()
+            && (kind == ListKind::Playlist || self.home.can_manage_collections())
+            && flow_qa::button(ui, kind.create_label()).clicked()
+        {
+            self.home.edit_list(ctx, &self.client, kind, Vec::new());
+        }
+        if let Destination::Folder(item) = &self.destination
+            && let Some(kind) = ListKind::from_item(item)
+        {
+            ui.horizontal_wrapped(|ui| {
+                if flow_qa::button(ui, "Play all").clicked() {
+                    action = Some(HomeAction::Play(item.clone(), Play::Beginning));
+                }
+                let manageable = item
+                    .can_manage_list
+                    .unwrap_or(kind == ListKind::Playlist || self.home.can_manage_collections());
+                if manageable && flow_qa::button(ui, kind.manage_label()).clicked() {
+                    self.list_management = Some(list_management::Dialog::new(
+                        ctx,
+                        &self.client,
+                        item,
+                        kind,
+                        self.home.can_manage_collections(),
+                        self.page.id,
+                    ));
+                }
+            });
+        }
+        action
+    }
+
+    fn library_browse_controls(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+    ) -> (LibraryLayout, Option<SessionAction>) {
+        let mut session_action = None;
+        let mut layout = LibraryLayout::Grid;
+        if let Some(library) = self.destination().video_library().cloned() {
+            let previous = self.library_view(&library.id);
+            let mut view = previous.clone();
+            let ready = self.page.request.is_none() && !self.page.contents.items.is_empty();
+            let play = library_controls(
+                ui,
+                &mut view,
+                ready,
+                self.page.contents.items.len() > 1 || self.page.contents.next.is_some(),
+                (&mut self.page.library_facets, &self.client, &library),
+            );
+            layout = view.layout;
+            if view != previous {
+                self.library_views.insert(library.id.clone(), view.clone());
+                session_action = Some(SessionAction::SaveLibraryView {
+                    id: library.id.clone(),
+                    view: view.clone(),
+                });
+            }
+            if view.browse != previous.browse {
+                self.fetch(ctx, 0);
+            }
+            if let Some(play) = play {
+                let client = self.client.clone();
+                let options = view.browse;
+                self.preparing = Some(Job::start(ctx, move || {
+                    let items = client.library_queue(&library, &options)?;
+                    Ok((play.selection(items), play))
+                }));
+            }
+        }
+        (layout, session_action)
+    }
+
+    fn draw_dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        _host: &Host,
+        message: &mut Option<String>,
+    ) -> Option<SessionAction> {
+        let mut session_action = None;
         self.home.draw_editor(ctx, &self.client);
         if let Some(editor) = &mut self.playback_editor {
             match editor.draw(ctx, &self.client) {

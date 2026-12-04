@@ -67,8 +67,10 @@ def emulator(run, port=None, *, native_size=(1080, 2424), tv_image=None, verify_
     image = tv_image.resolve() if tv_image else SDK / IMAGE
     if not (image / "system.img").is_file():
         raise RuntimeError(f"Android SDK image not found at {image}")
-    target = image.parent.parent.name
-    tag = image.parent.name
+    metadata = dict(line.split("=", 1) for line in (image / "source.properties").read_text().splitlines()
+                    if "=" in line)
+    target = f"android-{metadata['AndroidVersion.ApiLevel']}"
+    tag = metadata["SystemImage.TagId"]
     display = (1920, 1080, 320) if tv_image else (*native_size, 420)
     for reserved in (port, port + 1):
         with socket.socket() as probe:
@@ -88,7 +90,7 @@ def emulator(run, port=None, *, native_size=(1080, 2424), tv_image=None, verify_
         (avd / "config.ini").write_text(
             f"AvdId=JellyfinLifecycle\nimage.sysdir.1={image}/\n"
             "abi.type=x86_64\nhw.cpu.arch=x86_64\nhw.cpu.ncore=4\n"
-            f"tag.id={tag}\nPlayStore.enabled=true\n"
+            f"tag.id={tag}\nPlayStore.enabled={'false' if tv_image else 'true'}\n"
             f"hw.lcd.width={display[0]}\nhw.lcd.height={display[1]}\nhw.lcd.density={display[2]}\n"
             "hw.keyboard=yes\nhw.mainKeys=no\nhw.accelerometer=yes\nhw.gyroscope=yes\n"
             "hw.gpu.enabled=yes\nvm.heapSize=228\ndisk.dataPartition.size=6442450944\n")

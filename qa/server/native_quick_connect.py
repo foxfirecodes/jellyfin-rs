@@ -21,6 +21,8 @@ from smoke import (
 )
 import android
 from flow_desktop import DISPLAY_SIZE, X11, wait_for
+from native_offline_download import verify_adb_pid
+from radeon_sustain import adb_server
 
 
 class Desktop:
@@ -222,9 +224,11 @@ def android_replay(args, work, evidence, server, viewer, approver):
     run.mkdir()
     android.PORT = args.emulator_port
     android.SERIAL = f"emulator-{android.PORT}"
-    android.ADB = [android.SDK / "platform-tools/adb", "-s", android.SERIAL]
     port = urlsplit(server.origin).port
-    with android.emulator(run, tv_image=args.tv_image) as device:
+    with ExitStack() as guest:
+        guest.enter_context(adb_server(run))
+        verify_adb_pid(android, run)
+        device = guest.enter_context(android.emulator(run, tv_image=args.tv_image, verify_pid=True))
         device.adb("install", args.tv if tv else args.phone)
         device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
         try:
@@ -274,13 +278,16 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     with cleanup_on_signal(), ExitStack() as stack:
         work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=WORK, prefix="native-quick-connect-")))
+        alias = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="jfconnect-"))) / "run"
+        alias.symlink_to(work, target_is_directory=True)
         server, viewer = stack.enter_context(isolated_server(args.binary, args.pinned, work, evidence))
-        approver = stack.enter_context(chromium("chromium", work, evidence, server.origin))
+        approver = stack.enter_context(chromium("chromium", alias, evidence, server.origin, temporary=alias))
         web_login(approver, server, OBSERVER, OBSERVER_PASSWORD)
         if not args.android_only:
             requester_dir = evidence / "web-requester"
             requester_dir.mkdir()
-            requester = stack.enter_context(chromium("chromium", work, requester_dir, server.origin))
+            requester = stack.enter_context(chromium("chromium", alias, requester_dir, server.origin,
+                                                    temporary=alias))
             desktop_replay(args, work, evidence, server, viewer, approver, requester)
             print("Desktop ↔ stock Web passed, including cancel and restored session", flush=True)
         if args.phone or args.tv:

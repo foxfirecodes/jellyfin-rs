@@ -4,7 +4,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SearchType {
     #[default]
     All,

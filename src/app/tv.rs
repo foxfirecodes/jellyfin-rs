@@ -1,17 +1,49 @@
 use super::{
-    APP_NAME, App, Artwork, Destination, HomeAction, Host, Play, Session, SessionAction, Tab,
+    APP_NAME, App, Artwork, Change, Destination, HomeAction, Host, LibraryLayout, Page, Play,
+    Session, SessionAction, Tab, episodes, flow_qa,
 };
 use super::{
     action_menu::material_glyph,
     home::rail::{self as media, RailStyle, Shape},
 };
-use crate::jellyfin::{Item, ItemKind};
+use crate::jellyfin::{Item, ItemKind, PlaybackOptions, search::SearchType};
 use eframe::egui::{self, Color32, Id, Key, Rect, RichText, Sense, Ui, Vec2};
 
 const BACKGROUND: Color32 = Color32::from_gray(16);
 const BUTTON: Color32 = Color32::from_gray(43);
 const SECONDARY: Color32 = Color32::from_gray(183);
 const TAB_WIDTH: f32 = 88.0;
+
+pub(super) fn enable_shared_focus(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(Id::new("tv-shared-focus"), true));
+    ctx.style_mut(|style| {
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, Color32::WHITE);
+    });
+}
+
+// Shared controls use egui's directional focus inside dialogs and on the download shelf.
+pub(super) fn focus_shared(response: &egui::Response) {
+    let ctx = &response.ctx;
+    if !response.enabled()
+        || !response.sense.is_focusable()
+        || !ctx.data(|data| data.get_temp(Id::new("tv-shared-focus")).unwrap_or(false))
+        || !ctx.memory(|memory| memory.allows_interaction(response.layer_id))
+    {
+        return;
+    }
+    let focused = ctx
+        .memory(|memory| memory.focused())
+        .and_then(|id| ctx.read_response(id));
+    if focused.is_none_or(|previous| {
+        previous.layer_id.order < response.layer_id.order
+            || !ctx.memory(|memory| memory.allows_interaction(previous.layer_id))
+    }) {
+        response.request_focus();
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+}
 
 // The page owns its focus, so the history restores the actual item when Back
 // returns to a rail, even if the server has reordered the feed in the meantime.
@@ -25,6 +57,7 @@ pub(super) struct Frame<'a> {
     focus: &'a mut Focus,
     rows: Vec<Vec<Id>>,
     activate: bool,
+    enabled: bool,
     scroll: bool,
     reveal: bool,
     first_content: Option<Id>,
@@ -59,6 +92,7 @@ impl Focus {
             focus: self,
             rows: Vec::new(),
             activate,
+            enabled,
             scroll: false,
             reveal,
             first_content: None,
@@ -132,7 +166,9 @@ impl Frame<'_> {
         (
             rect,
             focused,
-            response.clicked_by(egui::PointerButton::Primary) || (focused && self.activate),
+            self.enabled
+                && (response.clicked_by(egui::PointerButton::Primary)
+                    || (focused && self.activate)),
         )
     }
 
@@ -208,12 +244,25 @@ fn panel(safe: egui::Margin) -> egui::CentralPanel {
 
 impl App {
     pub(super) fn draw_tv_sign_in(&mut self, ctx: &egui::Context, safe: egui::Margin) {
-        let can_connect = self.sign_in.is_none() && self.quick_connect.is_none();
+        let can_connect = self.sign_in.is_none()
+            && self.quick_connect.is_none()
+            && self.revoking.is_none()
+            && !self.show_accounts;
         let saved = self.has_saved_session();
+        let owner = self
+            .settings
+            .accounts
+            .current()
+            .and_then(|(_, _, profile)| {
+                profile.token.as_ref()?;
+                profile.download_owner.clone()
+            });
         let mut focus = self.tv_login.frame(ctx, can_connect);
         let mut connect = false;
         let mut retry = false;
         let mut feedback = false;
+        let mut accounts = false;
+        let mut downloads = false;
         panel(safe).show(ctx, |ui| {
             ui.add_space(ui.available_height() * 0.2);
             ui.vertical_centered(|ui| {
@@ -235,6 +284,12 @@ impl App {
                 focus.row(true);
                 connect = focus.button(ui, Id::new("connect"), "Connect to Jellyfin");
                 focus.row(true);
+                accounts = focus.button(ui, Id::new("saved-servers"), "Saved servers");
+                if owner.is_some() {
+                    focus.row(true);
+                    downloads = focus.button(ui, Id::new("offline-downloads"), "Downloads");
+                }
+                focus.row(true);
                 feedback = focus.button(ui, Id::new("feedback"), "Updates & feedback");
             });
         });
@@ -244,6 +299,16 @@ impl App {
         }
         if retry {
             self.restore(ctx);
+        }
+        if accounts {
+            self.show_accounts = true;
+            self.message = None;
+        }
+        if downloads
+            && let Some(owner) = &owner
+            && let Err(error) = self.downloads.open(owner)
+        {
+            self.message = Some(format!("{error:#}"));
         }
         if connect {
             self.show_credentials = true;
@@ -257,13 +322,34 @@ impl App {
     }
 }
 
+#[derive(Clone, Copy, Hash)]
+pub(super) enum Sheet {
+    Account,
+    Libraries,
+    Browse,
+    ItemActions,
+    Details,
+}
+
+impl Sheet {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Account => "Account",
+            Self::Libraries => "Libraries",
+            Self::Browse => "Browse options",
+            Self::ItemActions => "More",
+            Self::Details => "Cast, extras & tracks",
+        }
+    }
+}
+
 enum Action {
     HomeTab(Tab),
     Search,
     SyncPlay,
     QuickConnect,
-    Feedback,
-    SignOut,
+    Sheet(Sheet),
+    SearchType(SearchType),
     Open(Item),
     Item(HomeAction),
     Fetch(usize),
@@ -276,9 +362,8 @@ impl Session {
         host: &Host,
         safe: egui::Margin,
         message: &mut Option<String>,
+        accounts_open: bool,
     ) -> Option<SessionAction> {
-        self.syncplay
-            .draw(ctx, &self.client, &mut self.playback, host);
         let is_home = self.is_home();
         let home_tab = is_home.then(|| {
             if self.home.is_favorites() {
@@ -288,18 +373,33 @@ impl Session {
             }
         });
         let title = self.destination.title();
+        let layout = self
+            .destination
+            .video_library()
+            .map(|library| self.library_view(&library.id).layout)
+            .unwrap_or_default();
         let details = matches!(self.destination, Destination::Details(_));
         let summary = if details {
             self.page.contents.items.first()
         } else {
             self.page.summary.as_ref()
         };
-        let enabled = !self.playback.busy() && self.preparing.is_none() && !self.syncplay.menu_open;
+        let enabled = !self.playback.busy()
+            && self.preparing.is_none()
+            && !self.syncplay.menu_open
+            && !self.remote.menu_open
+            && !self.home.editor_open()
+            && !accounts_open
+            && self.tv_sheet.is_none()
+            && self.playback_editor.is_none()
+            && self.episode_dialog.is_none()
+            && self.list_management.is_none()
+            && self.selected.is_none();
         let mut focus = self.page.tv_focus.frame(ctx, enabled);
         let mut action = None;
         panel(safe).show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(16.0, 12.0);
-            let is_search = matches!(self.destination, Destination::Search(_));
+            let is_search = matches!(self.destination, Destination::Search { .. });
             action = header(
                 ui,
                 &mut focus,
@@ -309,6 +409,32 @@ impl Session {
             );
             if !is_home && summary.is_none() {
                 ui.heading(RichText::new(&title).size(28.0));
+            }
+            if let Destination::Search { term, kind } = &self.destination {
+                ui.label(term);
+                ui.horizontal(|ui| {
+                    focus.row(true);
+                    for (choice, label) in SearchType::CHOICES {
+                        if focus.paint_button(
+                            ui,
+                            Id::new(("search-type", choice)),
+                            RichText::new(label).size(18.0),
+                            None,
+                            *kind == choice,
+                        ) {
+                            action = Some(Action::SearchType(choice));
+                        }
+                    }
+                });
+            }
+            if (self.destination).video_library().is_some()
+                || self.destination.list_section().is_some()
+                || matches!(&self.destination, Destination::Folder(item) if super::ListKind::from_item(item).is_some())
+            {
+                focus.row(true);
+                if focus.button(ui, Id::new("browse-options"), Sheet::Browse.label()) {
+                    action = Some(Action::Sheet(Sheet::Browse));
+                }
             }
             if let Some(message) = message.as_deref() {
                 super::error_label(ui, message);
@@ -327,7 +453,7 @@ impl Session {
                             .map(Action::Item)
                     } else {
                         let mut picked = summary.and_then(|item| {
-                            detail(ui, &mut self.artwork, &mut focus, item).map(Action::Item)
+                            detail(ui, &mut self.artwork, &mut focus, item, &self.page.playback_options)
                         });
                         if !self.page.episode_rail.is_empty() {
                             picked = rail(
@@ -351,8 +477,12 @@ impl Session {
                                         .size(23.0),
                                 );
                             }
-                            picked =
-                                grid(ui, &mut self.artwork, &mut focus, &self.page.contents.items)
+                            picked = match layout {
+                                LibraryLayout::Grid =>
+                                    grid(ui, &mut self.artwork, &mut focus, &self.page.contents.items),
+                                LibraryLayout::List =>
+                                    list(ui, &mut focus, &self.page.contents.items),
+                            }
                                     .map(Action::Open)
                                     .or(picked);
                         }
@@ -389,36 +519,120 @@ impl Session {
             }
             Some(Action::HomeTab(_)) => {}
             Some(Action::Search) => {
-                if let Err(error) = host.show_search(&self.search) {
+                if let Err(error) = self.open_android_search(host) {
                     *message = Some(error.to_string());
                 }
             }
             Some(Action::SyncPlay) => self.syncplay.open_android_menu(ctx, &self.client),
-            Some(Action::Feedback) => {
-                let screen = if home_tab == Some(Tab::Favorites) {
-                    "favorites"
-                } else {
-                    "home"
-                };
-                if let Err(error) = host.show_control(screen) {
-                    *message = Some(error.to_string());
+            Some(Action::Sheet(sheet)) => self.tv_sheet = Some(sheet),
+            Some(Action::SearchType(choice)) => {
+                if let Destination::Search { kind, .. } = &mut self.destination
+                    && *kind != choice
+                {
+                    *kind = choice;
+                    self.page = Page::new(self.next_page_id);
+                    self.page.tv_focus.selected = Some(Id::new(("search-type", choice)));
+                    self.next_page_id += 1;
+                    self.fetch(ctx, 0);
                 }
             }
             Some(Action::QuickConnect) => return Some(SessionAction::QuickConnect),
-            Some(Action::SignOut) => return Some(SessionAction::SignOut),
             Some(Action::Open(item)) => {
                 *message = None;
-                if item.playable() {
-                    self.navigate(ctx, Destination::Details(item));
-                } else {
-                    self.browse_item(ctx, item);
-                }
+                self.open_item(ctx, item);
             }
             Some(Action::Item(action)) => self.home_action(ctx, action, message),
             Some(Action::Fetch(offset)) => self.fetch(ctx, offset),
             None => {}
         }
-        None
+        self.draw_tv_sheet(ctx, host, message)
+    }
+
+    fn draw_tv_sheet(
+        &mut self,
+        ctx: &egui::Context,
+        host: &Host,
+        message: &mut Option<String>,
+    ) -> Option<SessionAction> {
+        let sheet = self.tv_sheet?;
+        let mut action = None;
+        let mut library = None;
+        let mut session_action = None;
+        let modal = egui::Modal::new(Id::new(("tv-sheet", sheet))).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 84.0).min(600.0));
+            ui.heading(sheet.label());
+            egui::ScrollArea::vertical()
+                .max_height(ctx.screen_rect().height() * 0.70)
+                .show(ui, |ui| match sheet {
+                    Sheet::Account => {
+                        let (close, action) = self.account_menu(ctx, ui, host, message);
+                        if close {
+                            ui.close();
+                        }
+                        session_action = action;
+                    }
+                    Sheet::Libraries => {
+                        for view in self.home.drawer_items() {
+                            if flow_qa::button(ui, view.title()).clicked() {
+                                library = Some(view.clone());
+                            }
+                        }
+                    }
+                    Sheet::Browse => {
+                        action = self.list_controls(ctx, ui);
+                        let (_, settings) = self.library_browse_controls(ctx, ui);
+                        session_action = settings;
+                        if self.home.editor_open() || self.list_management.is_some() {
+                            ui.close();
+                        }
+                    }
+                    Sheet::ItemActions | Sheet::Details => {
+                        let item = if matches!(self.destination, Destination::Details(_)) {
+                            self.page.contents.items.first()
+                        } else {
+                            self.page.summary.as_ref()
+                        };
+                        if let Some(item) = item {
+                            match sheet {
+                                Sheet::ItemActions => action = self.home.item_actions(ui, item),
+                                Sheet::Details => {
+                                    if item.playable() {
+                                        episodes::track_choices(
+                                            ui,
+                                            item,
+                                            &mut self.page.playback_options,
+                                        );
+                                    }
+                                    action = self.page.details.draw(
+                                        ui,
+                                        &mut self.artwork,
+                                        &self.client,
+                                        item,
+                                    );
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                });
+            if flow_qa::button(ui, "Close").clicked() {
+                ui.close();
+            }
+        });
+        if modal.should_close()
+            || modal.response.should_close()
+            || action.is_some()
+            || library.is_some()
+        {
+            self.tv_sheet = None;
+        }
+        if let Some(library) = library {
+            self.open_library(ctx, library);
+        }
+        if let Some(action) = action {
+            self.home_action(ctx, action, message);
+        }
+        session_action
     }
 }
 
@@ -445,19 +659,11 @@ fn header(
             .max_rect(bounds)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    if home_tab.is_some()
-        && focus.paint_button(
-            &mut left,
-            Id::new("sign-out"),
-            material_glyph('\u{e9ba}', 24.0),
-            Some(46.0),
-            false,
-        )
-    {
-        action = Some(Action::SignOut);
+    if focus.button(&mut left, Id::new("account"), Sheet::Account.label()) {
+        action = Some(Action::Sheet(Sheet::Account));
     }
-    if home_tab.is_some() && focus.button(&mut left, Id::new("feedback"), "Updates & feedback") {
-        action = Some(Action::Feedback);
+    if focus.button(&mut left, Id::new("libraries"), Sheet::Libraries.label()) {
+        action = Some(Action::Sheet(Sheet::Libraries));
     }
     let mut center = ui.new_child(
         egui::UiBuilder::new()
@@ -543,7 +749,8 @@ fn detail(
     artwork: &mut Artwork,
     focus: &mut Frame<'_>,
     item: &Item,
-) -> Option<HomeAction> {
+    choices: &PlaybackOptions,
+) -> Option<Action> {
     let width = ui.available_width();
     ui.horizontal_top(|ui| {
         let action = ui
@@ -578,13 +785,59 @@ fn detail(
                             "Play".into()
                         };
                         if focus.button(ui, Id::new("play"), &label) {
-                            action = Some(HomeAction::Play(item.clone(), Play::Resume));
+                            let mut item = item.clone();
+                            item.playback_options = choices.clone();
+                            action = Some(Action::Item(HomeAction::Play(item, Play::Resume)));
                         }
                         if resume && focus.button(ui, Id::new("restart"), "Play from beginning") {
-                            action = Some(HomeAction::Play(item.clone(), Play::Beginning));
+                            let mut item = item.clone();
+                            item.playback_options = choices.clone();
+                            action = Some(Action::Item(HomeAction::Play(item, Play::Beginning)));
                         }
                     });
                 }
+                ui.horizontal_wrapped(|ui| {
+                    focus.row(true);
+                    let played = item.played();
+                    let favorite = item.favorite();
+                    if focus.button(
+                        ui,
+                        Id::new("watched"),
+                        if played {
+                            "Mark unplayed"
+                        } else {
+                            "Mark played"
+                        },
+                    ) {
+                        action = Some(Action::Item(HomeAction::Change(
+                            item.clone(),
+                            Change::Played(!played),
+                        )));
+                    }
+                    if focus.button(
+                        ui,
+                        Id::new("favorite"),
+                        if favorite {
+                            "Remove favorite"
+                        } else {
+                            "Add favorite"
+                        },
+                    ) {
+                        action = Some(Action::Item(HomeAction::Change(
+                            item.clone(),
+                            Change::Favorite(!favorite),
+                        )));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    focus.row(true);
+                    if focus.button(ui, Id::new("item-actions"), Sheet::ItemActions.label()) {
+                        action = Some(Action::Sheet(Sheet::ItemActions));
+                    }
+                    if focus.button(ui, Id::new("item-details"), Sheet::Details.label()) {
+                        action = Some(Action::Sheet(Sheet::Details));
+                    }
+                });
                 if let Some(overview) = item
                     .overview
                     .as_deref()
@@ -687,6 +940,17 @@ fn grid(ui: &mut Ui, artwork: &mut Artwork, focus: &mut Frame<'_>, items: &[Item
                 }
             }
         });
+    }
+    picked
+}
+
+fn list(ui: &mut Ui, focus: &mut Frame<'_>, items: &[Item]) -> Option<Item> {
+    let mut picked = None;
+    for item in items {
+        focus.row(true);
+        if focus.button(ui, Id::new(&item.id), item.title()) {
+            picked = Some(item.clone());
+        }
     }
     picked
 }

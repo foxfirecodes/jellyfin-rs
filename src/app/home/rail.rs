@@ -24,6 +24,7 @@ pub struct RailStyle {
     pub show_title: bool,
     pub second_line: bool,
     pub home_episode_images: Option<bool>,
+    pub home_series_poster: bool,
     pub series_first: bool,
     pub instant_mix: bool,
     pub count: bool,
@@ -43,6 +44,7 @@ impl Default for RailStyle {
             show_title: true,
             second_line: true,
             home_episode_images: None,
+            home_series_poster: false,
             series_first: false,
             instant_mix: false,
             count: false,
@@ -193,6 +195,12 @@ pub fn draw(
 
 pub(super) fn image_for(item: &Item, style: RailStyle) -> Option<ImageRef> {
     let landscape = matches!(style.shape, Shape::Wide);
+    if style.home_series_poster
+        && item.kind == ItemKind::Episode
+        && let Some(poster) = item.series_poster()
+    {
+        return Some(poster);
+    }
     if item.kind == ItemKind::Episode
         && let Some(episode_images) = style.home_episode_images
     {

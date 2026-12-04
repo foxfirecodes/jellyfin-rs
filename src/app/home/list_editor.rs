@@ -76,15 +76,26 @@ impl ListEditor {
                 ui.spinner();
             } else {
                 if !self.ids.is_empty() {
-                    egui::ComboBox::from_id_salt("list")
+                    let picker = egui::ComboBox::from_id_salt("list")
                         .width(ui.available_width())
                         .selected_text(self.selected.map_or("New", |i| &self.choices[i].name))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.selected, None, "New");
+                            flow_qa::control(
+                                ui.selectable_value(&mut self.selected, None, "New"),
+                                "New",
+                                "option",
+                                "Add to list",
+                            );
                             for (i, item) in self.choices.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected, Some(i), &item.name);
+                                flow_qa::control(
+                                    ui.selectable_value(&mut self.selected, Some(i), &item.name),
+                                    &item.name,
+                                    "option",
+                                    "Add to list",
+                                );
                             }
                         });
+                    flow_qa::control(picker.response, "List", "button", "Add to list");
                 }
                 if self.selected.is_none() {
                     flow_qa::control(

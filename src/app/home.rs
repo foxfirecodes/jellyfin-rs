@@ -401,7 +401,7 @@ impl Home {
                 let mut style = row.source.style(&info.preferences);
                 if matches!(row.source, Source::Resume(Section::Watching)) {
                     style.shape = Shape::Portrait;
-                    style.parent_poster = true;
+                    style.home_series_poster = !info.preferences.episode_images;
                 }
                 if let Some(item) =
                     super::tv::rail(ui, artwork, focus, id, &row.source.title(), items, style)
@@ -441,91 +441,98 @@ impl Home {
         popup: egui::Popup<'_>,
         item: &Item,
     ) -> Option<Action> {
+        super::action_menu::show(popup, ui, |ui| self.item_actions(ui, item))
+    }
+
+    pub(super) fn item_actions(&self, ui: &mut egui::Ui, item: &Item) -> Option<Action> {
         let style = self.details_style();
-        super::action_menu::show(popup, ui, |ui| {
-            let video = matches!(
-                item.kind,
-                ItemKind::Episode | ItemKind::Movie | ItemKind::Video
-            );
-            if video && item.can_download == Some(true) {
-                #[cfg(target_os = "android")]
-                if crate::jellyfin::downloads::supported(item)
-                    && action_menu::row(
-                        ui,
-                        action_menu::Icon::Download,
-                        "Download for offline playback",
-                    )
-                {
-                    return Some(Action::DownloadOffline(item.clone()));
-                }
-                if action_menu::row(ui, action_menu::Icon::Download, "Download") {
-                    return Some(Action::EpisodeDialog(
-                        item.clone(),
-                        super::episodes::DialogKind::Download,
-                    ));
-                }
-                if action_menu::row(ui, action_menu::Icon::Copy, "Copy Stream URL") {
-                    return Some(Action::EpisodeDialog(
-                        item.clone(),
-                        super::episodes::DialogKind::CopyStreamUrl,
-                    ));
-                }
+        let video = matches!(
+            item.kind,
+            ItemKind::Episode | ItemKind::Movie | ItemKind::Video
+        );
+        if video && item.can_download == Some(true) {
+            #[cfg(target_os = "android")]
+            if crate::jellyfin::downloads::supported(item)
+                && action_menu::row(
+                    ui,
+                    action_menu::Icon::Download,
+                    "Download for offline playback",
+                )
+            {
+                return Some(Action::DownloadOffline(item.clone()));
             }
-            if video && action_menu::row(ui, action_menu::Icon::Info, "Media Info") {
+            if action_menu::row(ui, action_menu::Icon::Download, "Download") {
                 return Some(Action::EpisodeDialog(
                     item.clone(),
-                    super::episodes::DialogKind::MediaInfo,
+                    super::episodes::DialogKind::Download,
                 ));
             }
-            if video
-                && item.can_delete == Some(true)
-                && action_menu::row(ui, action_menu::Icon::Delete, "Delete media")
+            if action_menu::row(ui, action_menu::Icon::Copy, "Copy Stream URL") {
+                return Some(Action::EpisodeDialog(
+                    item.clone(),
+                    super::episodes::DialogKind::CopyStreamUrl,
+                ));
+            }
+        }
+        if video && action_menu::row(ui, action_menu::Icon::Info, "Media Info") {
+            return Some(Action::EpisodeDialog(
+                item.clone(),
+                super::episodes::DialogKind::MediaInfo,
+            ));
+        }
+        if video
+            && item.can_delete == Some(true)
+            && action_menu::row(ui, action_menu::Icon::Delete, "Delete media")
+        {
+            return Some(Action::EpisodeDialog(
+                item.clone(),
+                super::episodes::DialogKind::Delete,
+            ));
+        }
+        if self.info.as_ref().is_some_and(|info| info.administrator)
+            && (video || matches!(item.kind, ItemKind::Series | ItemKind::Season))
+        {
+            if matches!(item.kind, ItemKind::Movie | ItemKind::Series)
+                && action_menu::row(ui, action_menu::Icon::Info, "Identify")
             {
                 return Some(Action::EpisodeDialog(
                     item.clone(),
-                    super::episodes::DialogKind::Delete,
+                    super::episodes::DialogKind::Identify,
                 ));
             }
-            if self.info.as_ref().is_some_and(|info| info.administrator)
-                && (video || matches!(item.kind, ItemKind::Series | ItemKind::Season))
+            if (video || matches!(item.kind, ItemKind::Series))
+                && action_menu::row(ui, action_menu::Icon::Edit, "Edit metadata")
             {
-                if matches!(item.kind, ItemKind::Movie | ItemKind::Series)
-                    && action_menu::row(ui, action_menu::Icon::Info, "Identify")
-                {
-                    return Some(Action::EpisodeDialog(
-                        item.clone(),
-                        super::episodes::DialogKind::Identify,
-                    ));
-                }
-                if (video || matches!(item.kind, ItemKind::Series))
-                    && action_menu::row(ui, action_menu::Icon::Edit, "Edit metadata")
-                {
-                    return Some(Action::EpisodeDialog(
-                        item.clone(),
-                        super::episodes::DialogKind::EditMetadata,
-                    ));
-                }
-                if action_menu::row(ui, action_menu::Icon::Edit, "Edit images") {
-                    return Some(Action::EpisodeDialog(
-                        item.clone(),
-                        super::episodes::DialogKind::EditImages,
-                    ));
-                }
-                if video && action_menu::row(ui, action_menu::Icon::Edit, "Edit subtitles") {
-                    return Some(Action::EpisodeDialog(
-                        item.clone(),
-                        super::episodes::DialogKind::EditSubtitles,
-                    ));
-                }
-                if action_menu::row(ui, action_menu::Icon::Refresh, "Refresh metadata") {
-                    return Some(Action::EpisodeDialog(
-                        item.clone(),
-                        super::episodes::DialogKind::RefreshMetadata,
-                    ));
-                }
+                return Some(Action::EpisodeDialog(
+                    item.clone(),
+                    super::episodes::DialogKind::EditMetadata,
+                ));
             }
-            rail::menu(ui, item, style, false)
-        })
+            if action_menu::row(ui, action_menu::Icon::Edit, "Edit images") {
+                return Some(Action::EpisodeDialog(
+                    item.clone(),
+                    super::episodes::DialogKind::EditImages,
+                ));
+            }
+            if video && action_menu::row(ui, action_menu::Icon::Edit, "Edit subtitles") {
+                return Some(Action::EpisodeDialog(
+                    item.clone(),
+                    super::episodes::DialogKind::EditSubtitles,
+                ));
+            }
+            if action_menu::row(ui, action_menu::Icon::Refresh, "Refresh metadata") {
+                return Some(Action::EpisodeDialog(
+                    item.clone(),
+                    super::episodes::DialogKind::RefreshMetadata,
+                ));
+            }
+        }
+        rail::menu(ui, item, style, false)
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn editor_open(&self) -> bool {
+        self.editor.is_some() || self.list_editor.is_some()
     }
 
     pub(super) fn episode_rail(

@@ -5,6 +5,8 @@ pub fn button(ui: &mut Ui, label: &str) -> Response {
 }
 
 pub fn control(response: Response, label: &str, role: &str, group: &str) -> Response {
+    #[cfg(target_os = "android")]
+    super::tv::focus_shared(&response);
     #[cfg(feature = "flow-qa")]
     active::record(&response, label, role, group);
     #[cfg(not(feature = "flow-qa"))]

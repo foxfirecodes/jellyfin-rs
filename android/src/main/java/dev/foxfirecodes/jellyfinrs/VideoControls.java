@@ -124,8 +124,8 @@ final class VideoControls extends FrameLayout {
         });
         chapters.setVisibility(GONE);
         header.addView(chapters, new LinearLayout.LayoutParams(dp(48), dp(56)));
-        header.addView(button("Report playback issue", Icon.FLAG, 24, actions::report),
-            new LinearLayout.LayoutParams(dp(48), dp(56)));
+        ImageButton report = button("Report playback issue", Icon.FLAG, 24, actions::report);
+        header.addView(report, new LinearLayout.LayoutParams(dp(48), dp(56)));
         visibleControls.addView(header, new LayoutParams(-1, dp(television ? 74 : 56), Gravity.TOP));
 
         toggle = button("Pause", Icon.PAUSE, 42, actions::toggle);
@@ -229,9 +229,11 @@ final class VideoControls extends FrameLayout {
             timeline.setDefaultFocusHighlightEnabled(false);
             timeline.setOnFocusChangeListener((view, focused) ->
                 timeline.setThumb(seekThumb(focused ? 20 : 16)));
-            toggle.setNextFocusDownId(timeline.getId());
-            timeline.setNextFocusUpId(toggle.getId());
+            for (View action : new View[] {back, syncPlay, queue, chapters, report}) {
+                action.setNextFocusDownId(toggle.getId());
+            }
             timeline.setNextFocusDownId(audio.getId());
+            setRemoteSegment(null);
         }
 
         timeline.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -350,6 +352,17 @@ final class VideoControls extends FrameLayout {
 
     void focusTransport() {
         if (toggle.isEnabled()) toggle.requestFocus();
+    }
+
+    void setRemoteSegment(View prompt) {
+        toggle.setNextFocusDownId(prompt == null ? timeline.getId() : prompt.getId());
+        if (prompt == null) {
+            timeline.setNextFocusUpId(toggle.getId());
+        } else {
+            prompt.setNextFocusUpId(toggle.getId());
+            prompt.setNextFocusDownId(timeline.getId());
+            timeline.setNextFocusUpId(prompt.getId());
+        }
     }
 
     boolean remoteKey(KeyEvent event) {

@@ -139,6 +139,15 @@ Omit `--flow` to run all cases after a broad player change. The [Android release
 
 ### Android TV remote replay
 
+Run the native D-pad replay on an isolated guest against a built Rust server and an x86_64 APK.
+
+```sh
+uv run --offline --script qa/server/native_tv.py \
+  --apk PATH --tv-image IMAGE_DIRECTORY --evidence target/tv-replay
+```
+
+The image directory contains the Android TV system image and its source properties. The replay verifies ownership of the guest and its private ADB server. Add `--player-only` to check transport focus, segment skip, and paused D-pad seeks without replaying the browse menus. The fixture captures a fresh tile request and a thumbnail from each direction above the timeline.
+
 Create a disposable 1920 × 1080 AVD with the Android TV x86_64 system image (`system-images;android-36;android-tv;x86_64`). Reserve an unused emulator console and ADB port pair and an unused loopback fixture port. For example, run the TV AVD at 5582 and start the worktree's fixture with `mise run visual:fixture -- up --port 18102`. Reverse that port on the TV serial and install the debug APK on that serial. The official reference is [Jellyfin Android TV v0.20.0](https://github.com/jellyfin/jellyfin-androidtv/releases/tag/v0.20.0).
 
 Use the TV launcher and a remote or `adb -s SERIAL shell input keyevent KEYCODE_DPAD_…` to exercise the [TV spec](../../specs/android-tv.md). Capture the launcher tile, signed-in Home, Movies library, episode or movie details, paused player, track selection, and the restored focus after Back. Start with Signal for a seeded resume position and Night Shift for the episode queue. For track changes, use a synthetic clip with two AAC languages and timed SRT/ASS sidecars. Confirm the playback method, actual playhead, selected track, and moving frames. Save screenshots and diagnostics under an ignored run directory.

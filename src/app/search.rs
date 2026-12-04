@@ -154,6 +154,18 @@ pub(super) fn types(ui: &mut egui::Ui, kind: &mut SearchType) -> bool {
 }
 
 impl Session {
+    #[cfg(target_os = "android")]
+    pub(super) fn open_android_search(
+        &mut self,
+        host: &crate::platform::Host,
+    ) -> anyhow::Result<()> {
+        let dialog = uuid::Uuid::new_v4().to_string();
+        host.show_search(&dialog, &self.search)?;
+        self.search_draft.close();
+        self.search_dialog = Some((dialog, None));
+        Ok(())
+    }
+
     pub(super) fn close_search(&mut self) {
         self.search_draft.close();
         #[cfg(target_os = "android")]

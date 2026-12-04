@@ -4,6 +4,7 @@ import android.app.AlertDialog;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.TextWatcher;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
@@ -22,6 +23,7 @@ final class SearchDialog implements TextWatcher {
     private final AtomicReference<String> events;
     private int revision;
     private boolean finished;
+    private boolean television;
 
     SearchDialog(String id, LinearLayout fields, EditText term, AtomicReference<String> events) {
         this.id = id;
@@ -41,11 +43,17 @@ final class SearchDialog implements TextWatcher {
         term.addTextChangedListener(this);
     }
 
-    void show() {
+    AlertDialog show(boolean television) {
+        this.television = television;
+        if (television) term.setId(View.generateViewId());
         term.requestFocus();
-        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        dialog.getWindow().setSoftInputMode(television
+            ? WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+            : WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         dialog.show();
+        updateFocusOrder();
         send("change", null);
+        return dialog;
     }
 
     void dismiss() {
@@ -65,6 +73,7 @@ final class SearchDialog implements TextWatcher {
                 JSONObject row = rows.getJSONObject(i);
                 String item = row.getString("id");
                 Button choice = new Button(term.getContext(), null, android.R.attr.borderlessButtonStyle);
+                if (television) choice.setId(View.generateViewId());
                 choice.setText(row.getString("label"));
                 choice.setAllCaps(false);
                 choice.setOnClickListener(view -> {
@@ -77,6 +86,7 @@ final class SearchDialog implements TextWatcher {
         } catch (JSONException ignored) {
             hints.removeAllViews();
         }
+        updateFocusOrder();
     }
 
     @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
@@ -85,7 +95,22 @@ final class SearchDialog implements TextWatcher {
     @Override public void afterTextChanged(Editable text) {
         revision++;
         hints.removeAllViews();
+        updateFocusOrder();
         if (!finished) send("change", null);
+    }
+
+    private void updateFocusOrder() {
+        if (!television || !dialog.isShowing()) return;
+        View previous = term;
+        for (int i = 0; i < hints.getChildCount(); i++) {
+            View hint = hints.getChildAt(i);
+            previous.setNextFocusDownId(hint.getId());
+            hint.setNextFocusUpId(previous.getId());
+            previous = hint;
+        }
+        View submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        previous.setNextFocusDownId(submit.getId());
+        submit.setNextFocusUpId(previous.getId());
     }
 
     private void finish(String action, String item) {

@@ -391,7 +391,8 @@ public final class HostActivity extends NativeActivity {
             LinearLayout fields = form();
             EditText term = field(fields, "Movies, shows, episodes", InputType.TYPE_CLASS_TEXT, current);
             searchDialog = new SearchDialog(id, fields, term, search);
-            searchDialog.show();
+            AlertDialog dialog = searchDialog.show(television);
+            if (television) navigateRemoteFields(dialog);
         });
     }
 
@@ -614,8 +615,14 @@ public final class HostActivity extends NativeActivity {
 
     private void updateSegmentPrompt() {
         if (segmentPrompt == null) return;
+        boolean wasVisible = segmentPrompt.isShown();
+        boolean wasFocused = segmentPrompt.hasFocus();
         segmentPrompt.update(position, prepared && pendingSeek < 0 && !buffering
             && !pip && !isInPictureInPictureMode() && !controls.locked());
+        if (television && wasVisible != segmentPrompt.isShown()) {
+            controls.setRemoteSegment(segmentPrompt.isShown() ? segmentPrompt : null);
+            if (wasFocused && !segmentPrompt.isShown() && controls.isShown()) controls.focusTransport();
+        }
     }
 
     public void setPlayerQuality(long key, String options, int selection) {
@@ -831,6 +838,7 @@ public final class HostActivity extends NativeActivity {
         segmentPrompt = null;
         if (!local && !audioOnly) {
             segmentPrompt = new SegmentPrompt(this, this::skipSegment);
+            if (television) segmentPrompt.setId(View.generateViewId());
             FrameLayout.LayoutParams skipLayout =
                 new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
             skipLayout.setMarginEnd(dp(16));
@@ -1518,10 +1526,16 @@ public final class HostActivity extends NativeActivity {
         handler.removeCallbacks(hideControls);
         AlertDialog menu = builder.create();
         PlaybackSurface opening = video;
+        View previousFocus = television ? playerDialog.getCurrentFocus() : null;
         playerMenu = menu;
         menu.setOnDismissListener(dialog -> {
             if (playerMenu == menu) playerMenu = null;
-            if (opening == video) keepControlsVisible();
+            if (opening == video) {
+                keepControlsVisible();
+                if (previousFocus != null && previousFocus.isShown() && previousFocus.isEnabled()) {
+                    previousFocus.requestFocus();
+                }
+            }
         });
         menu.show();
         if (television && menu.getListView() != null) menu.getListView().requestFocus();
