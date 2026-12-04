@@ -300,15 +300,21 @@ class Device:
         self.text(title)
         self.click(self.control("Search", widget="android.widget.Button"))
         time.sleep(0.8)
-        self.capture("search-result")
+        result = self.capture("search-result")
         if title == "Arrival":
             self.tap(247, 904)
             time.sleep(0.8)
             self.capture("episode-details")
             self.tap(98, 961)
         else:
-            # The movie's Play overlay is inside the poster hit area used by older builds.
-            self.tap(551, 1250)
+            # Locate the white Play glyph on its dark circle. The cutout shifts the card down.
+            with Image.open(result) as screenshot:
+                pixels = screenshot.convert("RGB")
+                rows = [y for y in range(1200, 1430)
+                        if min(pixels.getpixel((551, y))) > 225
+                        and max(pixels.getpixel((525, y))) < 40
+                        and max(pixels.getpixel((578, y))) < 40]
+            self.tap(551, round(median(rows)) if rows else 1250)
         if wait_for_playback:
             until(f"{title} did not begin playing", lambda: self.playing(title), 18)
 
@@ -653,7 +659,7 @@ def pip_transition(device, _idle, _delayed):
             width, height = device.size()
             # The first swipe can reveal Android's bars when the player is immersive.
             for _ in range(2):
-                device.shell("input", "swipe", width // 2, height - 3, width // 2, height // 2, 340)
+                device.shell("input", "swipe", width // 2, height - 3, width // 2, height // 5, 105)
                 time.sleep(0.3)
                 if device.pinned():
                     break
@@ -675,9 +681,11 @@ def pip_transition(device, _idle, _delayed):
         log = device.adb("logcat", "-d", "-s", "WindowManagerShell:V", "ShellProtoLog:V")
         (device.path / "transitions.log").write_bytes(log)
         device.shell("cmd", "window", "shell", "protolog", "disable-text", "WM_SHELL_PICTURE_IN_PICTURE")
-    entry_log = log.split(b"state=exiting-pip", 1)[0]
+    entry_log = re.split(rb"to=(?:state=)?exiting-pip\b", log, maxsplit=1)[0]
     require(b"isSourceRectHintValidForEnterPip=false" not in entry_log,
             "Android rejected the fullscreen video bounds and used its PiP fallback")
+    require(b"swipe_to_pip_overlay=Surface" not in entry_log,
+            "Launcher overlaid the moving video with the app icon during PiP entry")
     return {name: check_pip_recording(device.path / f"{name}.webm") for name in ("enter", "expand")}
 
 
@@ -860,6 +868,11 @@ def run_suite(args, run):
               stream_requested=stream_requested, direct_failures=direct_failures) as (port, delayed),
     ):
         with emulator(run, args.emulator_port) as device:
+            if args.pip_cutout:
+                cutout = "com.android.internal.display.cutout.emulation.hole"
+                device.shell("cmd", "overlay", "enable-exclusive", "--category", cutout)
+                until("Android did not enable the emulated camera cutout",
+                      lambda: "[x] " + cutout in device.shell("cmd", "overlay", "list"))
             device.adb("reverse", f"tcp:{port}", f"tcp:{port}")
             for role, apk in apks.items():
                 for flow in selected:
@@ -920,12 +933,16 @@ def main():
     parser.add_argument("--idle-seconds", type=int, default=60)
     parser.add_argument("--fixture-port", type=int, default=18098)
     parser.add_argument("--emulator-port", type=int, default=PORT)
+    parser.add_argument("--pip-cutout", action="store_true",
+                        help="Enable the camera cutout for a signed/candidate PiP transition replay")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.idle_seconds < 1:
         parser.error("--idle-seconds must be positive")
     if not 5554 <= args.emulator_port <= 5682 or args.emulator_port % 2:
         parser.error("--emulator-port must be even and between 5554 and 5682")
+    if args.pip_cutout and args.flow != ["pip-transition"]:
+        parser.error("--pip-cutout requires --flow pip-transition")
     WORK.mkdir(parents=True, exist_ok=True)
     with (WORK / ".lock").open("a") as lock:
         try:

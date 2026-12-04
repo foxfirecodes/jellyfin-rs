@@ -16,6 +16,7 @@ import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Rect;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
@@ -41,6 +42,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.WindowMetrics;
 import android.view.inputmethod.EditorInfo;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -1380,13 +1382,36 @@ public final class HostActivity extends NativeActivity {
             if (video.visibleBoundsOnScreen(source)) {
                 if (Build.VERSION.SDK_INT >= 30) {
                     // The player is a dialog, but Android offsets the hint by the activity bounds.
-                    Rect window = getWindowManager().getCurrentWindowMetrics().getBounds();
+                    WindowMetrics metrics = getWindowManager().getCurrentWindowMetrics();
+                    Rect window = metrics.getBounds();
+                    if (fullscreen) fitPipSourceToLauncher(source, metrics);
                     source.offset(-window.left, -window.top);
                 }
                 builder.setSourceRectHint(source);
             }
         }
         return builder.build();
+    }
+
+    private static void fitPipSourceToLauncher(Rect source, WindowMetrics metrics) {
+        WindowInsets windowInsets = metrics.getWindowInsets();
+        Insets cutout = windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
+        if (cutout.left == 0 && cutout.right == 0) return;
+        // Launcher can reveal the navigation bar and offset the crop by the left and top cutout insets.
+        // Keep the hint inside the playing image both before and after that offset.
+        Insets edges = windowInsets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()
+            | WindowInsets.Type.displayCutout());
+        Rect crop = new Rect(metrics.getBounds());
+        crop.inset(edges.left, edges.top, edges.right, edges.bottom);
+        if (!crop.intersect(source)) return;
+        crop.inset(0, 0, cutout.left, cutout.top);
+        if (crop.isEmpty() || crop.equals(source)) return;
+        float aspect = (float) source.width() / source.height();
+        int width = Math.min(crop.width(), Math.round(crop.height() * aspect));
+        int height = Math.min(crop.height(), Math.round(crop.width() / aspect));
+        int left = crop.left + (crop.width() - width) / 2;
+        int top = crop.top + (crop.height() - height) / 2;
+        source.set(left, top, left + width, top + height);
     }
 
     private void updatePip() {

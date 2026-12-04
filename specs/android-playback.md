@@ -14,6 +14,8 @@
 | Resize video playback with text captions visible, including entering or leaving PiP | Center text captions within 80% of the fitted video width. Use up to 18 sp, capped at 9% of the fitted video height, and recompute the size as the window changes. |
 | Report an audio gap shortly after play or resume | The optional playback trace includes the last output format, play and pause requests, when the audio clock advanced, and any Media3 underruns and buffered durations. These records use relative timing and persist with the other diagnostics across app restarts. |
 
+On a phone with a side camera cutout in fullscreen, the PiP animation uses a crop inside the video that allows room for the navigation bar and Android's cutout offset. The crop keeps the video's aspect ratio.
+
 Media3 advertises MPEG-TS first and fragmented MP4 second for HLS video transcoding. Pinned Jellyfin and Rust select MPEG-TS for Tenfold with this order and with the earlier TS-only profile. Direct Play uses the container, codec and bit-depth capabilities reported by the Android device and its audio decoders. [Media3 HLS container support](https://developer.android.com/media/media3/exoplayer/hls)
 
 Changing [video quality](playback-controls.md#native-video-quality) replaces the Media3 stream within the same player window. A paused replacement draws the frame at the requested position and keeps the Play control available.
@@ -50,7 +52,7 @@ The [native Android server replay](media-server.md#native-android-media3-transco
 
 The native HDR10 replays check 4K Main10 Direct Play and MPEG-TS HLS with HEVC copy and stereo AAC conversion on the physical Google TV Streamer. The separate Android 37 emulator pairing checks 4K H.264 SDR HLS from the same HDR chart at Auto. Use the device ABI reported by ADB when building for physical Android TV. [Native HDR10 replays](media-server.md#native-android-4k-hdr10-replay)
 
-Run `mise run visual:android -- --flow pip-transition` for resize and orientation changes. Review both recordings frame by frame for still-visible video, stable framing, and no placeholders. The replay also checks Android's source rectangle diagnostics. Run `--flow pip-episode-handoff` for queue changes while pinned.
+Run `mise run visual:android -- --flow pip-transition` for resize and orientation changes. Add `--pip-cutout` to check the landscape-to-portrait transition with an emulated camera cutout. Review both recordings frame by frame for still-visible video and stable framing. The replay also checks the system transition logs for a rejected crop or a launcher icon overlay. Run `--flow pip-episode-handoff` for queue changes while pinned.
 
 The [SyncPlay episode PiP replay](syncplay.md#android-picture-in-picture) uses the native Android emulator and an independent stock Web viewer. It checks advancing playback while pinned, group transport from the system PiP menu, and return to the same player.
 
