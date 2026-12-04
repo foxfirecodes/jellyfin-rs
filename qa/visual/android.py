@@ -307,8 +307,8 @@ class Device:
             self.capture("episode-details")
             self.tap(98, 961)
         else:
-            # The movie's Play overlay is inside the poster hit area used by older builds.
-            self.tap(551, 1250)
+            # Search result filters push the movie card and its Play overlay further down.
+            self.tap(551, 1357)
         if wait_for_playback:
             until(f"{title} did not begin playing", lambda: self.playing(title), 18)
 
@@ -661,6 +661,7 @@ def pip_transition(device, _idle, _delayed):
         until("The launcher did not return to portrait", lambda: not device.landscape())
         require(device.playing(MOVIE), "Entering PiP paused the video")
         require(device.player_dialog() == window, "Entering PiP replaced the player window")
+        entry_log = device.adb("logcat", "-d", "-s", "WindowManagerShell:V", "ShellProtoLog:V")
         device.capture("pinned")
         x0, y0, x1, y1 = open_pip_menu(device)
         device.capture("expand-menu")
@@ -675,7 +676,6 @@ def pip_transition(device, _idle, _delayed):
         log = device.adb("logcat", "-d", "-s", "WindowManagerShell:V", "ShellProtoLog:V")
         (device.path / "transitions.log").write_bytes(log)
         device.shell("cmd", "window", "shell", "protolog", "disable-text", "WM_SHELL_PICTURE_IN_PICTURE")
-    entry_log = log.split(b"state=exiting-pip", 1)[0]
     require(b"isSourceRectHintValidForEnterPip=false" not in entry_log,
             "Android rejected the fullscreen video bounds and used its PiP fallback")
     return {name: check_pip_recording(device.path / f"{name}.webm") for name in ("enter", "expand")}

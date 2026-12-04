@@ -118,7 +118,9 @@ def increment_version(current):
     return f"{major}.{minor}.{patch + 1}"
 
 
-def publish(args, *, staged=None, finished=None, expected_revision=None):
+def publish(args, *, staged=None, finished=None, expected_revision=None, build=None):
+    if staged is None:
+        raise ValueError("Queue Android releases through the workflow runner")
     keys = args.keys.resolve()
     data = args.data.resolve()
     if keys.is_relative_to(data) or data.is_relative_to(keys):
@@ -139,11 +141,15 @@ def publish(args, *, staged=None, finished=None, expected_revision=None):
     with lock(releases):
         latest = releases / "latest.json"
         current = verified_feed(latest.read_bytes(), key) if latest.is_file() else None
-        if expected_revision is not None and current and current["revision"] == revision:
-            receipt_path = releases / f"{current['version_code']}.ship.json"
+        receipt_path = releases / f"{current['version_code']}.ship.json" if current else None
+        existing = json.loads(receipt_path.read_text()) if receipt_path and receipt_path.is_file() else {}
+        if (expected_revision is not None and current and current["revision"] == revision
+                and existing.get("release") == current
+                and "pip-transition" in existing.get("android_flows", [])
+                and set(APK_ABIS) <= apk_abis(releases / f"{current['version_code']}.apk")):
             print(f"Revision {revision} is already published as build {current['version_code']}", flush=True)
-            if finished is not None and receipt_path.is_file():
-                finished(json.loads(receipt_path.read_text()))
+            if finished is not None:
+                finished(existing)
             return
         code = args.code if args.code is not None else (current["version_code"] if current else 0) + 1
         version = args.version if args.version is not None else increment_version(current)
@@ -170,11 +176,17 @@ def publish(args, *, staged=None, finished=None, expected_revision=None):
                 "JELLYFIN_APK_COMMIT": revision,
                 "JELLYFIN_RELEASE_PUBLIC_KEY": b64(public_key),
             }
-            subprocess.run([ROOT / "scripts/build-android.sh", *args.abi], cwd=ROOT, env=env, check=True)
+            command = [ROOT / "scripts/build-android.sh", *args.abi]
+            if build is None:
+                subprocess.run(command, cwd=ROOT, env=env, check=True)
+            else:
+                build(command, env)
             size = apk.stat().st_size
             if not 0 < size <= MAX_APK:
                 raise ValueError("APK exceeds the updater's 160 MiB download limit")
             signer = apk_signer(apk)
+            if not set(APK_ABIS) <= apk_abis(apk):
+                raise ValueError("Android releases require arm64-v8a, armeabi-v7a and x86_64")
             if current:
                 previous = releases / f"{current['version_code']}.apk"
                 if signer != apk_signer(previous):
@@ -190,20 +202,23 @@ def publish(args, *, staged=None, finished=None, expected_revision=None):
             feed = write_feed(stage, release, key)
             if verified_feed(feed.read_bytes(), key) != release:
                 raise ValueError("Signed feed differs from the staged release")
-            if staged is not None:
-                receipt = staged(apk, release, signer, current)
-                if build_revision() != revision:
-                    raise ValueError("Source changed while the signed candidate was verified")
-                staged_receipt = stage / receipt_path.name
-                staged_receipt.write_text(json.dumps(receipt, indent=2) + "\n")
-                staged_receipt.replace(receipt_path)
+            receipt = staged(apk, release, signer, current)
+            if receipt.get("release") != release or "pip-transition" not in receipt.get("android_flows", []):
+                raise ValueError("Passing PiP entry and expand evidence is required for this exact APK")
+            with apk.open("rb") as artifact:
+                if hashlib.file_digest(artifact, "sha256").hexdigest() != checksum:
+                    raise ValueError("The signed APK changed during verification")
+            if build_revision() != revision:
+                raise ValueError("Source changed while the signed candidate was verified")
+            staged_receipt = stage / receipt_path.name
+            staged_receipt.write_text(json.dumps(receipt, indent=2) + "\n")
+            staged_receipt.replace(receipt_path)
             apk.replace(apk_path)
             try:
                 feed.replace(latest)
             except OSError:
                 apk_path.unlink()
-                if staged is not None:
-                    receipt_path.unlink()
+                receipt_path.unlink()
                 raise
         print(f"Published {version} ({code}) from {revision}\n{apk_path}", flush=True)
         if finished is not None:

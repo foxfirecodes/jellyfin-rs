@@ -87,6 +87,21 @@ run = "python3 control/auto_ship.py"
 description = "Serve the private tracker and Android release feed"
 run = "python3 control/server.py"
 
+[tasks.submit]
+description = "Queue the committed worktree for integration"
+run = "python3 -B control/workflow.py submit"
+
+[tasks."workflow:release"]
+description = "Queue a release of the current main revision"
+run = "python3 -B control/workflow.py release"
+
+[tasks."workflow:worker"]
+description = "Run the local integration and release queue"
+tools.java = "17"
+tools.gradle = "9.6.0"
+tools.uv = "0.11.28"
+run = "python3 -B control/workflow.py worker"
+
 [tasks."control:test"]
 description = "Test the private control server and its release feed"
 run = "python3 -m unittest discover -s control -v"

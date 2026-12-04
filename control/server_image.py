@@ -12,6 +12,7 @@ import sys
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 import release_hook
 
@@ -48,12 +49,13 @@ def is_ancestor(older, newer):
     return result.returncode == 0
 
 
-def build(revision):
+def build(revision, builder=None):
     tag = f"{IMAGE}:sha-{revision}"
     with subprocess.Popen(["git", "archive", "--format=tar", revision],
                           cwd=ROOT, stdout=subprocess.PIPE) as archive:
         try:
-            docker("build", "--platform", PLATFORM, "--build-arg", f"REVISION={revision}",
+            build_args = ("buildx", "build", "--builder", builder, "--load") if builder else ("build",)
+            docker(*build_args, "--platform", PLATFORM, "--build-arg", f"REVISION={revision}",
                    "--tag", tag, "-", stdin=archive.stdout)
         finally:
             archive.stdout.close()
@@ -103,11 +105,13 @@ def registry_image(tag):
     return Published(revision, digest, config_id)
 
 
-def publish(revision):
+def publish(revision, *, builder=None, guard=None):
     tag = f"sha-{revision}"
     published = registry_image(tag)
     if published is None:
-        built = build(revision)
+        built = build(revision, builder) if builder else build(revision)
+        if guard:
+            guard()
         docker("push", f"{IMAGE}:{tag}")
         published = registry_image(tag)
         if published is None or published.config_id != built:
@@ -123,6 +127,8 @@ def publish(revision):
             return
         raise ValueError(f":latest revision {latest.revision} is outside this release history")
     if latest != published:
+        if guard:
+            guard()
         # Promote the existing manifest by digest. A local tag change cannot alter it.
         docker("buildx", "imagetools", "create", "--prefer-index=false", "--tag",
                f"{IMAGE}:latest", f"{IMAGE}@{published.digest}")
@@ -158,16 +164,48 @@ def run(action, revision=None):
             raise ValueError(f"Revision {revision} is no longer on main")
 
 
+def workflow_push(repo, revision):
+    global ROOT
+    ROOT = repo.resolve()
+
+    def require_current():
+        if git("rev-parse", "refs/heads/main") != revision:
+            raise ValueError("main moved during the Docker release")
+
+    require_current()
+    tag = f"{IMAGE}:sha-{revision}"
+    builder = f"jellyfin-workflow-{uuid4().hex[:12]}"
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+    with (common / "jellyfin-server-image.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existed = bool(docker("image", "ls", "-q", tag, capture_output=True).stdout.strip())
+        docker("buildx", "create", "--name", builder, "--driver", "docker-container")
+        try:
+            publish(revision, builder=builder, guard=require_current)
+        finally:
+            try:
+                docker("buildx", "rm", builder)
+            finally:
+                if not existed and docker("image", "ls", "-q", tag, capture_output=True).stdout.strip():
+                    docker("image", "rm", tag)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("build", "push", "auto", "enable", "disable"))
+    parser.add_argument("action", choices=("build", "push", "auto", "enable", "disable", "workflow-push"))
     parser.add_argument("revision", nargs="?", help=argparse.SUPPRESS)
+    parser.add_argument("repository", nargs="?", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     action = args.action
-    if args.revision and action != "auto":
+    if action == "workflow-push":
+        if not args.repository or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", args.revision or ""):
+            parser.error("Workflow publication requires its pinned main revision and repository")
+    elif args.repository or args.revision and action != "auto":
         parser.error("A captured revision is only accepted from post-commit")
     try:
-        if action in ("enable", "disable"):
+        if action == "workflow-push":
+            workflow_push(args.repository, args.revision)
+        elif action in ("enable", "disable"):
             enable = action == "enable"
             release_hook.configure(ROOT, ROOT / "scripts/android-post-commit", release_hook.SERVER, enable)
             print(f"Automatic server publishing {'enabled' if enable else 'disabled'} for {ROOT}")

@@ -47,7 +47,7 @@ def layout(title, body, build="", *, wide=False, scripts=()):
 <body><header class="site-header px-4 sm:px-8">
 <div class="header-inner flex flex-wrap items-center justify-between gap-3">
 <div class="brand flex items-center gap-3"><span class="brand-mark" aria-hidden="true"></span>
-<strong>Jellyfin Rust</strong><a href="{link('/', build)}">Tickets</a></div>
+<strong>Jellyfin Rust</strong><a href="{link('/', build)}">Tickets</a><!-- workflow navigation --></div>
 <nav aria-label="Downloads" class="downloads flex flex-wrap gap-2">
 <a href="/android">Android APK</a><a href="{LINUX_DOWNLOAD_PATH}">Linux AppImage</a></nav>
 </div></header>
@@ -233,3 +233,65 @@ def trace_view(ticket_id, trace, build=""):
     formatted = escape(json.dumps(trace, indent=2))
     return layout("Playback trace", f"""<h1>Playback trace</h1>
 <p><a href="{link(f'/tickets/{ticket_id}', build)}">Ticket #{ticket_id}</a></p><pre>{formatted}</pre>""", build)
+
+
+def workflow(settings, jobs, agents, workspaces):
+    def choices(items, id_field, label_field, selected, empty):
+        options = [(str(item[id_field]), str(item.get(label_field) or item[id_field]))
+                   for item in items if item.get(id_field)]
+        if selected and all(key != selected for key, _ in options):
+            options.append((selected, f"{selected} (unavailable)"))
+        return "".join(
+            f'<option value="{escape(key, quote=True)}"{" selected" if selected == key else ""}>'
+            f"{escape(label)}</option>" for key, label in [("", empty), *options]
+        )
+
+    agent_options = choices(agents, "id", "name", settings["agent"], "No fallback agent")
+    isolated = [w for w in workspaces if w.get("isolation") == "worktree"]
+    workspace_options = choices(isolated, "workspaceId", "name", settings["workspace"],
+                                "Do not start a new agent")
+    routes = []
+    for kind, label in (("integrate", "Integration"), ("android", "Android"),
+                        ("linux", "Linux"), ("docker", "Docker")):
+        agent = choices(agents, "id", "name", settings[f"agent_{kind}"], "Use default")
+        workspace = choices(isolated, "workspaceId", "name", settings[f"workspace_{kind}"], "Use default")
+        routes.append(f"""<fieldset><legend>{label}</legend>
+<label>Agent<select name="agent_{kind}">{agent}</select></label>
+<label>Workspace<select name="workspace_{kind}">{workspace}</select></label></fieldset>""")
+    fields = "".join(
+        f'<label>{label}<input name="{name}" maxlength="{limit}" '
+        f'value="{escape(settings[name], quote=True)}"></label>'
+        for label, name, limit in (("Provider/model", "provider", 135), ("Thinking", "thinking", 80),
+                                   ("Mode", "mode", 80))
+    )
+    rows = "".join(
+        f'<li class="ticket-card"><a href="/workflow/{job["id"]}">#{job["id"]} '
+        f'{escape(job["title"] or job["kind"])}</a> '
+        f'<span>{escape(job["kind"])} · {escape(job["state"])} · '
+        f'{escape(job["result"] or job["step"])}</span></li>' for job in jobs
+    )
+    body = f"""<h1>Workflow</h1>
+<form action="/workflow/settings" method="post">
+  <fieldset><legend>Failure routing</legend>
+    <label>Fallback agent<select name="agent">{agent_options}</select></label>
+    <label>Workspace for a new agent<select name="workspace">{workspace_options}</select></label>
+    {fields}
+  </fieldset>
+  <details><summary>Overrides by job type</summary>{''.join(routes)}</details>
+  <label><input type="checkbox" name="paused" value="1"{" checked" if settings["paused"] else ""}>
+    Pause new jobs</label>
+  <button class="button" type="submit">Save settings</button>
+</form>
+<h2>Jobs</h2>
+<ul>{rows or "<li>No jobs submitted yet.</li>"}</ul>"""
+    return layout("Workflow", body)
+
+
+def workflow_job(job):
+    body = f"""<p><a href="/workflow">Workflow</a></p>
+<h1>#{job["id"]} {escape(job["title"] or job["kind"])}</h1>
+<p>{escape(job["kind"])} · {escape(job["state"])}</p>
+<p><code>{escape(job["revision"])}</code></p>
+<p>{escape(job["result"] or job["step"])}</p>
+<pre>{escape(job["log"])}</pre>"""
+    return layout(f"Workflow job {job['id']}", body)

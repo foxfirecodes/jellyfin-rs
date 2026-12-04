@@ -95,6 +95,8 @@ def run_checks(args, apk, release, signer, previous, revisions):
     android = []
     flows = android_flows(args.android_flow, automatic=bool(args.from_commit),
                           release=release, previous=previous)
+    if "pip-transition" not in flows:
+        flows.insert(0, "pip-transition")
     if flows:
         directory = ROOT / "target/visual/android"
         directory.mkdir(parents=True, exist_ok=True)

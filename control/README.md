@@ -16,6 +16,37 @@ Grant access to the listener only to the devices that should see your tickets. C
 
 The default data directory is `$XDG_DATA_HOME/jellyfin-rs-control`, with `~/.local/share` used when `XDG_DATA_HOME` is unset. Use `JELLYFIN_CONTROL_DATA` or `--data` to choose a different private data volume. SQLite stores the tickets, notes, and screenshot bytes in `tickets.sqlite3`. Back up the database using SQLite's backup command or while the service is stopped. Released APKs and the signed manifest are in `android/` under that same data directory.
 
+## Integration and release workflow
+
+The **Workflow** page shows jobs, their current step, and the tail of the log. Jobs have their own IDs and work independently of tickets. Configure an idle Paseo agent or a worktree where Paseo can start an agent for repairs. Each job type can override the default routing. With no matching idle agent or eligible workspace, the failure remains visible in the tracker.
+
+Enable Workflow on the **direct loopback listener**. Keep the network-facing tracker listener for reports and downloads. Both can use the same private data directory.
+
+```sh
+mise run control:serve -- --workflow
+mise run workflow:worker -- --repo /path/to/repo
+```
+
+Run the worker as a separate supervised process with the tools and credentials normally used to build and release the repository. Its repository argument must be the canonical checkout on clean local `main`. Keep the canonical checkout and signing and registry credentials under the operator or runner's control. This configuration trusts local users who can directly access the listener. Do not proxy the Workflow endpoints or grant untrusted users that host account. OS permissions or protected ref rules are needed to prevent someone with direct Git or publication access from bypassing the runner.
+
+Agents commit normally and submit from their worktrees.
+
+```sh
+mise run submit
+mise run submit -- --wait
+mise run workflow:release -- android --notes "Improved playback" --wait
+```
+
+Use `linux` or `docker` for those releases. The queue pins full Git revisions. The runner stages integration in a temporary worktree, runs checks selected from the combined diff, then fast-forwards `main` only if the base still matches. A docs-only submission gets a diff check. Tracker and source changes add their relevant suites. Git commits and pushes stay outside this process. Releases are separate requests. Android uses the same signed APK for the mandatory PiP replay and publication, requires all three ABIs, and verifies the served APK against the signed feed.
+
+A failed check leaves the previous release available or leaves `main` at its previous revision. After resolving a failure, submit the new commit. Resubmit an interrupted release after checking the live build. Duplicate active or successful submissions for the same kind and commit reuse their job. A paused queue finishes the running job before waiting.
+
+Each job cleans up its temporary checkout, test outputs, and staged downloads. The runner keeps the most recent 64 finished jobs with at most 20 KB of log each, one Cargo cache with a 15 GiB pruning threshold, and up to four APKs published by this workflow for rollback. Previously published APKs and unrelated caches are outside that retention policy. Docker uses a disposable builder. The runner refuses jobs with less than 6 GiB free after cache cleanup and stops supervised commands if disk space falls below 2 GiB.
+
+### Review with isolated data
+
+From the review checkout, run `python3 -B control/server.py --workflow --port 18787 --data target/workflow-preview` and open **Workflow** at `http://127.0.0.1:18787/workflow`. To exercise the runner without changing the real checkout, use a throwaway repository with a clean `main` and run the worker with `--repo`, `--data`, and `--url` pointing to the fixture. Use `--once` for one job.
+
 ## File and triage reports
 
 Use **Desktop**, **Android**, or **Server** to filter the tracker. **List** adds a status filter. **Board** shows status columns with the highest-priority tickets first. Use **Move** on a board card to update its status.
