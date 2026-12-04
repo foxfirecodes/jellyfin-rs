@@ -12,7 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from common import MAX_APK, PACKAGE, data_dir, signing_dir
+from common import MAX_APK, PACKAGE, signing_dir
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -225,32 +225,29 @@ def publish(args, *, staged=None, finished=None, expected_revision=None, build=N
             finished(receipt)
 
 
+def verify_served_apk(url, manifest, key):
+    from urllib.request import urlopen
+
+    with urlopen(url + "/api/releases/android", timeout=20) as response:
+        if verified_feed(response.read(), key) != manifest:
+            raise ValueError("The tracker is not serving the signed Android manifest")
+    with urlopen(f"{url}/downloads/android/{manifest['version_code']}.apk", timeout=20) as response:
+        if (response.headers.get("Content-Length") != str(manifest["size"])
+                or hashlib.file_digest(response, "sha256").hexdigest() != manifest["sha256"]):
+            raise ValueError("The served APK differs from the signed manifest")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Sign and publish Jellyfin Rust Android releases")
-    commands = parser.add_subparsers(dest="command", required=True)
-    init = commands.add_parser("init")
-    init.add_argument("--keys", type=Path, default=signing_dir())
-    release = commands.add_parser("publish")
-    release.add_argument("code", type=int)
-    release.add_argument("version")
-    release.add_argument("--data", type=Path, default=data_dir())
-    release.add_argument("--keys", type=Path, default=signing_dir())
-    release.add_argument("--abi", action="append", choices=APK_ABIS, default=[])
-    notes = release.add_mutually_exclusive_group()
-    notes.add_argument("--notes", default="")
-    notes.add_argument("--notes-file", type=Path)
+    parser = argparse.ArgumentParser(description="Initialize the Android release signing keys")
+    parser.add_argument("command", choices=("init",))
+    parser.add_argument("--keys", type=Path, default=signing_dir())
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        if args.command == "init":
-            initialize(args.keys)
-        else:
-            publish(args)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        print(f"Android release: {error}", file=sys.stderr)
-        return 1
-    return 0
+        initialize(args.keys)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

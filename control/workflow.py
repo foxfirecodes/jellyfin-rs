@@ -199,16 +199,15 @@ class Runner:
             self.command(job["id"], step, command, checkout, env)
         self.require_current_main(base, clean=True)
         git(self.repo, "-c", "core.hooksPath=/dev/null", "merge", "--ff-only", candidate)
-        return f"Integrated {candidate[:12]}"
+        return f"Integrated {candidate}"
 
     def android(self, job, checkout, env, revision):
         from release import APK_ABIS
         import release
-        import ship
 
-        release.ROOT = ship.ROOT = checkout
+        release.ROOT = checkout
         args = SimpleNamespace(keys=signing_dir(), data=self.queue.directory, code=None, version=None,
-                               notes=job["notes"], notes_file=None, abi=[], url=self.url, dist=checkout / "dist")
+                               notes=job["notes"], notes_file=None, abi=[])
         verified = []
         short = git(checkout, "rev-parse", "--short=12", revision)
 
@@ -231,7 +230,7 @@ class Runner:
                     "tickets": [], "checks": [], "android_flows": flows, "evidence": None}
 
         def finished(receipt):
-            ship.serve_verified_apk(args, receipt)
+            release.verify_served_apk(self.url, receipt["release"], args.keys / "feed.pem")
             verified.append(receipt["release"])
 
         def build(command, signing_environment):
@@ -280,13 +279,14 @@ class Runner:
         with urlopen(f"{self.url}/downloads/linux/{LINUX_APPIMAGE}", timeout=20) as served:
             if hashlib.file_digest(served, "sha256").hexdigest() != digest:
                 raise JobError("Served AppImage checksum differs")
-        return f"Published AppImage {digest[:12]}"
+        return f"Published AppImage {digest}"
 
     def docker(self, job, checkout, env, revision):
         self.require_current_main(revision)
         # Build from the committed snapshot and verify both public tags.
-        command = [sys.executable, "-B", str(SCRIPT_ROOT / "control/server_image.py"),
-                   "workflow-push", revision, str(self.repo)]
+        program = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                   "from server_image import workflow_push; workflow_push(Path(sys.argv[2]), sys.argv[3])")
+        command = [sys.executable, "-B", "-c", program, str(SCRIPT_ROOT / "control"), str(self.repo), revision]
         self.command(job["id"], "Docker build, push and verification", command, checkout, env)
         return f"Published Docker {revision[:12]}"
 
@@ -334,6 +334,10 @@ class Runner:
                 if job is not None:
                     try:
                         result = self.run_job(job)
+                    except KeyboardInterrupt:
+                        self.queue.finish(job["id"], "interrupted", "Workflow runner stopped",
+                                          self.log.decode(errors="replace"))
+                        raise
                     except (JobError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                         if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
                             self.record(str(exc.stderr).encode())

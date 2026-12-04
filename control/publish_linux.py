@@ -1,9 +1,8 @@
-import argparse
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from common import LINUX_APPIMAGE, data_dir
+from common import LINUX_APPIMAGE
 
 
 def publish(source, directory):
@@ -23,18 +22,3 @@ def publish(source, directory):
             staged.chmod(0o600)
             staged.replace(release)
     return release
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Publish the Linux AppImage to the private tracker")
-    parser.add_argument("appimage", nargs="?", type=Path, default=Path("dist") / LINUX_APPIMAGE)
-    parser.add_argument("--data", type=Path, default=data_dir())
-    args = parser.parse_args()
-    try:
-        print(publish(args.appimage, args.data))
-    except (OSError, ValueError) as error:
-        parser.exit(1, f"{error}\n")
-
-
-if __name__ == "__main__":
-    main()

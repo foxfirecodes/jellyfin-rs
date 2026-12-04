@@ -5,6 +5,7 @@ import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
@@ -66,6 +67,16 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(list((repo / "target" / "workflow").glob("job-*")), [])
         self.assertEqual(android_flows(repo, {"revision": baseline}, incoming), ["pip-transition"])
         self.assertIn("pip-transition", android_flows(repo, None, incoming))
+        git(repo, "switch", "-qc", "failing-docs")
+        (repo / "README.md").write_text("# Trailing whitespace  \n")
+        git(repo, "add", "README.md")
+        git(repo, "commit", "-qm", "Broken diff")
+        blocked = self.queue.submit({"kind": "integrate", "revision": git(repo, "rev-parse", "HEAD")})
+        git(repo, "switch", "-q", "main")
+        Runner(repo, self.queue, "http://127.0.0.1:1").loop(once=True)
+        self.assertEqual(self.queue.get(blocked["id"])["state"], "failed")
+        self.assertEqual(git(repo, "rev-parse", "HEAD"), incoming)
+        self.assertEqual(list((repo / "target" / "workflow").glob("job-*")), [])
 
     def test_tracker_only_accepts_jobs_on_workflow_listener(self):
         server = ControlServer(("127.0.0.1", 0), self.root / "tracker", [], workflow=True)
@@ -80,6 +91,18 @@ class WorkflowTest(unittest.TestCase):
         request = Request(origin + "/api/workflow/jobs", data=payload, headers=headers)
         with urlopen(request, timeout=4) as response:
             self.assertEqual(json.load(response)["state"], "queued")
+        form = Request(origin + "/workflow/settings",
+                       data=urlencode({"paused": "1", "agent_android": "agent-1"}).encode(),
+                       headers={"Origin": origin, "Content-Type": "application/x-www-form-urlencoded"})
+        with patch("server.workflow_choices", return_value=(
+            [{"id": "agent-1", "name": "<configured agent>"}],
+            [{"workspaceId": "ws_1", "name": "Repair", "isolation": "worktree"}],
+        )):
+            with urlopen(form, timeout=4) as response:
+                page = response.read().decode()
+        self.assertIn("Workflow", page)
+        self.assertIn('<option value="agent-1" selected>&lt;configured agent&gt;</option>', page)
+        self.assertIsNone(server.workflow.claim())
         with self.assertRaises(HTTPError) as forbidden:
             urlopen(Request(request.full_url, data=payload, headers=headers | {
                 "X-Forwarded-For": "192.0.2.1"}), timeout=4)

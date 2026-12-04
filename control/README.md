@@ -88,55 +88,13 @@ mise run tickets -- update 42 --project server --priority P1
 
 Keep report data and screenshots on the private service. Use the disposable Jellyfin fixture for test artifacts and scrub private setup details from commits, PRs, and release notes.
 
-## Publish Linux builds
+## Client downloads and signing
 
-```sh
-mise run linux:appimage
-mise run linux:publish
-```
+The tracker header links to the latest Linux x86-64 AppImage and Android APK. The workflow runner publishes both from committed revisions. Use `mise run linux:appimage` for a local build. Make a downloaded AppImage executable with `chmod +x jellyfin-rs-linux-x86_64.AppImage`.
 
-**Linux AppImage** in the tracker header downloads the latest published x86-64 build. Publishing replaces the previous download in `linux/` under the control data directory. Use `mise run linux:publish -- /path/to/build.AppImage` to publish a specific build, and pass `--data` if your control service uses a custom directory. After downloading, make the file executable with `chmod +x jellyfin-rs-linux-x86_64.AppImage`.
+Initialize Android signing once with `mise run android:release-init`. Signing defaults to `$XDG_STATE_HOME/jellyfin-rs-signing`, falling back to `~/.local/state`. Set `JELLYFIN_SIGNING_DIR` to use another location. Back up the keystore, password file and feed key together and keep them separate from the tracker data volume.
 
-## Publish Android updates
-
-Use JDK 17, OpenSSL, Python 3.11 or newer, and the existing Android build prerequisites. Initialize signing once. Publish each release with a higher numeric Android version code.
-
-```sh
-mise run android:release-init
-mise run android:release -- 1 0.2.0 --notes "Android updates and private tickets"
-mise run android:release -- 2 0.2.1 --notes-file /tmp/release-notes.txt
-```
-
-The signing directory defaults to `$XDG_STATE_HOME/jellyfin-rs-signing`, with `~/.local/state` used when `XDG_STATE_HOME` is unset. Override it with `JELLYFIN_SIGNING_DIR` or `--keys`. Back up the APK keystore, password file, and release feed key together. For a separate control host or service account, give it access to the published data volume and keep the signing directory accessible only to the release builder. The release task embeds the feed public key, signs the APK, and publishes its exact hash and version in the signed feed after the APK is ready.
-
-### Ship a batch of fixes
-
-On the private release machine, install the local Git hook once with `mise run android:auto-ship -- enable`. Add an `Android-Release` trailer to the commit on `main` when the batch is ready to ship.
-
-Make ordinary commits during iteration and run the focused check for the fix you're working on. Put the trailer on the last fix commit, or use a release commit after the fixes are already committed.
-
-```sh
-git commit --allow-empty -m "Publish Android playback fixes" -m "Android-Release: 42, 43"
-```
-
-The commit waits for the release checks. A successful build goes to the private updater and the selected tickets receive the build number. Missing, blocked, and closed tickets are skipped. Use `Android-Release: no-tickets` for an app update without a ticket. Commits without the trailer and commits on other branches skip publishing. Put only ticket numbers in the trailer and keep private report details in the tracker.
-
-The hook runs the standard Rust and tracker checks. It selects Android replays from the full diff against the last signed release. Native Android player and shared playback changes run the lifecycle suite. Queue changes run the episode handoff replay. If the previous revision is unavailable, the hook runs the full lifecycle suite. Add an `Android-QA: pip-dismiss-resume` trailer in the same paragraph as `Android-Release` to request an additional replay. Pass `--help` to `mise run visual:android --` for replay names. Use `all` to run the whole suite.
-
-A failed build or check leaves the previous update available and adds the failing step to the selected open tickets. Retry the current commit with `mise run android:auto-ship`. If the updater already serves that revision, the retry reuses its build. To turn off Android autoship, run `mise run android:auto-ship -- disable`. The shared hook stays installed when [server image publishing](../server/README.md#build-and-tag) is enabled.
-
-#### Manual publishing and recovery
-
-Commit the fixes and use the same private data volume as the running control server.
-
-```sh
-mise run ship -- --ticket 42 --ticket 43 --android-flow all --notes "Improved playback recovery"
-mise run ship -- --quick --ticket 44 --android-flow episode-handoff --notes "Fixed episode transitions"
-```
-
-The batch chooses the next version code and patch version by default. Use `--version` to choose a different version name or `--no-tickets` for a release without ticket changes. The default runs Rust lint and tests and the tracker tests. `--quick` runs the tracker tests and any additional checks you select. Use repeatable `--android-flow` to test the signed candidate on the emulator, and `--compare-previous` to capture the previous release in the same run. The [Android replay runbook](../qa/visual/README.md#android-playback-lifecycle-replays) lists cases and prerequisites.
-
-The task verifies the signer and the signed feed before publishing. It then reads back the feed and APK from the configured server, verifies the exact APK hash, updates `dist/jellyfin-rs-android.apk`, and records the version and checks on the selected private tickets. A ticket with new activity during the batch stays available for triage. If delivery verification was interrupted, use `mise run ship -- --resume CODE` with the same server and directories while that build is current.
+If the old post-commit hook was installed, remove its symlink only if it points to this checkout’s former `scripts/android-post-commit`. Queue future releases with `mise run workflow:release`.
 
 Install the first release from **Android APK** in the portal. The application ID is `dev.foxfirecodes.jellyfinrs`. Android treats pre-release prototypes with the former `org.jellyfin.rust` ID as separate apps, so configure the new installation once. Jellyfin retains server-side library and playback data. Android requires a matching signer for in-place updates to the same application ID.
 

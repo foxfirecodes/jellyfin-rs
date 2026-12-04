@@ -11,9 +11,7 @@ mise run docker:build
 image=ghcr.io/foxfirecodes/jellyfin-rs:latest
 ```
 
-To publish from `main`, sign in to GHCR with package write access and run `mise run docker:push`. The task publishes `:sha-<full commit>`, promotes its manifest to `:latest`, and verifies both anonymously. Retrying reuses an already-published revision tag. Compose can follow `:latest` with a normal pull or pin the manifest digest for an exact deployment. [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
-
-On the local release checkout, `mise run docker:auto-publish -- enable` installs or reuses the post-commit hook. Commits on `main` that change the Docker build inputs or server build script publish automatically. Documentation and client changes outside the Docker context skip the build. The build uses the committed tree. This checkout and its worktrees serialize releases, and an older revision leaves a newer `:latest` in place. Run `mise run docker:push` to retry from `main`, or use `mise run docker:auto-publish -- disable` to turn off server publishing independently of Android.
+Queue a server release with `mise run workflow:release -- docker --wait`. The [workflow runner](../control/README.md#integration-and-release-workflow) builds from the pinned main commit, verifies the revision tag on GHCR, and promotes its digest to `:latest`. Configure GHCR package write access for the runner account.
 
 ## Compose with Traefik
 
