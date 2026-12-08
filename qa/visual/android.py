@@ -667,6 +667,7 @@ def pip_transition(device, _idle, _delayed):
         until("The launcher did not return to portrait", lambda: not device.landscape())
         require(device.playing(MOVIE), "Entering PiP paused the video")
         require(device.player_dialog() == window, "Entering PiP replaced the player window")
+        entry_log = device.adb("logcat", "-d", "-s", "WindowManagerShell:V", "ShellProtoLog:V")
         device.capture("pinned")
         x0, y0, x1, y1 = open_pip_menu(device)
         device.capture("expand-menu")
@@ -681,7 +682,6 @@ def pip_transition(device, _idle, _delayed):
         log = device.adb("logcat", "-d", "-s", "WindowManagerShell:V", "ShellProtoLog:V")
         (device.path / "transitions.log").write_bytes(log)
         device.shell("cmd", "window", "shell", "protolog", "disable-text", "WM_SHELL_PICTURE_IN_PICTURE")
-    entry_log = re.split(rb"to=(?:state=)?exiting-pip\b", log, maxsplit=1)[0]
     require(b"isSourceRectHintValidForEnterPip=false" not in entry_log,
             "Android rejected the fullscreen video bounds and used its PiP fallback")
     require(b"swipe_to_pip_overlay=Surface" not in entry_log,

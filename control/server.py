@@ -5,6 +5,7 @@ from email.parser import BytesParser
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from ipaddress import ip_address
 import logging
 import os
 from pathlib import Path
@@ -15,14 +16,21 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from common import LINUX_APPIMAGE, LINUX_DOWNLOAD_PATH, MAX_SCREENSHOT, STATUSES, data_dir, origin
 import pages
 from store import Invalid, Missing, Store, event_cursor, field, legacy_project, positive_id, project_key
+from workflow_paseo import choices as workflow_choices
+from workflow_queue import WorkflowQueue
 
 
 MAX_BODY = (MAX_SCREENSHOT + 2) // 3 * 4 + 65536
 
 
 class ControlServer(ThreadingHTTPServer):
-    def __init__(self, address, directory, origins):
+    def __init__(self, address, directory, origins, *, workflow=False):
+        if workflow and (not ip_address(address[0]).is_loopback
+                         or any(urlsplit(value).hostname not in ("localhost", "127.0.0.1", "::1")
+                                for value in origins)):
+            raise ValueError("Enable Workflow only on a loopback control listener")
         self.store = Store(directory)
+        self.workflow = WorkflowQueue(directory) if workflow else None
         self.releases = directory / "android"
         self.linux_appimage = directory / "linux" / LINUX_APPIMAGE
         self.origins = frozenset(origins)
@@ -65,6 +73,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def document(self, body, status=200):
+        if self.server.workflow is not None:
+            body = body.replace("<!-- workflow navigation -->", '<a href="/workflow">Workflow</a>', 1)
         self.send(status, body, "text/html; charset=utf-8")
 
     def json(self, body, status=200):
@@ -152,7 +162,9 @@ class Handler(BaseHTTPRequestHandler):
                           "text/plain; charset=utf-8")
                 return
         store = self.server.store
-        if path == "/api/inbox" and not post:
+        if path == "/workflow" or path.startswith("/workflow/") or path.startswith("/api/workflow/"):
+            self.workflow(path, post)
+        elif path == "/api/inbox" and not post:
             query = parse_qs(target.query, max_num_fields=8)
             since = query.get("since", [None])[-1]
             after = query.get("after", ["0"])[-1]
@@ -283,6 +295,28 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raise Missing("Unknown endpoint")
 
+    def workflow(self, path, post):
+        queue = self.server.workflow
+        if queue is None:
+            raise Missing("Workflow is available on the local control listener")
+        if any(header in self.headers for header in ("Forwarded", "X-Forwarded-For", "X-Real-IP")):
+            self.failure(403, "Use the local control listener directly")
+            return
+        if path == "/api/workflow/jobs" and post:
+            self.json(queue.submit(self.json_body()))
+        elif not post and (match := re.fullmatch(r"/api/workflow/jobs/([1-9]\d{0,17})", path)):
+            self.json(queue.get(int(match[1])))
+        elif path == "/workflow" and not post:
+            self.document(pages.workflow(queue.settings(), queue.list(), *workflow_choices()))
+        elif path == "/workflow/settings" and post:
+            values, _ = self.form()
+            queue.configure(values)
+            self.redirect("/workflow")
+        elif not post and (match := re.fullmatch(r"/workflow/([1-9]\d{0,17})", path)):
+            self.document(pages.workflow_job(queue.get(int(match[1]))))
+        else:
+            raise Missing("Unknown workflow endpoint")
+
     def dispatch(self):
         try:
             self.route()
@@ -314,10 +348,11 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--origin", type=origin, action="append", default=[])
+    parser.add_argument("--workflow", action="store_true", help="Enable the workflow queue on loopback")
     args = parser.parse_args()
     os.umask(0o077)
     origins = args.origin or [f"http://{args.bind}:{args.port}", f"http://localhost:{args.port}"]
-    with ControlServer((args.bind, args.port), args.data, origins) as server:
+    with ControlServer((args.bind, args.port), args.data, origins, workflow=args.workflow) as server:
         print(f"Jellyfin Rust control listening on {args.bind}:{server.server_port}", flush=True)
         try:
             server.serve_forever()

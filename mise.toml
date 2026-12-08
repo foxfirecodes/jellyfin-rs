@@ -13,13 +13,6 @@ run = "cargo build --locked --release --bin jellyfin-rs"
 description = "Build the committed linux/amd64 Jellyfin server image"
 run = "python3 -B control/server_image.py build"
 
-[tasks."docker:push"]
-description = "Publish and verify the committed main server image on GHCR"
-run = "python3 -B control/server_image.py push"
-
-[tasks."docker:auto-publish"]
-description = "Enable or disable local post-commit GHCR publishing"
-run = "python3 -B control/server_image.py"
 
 [tasks."transcode:matrix"]
 description = "Run the disposable HTTP transcoding matrix or a selected benchmark"
@@ -29,10 +22,6 @@ run = "python3 -B qa/server/transcode_matrix.py"
 description = "Build a Linux x86-64 AppImage with GStreamer plugins"
 depends = ["build"]
 run = "./scripts/build-linux-appimage.sh"
-
-[tasks."linux:publish"]
-description = "Publish the Linux x86-64 AppImage in the private tracker"
-run = "python3 control/publish_linux.py"
 
 [tasks.fmt]
 description = "Format Rust code"
@@ -73,19 +62,25 @@ description = "Create the long-lived Android signing keys"
 tools.java = "17"
 run = "python3 control/release.py init"
 
-[tasks."android:release"]
-description = "Build, sign, and publish a numbered Android release"
-tools.java = "17"
-tools.gradle = "9.6.0"
-run = "python3 control/release.py publish"
-
-[tasks."android:auto-ship"]
-description = "Enable, disable, or retry publishing verified Android fix commits"
-run = "python3 control/auto_ship.py"
 
 [tasks."control:serve"]
 description = "Serve the private tracker and Android release feed"
 run = "python3 control/server.py"
+
+[tasks.submit]
+description = "Queue the committed worktree for integration"
+run = "python3 -B control/workflow.py submit"
+
+[tasks."workflow:release"]
+description = "Queue a release of the current main revision"
+run = "python3 -B control/workflow.py release"
+
+[tasks."workflow:worker"]
+description = "Run the local integration and release queue"
+tools.java = "17"
+tools.gradle = "9.6.0"
+tools.uv = "0.11.28"
+run = "python3 -B control/workflow.py worker"
 
 [tasks."control:test"]
 description = "Test the private control server and its release feed"
@@ -165,12 +160,6 @@ run = [
 [tasks."visual:scroll-calibration"]
 description = "Compare Linux trackpad travel in Jellyfin and your browser"
 run = "cargo run --locked --release --features flow-qa --bin jellyfin-rs -- --scroll-calibration"
-
-[tasks.ship]
-description = "Verify and publish a signed Android release and update the private tickets"
-tools.java = "17"
-tools.gradle = "9.6.0"
-run = "python3 control/ship.py"
 
 [tasks."visual:writable"]
 description = "Run the isolated writable Jellyfin admin fixture or verify its mutations"

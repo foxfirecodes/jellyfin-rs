@@ -16,6 +16,37 @@ Grant access to the listener only to the devices that should see your tickets. C
 
 The default data directory is `$XDG_DATA_HOME/jellyfin-rs-control`, with `~/.local/share` used when `XDG_DATA_HOME` is unset. Use `JELLYFIN_CONTROL_DATA` or `--data` to choose a different private data volume. SQLite stores the tickets, notes, and screenshot bytes in `tickets.sqlite3`. Back up the database using SQLite's backup command or while the service is stopped. Released APKs and the signed manifest are in `android/` under that same data directory.
 
+## Integration and release workflow
+
+The **Workflow** page shows jobs, their current step, and the tail of the log. Jobs have their own IDs and work independently of tickets. Configure an idle Paseo agent or a worktree where Paseo can start an agent for repairs. Each job type can override the default routing. With no matching idle agent or eligible workspace, the failure remains visible in the tracker.
+
+Enable Workflow on the **direct loopback listener**. Keep the network-facing tracker listener for reports and downloads. Both can use the same private data directory.
+
+```sh
+mise run control:serve -- --workflow
+mise run workflow:worker -- --repo /path/to/repo
+```
+
+Run the worker as a separate supervised process with the tools and credentials normally used to build and release the repository. Its repository argument must be the canonical checkout on clean local `main`. Keep the canonical checkout and signing and registry credentials under the operator or runner's control. This configuration trusts local users who can directly access the listener. Do not proxy the Workflow endpoints or grant untrusted users that host account. OS permissions or protected ref rules are needed to prevent someone with direct Git or publication access from bypassing the runner.
+
+Agents commit normally and submit from their worktrees.
+
+```sh
+mise run submit
+mise run submit -- --wait
+mise run workflow:release -- android --notes "Improved playback" --wait
+```
+
+Use `linux` or `docker` for those releases. The queue pins full Git revisions. The runner stages integration in a temporary worktree, runs checks selected from the combined diff, then fast-forwards `main` only if the base still matches. A docs-only submission gets a diff check. Tracker and source changes add their relevant suites. Git commits and pushes stay outside this process. Releases are separate requests. Android uses the same signed APK for the mandatory PiP replay and publication, requires all three ABIs, and verifies the served APK against the signed feed.
+
+A failed check leaves the previous release available or leaves `main` at its previous revision. After resolving a failure, submit the new commit. Resubmit an interrupted release after checking the live build. Duplicate active or successful submissions for the same kind and commit reuse their job. A paused queue finishes the running job before waiting.
+
+The runner stages jobs in the ignored `.workflow-runs/` directory and cleans up temporary checkouts, test outputs, and staged downloads. It keeps the most recent 64 finished jobs with at most 20 KB of log each, one Cargo cache under `target/` with a 15 GiB pruning threshold, and up to four APKs published by this workflow for rollback. Previously published APKs and unrelated caches are outside that retention policy. Docker uses a disposable builder. The runner refuses jobs with less than 6 GiB free after cache cleanup and stops supervised commands if disk space falls below 2 GiB.
+
+### Review with isolated data
+
+Set `preview=$(mktemp -d)` and run `python3 -B control/server.py --workflow --port 18787 --data "$preview"`. Open **Workflow** at `http://127.0.0.1:18787/workflow` and remove the temporary directory after stopping the preview. To exercise the runner without changing the real checkout, use a throwaway repository with a clean `main` and run the worker with `--repo`, `--data`, and `--url` pointing to the fixture. Use `--once` for one job.
+
 ## File and triage reports
 
 Use **Desktop**, **Android**, or **Server** to filter the tracker. **List** adds a status filter. **Board** shows status columns with the highest-priority tickets first. Use **Move** on a board card to update its status.
@@ -57,55 +88,13 @@ mise run tickets -- update 42 --project server --priority P1
 
 Keep report data and screenshots on the private service. Use the disposable Jellyfin fixture for test artifacts and scrub private setup details from commits, PRs, and release notes.
 
-## Publish Linux builds
+## Client downloads and signing
 
-```sh
-mise run linux:appimage
-mise run linux:publish
-```
+The tracker header links to the latest Linux x86-64 AppImage and Android APK. The workflow runner publishes both from committed revisions. Use `mise run linux:appimage` for a local build. Make a downloaded AppImage executable with `chmod +x jellyfin-rs-linux-x86_64.AppImage`.
 
-**Linux AppImage** in the tracker header downloads the latest published x86-64 build. Publishing replaces the previous download in `linux/` under the control data directory. Use `mise run linux:publish -- /path/to/build.AppImage` to publish a specific build, and pass `--data` if your control service uses a custom directory. After downloading, make the file executable with `chmod +x jellyfin-rs-linux-x86_64.AppImage`.
+Initialize Android signing once with `mise run android:release-init`. Signing defaults to `$XDG_STATE_HOME/jellyfin-rs-signing`, falling back to `~/.local/state`. Set `JELLYFIN_SIGNING_DIR` to use another location. Back up the keystore, password file and feed key together and keep them separate from the tracker data volume.
 
-## Publish Android updates
-
-Use JDK 17, OpenSSL, Python 3.11 or newer, and the existing Android build prerequisites. Initialize signing once. Publish each release with a higher numeric Android version code.
-
-```sh
-mise run android:release-init
-mise run android:release -- 1 0.2.0 --notes "Android updates and private tickets"
-mise run android:release -- 2 0.2.1 --notes-file /tmp/release-notes.txt
-```
-
-The signing directory defaults to `$XDG_STATE_HOME/jellyfin-rs-signing`, with `~/.local/state` used when `XDG_STATE_HOME` is unset. Override it with `JELLYFIN_SIGNING_DIR` or `--keys`. Back up the APK keystore, password file, and release feed key together. For a separate control host or service account, give it access to the published data volume and keep the signing directory accessible only to the release builder. The release task embeds the feed public key, signs the APK, and publishes its exact hash and version in the signed feed after the APK is ready.
-
-### Ship a batch of fixes
-
-On the private release machine, install the local Git hook once with `mise run android:auto-ship -- enable`. Add an `Android-Release` trailer to the commit on `main` when the batch is ready to ship.
-
-Make ordinary commits during iteration and run the focused check for the fix you're working on. Put the trailer on the last fix commit, or use a release commit after the fixes are already committed.
-
-```sh
-git commit --allow-empty -m "Publish Android playback fixes" -m "Android-Release: 42, 43"
-```
-
-The commit waits for the release checks. A successful build goes to the private updater and the selected tickets receive the build number. Missing, blocked, and closed tickets are skipped. Use `Android-Release: no-tickets` for an app update without a ticket. Commits without the trailer and commits on other branches skip publishing. Put only ticket numbers in the trailer and keep private report details in the tracker.
-
-The hook runs the standard Rust and tracker checks. It selects Android replays from the full diff against the last signed release. Native Android player and shared playback changes run the lifecycle suite. Queue changes run the episode handoff replay. If the previous revision is unavailable, the hook runs the full lifecycle suite. Add an `Android-QA: pip-dismiss-resume` trailer in the same paragraph as `Android-Release` to request an additional replay. Pass `--help` to `mise run visual:android --` for replay names. Use `all` to run the whole suite.
-
-A failed build or check leaves the previous update available and adds the failing step to the selected open tickets. Retry the current commit with `mise run android:auto-ship`. If the updater already serves that revision, the retry reuses its build. To turn off Android autoship, run `mise run android:auto-ship -- disable`. The shared hook stays installed when [server image publishing](../server/README.md#build-and-tag) is enabled.
-
-#### Manual publishing and recovery
-
-Commit the fixes and use the same private data volume as the running control server.
-
-```sh
-mise run ship -- --ticket 42 --ticket 43 --android-flow all --notes "Improved playback recovery"
-mise run ship -- --quick --ticket 44 --android-flow episode-handoff --notes "Fixed episode transitions"
-```
-
-The batch chooses the next version code and patch version by default. Use `--version` to choose a different version name or `--no-tickets` for a release without ticket changes. The default runs Rust lint and tests and the tracker tests. `--quick` runs the tracker tests and any additional checks you select. Use repeatable `--android-flow` to test the signed candidate on the emulator, and `--compare-previous` to capture the previous release in the same run. The [Android replay runbook](../qa/visual/README.md#android-playback-lifecycle-replays) lists cases and prerequisites.
-
-The task verifies the signer and the signed feed before publishing. It then reads back the feed and APK from the configured server, verifies the exact APK hash, updates `dist/jellyfin-rs-android.apk`, and records the version and checks on the selected private tickets. A ticket with new activity during the batch stays available for triage. If delivery verification was interrupted, use `mise run ship -- --resume CODE` with the same server and directories while that build is current.
+If the old post-commit hook was installed, remove its symlink only if it points to this checkout’s former `scripts/android-post-commit`. Queue future releases with `mise run workflow:release`.
 
 Install the first release from **Android APK** in the portal. The application ID is `dev.foxfirecodes.jellyfinrs`. Android treats pre-release prototypes with the former `org.jellyfin.rust` ID as separate apps, so configure the new installation once. Jellyfin retains server-side library and playback data. Android requires a matching signer for in-place updates to the same application ID.
 

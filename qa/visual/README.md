@@ -135,7 +135,7 @@ With no candidate specified, the task builds an x86_64 debug APK. Use `--apk` or
 
 Use `--emulator-port` and `--fixture-port` when running a phone replay beside another worktree. Reserve both the even emulator port and the following ADB port.
 
-Omit `--flow` to run all cases after a broad player change. The [Android release hook](../../control/README.md#ship-a-batch-of-fixes) selects replays on the signed release APK once per batch.
+Omit `--flow` to run all cases after a broad player change. The [workflow runner](../../control/README.md#integration-and-release-workflow) replays the exact signed release APK before publishing it.
 
 ### Android TV remote replay
 

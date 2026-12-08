@@ -1,5 +1,7 @@
 # Jellyfin Rust behavior
 
+When asked to implement a change, work in an isolated branch and commit the result. Use `mise run submit` to queue it for integration when the local Workflow service is enabled. Use `mise run submit -- --wait` if the user is waiting on the outcome. Keep requests for exploration or branch-only review on their branch. For an explicitly requested release, use `mise run workflow:release -- <android|linux|docker> --wait`. Report the job link and its outcome. The runner decides which checks are required.
+
 Before changing behavior, read the spec for each affected surface. During iteration, run the smallest check that exercises the behavior you changed. Reuse a baseline capture while its build, fixture, and scenario stay the same. Run broader checks when a change reaches shared behavior or when the batch is ready to ship. Keep deliberate behavior changes, their specs, and the relevant regression checks in the same change. Report which checks ran and the platform, player, or client pairing they covered.
 
 | When touching | Read |

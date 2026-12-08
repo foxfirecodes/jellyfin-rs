@@ -3,7 +3,6 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 from tarfile import open as open_tar
 from tempfile import TemporaryDirectory
@@ -11,7 +10,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import release_hook
 import server_image
 
 
@@ -44,34 +42,6 @@ class ServerImageTest(unittest.TestCase):
         self.git("add", "--", path)
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD")
-
-    def test_hook_publishes_committed_image_inputs_only_on_enabled_main(self):
-        source = self.commit("server/src/main.rs", "original")
-        with patch.object(server_image, "publish") as publish:
-            server_image.run("auto")
-            publish.assert_not_called()
-            self.git("config", release_hook.SERVER, "true")
-            self.commit("server/README.md", "docs")
-            server_image.run("auto")
-            self.commit("src/client/player.rs", "client")
-            server_image.run("auto")
-            publish.assert_not_called()
-            self.git("switch", "-qc", "feature")
-            self.commit("server/src/main.rs", "feature branch")
-            server_image.run("auto")
-            publish.assert_not_called()
-            self.git("switch", "-q", "main")
-            # A delayed hook still has the applicable commit captured before a newer docs commit.
-            server_image.run("auto", source)
-            publish.assert_called_once_with(source)
-            publish.reset_mock()
-            build_change = self.commit("control/server_image.py", "image build configuration")
-            server_image.run("auto")
-            publish.assert_called_once_with(build_change)
-            publish.reset_mock()
-            with patch.object(release_hook, "setting", side_effect=[True, False]):
-                server_image.run("auto")
-            publish.assert_not_called()
 
     def test_build_uses_only_committed_files_and_labels_the_revision(self):
         revision = self.commit("server/src/main.rs", "committed")
@@ -132,36 +102,3 @@ class ServerImageTest(unittest.TestCase):
             self.assertEqual(registry["latest"], images[second])
             self.assertEqual(build.call_count, 2)
             self.assertIn(f"Keeping newer :latest revision {second}", output.getvalue())
-
-    def test_existing_android_hook_and_server_enablement_are_independent(self):
-        hook = self.repo / "scripts/android-post-commit"
-        hook.parent.mkdir()
-        shutil.copy2(Path(__file__).resolve().parents[1] / "scripts/android-post-commit", hook)
-        installed = self.repo / ".git/hooks/post-commit"
-        installed.parent.mkdir(parents=True, exist_ok=True)
-        installed.symlink_to(hook)
-        self.write("control/auto_ship.py", "with open('calls', 'a') as out: out.write('Android\\n')\n")
-        self.write("control/server_image.py", """import subprocess
-import sys
-if subprocess.check_output(['git', 'config', '--bool', 'jellyfin.serverAutoPublish']).strip() == b'true':
-    with open('calls', 'a') as out:
-        out.write('Server ' + sys.argv[2] + '\\n')
-""")
-        release_hook.configure(self.repo, hook, release_hook.SERVER, True)
-        revision = self.commit("server/src/main.rs", "both", "Change\n\nAndroid-Release: no-tickets")
-        calls = self.repo / "calls"
-        self.assertEqual(calls.read_text().splitlines(), ["Android", f"Server {revision}"])
-        release_hook.configure(self.repo, hook, release_hook.ANDROID, False)
-        revision = self.commit("server/src/main.rs", "server only")
-        self.assertEqual(calls.read_text().splitlines()[-1], f"Server {revision}")
-        self.assertEqual(calls.read_text().splitlines().count("Android"), 1)
-        release_hook.configure(self.repo, hook, release_hook.ANDROID, True)
-        release_hook.configure(self.repo, hook, release_hook.SERVER, False)
-        self.commit("server/src/main.rs", "android only")
-        self.assertEqual(calls.read_text().splitlines()[-1], "Android")
-        self.assertEqual(installed.readlink(), hook)
-        release_hook.configure(self.repo, hook, release_hook.ANDROID, False)
-        self.assertFalse(installed.is_symlink())
-        release_hook.configure(self.repo, hook, release_hook.SERVER, True)
-        self.assertTrue(installed.is_symlink())
-        self.assertFalse(release_hook.setting(self.repo, release_hook.ANDROID))

@@ -12,9 +12,7 @@ import sys
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-
-import release_hook
-
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "foxfirecodes/jellyfin-rs"
@@ -32,15 +30,6 @@ def docker(*args, **kwargs):
     return subprocess.run(["docker", *args], cwd=ROOT, check=True, **kwargs)
 
 
-def image_inputs_changed(revision):
-    # The Docker context uses a deny-all rule followed by Git-compatible globs.
-    allowlist = git("show", f"{revision}:.dockerignore").splitlines()
-    includes = [f":(glob){line[1:]}" for line in allowlist if line.startswith("!")]
-    return bool(git("diff-tree", "--root", "-r", "--diff-merges=first-parent", "--no-commit-id",
-                    "--name-only", revision, "--", "Dockerfile", ".dockerignore",
-                    "control/server_image.py", *includes))
-
-
 def is_ancestor(older, newer):
     result = subprocess.run(["git", "merge-base", "--is-ancestor", older, newer], cwd=ROOT)
     if result.returncode not in (0, 1):
@@ -48,12 +37,13 @@ def is_ancestor(older, newer):
     return result.returncode == 0
 
 
-def build(revision):
+def build(revision, builder=None):
     tag = f"{IMAGE}:sha-{revision}"
     with subprocess.Popen(["git", "archive", "--format=tar", revision],
                           cwd=ROOT, stdout=subprocess.PIPE) as archive:
         try:
-            docker("build", "--platform", PLATFORM, "--build-arg", f"REVISION={revision}",
+            build_args = ("buildx", "build", "--builder", builder, "--load") if builder else ("build",)
+            docker(*build_args, "--platform", PLATFORM, "--build-arg", f"REVISION={revision}",
                    "--tag", tag, "-", stdin=archive.stdout)
         finally:
             archive.stdout.close()
@@ -103,11 +93,13 @@ def registry_image(tag):
     return Published(revision, digest, config_id)
 
 
-def publish(revision):
+def publish(revision, *, builder=None, guard=None):
     tag = f"sha-{revision}"
     published = registry_image(tag)
     if published is None:
-        built = build(revision)
+        built = build(revision, builder) if builder else build(revision)
+        if guard:
+            guard()
         docker("push", f"{IMAGE}:{tag}")
         published = registry_image(tag)
         if published is None or published.config_id != built:
@@ -123,6 +115,8 @@ def publish(revision):
             return
         raise ValueError(f":latest revision {latest.revision} is outside this release history")
     if latest != published:
+        if guard:
+            guard()
         # Promote the existing manifest by digest. A local tag change cannot alter it.
         docker("buildx", "imagetools", "create", "--prefer-index=false", "--tag",
                f"{IMAGE}:latest", f"{IMAGE}@{published.digest}")
@@ -131,53 +125,42 @@ def publish(revision):
     print(f"{IMAGE}:latest verified anonymously at {published.digest}", flush=True)
 
 
-def run(action, revision=None):
-    if action == "auto" and not release_hook.setting(ROOT, release_hook.SERVER):
-        return
-    if revision is None and action in ("auto", "push") and git("branch", "--show-current") != "main":
-        if action == "auto":
-            return
-        raise ValueError("Switch to main before publishing the server image")
-    revision = revision or git("rev-parse", "HEAD")
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
-        raise ValueError("Expected a full Git revision")
-    if action == "auto" and not image_inputs_changed(revision):
-        return
-    # Git worktrees and manual releases use the same lock. Keep it through public verification.
-    common = ROOT / git("rev-parse", "--git-common-dir")
+def workflow_push(repo, revision):
+    global ROOT
+    ROOT = repo.resolve()
+
+    def require_current():
+        if git("rev-parse", "refs/heads/main") != revision:
+            raise ValueError("main moved during the Docker release")
+
+    require_current()
+    tag = f"{IMAGE}:sha-{revision}"
+    builder = f"jellyfin-workflow-{uuid4().hex[:12]}"
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
     with (common / "jellyfin-server-image.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if action == "auto" and not release_hook.setting(ROOT, release_hook.SERVER):
-            return
-        if action == "build":
-            build(revision)
-            docker("tag", f"{IMAGE}:sha-{revision}", f"{IMAGE}:latest")
-        elif is_ancestor(revision, "refs/heads/main"):
-            publish(revision)
-        else:
-            raise ValueError(f"Revision {revision} is no longer on main")
+        existed = bool(docker("image", "ls", "-q", tag, capture_output=True).stdout.strip())
+        docker("buildx", "create", "--name", builder, "--driver", "docker-container")
+        try:
+            publish(revision, builder=builder, guard=require_current)
+        finally:
+            try:
+                docker("buildx", "rm", builder)
+            finally:
+                if not existed and docker("image", "ls", "-q", tag, capture_output=True).stdout.strip():
+                    docker("image", "rm", tag)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("build", "push", "auto", "enable", "disable"))
-    parser.add_argument("revision", nargs="?", help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    action = args.action
-    if args.revision and action != "auto":
-        parser.error("A captured revision is only accepted from post-commit")
+    parser = argparse.ArgumentParser(description="Build the committed server image locally")
+    parser.add_argument("action", choices=("build",))
+    parser.parse_args()
     try:
-        if action in ("enable", "disable"):
-            enable = action == "enable"
-            release_hook.configure(ROOT, ROOT / "scripts/android-post-commit", release_hook.SERVER, enable)
-            print(f"Automatic server publishing {'enabled' if enable else 'disabled'} for {ROOT}")
-        else:
-            run(action, args.revision)
+        revision = git("rev-parse", "HEAD")
+        build(revision)
+        docker("tag", f"{IMAGE}:sha-{revision}", f"{IMAGE}:latest")
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
-        print(f"Server image release: {error}", file=sys.stderr)
-        if action in ("auto", "push"):
-            print("Retry from main with mise run docker:push.", file=sys.stderr)
-        return 1
+        parser.exit(1, f"Server image build: {error}\n")
     return 0
 
 
